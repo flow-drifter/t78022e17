@@ -24,6 +24,7 @@ import {
   ShieldEllipsis,
   Waypoints,
   PanelsTopLeft,
+  Puzzle,
   Workflow,
   type LucideIcon,
 } from "lucide-react";
@@ -52,6 +53,7 @@ export const icons = {
   health: Cpu,
   ca: FingerprintPattern,
   backup: ArchiveArrowUp,
+  plugins: Puzzle,
   browser: PanelsTopLeft,
   admin: UserRoundCog,
   diagnostics: ScrollText,

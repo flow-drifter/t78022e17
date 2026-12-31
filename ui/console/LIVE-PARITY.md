@@ -35,6 +35,7 @@ hashes. Older bookmarks are not guaranteed to work.
 | `/upstreams`, `/upstreams/$upstreamId`, `/new/upstream`, `/upstream-groups/$groupId`, `/new/upstream-group` | Upstreams and Groups with presets, draft resolution, health and route checks. | #1333, dns-groups.test.tsx |
 | `/forward-zones/$zoneId`, `/new/forward-zone` | Forward zones (/zones) with creation, editing, deletion and profile assignment. | #1057, zones.test.tsx |
 | `/settings`, `/lan-ca` | Settings, Administration, LAN CA and Backup and recovery. Theme is in the header. | #1326, #1327, administration.test.tsx |
+| `/plugins` | Manage → System → Plugins. A provider’s form for a plugin comes from the plugin’s own description of its settings. | #2991, plugins.test.tsx, provider-plugin.test.tsx |
 | `/proxies`, `/sqs-queues`, `/secrets`, `/trust-stores`, `/trust-stores/$storeId`, `/new/trust-store` | Proxies, SQS queues, Secrets and Trust stores with shared resource creation. | #1326, #1327, #1335, nested-create.test.tsx |
 
 The four baseline `moved()` redirects were `/profiles/$profileId/trial/$bundleId`

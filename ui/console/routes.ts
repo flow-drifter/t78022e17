@@ -32,6 +32,7 @@ export const creation = {
   proxies: "proxy",
   secrets: "secret",
   queues: "SQS queue",
+  plugins: "plugin",
 } as const;
 
 export function newKind(page: string): string | undefined {
@@ -48,6 +49,7 @@ export const pages = {
   ids: "IDS integration",
   ca: "LAN CA",
   backup: "Backup and recovery",
+  plugins: "Plugins",
   queries: "Queries",
   alerts: "Alerts",
   clients: "Client Devices",
@@ -128,7 +130,7 @@ export const groups: [string, Page[]][] = [
 export const sections: [string, Page[]][] = [
   ["Protection", ["providers", "lookups", "browser", "ids"]],
   ["DNS", ["upstreams", "groups", "zones", "stores", "ca"]],
-  ["System", ["health", "diagnostics", "settings", "admin", "backup", "proxies", "secrets", "queues"]],
+  ["System", ["health", "diagnostics", "settings", "admin", "backup", "plugins", "proxies", "secrets", "queues"]],
 ];
 
 export const phoneLinks: Page[] = ["overview", "queries", "alerts", "clients", "unifi"];
@@ -144,6 +146,7 @@ export const titles: Record<List, string> = {
   profiles: "Profile details",
   feeds: "Feed details",
   bundles: "Bundle details",
+  plugins: "Plugin details",
 };
 
 export function isManagement(page: Page): boolean {
@@ -335,6 +338,7 @@ export const LIVE_CREATE_PAGES: ReadonlySet<Page> = new Set<Page>([
   "lookups",
   "upstreams",
   "groups",
+  "plugins",
 ]);
 
 /** What opens over a list in a panel at `/new/<path>`, or `/new/<path>/<kind>` for anything but a new record. */
@@ -346,6 +350,7 @@ export const PANEL_PAGES: Partial<Record<Page, readonly PanelKind[]>> = {
   lookups: ["New"],
   upstreams: ["New"],
   groups: ["New"],
+  plugins: ["New"],
 };
 const LIVE_STANDALONE_FIELD_PAGES = new Set<Page>(["admin", "ca"]);
 

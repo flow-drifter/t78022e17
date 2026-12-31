@@ -4,7 +4,7 @@ import { escapeControl } from "../src/lib/text";
 import { ruleReach, type RuleReach } from "../src/features/bundles/rule";
 import { CheckResults } from "./checks";
 import { useState } from "react";
-import { CloudDownload, Network, Download, ArrowUpRight, Check, ShieldBan, RotateCcw, Layers, Shield, Globe, Files, Search } from "lucide-react";
+import { CloudDownload, Puzzle, Network, Download, ArrowUpRight, Check, ShieldBan, RotateCcw, Layers, Shield, Globe, Files, Search } from "lucide-react";
 import { ActionHint, Action, PanelAction, HeldActions, QuickActions, UnavailableAction } from "./actions";
 import { capitalise, Pagination, useListPage } from "./table";
 import { saveFile } from "./recovery";
@@ -737,9 +737,13 @@ function collectRelatedLinkTitles(params: {
   profile?: Data["profiles"][number];
   recorded?: Data["queries"][number];
   relatedFeeds: Data["feeds"];
+  plugin?: string;
+  waiting: readonly { id: string }[];
 }) {
-  const { a, lookup, failedProvider, network, device, profile, recorded, relatedFeeds } = params;
+  const { a, lookup, failedProvider, network, device, profile, recorded, relatedFeeds, plugin, waiting } = params;
   const titles: string[] = [];
+  if (plugin) titles.push("Plugin");
+  titles.push(...waiting.map(() => "Related feed provider"));
   if (lookup) titles.push("Related lookup provider");
   if (failedProvider) titles.push("Related feed provider");
   if (a.edge) titles.push("Affected device");
@@ -751,6 +755,13 @@ function collectRelatedLinkTitles(params: {
   if (recorded) titles.push("Related query");
   titles.push(...relatedFeeds.map(() => "Related feed"));
   return titles;
+}
+
+/** The plugin that an alert is about, and the providers that wait for it. */
+function pluginAlert({ kind, details }: Data["alerts"][number]) {
+  if (kind !== "plugin_missing" && kind !== "plugin_uploaded") return { plugin: undefined, waiting: [] };
+  const { module, providers = [] } = details as { module: string; providers?: { id: string; name: string }[] };
+  return { plugin: module, waiting: providers };
 }
 
 function AlertRelatedSection({
@@ -784,11 +795,16 @@ function AlertRelatedSection({
 }>) {
   const { data, go } = ctx;
   if (a.overlaps) return <Overlap alert={a} ctx={ctx} />;
-  const linkTitles = collectRelatedLinkTitles({ a, lookup, failedProvider, network, device, profile, recorded, relatedFeeds });
+  const { plugin, waiting } = pluginAlert(a);
+  const linkTitles = collectRelatedLinkTitles({ a, lookup, failedProvider, network, device, profile, recorded, relatedFeeds, plugin, waiting });
   if (!linkTitles.length) return null;
   const related = { go, showType: linkTitles.length > 1 };
   return (
     <Section title={linkTitles.length === 1 ? linkTitles[0] : "Related items"}>
+      {plugin && <LinkRow {...related} page="plugins" id={plugin} label={escapeControl(plugin)} icon={<Puzzle />} />}
+      {waiting.map((p) => (
+        <LinkRow key={p.id} {...related} page="providers" id={p.id} label={escapeControl(p.name)} icon={<CloudDownload />} />
+      ))}
       {lookup && <LinkRow {...related} page="lookups" id={lookup.id} label={lookup.name} icon={<Globe />} />}
       {failedProvider && (
         <LinkRow {...related} page="providers" id={failedProvider.id} label={failedProvider.name} icon={<CloudDownload />} />

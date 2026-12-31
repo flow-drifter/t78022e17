@@ -1,0 +1,239 @@
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import type { FeedProviderDef } from "@/api/types";
+import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
+import { areaOfKind } from "@/test/alerts";
+import { chooseComboboxOption, makeProviderStatus, makeSecret } from "./provider-test-helpers";
+import { renderLive } from "./queries-test-helpers";
+
+const SCHEMA = {
+  type: "object",
+  properties: {
+    url: { type: "string", title: "List URL", description: "Where the list is." },
+    key: { type: ["string", "null"], format: "password", title: "Access key" },
+    region: { enum: ["world", "asia"], default: "world" },
+    max_age: { type: "integer", minimum: 1, default: 30, title: "Longest age" },
+    expired: { type: "boolean", default: false, title: "Include expired" },
+    tags: { type: "array", items: { type: "string" }, title: "Tags" },
+    parameters: { type: "object", additionalProperties: { type: "string" }, title: "Parameters" },
+    filter: { type: "object", properties: {}, title: "Filter", description: "Which scores to take." },
+  },
+  required: ["url"],
+};
+const MODULES = [
+  { id: "http", lists_files: false, formats: ["adblock"], plugin: false, waiting: null },
+  { id: "example_list", lists_files: true, formats: ["plain"], plugin: true, waiting: null, config_schema: SCHEMA },
+  { id: "office_lists", lists_files: true, formats: ["plain"], plugin: true, waiting: 'the plugin "office_lists" was removed', config_schema: SCHEMA },
+];
+const DEFAULTS = { region: "world", max_age: 30, expired: false };
+const EMPTY = { items: [], next_cursor: null };
+
+const stored = (config: Record<string, unknown>): FeedProviderDef & { id: string } => ({
+  id: "threats", name: "Example threats", module: "example_list", enabled: true, config, trigger: { kind: "dynamic", min_interval: "15m" }, files: [], exclude: [],
+});
+
+function setUp(config: Record<string, unknown>, put: () => unknown = () => ({ id: "threats" }), routes: Route[] = []) {
+  const provider = stored(config);
+  const effective = { ...provider, config: { ...DEFAULTS, ...config } };
+  const provenance = Object.fromEntries(
+    Object.entries(DEFAULTS).map(([key, value]) => [`config.${key}`, { source: Object.hasOwn(config, key) ? "override" : "default", inherited: value, inherited_from: "default" }]),
+  );
+  const status = makeProviderStatus({ provider: "threats", name: "Example threats", module: "example_list" });
+  const { calls } = mockApi([
+    ...routes,
+    { path: "/download-modules", body: MODULES },
+    { path: "/feed-providers", method: "GET", body: { items: [effective] } },
+    { path: "/feed-provider-status", body: { items: [status] } },
+    { path: "/feed-providers/threats/status", body: status },
+    { path: "/feed-providers/threats/checks", body: EMPTY },
+    { path: "/feed-providers/threats/resolved", body: { stored: provider, effective, inherited: { config: DEFAULTS }, provenance, chain: [], revision: "r1" } },
+    { path: "/feed-providers/threats", method: "PUT", body: put },
+    { path: "/secrets", body: { items: [makeSecret({ name: "list-key", display_name: "List key" }), makeSecret({ name: "other-key", display_name: "Other key" })], next_cursor: null } },
+    { path: "/feeds", body: EMPTY },
+    { path: "/bundles", body: EMPTY },
+    { path: "/proxies", body: EMPTY },
+    { path: "/trust-stores", body: EMPTY },
+    { path: "/sqs-queues", body: EMPTY },
+  ]);
+  const sent = (method: string) => calls.filter((c: Call) => c.method === method && c.path.startsWith("/feed-providers")).map((c) => c.body as FeedProviderDef);
+  return { provider, sent };
+}
+
+const save = () => fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+const type = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+const setting = (name: string) => screen.getByRole("group", { name: new RegExp(`^${name} · `) });
+
+describe("the settings of a plugin's provider", () => {
+  it("stores each kind of setting, and keeps the stored ones that the schema doesn't know", async () => {
+    const { provider, sent } = setUp({ url: "https://lists.example/a", old_name: { deep: [1] } });
+    renderLive("/feed-providers/threats/settings");
+    expect(await screen.findByLabelText("List URL")).toHaveValue("https://lists.example/a");
+    expect(screen.getByText("Settings that this plugin doesn't describe")).toBeInTheDocument();
+    expect(screen.getByText('{"deep":[1]}')).toBeInTheDocument();
+    expect(screen.getByText("List URL (required)")).toBeInTheDocument();
+    expect(screen.getByLabelText("List URL")).toHaveAttribute("aria-required", "true");
+    expect(screen.getByRole("button", { name: "Help for List URL (required)" })).toBeInTheDocument();
+
+    type("List URL", "https://lists.example/b");
+    type("Tags", "malware\nphishing\n");
+    type("Longest age", "7");
+    type("Filter", '{"minimum": 50}');
+    fireEvent.click(screen.getByRole("switch", { name: "Include expired" }));
+    await chooseComboboxOption("Region", "asia");
+    await chooseComboboxOption("Access key", "List key");
+    fireEvent.click(screen.getByRole("button", { name: "Add to Parameters" }));
+    type("Parameters 1 name", "limit");
+    type("Parameters 1 value", "100");
+    save();
+    await waitFor(() => expect(sent("PUT")).toHaveLength(1));
+    expect(sent("PUT")[0]).toEqual({
+      ...provider,
+      config: {
+        old_name: { deep: [1] },
+        url: "https://lists.example/b",
+        tags: ["malware", "phishing"],
+        max_age: 7,
+        filter: { minimum: 50 },
+        expired: true,
+        region: "asia",
+        key: "${secret:list-key}",
+        parameters: { limit: "100" },
+      },
+    });
+  });
+
+  it("shows what is a default, and goes back to it without storing it", async () => {
+    const { sent } = setUp({ url: "https://lists.example/a", max_age: 5 });
+    renderLive("/feed-providers/threats/settings");
+    await screen.findByLabelText("List URL");
+    expect(setting("Region")).toHaveAccessibleName("Region · Plugin default");
+    expect(setting("Longest age")).toHaveAccessibleName("Longest age · Overridden");
+    const reset = within(setting("Longest age")).getByRole("button", { name: "Reset Longest age to default" });
+    expect(reset).toHaveAttribute("title", "Reset to Plugin default · 30");
+    fireEvent.click(reset);
+    expect(screen.getByLabelText("Longest age")).toHaveValue(30);
+    expect(setting("Longest age")).toHaveAccessibleName("Longest age · Plugin default");
+    save();
+    await waitFor(() => expect(sent("PUT")[0]?.config).toEqual({ url: "https://lists.example/a" }));
+  });
+
+  it("has nothing to save once an edit is taken back", async () => {
+    setUp({ url: "https://lists.example/a" });
+    renderLive("/feed-providers/threats/settings");
+    await screen.findByLabelText("List URL");
+    type("Tags", "one");
+    expect(screen.getByRole("button", { name: "Apply Changes" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("switch", { name: "Include expired" }));
+    fireEvent.click(screen.getByRole("switch", { name: "Include expired" }));
+    type("Tags", "");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Apply Changes" })).toBeNull());
+  });
+
+  it("names a stored secret and never shows the reference", async () => {
+    const { sent } = setUp({ url: "https://lists.example/a", key: "${secret:list-key}" });
+    renderLive("/feed-providers/threats/settings");
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Access key" })).toHaveTextContent("List key"));
+    expect(document.body.innerHTML).not.toContain("${secret:");
+    await chooseComboboxOption("Access key", "None");
+    save();
+    await waitFor(() => expect(sent("PUT")[0]?.config).toEqual({ url: "https://lists.example/a", key: null }));
+  });
+
+  it("refuses wrong values at their field before anything is sent", async () => {
+    const { sent } = setUp({ url: "https://lists.example/a" });
+    renderLive("/feed-providers/threats/settings");
+    await screen.findByLabelText("List URL");
+    type("Filter", '{"minimum"');
+    expect(screen.queryByRole("alert")).toBeNull();
+    save();
+    await waitFor(() => expect(screen.getByLabelText("Filter")).toHaveAccessibleDescription("Filter: this isn't valid JSON."));
+    // The browser itself refuses a number out of its range.
+    type("Filter", "");
+    type("Longest age", "0");
+    save();
+    expect(screen.getByLabelText("Longest age")).toBeInvalid();
+    expect(sent("PUT")).toHaveLength(0);
+  });
+
+  it("shows a refusal of the plugin at the setting it is about, or above them all", async () => {
+    let field = "config.filter.minimum";
+    setUp({ url: "https://lists.example/a" }, () =>
+      reply(422, { error: { code: "invalid", message: "refused", issues: [{ entity: "feed_provider", id: "threats", field, severity: "error", code: "invalid", message: "this list has no scores" }] } }),
+    );
+    renderLive("/feed-providers/threats/settings");
+    await screen.findByLabelText("List URL");
+    type("Filter", '{"minimum": 50}');
+    save();
+    await waitFor(() => expect(screen.getByLabelText("Filter")).toHaveAccessibleDescription("this list has no scores"));
+    field = "config";
+    type("Filter", '{"minimum": 51}');
+    save();
+    expect(await screen.findByText("The plugin refuses these settings")).toBeInTheDocument();
+  });
+});
+
+describe("adding a provider with a plugin", () => {
+  it("offers the plugins that run, marked as such, with their form", async () => {
+    const { sent } = setUp({ url: "https://lists.example/a" }, undefined, [
+      { path: "/feed-providers", method: "POST", body: (c: Call) => ({ id: (c.body as { id: string }).id }) },
+      { path: "/feed-presets", body: [] },
+    ]);
+    renderLive("/new/feed-providers");
+    const panel = await screen.findByRole("dialog", { name: "New feed provider" });
+    fireEvent.click(await within(panel).findByRole("combobox", { name: "Module" }));
+    await screen.findByRole("option", { name: "example_list · plugin" });
+    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["http", "example_list · plugin"]);
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "Escape" });
+    await chooseComboboxOption("Module", "example_list · plugin");
+    fireEvent.change(within(panel).getByLabelText("Name"), { target: { value: "New threats" } });
+    expect(within(panel).getByLabelText("Longest age")).toHaveValue(30);
+    expect(within(panel).queryByLabelText("Download URL")).toBeNull();
+
+    fireEvent.click(within(panel).getByRole("button", { name: "Create provider" }));
+    await waitFor(() => expect(within(panel).getByLabelText("List URL")).toHaveAccessibleDescription("Enter a value for List URL."));
+    expect(sent("POST")).toHaveLength(0);
+    fireEvent.change(within(panel).getByLabelText("List URL"), { target: { value: "https://lists.example/new" } });
+    expect(within(panel).getByLabelText("List URL")).not.toHaveAccessibleDescription();
+    fireEvent.click(within(panel).getByRole("button", { name: "Create provider" }));
+    // A default isn't stored, so that a later version of the plugin can change it.
+    await waitFor(() => expect(sent("POST")[0]).toMatchObject({ name: "New threats", module: "example_list", config: { url: "https://lists.example/new" } }));
+  });
+});
+
+describe("the way from a provider or an alert to the plugin", () => {
+  it("marks the module in the list and links to its page", async () => {
+    setUp({ url: "https://lists.example/a" });
+    renderLive("/feed-providers/threats");
+    await waitFor(() => expect(screen.getByRole("row", { name: /Example threats/ })).toHaveTextContent("example_list · plugin"));
+    expect(await screen.findByRole("link", { name: "example_list · plugin" })).toHaveAttribute("href", "/plugins/example_list");
+  });
+
+  it.each(["", "/settings"])("links a provider that waits to its plugin (%s)", async (tab) => {
+    const status = makeProviderStatus({ provider: "threats", name: "Example threats", module: "example_list", waiting: 'the plugin "example_list" was removed' });
+    setUp({ url: "https://lists.example/a" }, undefined, [
+      { path: "/feed-provider-status", body: { items: [status] } },
+      { path: "/feed-providers/threats/status", body: status },
+    ]);
+    renderLive(`/feed-providers/threats${tab}`);
+    expect(await screen.findByRole("link", { name: "Open plugin" })).toHaveAttribute("href", "/plugins/example_list");
+    expect(screen.queryByLabelText("List URL")).toBeNull();
+  });
+
+  it.each([
+    ["plugin_missing", "Plugin example_list can't run", { module: "example_list", reason: "its file is damaged", count: 1, providers: [] }, "its file is damaged"],
+    ["plugin_uploaded", "Plugin example_list 1.5.0 was uploaded", { module: "example_list", version: "1.5.0", file: "example_list-1.5.0" }, "example_list-1.5.0"],
+  ])("links the alert %s to the plugin", async (kind, title, details, fact) => {
+    const alert = {
+      id: 7, kind, type: "operational", area: areaOfKind(kind), severity: "warning", state: "open", title, details, count: 1, dedupe_key: `${kind}:example_list`,
+      first_seen: "2026-12-31T09:00:00Z", last_seen: "2026-12-31T09:00:00Z", resolved_by_hand: false, edge: null, feed: null, feed_provider: null, bundle: null,
+    };
+    mockApi([
+      { path: "/alerts", body: { items: [alert], next_cursor: null } },
+      { path: "/alerts/7", body: { alert, history: [] } },
+    ]);
+    renderLive("/alerts/7");
+    expect(await screen.findByRole("link", { name: /^example_list/ })).toHaveAttribute("href", "/plugins/example_list");
+    expect(screen.getByText(fact)).toBeInTheDocument();
+  });
+});

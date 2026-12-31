@@ -8,6 +8,7 @@ import type {
   ForwardZoneDef,
   LookupProviderDef,
   NetworkView,
+  PluginView,
   PolicyRow,
   ProfileDef,
   ProxyDef,
@@ -96,6 +97,7 @@ export interface FinderData {
   stores?: TrustStoreDef[];
   proxies?: ProxyDef[];
   queues?: SqsQueueDef[];
+  plugins?: PluginView[];
   settings?: SettingsView;
 }
 
@@ -1103,6 +1105,7 @@ export function buildFinderResults(term: string, data: FinderData): FinderResult
     collectTrustStoreFinderResults(data.stores, needle, trimmed),
     collectProxyFinderResults(data.proxies, needle, trimmed),
     collectNamedFinderResults(data.queues, "queues", "SQS queue", needle, trimmed),
+    collectNamedFinderResults(data.plugins?.map((p) => ({ id: p.module })), "plugins", "Plugin", needle, trimmed),
   ];
   const shown = displayText(unfanged, flagged);
   return [

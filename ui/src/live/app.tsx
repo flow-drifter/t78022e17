@@ -21,6 +21,7 @@ import { useAlertCounts, useAllAlerts, useAttention } from "@/api/queries/alerts
 import { useSecrets, useSettings } from "@/api/queries/core";
 import { useEdges, usePendingEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
+import { usePlugins } from "@/api/queries/plugins";
 import {
   useKnownDevices,
   useUnifiBindings,
@@ -86,6 +87,7 @@ import { LiveOverview } from "./overview";
 import { LiveProfileInspector, LiveProfilesPage } from "./profiles";
 import { CreateRouteContext, type CreateRoutes } from "./create-route";
 import { PasswordPanel } from "./password-panel";
+import { LivePluginInspector, LivePluginsPage } from "./plugins";
 import { LiveProvider, useLiveSession } from "./provider";
 import { LiveProviderInspector, LiveProvidersPage } from "./providers";
 import { LiveProxiesPage, LiveProxyInspector } from "./proxies";
@@ -217,6 +219,7 @@ function LiveFinder({
   const secretsQuery = useSecrets();
   const storesQuery = useEntities("trust-stores");
   const queuesQuery = useEntities("sqs-queues");
+  const pluginsQuery = usePlugins();
   const alerts = alertsQuery.data?.items;
   const results = useMemo(
     () =>
@@ -243,6 +246,7 @@ function LiveFinder({
             stores: storesQuery.data,
             proxies: proxiesQuery.data,
             queues: queuesQuery.data,
+            plugins: pluginsQuery.data?.items,
           }),
     [
       chosen,
@@ -268,6 +272,7 @@ function LiveFinder({
       storesQuery.data,
       proxiesQuery.data,
       queuesQuery.data,
+      pluginsQuery.data,
     ],
   );
 
@@ -730,6 +735,8 @@ function LiveInspectorContent({
       return <LiveProxyInspector key={id} proxyId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
     case "queues":
       return <LiveQueueInspector key={id} queueId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
+    case "plugins":
+      return <LivePluginInspector key={id} module={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
     default:
       return <LiveLookupInspector key={id} providerId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
   }
@@ -1000,6 +1007,17 @@ function LivePageContent({
           selectedId={id}
           rowLink={rowLink("queues")}
           selectRow={selectRow("queues")}
+          search={search}
+          onSearchChange={onSearchChange}
+          go={go}
+        />
+      );
+    case "plugins":
+      return (
+        <LivePluginsPage
+          selectedId={id}
+          rowLink={rowLink("plugins")}
+          selectRow={selectRow("plugins")}
           search={search}
           onSearchChange={onSearchChange}
           go={go}
@@ -1783,7 +1801,7 @@ function LeaveUnconfirmedRootDialog({
 }
 
 /** The pages whose records open in the panel at the right. */
-const INSPECTED_PAGES: ReadonlySet<Page> = new Set<Page>(["queries", "alerts", "unifi", "networks", "clients", "profiles", "bundles", "feeds", "providers", "upstreams", "groups", "zones", "proxies", "lookups", "secrets", "stores", "queues"]);
+const INSPECTED_PAGES: ReadonlySet<Page> = new Set<Page>(["queries", "alerts", "unifi", "networks", "clients", "profiles", "bundles", "feeds", "providers", "upstreams", "groups", "zones", "proxies", "lookups", "secrets", "stores", "queues", "plugins"]);
 
 /** What the inspector shows until it is known which gateway an address means. */
 function shortIdPanel(

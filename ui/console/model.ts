@@ -8,13 +8,14 @@ import { acceptsFeed, appendSource, ruleValue, sourceRows, writeSource, parseLis
 import { groupServers, layerFor } from "./layers";
 import { isProfileId } from "../src/lib/ids";
 import { fillCatalog, fillState, truncateTimings } from "../demo/full";
+import { demoPlugins, EXAMPLE, OFFICE } from "../demo/plugins";
 import { lookupsOf as sampleLookups } from "../demo/trace";
 import type { DataSet } from "./data-set";
 import { FieldError } from "./setting-focus";
 import schema from "../src/api/openapi.json";
 import fixtures from "virtual:review-data";
 import { uniFi, mac, gatewayOf, ids as networkIds } from "../demo/unifi";
-import { creation, demoId, entry, initialCatalog, specs, trustStore, type Area, type Entry } from "./catalog";
+import { creation, demoId, entry, initialCatalog, isPluginSource, specs, trustStore, type Area, type Entry } from "./catalog";
 import { names, parseDiagSourceId, queryTime, severityRank, windowTime, type DiagSourceRef } from "./routes";
 export {
   age,
@@ -1157,10 +1158,14 @@ export function session(dataSet: DataSet = "basic") {
   checkHistory.set(community.provider, (api("/feeds/" + community.id + "/checks") as { items: CheckView[] }).items.map(
     ({ id, t, ok, duration_ms }) => ({ id, t, ok, duration_ms, cause: "trigger" }),
   ));
+  const plugins = demoPlugins(now, dataSet === "basic", (module) =>
+    catalog.providers.filter((p) => p.values.source === module).map(({ id, name }) => ({ id, name })));
+  seedPluginProviders();
   const { samples, hagezi, emergingThreats, misp } = buildProviderListings(api);
   function listing(provider: Entry) {
     if (provider.values.source === "Emerging Threats Open") return emergingThreats;
     if (provider.values.source === "MISP") return misp;
+    if (isPluginSource(provider.values.source)) return new Map<string, FeedFormat>([["domains.txt", "plain"]]);
     return provider.id === "hagezi" || provider.values.preset === "hagezi" ? hagezi : samples;
   }
   function detectedFormat(provider: Entry, file: string) {
@@ -1318,6 +1323,8 @@ export function session(dataSet: DataSet = "basic") {
         return state.bundles.map((b) => b.def);
       case "unifi":
         return state.edges.map((e) => e.def);
+      case "plugins":
+        return plugins.list().map((p) => ({ id: p.module, name: p.module }));
       case "upstreams":
         return [...catalog.upstreams, ...presetServers()];
       default:
@@ -1454,8 +1461,52 @@ export function session(dataSet: DataSet = "basic") {
       regex: special ? source.filter((r) => r.recordKind === "regex").length : undefined,
     };
   }
+  function seedPluginProviders() {
+    for (const [id, name, source, config] of [
+      ["example-threats", "Example threats", EXAMPLE, { url: "https://lists.example/threats", key: "${secret:partner-key}", tags: ["malware", "phishing"] }],
+      ["office-list", "Office list", OFFICE, { url: "https://office.example/list" }],
+    ] as const) {
+      catalog.providers.push(entry(id, name, { source, enabled: "Yes", pluginConfig: JSON.stringify({ config }), pattern: ["domains.txt"], omit: [] }));
+      checkHistory.set(id, [1, 2, 3].map((n) => ({
+        id: n, t: new Date(now - (n * 35 + (source === OFFICE ? 1440 : 0)) * 60000).toISOString(), ok: true, duration_ms: 1200, cause: "trigger",
+      })));
+    }
+    // The full data has an example of each kind of alert already.
+    if (dataSet === "basic") raisePluginMissing(OFFICE, new Date(now - 1440 * 60000).toISOString());
+  }
+  function raisePluginMissing(module: string, at: string) {
+    const waiting = plugins.list().find((p) => p.module === module)?.providers ?? [];
+    if (waiting.length === 0) return;
+    seedWarning(at, {
+      kind: "plugin_missing", dedupe_key: "plugin_missing:" + module,
+      title: `Plugin ${module} can't run: ${waiting.length} feed provider${waiting.length === 1 ? " waits" : "s wait"} for it`,
+      details: { module, reason: plugins.waiting(module), count: waiting.length, providers: waiting },
+    });
+  }
+  function resolvePluginMissing(module: string) {
+    for (const alert of state.alerts) {
+      if (alert.kind === "plugin_missing" && alert.dedupe_key === "plugin_missing:" + module) alert.state = "resolved";
+    }
+  }
   const ca = { zones: ["home.arpa"], version: 1, needsDownload: false };
   return {
+    plugins: {
+      ...plugins,
+      install(id: string) {
+        const at = Date.now();
+        const { module, version, file_name } = plugins.install(id, at);
+        resolvePluginMissing(module);
+        seedWarning(new Date(at).toISOString(), {
+          kind: "plugin_uploaded", dedupe_key: "plugin_uploaded:" + module, title: `Plugin ${module} ${version} was uploaded`,
+          details: { module, version, file: file_name },
+        });
+      },
+      remove(password: string, module: string) {
+        plugins.remove(password, module);
+        resolvePluginMissing(module);
+        raisePluginMissing(module, new Date().toISOString());
+      },
+    },
     listing,
     detectedFormat,
     providerChecks,
@@ -1821,7 +1872,9 @@ export function session(dataSet: DataSet = "basic") {
           settings: { ...view.settings, firewall: { grace_s: graceSeconds ?? defaultGrace } },
           stored: graceSeconds === undefined ? view.stored : [...view.stored, "firewall.grace_s"],
         },
-        providers: resolved("providers"),
+        providers: resolved("providers").map((p) => ({ ...p, waiting: plugins.waiting(String(p.values.source)) })),
+        uploadsAllowed: plugins.uploadsAllowed,
+        plugins: plugins.list().map((p) => ({ ...p, id: p.module, name: p.module })),
         groups,
         lookups,
         upstreams,

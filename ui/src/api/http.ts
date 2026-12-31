@@ -11,6 +11,12 @@ export function isMutating(method: string): boolean {
   return !SAFE_METHODS.has(method.toUpperCase());
 }
 
+function protectHeaders(headers: Headers) {
+  headers.set("X-Picket-UI", "1");
+  const dataset = currentPageDataset();
+  if (dataset !== null) headers.set("X-Picket-Dataset", dataset);
+}
+
 /**
  * The protections every mutating request needs (core.md §12): `X-Picket-UI: 1`, which forces a
  * CORS preflight that core never approves. A body says what it is: JSON
@@ -22,11 +28,9 @@ export function isMutating(method: string): boolean {
 export function protectRequest(request: Request): Request {
   request.headers.set("Accept", "application/json");
   if (!isMutating(request.method)) return request;
+  protectHeaders(request.headers);
   if (request.method !== "DELETE" && request.body === null) {
     const headers = new Headers(request.headers);
-    headers.set("X-Picket-UI", "1");
-    const dataset = currentPageDataset();
-    if (dataset !== null) headers.set("X-Picket-Dataset", dataset);
     headers.set("Content-Type", "application/json");
     return new Request(request.url, {
       method: request.method,
@@ -36,9 +40,6 @@ export function protectRequest(request: Request): Request {
       credentials: "same-origin",
     });
   }
-  request.headers.set("X-Picket-UI", "1");
-  const dataset = currentPageDataset();
-  if (dataset !== null) request.headers.set("X-Picket-Dataset", dataset);
   if (!request.headers.has("Content-Type")) request.headers.set("Content-Type", "application/json");
   return request;
 }
@@ -176,6 +177,52 @@ export async function request<T = unknown>(method: string, path: string, opts: R
   } catch (e) {
     throw networkError(e);
   }
+}
+
+export interface SendFileOptions extends Pick<RequestOptions, "query" | "signal"> {
+  /** What was sent of the file so far. */
+  onProgress?: (sent: number, total: number) => void;
+}
+
+/** An answer of an `XMLHttpRequest` as `fetch` would give it. */
+function answerOf(xhr: XMLHttpRequest): Response {
+  const headers = new Headers();
+  for (const line of xhr.getAllResponseHeaders().split("\r\n")) {
+    const colon = line.indexOf(":");
+    if (colon > 0) headers.append(line.slice(0, colon), line.slice(colon + 1).trim());
+  }
+  return new Response(xhr.status === 204 ? null : xhr.responseText, { status: xhr.status, headers });
+}
+
+/**
+ * Sends a file as it is, with the protections and errors of `request`. It is an `XMLHttpRequest`, as
+ * `fetch` doesn't say how much of a body was sent.
+ */
+export async function sendFile<T>(method: string, path: string, file: Blob, opts: SendFileOptions = {}): Promise<T> {
+  const headers = new Headers({ Accept: "application/json", "Content-Type": "application/octet-stream" });
+  protectHeaders(headers);
+  const mark = session.mark();
+  const r = await new Promise<Response>((resolve, reject) => {
+    const cancelledError = () => new ApiError(0, "aborted", "The upload was cancelled.");
+    if (opts.signal?.aborted) {
+      reject(cancelledError());
+      return;
+    }
+    const xhr = new XMLHttpRequest();
+    const stop = () => xhr.abort();
+    opts.signal?.addEventListener("abort", stop);
+    xhr.open(method, buildUrl(path, opts.query));
+    for (const [name, value] of headers) xhr.setRequestHeader(name, value);
+    xhr.upload.onprogress = (e) => opts.onProgress?.(e.loaded, file.size);
+    xhr.onload = () => resolve(answerOf(xhr));
+    xhr.onerror = () => reject(networkError(undefined));
+    xhr.onabort = () => reject(cancelledError());
+    xhr.onloadend = () => opts.signal?.removeEventListener("abort", stop);
+    xhr.send(file);
+  });
+  const body = await readBody(r).catch(() => null);
+  if (!r.ok) throw toApiError(r, body, path, mark);
+  return body as T;
 }
 
 export interface DownloadOptions {

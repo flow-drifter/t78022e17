@@ -1554,6 +1554,7 @@ try {
       "proxies",
       "secrets",
       "queues",
+      "plugins",
     ]) {
       await page.goto(new URL("../../target/console/Picket.html#" + route, import.meta.url).href);
       const cells = at(".grid." + route + " tbody tr td:first-child");

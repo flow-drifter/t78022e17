@@ -13,6 +13,7 @@ import type {
 } from "../src/api/schema";
 
 import { PROTOCOLS } from "../src/features/proxies/proxy-endpoint";
+import { moduleLabel } from "../src/lib/plugins";
 import fixtures from "virtual:review-data";
 
 import type { Area } from "./routes";
@@ -41,6 +42,8 @@ export type Entry = {
   name: string;
   values: Values;
   intent?: Values;
+  /** Why the provider waits for its plugin. */
+  waiting?: string | null;
   owner?: string;
   rules?: DnsRule[];
   certificates?: (CertificateSummary | null)[];
@@ -65,7 +68,7 @@ export type Field = {
   hint?: string;
   help?: string;
   placeholder?: string;
-  type?: "patterns" | "bundles" | "number" | "url" | "textarea" | "secret" | "toggle";
+  type?: "plugin" | "patterns" | "bundles" | "number" | "url" | "textarea" | "secret" | "toggle";
   min?: number;
   max?: number;
   when?: (v: Values) => boolean;
@@ -113,6 +116,10 @@ function authFields(applies: (v: Values) => boolean, credentials: (v: Values) =>
     { ...proxy, when: applies, section: "Authentication and routing" },
   ];
 }
+const builtInSources = ["HTTP", "GitHub", "GitLab", "Emerging Threats Open", "alphaMountain", "MISP"];
+/** Whether a provider's source is a plugin's module. Then it holds the module's name. */
+export const isPluginSource = (source: Values["source"] | undefined): boolean =>
+  typeof source === "string" && source !== "" && !builtInSources.includes(source);
 export function providerModuleFor(source: Values["source"] | undefined): string {
   if (source === "GitHub") return "github";
   if (source === "GitLab") return "gitlab";
@@ -137,6 +144,7 @@ export function providerListsFiles(values: Values): boolean {
   );
 }
 export function providerFixedFile(values: Values): string {
+  if (isPluginSource(values.source)) return "domains.txt";
   return values.source === "alphaMountain" ? "community-threat-1000" : "response";
 }
 export function providerAllowedFormats(values: Values): readonly string[] | undefined {
@@ -161,7 +169,7 @@ export const specs: Record<Area, Spec> = {
     description: "Choose where to check for lists and how often to check them.",
     defaults: { source: "HTTP", enabled: "Yes", pattern: ["*.txt"] },
     fields: [
-      { key: "source", label: "Source", options: ["HTTP", "GitHub", "GitLab", "Emerging Threats Open", "alphaMountain", "MISP"] },
+      { key: "source", label: "Source", options: builtInSources },
       enabled,
       { key: "url", label: "Download URL", type: "url", when: (v) => v.source === "HTTP" },
       { key: "repo", label: "Repository", hint: "owner/repository", when: (v) => v.source === "GitHub" },
@@ -216,6 +224,7 @@ export const specs: Record<Area, Spec> = {
         type: "toggle",
         when: (v) => v.source === "MISP",
       },
+      { key: "pluginConfig", label: "Plugin settings", type: "plugin", optional: true, when: (v) => isPluginSource(v.source) },
       {
         key: "pattern",
         label: "File patterns", help: "A pattern selects files for future checks. For example, lists/*.txt matches files directly in lists, while lists/**/*.txt also searches subfolders.",
@@ -555,7 +564,9 @@ export function fieldName(page: Area, key: string) {
 export function fieldValue(page: Area, row: Entry, key: string, all: Catalog) {
   const value = row.values[key];
   if (key === "certificates") return String(row.certificates?.length || "None");
-  if (key === "enabled") return value === "Yes" ? "Enabled" : "Disabled";
+  if (key === "enabled" && value === "Yes") return row.waiting ? "Waiting for plugin" : "Enabled";
+  if (key === "enabled") return "Disabled";
+  if (page === "providers" && key === "source") return moduleLabel(String(value), isPluginSource(value));
   if (Array.isArray(value))
     return String(value.length + (key === "members" ? all.upstreams.filter((u) => u.owner === row.id).length : 0));
   const field = specs[page].fields.find((f) => f.key === key);

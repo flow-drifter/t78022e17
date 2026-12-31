@@ -1,6 +1,7 @@
 // An example of each alert kind the Basic demo shows none open of, as Core writes it.
 import minimums from "../../packaging/firmware.json" with { type: "json" };
 import { QUAD9_ID, SQS_QUEUES } from "./connections";
+import { EXAMPLE, OFFICE } from "./plugins";
 import { required } from "./required";
 import { hex, iso, RELEASE } from "./seed";
 import { ids, mac } from "./unifi";
@@ -142,9 +143,10 @@ export function alertExamples(now: number): Record<string, AlertExample> {
     feed_files_failing: ofProvider(`Feed provider ${provider.name}: 2 selected files can't be read`, {
       since: ago(9 * HOUR), last_error: "404 Not Found", files: ["adblock/example-one.txt", "adblock/example-two.txt"], count: 2,
     }),
-    plugin_missing: plain("example_list", "warning", "Plugin example_list can't run: 1 feed provider waits for it", {
-      module: "example_list", reason: 'the plugin "example_list" isn\'t there', count: 1, providers: [{ id: provider.id, name: provider.name }],
+    plugin_missing: plain(OFFICE, "warning", `Plugin ${OFFICE} can't run: 1 feed provider waits for it`, {
+      module: OFFICE, reason: `the plugin "${OFFICE}" isn't there`, count: 1, providers: [{ id: "office-list", name: "Office list" }],
     }),
+    plugin_uploaded: plain(EXAMPLE, "warning", `Plugin ${EXAMPLE} 1.4.0 was uploaded`, { module: EXAMPLE, version: "1.4.0", file: "example_list-1.4.0" }),
     feed_provider_listing_incomplete: ofProvider(`Feed provider ${provider.name} can't list the files its files can select`, { reason: "The listing was truncated by the server." }),
     feed_limit_reached: ofProvider(`Feed provider ${provider.name}: 2 selected files got no feed, the configuration's feed limit (2048) is reached`, {
       provider: provider.id, limit: 2048, feeds: 2048, skipped: 2, files: ["adblock/example-four.txt", "adblock/example-three.txt"],
