@@ -1287,14 +1287,14 @@ fn edge_retry_at(
 /// 15-minute timer, [`EDGE_PAUSE_FRESH`] and [`UP_GRACE`] do as time passes).
 pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::Result<()> {
     let model = state.lookups.model();
-    let depths: HashMap<String, i64> = state
+    let (depths, off): (HashMap<String, i64>, _) = state
         .db
         .read(|c| {
             let mut st = c.prepare("SELECT provider_id, count(*) FROM lookup_queue GROUP BY provider_id")?;
             let m = st
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
                 .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-            Ok::<_, anyhow::Error>(m)
+            Ok::<_, anyhow::Error>((m, crate::modules::plugins::are_off(c)?))
         })
         .await?;
     let now = state.clock.now();
@@ -1371,21 +1371,26 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
         .unwrap_or_default();
     for id in model.lookup_providers.keys() {
         use picket_api::session::LookupClientState;
+        let module = model.lookup_providers.get(id).map(|p| p.module.as_str());
+        // Core's client keeps what its last calls said. While the plugin is off, nobody has to be told.
+        let is_off = module.is_some_and(|m| off.get(m) == Some(&crate::modules::plugins::Kind::Lookup));
         let built = state.lookups.client_build(id);
         let build = built.as_ref().map_or(0, |b| b.0);
         let client = built.map(|b| b.1);
         let metrics = client.as_ref().map(LookupClient::metrics);
         let (core_state, core_retry_mono) = client
             .as_ref()
+            .filter(|_| !is_off)
             .map(LookupClient::state)
             .unwrap_or((LookupClientState::Active, None));
-        let core_breaker = metrics.as_ref().is_some_and(|m| m.breaker_open != 0)
+        let core_breaker = metrics.as_ref().is_some_and(|m| !is_off && m.breaker_open != 0)
             || core_state == LookupClientState::BreakerOpen;
         let core_auth_failed = core_state == LookupClientState::InvalidCredentials;
         // Core's own pause (rate-limited or repeated refusals), separate from invalid credentials.
         // The client's state outlasts it until a call gets an answer, which core may not make for
         // hours: a pause that ended must not hold the provider down.
-        let core_paused = !core_auth_failed && client.as_ref().is_some_and(|c| c.paused_until().is_some());
+        let core_paused =
+            !core_auth_failed && !is_off && client.as_ref().is_some_and(|c| c.paused_until().is_some());
         let core_refused = core_paused && core_state == LookupClientState::Refused;
         let mut edges_open: Vec<String> = Vec::new();
         let mut edges_paused: Vec<String> = Vec::new();
@@ -1442,11 +1447,10 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
         let auth_failed = core_auth_failed || !edges_auth_failed.is_empty();
         let breaker = core_breaker || !edges_open.is_empty();
         let rt = state.lookups.runtime(id);
-        let core_paused_until = rt.paused_until.filter(|u| *u > now);
+        let core_paused_until = rt.paused_until.filter(|u| !is_off && *u > now);
         let core_paused = core_paused || core_paused_until.is_some();
         let paused = core_paused || !edges_paused.is_empty();
         // Between its starts a plugin that keeps crashing is asked nothing, so the breaker may never open.
-        let module = model.lookup_providers.get(id).map(|p| p.module.as_str());
         let failing = module
             .and_then(|m| state.config.modules.lookups.plugin(m))
             .and_then(|plugin| plugin.failing());
@@ -1469,7 +1473,7 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
             if down {
                 r.down_since = r.down_since.or(Some(mono));
                 r.last_down = Some(mono);
-            } else if r.last_down.is_none_or(|t| mono.duration_since(t) >= UP_GRACE) {
+            } else if is_off || r.last_down.is_none_or(|t| mono.duration_since(t) >= UP_GRACE) {
                 r.down_since = None;
                 r.last_down = None;
             }
