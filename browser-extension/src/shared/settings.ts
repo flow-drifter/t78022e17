@@ -68,7 +68,7 @@ export function parseCoreUrl(raw: string): UrlCheck | { ok: true; url: null } {
     return { ok: false, reason: 'That is not a valid URL.' };
   }
   if (u.protocol !== 'https:' && u.protocol !== 'http:') {
-    return { ok: false, reason: "Core's UI URL must start with https:// or http://." };
+    return { ok: false, reason: "The URL must start with https:// or http://." };
   }
   if (u.username !== '' || u.password !== '') {
     return { ok: false, reason: 'The URL must not hold a user name or password.' };

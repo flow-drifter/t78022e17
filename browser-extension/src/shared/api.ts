@@ -141,7 +141,7 @@ export function describeError(e: ApiError): string {
     case 'permission':
       return 'The extension has no access to the edge: open the options and save the edge URL again.';
     case 'network':
-      return "Couldn't reach the edge. Check the edge URL, and that this browser trusts the LAN CA root (download it from core's UI).";
+      return "Couldn't reach the edge. Check the edge URL, and that this browser trusts the LAN CA root (download it from the Picket Console).";
     case 'timeout':
       return "The edge didn't answer in time.";
     case 'forbidden':

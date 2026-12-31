@@ -162,7 +162,7 @@ test.describe('block page', () => {
     expect(patch?.origin).toBe(extensionOrigin(ext));
   });
 
-  test('a refused allow offers only an admin or core UI; another error offers Retry', async ({ ext, edge, targets }) => {
+  test('a refused allow offers only an admin or the Picket Console; another error offers Retry', async ({ ext, edge, targets }) => {
     await setUp(ext, edge, { coreUrl: 'https://core.test:8443/ui' });
     edge.block('kids.test', { mode: { type: 'nxdomain' }, lookup: 'safe-browsing', verdict: 'adult' });
     edge.block('busy.test', { mode: { type: 'refused' }, bundle: 'misc' });
@@ -179,10 +179,10 @@ test.describe('block page', () => {
       ['Verdict', 'adult'],
     ]);
     await page.click('#durations button');
-    await expect.poll(() => page.text('#status')).toBe('The edge refused: bypass is off for this profile. Ask an admin, or open core’s UI.');
+    await expect.poll(() => page.text('#status')).toBe('The edge refused: bypass is off for this profile. Ask an admin, or open the Picket Console.');
     expect(await page.visible('#choose')).toBe(false);
     expect(await page.visible('#retry')).toBe(false);
-    expect(await page.text('#core')).toBe('Open core UI');
+    expect(await page.text('#core')).toBe('Open Picket Console');
 
     edge.patchErrors.push({ status: 503, code: 'clock', message: 'clock not synchronised' });
     const url = targets.url('busy.test', '/');
