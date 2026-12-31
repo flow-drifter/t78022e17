@@ -95,10 +95,15 @@ impl LookupModule for Module {
             _ => {}
         }
         eprintln!("asked about {name}");
+        let block = Verdict::Block {
+            score: Some(0.5),
+            reason: name.to_owned(),
+        };
         Ok(Answer {
-            verdict: Verdict::Block {
-                score: Some(0.5),
-                reason: name.to_owned(),
+            verdict: if name == "clean.test" {
+                Verdict::Clean
+            } else {
+                block
             },
             detail: Some(json!({
                 "count": count,
