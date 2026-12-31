@@ -41,6 +41,8 @@ pub struct PluginView {
     /// The built-in module runs: the plugin's file couldn't be read when Core started, or it didn't get its place
     /// back since. The alert `built_in_module` says why.
     pub set_aside: bool,
+    /// Somebody switched it off. The built-in module of its name runs, or its providers wait.
+    pub off: bool,
     /// Its program was removed. It is listed while a provider names the module.
     pub removed: bool,
     pub providers: Vec<Named>,
@@ -107,7 +109,8 @@ async fn list(State(s): State<SharedState>) -> ApiResult<Json<PluginList>> {
                 }),
                 built_in: (r.kind == Kind::Download && downloads.has_built_in(&r.module))
                     .then(|| picket_api::release_version().to_owned()),
-                set_aside: r.kind == Kind::Download && downloads.plugin(&r.module).is_none(),
+                set_aside: r.kind == Kind::Download && !r.off && downloads.plugin(&r.module).is_none(),
+                off: r.off,
                 name: r.name().map(str::to_owned),
                 module: r.module,
                 removed: r.removed,
@@ -312,12 +315,12 @@ async fn cancel(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// What a removal takes.
+/// What a removal takes, and switching a plugin off.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Removal {
     /// The ids of the providers that the person was told of: they wait from then on. Another one that uses
-    /// the plugin stops the removal. Not needed if the module is built in too.
+    /// the plugin stops the removal. Not needed if the built-in module of its name runs then.
     #[serde(default)]
     pub providers: Vec<String>,
     /// If the module is built in too: the providers whose secrets go to another host then, by id, and that
@@ -338,6 +341,55 @@ async fn remove(
         async move { super::remove(&s, &module, &body.providers, &body.secrets_to, &actor(peer)).await },
     )
     .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn switch_off(
+    State(s): State<SharedState>,
+    peer: Peer,
+    who: Who,
+    ApiPath(module): ApiPath<String>,
+    ApiJson(body): ApiJson<Removal>,
+) -> ApiResult<StatusCode> {
+    signed_in(who)?;
+    to_its_end(
+        async move { super::off::off(&s, &module, &body.providers, &body.secrets_to, &actor(peer)).await },
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn look_on(
+    State(s): State<SharedState>,
+    who: Who,
+    ApiPath(module): ApiPath<String>,
+) -> ApiResult<Json<super::off::SwitchOn>> {
+    signed_in(who)?;
+    Ok(Json(super::off::look(&s, &module).await?))
+}
+
+/// What switching a plugin on takes.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchingOn {
+    /// The `build` that Core named with what switching on does.
+    pub build: String,
+    /// The providers whose secrets go to another host then, by id, and that host, as the person was told. Any
+    /// other move stops it.
+    #[serde(default)]
+    pub secrets_to: super::switch::Told,
+}
+
+async fn switch_on(
+    State(s): State<SharedState>,
+    peer: Peer,
+    who: Who,
+    ApiPath(module): ApiPath<String>,
+    ApiJson(body): ApiJson<SwitchingOn>,
+) -> ApiResult<StatusCode> {
+    signed_in(who)?;
+    to_its_end(async move { super::off::on(&s, &module, &body.build, &body.secrets_to, &actor(peer)).await })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -423,5 +475,40 @@ pub fn routes() -> Routes {
             .no_content()
             .err("409", "`in_use`: a provider that `providers` doesn't name uses it. Nothing changed. `built_in_refuses`: the built-in module refuses the settings of a provider, and why. `configuration_changed`: the secrets of a provider would go to another host than `secrets_to` says. Nothing changed."),
             remove,
+        )
+        .route(
+            Op::post(
+                "/plugins/{module}/off",
+                "switchPluginOff",
+                "Switch a plugin off. Its file and the settings stay. If the module is built in too and takes the settings, that one runs instead; else the providers wait",
+                "feeds",
+            )
+            .body::<Removal>()
+            .no_content()
+            .err("409", "`in_use`: the providers would wait, and `providers` doesn't name one of them. `configuration_changed`: the secrets of a provider would go to another host than `secrets_to` says. `conflict`: it is off already, and the built-in module still can't run instead. Nothing changed."),
+            switch_off,
+        )
+        .route(
+            Op::post(
+                "/plugins/{module}/on/look",
+                "lookPluginSwitchOn",
+                "What switching a plugin on does. Core starts it and asks it about each provider",
+                "feeds",
+            )
+            .ok::<super::off::SwitchOn>()
+            .err("409", "`plugin_unusable`: its file can't run, and why. `conflict`: it is on already."),
+            look_on,
+        )
+        .route(
+            Op::post(
+                "/plugins/{module}/on",
+                "switchPluginOn",
+                "Switch a plugin on, as if its file was uploaded again",
+                "feeds",
+            )
+            .body::<SwitchingOn>()
+            .no_content()
+            .err("409", "`plugin_unusable`: its file can't run, and why. `plugin_refuses`: it refuses the settings of a provider. `configuration_changed`: the secrets of a provider would go to another host than `secrets_to` says, or the configuration kept changing. `plugin_changed`: another build was uploaded since. `conflict`: it is on already. Else it stays off."),
+            switch_on,
         )
 }

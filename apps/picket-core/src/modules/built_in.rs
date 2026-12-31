@@ -101,7 +101,7 @@ impl TakeOver {
     }
 
     /// Why the built-in module can't take over without somebody who agrees to it.
-    fn objection(&self) -> Option<String> {
+    pub fn objection(&self) -> Option<String> {
         if let Some(Said { provider, reason }) = self.refused.first() {
             return Some(format!(
                 "it refuses the settings of {:?}: {reason}",
@@ -142,11 +142,22 @@ impl TakeOver {
         actor: &Actor,
         now: jiff::Timestamp,
     ) -> Result<()> {
-        self.give(tx, module, now)?;
         tx.execute("DELETE FROM plugins WHERE module = ?1", [module])?;
         let release = picket_api::release_version();
         let diff = json!({"op": "delete", "version": version, "built_in": release});
         journal(tx, now, actor, "plugin", module, diff)?;
+        self.stand_in(tx, module, actor, now)
+    }
+
+    /// Gives the providers to the built-in module, and journals what that changes of them. The plugin's row stays.
+    pub fn stand_in(
+        &self,
+        tx: &Transaction<'_>,
+        module: &str,
+        actor: &Actor,
+        now: jiff::Timestamp,
+    ) -> Result<()> {
+        self.give(tx, module, now)?;
         for c in &self.changed {
             let kind = EntityKind::FeedProvider;
             change::journal_diff(tx, now, actor, &self.before, &self.after, kind, &c.provider.id)?;
@@ -177,6 +188,8 @@ pub enum Later {
     Read,
     /// Once it has been asked about its providers: it lacks no more than that.
     Ask,
+    /// Once somebody switches it on again. This goes before the versions.
+    SwitchedOn,
 }
 
 /// What a start decided and has to be stored, and told.
@@ -216,16 +229,21 @@ pub fn at_start(
     let over = TakeOver::of(conn, before, &module, now)?;
     let why = fault.clone().unwrap_or_else(|| superseded(&row));
     Ok(match (over.objection(), fault) {
-        (None, _) if first && later != Later::Never => {
+        (None, _) if later == Later::SwitchedOn || first && later != Later::Never => {
             (None, Some(Decision::Meanwhile(row, later, why, Box::new(over))))
         }
         (None, _) => (None, Some(Decision::BuiltIn(row, why, Box::new(over)))),
         (Some(no), None) => (Some(plugin), Some(Decision::Stays(row, no))),
         (Some(no), Some(fault)) => {
-            let why = format!("{fault}. Picket's own version can't take its place: {no}");
+            let why = neither(&fault, &no);
             (Some(plugin.without_program(why)), Some(Decision::Over(module)))
         }
     })
+}
+
+/// Why neither of the two runs: `fault` of the plugin, and `no` of the built-in module.
+pub fn neither(fault: &str, no: &str) -> String {
+    format!("{fault}. Picket's own version can't take its place: {no}")
 }
 
 /// Why the built-in module goes before the plugin.
@@ -259,8 +277,8 @@ pub fn settle(
             }
             Decision::Meanwhile(row, later, why, over) => {
                 over.give(tx, &row.module, now)?;
-                if *later == Later::Ask {
-                    // It is asked in a moment.
+                if matches!(later, Later::Ask | Later::SwitchedOn) {
+                    // It is asked in a moment, or somebody chose this.
                     continue;
                 }
                 (row, "meanwhile", why)
@@ -350,6 +368,7 @@ mod tests {
                 uploaded_at: String::new(),
                 core_release: "0.0.1".into(),
                 removed: false,
+                off: false,
             };
             assert!(!goes_first(&row), "{version}");
             superseded(&row)

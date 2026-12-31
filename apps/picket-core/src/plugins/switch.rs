@@ -349,15 +349,44 @@ pub fn named_host(host: &str) -> &str {
     if host.is_empty() { "an unknown host" } else { host }
 }
 
-/// Puts `installed` in the place of what runs the module now. Without an `actor`, it only takes back the
-/// place that its row says it has.
+/// Who puts a plugin in the place of what runs its module.
+#[derive(Clone, Debug)]
+pub enum By {
+    /// Somebody uploaded it. If the module's plugin is switched off, the new one is too.
+    Upload(Actor),
+    /// Somebody switched it on: its row has it already.
+    On(Actor),
+    /// A start of Core gives it the place back that its row says it has.
+    Back,
+}
+
+/// Whether the row of `module` has the build `identity`, and nobody switched it off or removed it.
+fn names_it(c: &rusqlite::Connection, module: &str, identity: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM plugins WHERE module = ?1 AND identity = ?2 AND NOT off AND NOT removed)",
+        [module, identity],
+        |r| r.get(0),
+    )
+}
+
+async fn waits_for_its_place(state: &SharedState, upload: &Upload) -> CoreResult<bool> {
+    let (module, identity) = (upload.described.module.id.clone(), upload.identity.clone());
+    let read = move |c: &rusqlite::Connection| Ok::<_, CoreError>(names_it(c, &module, &identity)?);
+    state.db.read(move |c| read(c)).await
+}
+
+/// Puts `installed` in the place of what runs the module now.
 pub async fn install(
     state: &SharedState,
     upload: &Upload,
     installed: Arc<Installed>,
-    actor: Option<&Actor>,
+    by: &By,
 ) -> CoreResult<Plan> {
     for _ in 0..PLANS {
+        // Each plan starts the plugin.
+        if matches!(by, By::Back) && !waits_for_its_place(state, upload).await? {
+            return Err(CoreError::NotFound("the plugin has changed".into()));
+        }
         let plan = plan(state, &upload.identity, &upload.described, installed.clone()).await?;
         if let Some(said) = plan.refused.first() {
             return Err(refused(said));
@@ -366,13 +395,13 @@ pub async fn install(
             return Err(CoreError::ConflictCode(
                 "configuration_changed",
                 format!(
-                    "with the plugin, {:?} would send its secrets to {} now: upload it again to agree to that",
+                    "with the plugin, {:?} would send its secrets to {} now: look at it again to agree to that",
                     m.provider.name,
                     named_host(&m.to)
                 ),
             ));
         }
-        if commit(state, &plan, upload, actor).await? {
+        if commit(state, &plan, upload, by).await? {
             state.feeds.reload(state).await;
             return Ok(plan);
         }
@@ -394,16 +423,11 @@ pub fn refused(said: &Said) -> CoreError {
 }
 
 /// Stores the plan and changes the registry; `false`, with nothing changed, if the configuration did since.
-async fn commit(
-    state: &SharedState,
-    plan: &Plan,
-    upload: &Upload,
-    actor: Option<&Actor>,
-) -> CoreResult<bool> {
+async fn commit(state: &SharedState, plan: &Plan, upload: &Upload, by: &By) -> CoreResult<bool> {
     let now = state.clock.now();
     let (revision, plugin, changed) = (plan.revision, plan.plugin.clone(), plan.configs.clone());
     let kept = plan.kept_secrets.clone();
-    let (upload, actor, alerts) = (upload.clone(), actor.cloned(), state.alerts.clone());
+    let (upload, by, alerts) = (upload.clone(), by.clone(), state.alerts.clone());
     let old = state.config.modules.as_of_now();
     let registry = state.config.modules.downloads.clone();
     let (after_commit, noted) = (plan.plugin.clone(), alerts.clone());
@@ -427,56 +451,102 @@ async fn commit(
                     .map_err(CoreError::Invalid)?;
                 let d = &upload.described;
                 let (version, module) = (&d.version, &d.module.id);
-                let had: Option<(String, String)> = tx
+                let had: Option<(String, String, bool)> = tx
                     .query_row(
-                        "SELECT version, identity FROM plugins WHERE module = ?1 AND kind = 'download'",
+                        "SELECT version, identity, off FROM plugins WHERE module = ?1 AND kind = 'download'",
                         [module],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
                 let names_it = had
                     .as_ref()
-                    .is_some_and(|(_, identity)| *identity == upload.identity);
-                if actor.is_none() && (!names_it || old.downloads.plugin(module).is_some()) {
-                    // Somebody installed another build, or removed this one.
+                    .is_some_and(|(_, identity, _)| *identity == upload.identity);
+                let off = had.as_ref().is_some_and(|(_, _, off)| *off);
+                let has_place = old.downloads.plugin(module).is_some();
+                let expected = match &by {
+                    By::Upload(_) => true,
+                    By::On(_) => names_it && off,
+                    By::Back => names_it && !off && !has_place,
+                };
+                if !expected {
+                    // Somebody installed another build, removed this one, or switched it.
                     return Err(CoreError::NotFound(format!("the plugin {module:?} has changed")));
                 }
-                let installed = had.as_ref().map(|(version, _)| version.as_str());
-                let same = names_it && old.downloads.plugin(module).is_some();
+                let installed = had.as_ref().map(|(version, ..)| version.as_str());
+                let same = names_it && has_place;
                 let compared = compared(version, installed, &old.downloads, module);
                 let mut changes = Changes::default();
-                if let Some(actor) = &actor {
-                    let replaced = write_row(tx, &upload, now)?;
-                    let diff = json!({
-                        "op": if replaced.is_some() { "update" } else { "create" },
-                        "version": version, "replaces": replaced, "file": upload.file_name,
-                        "blake3": upload.identity,
-                    });
-                    journal(tx, now, actor, "plugin", module, diff)?;
+                let stays_off = off && matches!(by, By::Upload(_));
+                let actor = write_change(tx, now, by, &upload, stays_off)?;
+                // While the built-in module runs, the providers have nothing of a plugin that is off. Else they
+                // wait for this build from now on, with the settings that it gives them.
+                let follows = !stays_off || has_place;
+                if follows {
+                    store(tx, now, &actor, &before, &mut after, &plugin, changed)
+                        .map_err(CoreError::Other)?;
                 }
-                let actor = actor.unwrap_or_else(Actor::system);
-                store(tx, now, &actor, &before, &mut after, &plugin, changed).map_err(CoreError::Other)?;
-                if !same && compared.is_some_and(|c| c != Some(Ordering::Greater)) {
+                if !stays_off {
+                    built_in::decided(tx, &alerts, module, &mut changes).map_err(CoreError::Other)?;
+                }
+                if follows && !same && compared.is_some_and(|c| c != Some(Ordering::Greater)) {
                     // What ran before may have remembered what this one can't read.
                     for p in after.feed_providers.values().filter(|p| p.module == *module) {
                         crate::config::change::check_in_full(tx, &after, &p.id).map_err(CoreError::Other)?;
                     }
                 }
+                let waits = (stays_off && has_place)
+                    .then(|| super::off::reason(tx, after, module, now))
+                    .transpose()?;
                 crate::config::change::bump_revision(tx)?;
-                built_in::decided(tx, &alerts, &d.module.id, &mut changes).map_err(CoreError::Other)?;
-                Ok(Some(changes))
+                Ok(Some((changes, stays_off, waits)))
             },
             move |done| {
-                let Some(changes) = done else { return Ok(()) };
-                let set = registry.set_plugin(after_commit).map_err(CoreError::Invalid);
+                let Some((changes, stays_off, waits)) = done else {
+                    return Ok(());
+                };
+                let set = match waits {
+                    Some(why) => registry.set_plugin(Arc::new(after_commit.without_program(why.clone()))),
+                    None if *stays_off => Ok(()), // The built-in module goes on running.
+                    None => registry.set_plugin(after_commit),
+                };
                 noted.committed(changes);
-                set
+                set.map_err(CoreError::Invalid)
             },
         )
         .await?;
-    let Some(changes) = done else { return Ok(false) };
+    let Some((changes, ..)) = done else {
+        return Ok(false);
+    };
     state.alerts.announce(changes);
     Ok(true)
+}
+
+/// The plugin's row as `by` has it, and its journal entry. Returns who the changes that follow are from.
+fn write_change(
+    tx: &Transaction<'_>,
+    now: jiff::Timestamp,
+    by: By,
+    upload: &Upload,
+    stays_off: bool,
+) -> CoreResult<Actor> {
+    let (version, module) = (&upload.described.version, &upload.described.module.id);
+    match by {
+        By::Upload(actor) => {
+            let replaced = write_row(tx, upload, now)?;
+            let diff = json!({
+                "op": if replaced.is_some() { "update" } else { "create" },
+                "version": version, "replaces": replaced, "file": upload.file_name,
+                "blake3": upload.identity, "off": stays_off,
+            });
+            journal(tx, now, &actor, "plugin", module, diff)?;
+            Ok(actor)
+        }
+        By::On(actor) => {
+            super::off::write_on(tx, now, &actor, module, version)?;
+            Ok(actor)
+        }
+        By::Back => Ok(Actor::system()),
+    }
 }
 
 /// Returns the version that was there before.
@@ -576,7 +646,8 @@ async fn take_back(state: &SharedState) {
     for row in rows {
         let aside = row.kind == Kind::Download
             && downloads.has_built_in(&row.module)
-            && downloads.plugin(&row.module).is_none();
+            && downloads.plugin(&row.module).is_none()
+            && !row.off;
         let (true, Some(module)) = (aside && built_in::goes_first(&row), row.description.clone()) else {
             continue;
         };
@@ -601,7 +672,7 @@ async fn take_back(state: &SharedState) {
         };
         // Without the lock on changes, as a plugin can take its time: the commit looks whether the row still
         // names this build.
-        let why = match install(state, &upload, program, None).await {
+        let why = match install(state, &upload, program, &By::Back).await {
             Ok(_) => {
                 tracing::info!(module = row.module, "a plugin has its place back");
                 continue;
@@ -611,10 +682,14 @@ async fn take_back(state: &SharedState) {
         };
         tracing::warn!(module = row.module, error = %why, "a plugin doesn't get its place back");
         let alerts = state.alerts.clone();
+        let downloads = downloads.clone();
         let told = state.db.write(move |c| {
             let tx = c.transaction()?;
+            let none_runs = downloads.plugin(&row.module).is_none();
             let mut changes = Changes::default();
-            built_in::tell(&tx, &alerts, &row, "meanwhile", &why.to_string(), &mut changes)?;
+            if names_it(&tx, &row.module, &row.identity)? && none_runs {
+                built_in::tell(&tx, &alerts, &row, "meanwhile", &why.to_string(), &mut changes)?;
+            }
             tx.commit()?;
             alerts.committed(&changes);
             alerts.announce(changes);
@@ -776,6 +851,17 @@ pub async fn remove(
     Ok(providers)
 }
 
+/// Refuses a change that makes a provider wait that the person wasn't told of.
+pub(super) fn all_told(mut providers: impl Iterator<Item = Named>, expected: &[String]) -> CoreResult<()> {
+    match providers.find(|p| !expected.contains(&p.id)) {
+        None => Ok(()),
+        Some(p) => Err(CoreError::ConflictCode(
+            "in_use",
+            format!("the provider {:?} uses the plugin too: look at it again", p.name),
+        )),
+    }
+}
+
 /// Takes the program from the row of `module`, which `providers` use; the row stays while there are any.
 pub(super) fn remove_row(
     tx: &Transaction<'_>,
@@ -785,12 +871,7 @@ pub(super) fn remove_row(
     providers: &[Named],
     expected: &[String],
 ) -> CoreResult<()> {
-    if let Some(p) = providers.iter().find(|p| !expected.contains(&p.id)) {
-        return Err(CoreError::ConflictCode(
-            "in_use",
-            format!("the provider {:?} uses the plugin too: look at it again", p.name),
-        ));
-    }
+    all_told(providers.iter().cloned(), expected)?;
     let version: Option<String> = tx
         .query_row(
             "SELECT version FROM plugins WHERE module = ?1 AND NOT removed",
@@ -802,7 +883,10 @@ pub(super) fn remove_row(
     if providers.is_empty() {
         tx.execute("DELETE FROM plugins WHERE module = ?1", [module])?;
     } else {
-        tx.execute("UPDATE plugins SET removed = 1 WHERE module = ?1", [module])?;
+        tx.execute(
+            "UPDATE plugins SET removed = 1, off = 0 WHERE module = ?1",
+            [module],
+        )?;
     }
     journal(
         tx,

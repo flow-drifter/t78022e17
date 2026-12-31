@@ -54,6 +54,8 @@ pub struct LookupModuleInfo {
     pub plugin: bool,
     /// Why the plugin can't run, and its providers wait: their settings can't be changed. Null while it can.
     pub waiting: Option<String>,
+    /// Somebody switched the plugin off; `waiting` says so.
+    pub off: bool,
 }
 
 /// A flush's result: the provider's new `cache_generation` and whether every target has already
@@ -272,15 +274,17 @@ pub struct LookupInstance {
     pub reported_at: String,
 }
 
-async fn modules(State(s): State<SharedState>) -> Json<Vec<LookupModuleInfo>> {
+async fn modules(State(s): State<SharedState>) -> ApiResult<Json<Vec<LookupModuleInfo>>> {
+    let off = crate::modules::plugins::switched_off_now(&s, crate::modules::plugins::Kind::Lookup).await?;
     let r = s.lookups.modules();
-    Json(
+    Ok(Json(
         r.ids()
             .iter()
             .filter_map(|id| r.get(id))
             .map(|m| LookupModuleInfo {
                 plugin: r.plugin(m.id()).is_some(),
                 waiting: r.waiting(m.id()),
+                off: off.contains(m.id()),
                 id: m.id().to_string(),
                 name: m.display_name().map(str::to_owned),
                 config_schema: serde_json::to_value(m.config_schema()).unwrap_or(Value::Null),
@@ -296,7 +300,7 @@ async fn modules(State(s): State<SharedState>) -> Json<Vec<LookupModuleInfo>> {
                     .collect(),
             })
             .collect(),
-    )
+    ))
 }
 
 async fn flush(

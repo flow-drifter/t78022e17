@@ -59,12 +59,16 @@ version and the file to upload.
 nothing happens. As long as a provider names the module, its row stays (`removed`), so that Core knows what the provider
 waits for. It goes with the last of them.
 
+**Switching off** keeps the file, the row and the settings ([0430](0430-plugins-in-the-place-of-built-in-modules.md)). An
+upload for a plugin that is off is installed and stays off.
+
 **A secret in a plugin's settings** is marked in its schema with `"format": "password"`. Core takes only one
 `${secret:name}` reference there, wherever in the schema the mark is, and the console offers the secrets.
 
-**Traces.** In the journal (`config_changes`, `GET /config-changes`) are the first start of each uploaded file, with its name,
-size and hash, also if nobody installs it, and each installation, replacement and removal. Entries stay for as long as
-`retention.short_term` says, 72 hours by default. The console doesn't show the journal.
+**Traces.** In the journal (`config_changes`, `GET /config-changes`) are the first start of each uploaded file, with its
+name, size and hash, also if nobody installs it, each installation, replacement and removal, and each time a plugin is
+switched off or on. Entries stay for as long as `retention.short_term` says, 72 hours by default. The console doesn't
+show the journal.
 
 ## Not chosen
 

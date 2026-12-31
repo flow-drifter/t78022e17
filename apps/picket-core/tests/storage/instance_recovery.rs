@@ -250,6 +250,20 @@ async fn restart(c: Core, srv: &TestServer) -> Core {
 async fn a_backup_recovers_the_instance_through_a_restart() {
     let srv = server().await;
     let (a, edge) = populated(&srv).await;
+    // A plugin that somebody switched off. The backup has the choice, and not the program.
+    a.state
+        .db
+        .write(|c| {
+            c.execute(
+                "INSERT INTO plugins(module, identity, description_json, version, protocol, file_name, size,
+                    uploaded_at, core_release, off)
+                 VALUES ('example_list', 'none', '{}', '1.0.0', 1, 'example', 1, '2026-01-01T00:00:00Z', '1.0.0', 1)",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
     let dataset_before = a.state.recovery.dataset.clone();
     let segments = q_i64(&a, "SELECT count(*) FROM feed_segments").await;
     assert!(segments > 0);
@@ -394,6 +408,11 @@ async fn a_backup_recovers_the_instance_through_a_restart() {
     assert!(String::from_utf8_lossy(&second.stderr).contains("under way"));
 
     let b = common::start_core_in(dir, a.init.clone(), opts(&srv)).await;
+    assert_eq!(
+        q_i64(&b, "SELECT off FROM plugins WHERE module = 'example_list'").await,
+        1,
+        "it stays switched off"
+    );
     // Installed and confirmed.
     let v = recovery_view(&b).await;
     assert!(v["current"].is_null(), "{v}");

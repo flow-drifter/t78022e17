@@ -4,6 +4,8 @@
 
 #[path = "common/instance.rs"]
 mod instance;
+#[path = "built_in/switching.rs"]
+mod switching;
 
 use std::path::Path;
 

@@ -1468,6 +1468,8 @@ pub struct ModuleInfo {
     pub extra_settings: Vec<String>,
     /// Why the plugin can't run now. No provider can be added with it, and those that use it wait.
     pub waiting: Option<String>,
+    /// Somebody switched the plugin off. The built-in module of its name runs, or `waiting` says so.
+    pub off: bool,
     /// `files` may hold globs: `check()` lists the provider's files.
     pub lists_files: bool,
     /// Each provider's one file, for a module whose providers have exactly one (`http`'s
@@ -1495,9 +1497,10 @@ fn extra_settings(r: &picket_download::Registry, m: &dyn picket_download::Downlo
     own.map_or_else(Vec::new, |own| keys(m).difference(&keys(own)).cloned().collect())
 }
 
-async fn download_modules(State(s): State<SharedState>) -> Json<Vec<ModuleInfo>> {
+async fn download_modules(State(s): State<SharedState>) -> ApiResult<Json<Vec<ModuleInfo>>> {
+    let off = crate::modules::plugins::switched_off_now(&s, crate::modules::plugins::Kind::Download).await?;
     let r = s.feeds.registry();
-    Json(
+    Ok(Json(
         r.ids()
             .into_iter()
             .filter_map(|id| r.get(&id))
@@ -1508,6 +1511,7 @@ async fn download_modules(State(s): State<SharedState>) -> Json<Vec<ModuleInfo>>
                 built_in: r.has_built_in(m.id()),
                 extra_settings: extra_settings(r, m.as_ref()),
                 waiting: r.waiting(m.id()),
+                off: off.contains(m.id()),
                 lists_files: m.lists_files(),
                 fixed_file: m.fixed_file().map(str::to_string),
                 default_feed: m.default_feed(),
@@ -1515,7 +1519,7 @@ async fn download_modules(State(s): State<SharedState>) -> Json<Vec<ModuleInfo>>
                 config_schema: serde_json::to_value(m.config_schema()).unwrap_or(Value::Null),
             })
             .collect(),
-    )
+    ))
 }
 
 /// A reference bundle (the Safety checks page).

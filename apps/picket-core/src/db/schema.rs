@@ -283,7 +283,8 @@ pub struct Schema {
 /// survive (`cut_offs`). HaGeZi's `github` providers become
 /// `gitlab` ones.
 /// Version 121: `lookup_queue` has one index by time (`lookup_queue_next` was the beginning of
-/// `lookup_queue_order`), and no `waiting_route`: a name that waits for a route isn't written.
+/// `lookup_queue_order`), and no `waiting_route`: a name that waits for a route isn't written. A plugin can be
+/// switched off (`plugins.off`).
 pub const CORE: Schema = Schema {
     name: "core.db",
     version: 121,
@@ -291,11 +292,18 @@ pub const CORE: Schema = Schema {
     steps: &[Step {
         version: 120,
         sql: include_str!("upgrades/core-120.sql"),
-        tables: &[Table {
-            name: "lookup_queue",
-            set: &[],
-            dropped: &["waiting_route"],
-        }],
+        tables: &[
+            Table {
+                name: "lookup_queue",
+                set: &[],
+                dropped: &["waiting_route"],
+            },
+            Table {
+                name: "plugins",
+                set: &[("off", "0")],
+                dropped: &[],
+            },
+        ],
         dropped: &[],
         data: |_| Ok(()),
     }],
@@ -913,7 +921,7 @@ CREATE TABLE feed_providers (
 -- is a plugin, whether or not the program is there.
 -- The program is the file plugins/<identity>, the BLAKE3 of its content (modules::programs). kind:
 -- 'download' or 'lookup'. protocol: the one it was built for. core_release: the release it was uploaded on.
--- removed: somebody removed the program, and providers still name the module.
+-- removed: somebody removed the program, and providers still name the module. off: somebody switched it off.
 CREATE TABLE plugins (
     module TEXT PRIMARY KEY,
     kind TEXT NOT NULL DEFAULT 'download',
@@ -925,7 +933,8 @@ CREATE TABLE plugins (
     size INTEGER NOT NULL,
     uploaded_at TEXT NOT NULL,
     core_release TEXT NOT NULL,
-    removed INTEGER NOT NULL DEFAULT 0
+    removed INTEGER NOT NULL DEFAULT 0,
+    off INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 -- provider_id and file are null for a manual feed (feeds.md §1); a provider's feeds name
