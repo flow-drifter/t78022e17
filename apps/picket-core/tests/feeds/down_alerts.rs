@@ -338,6 +338,9 @@ async fn a_feed_over_the_limit_alerts_at_once_and_loads_once_it_is_raised() {
     check_after(&c, &time, 90 * MINUTE, "big").await;
     assert!(alert(&c, "feed_provider_down:big").await.is_none());
     status.store(200, Ordering::SeqCst);
+    // It fails for the limit again: a raised limit checks only what failed for it last.
+    check_after(&c, &time, 3 * MINUTE, "big").await;
+    over_limit(&c, "big").await;
 
     // Once a "check now" that came while the scheduler's own check ran is done, the next check is
     // due only after the backoff, until the limit is raised.
