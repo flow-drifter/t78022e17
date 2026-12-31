@@ -825,6 +825,7 @@ async fn archive_checks_share_one_get_and_compare_each_selected_file() {
         super::archive::ArchiveRefusal::of_error(&err.to_string()),
         Some(super::archive::ArchiveRefusal::UnsafePath)
     );
+    drop(ctx);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
@@ -1206,4 +1207,83 @@ async fn a_stalled_range_ends_when_the_check_is_cancelled() {
         matches!(&out, Err(CheckError::Failed(e)) if matches!(e.downcast_ref(), Some(HttpError::Cancelled))),
         "{out:?}"
     );
+}
+
+/// An archive has its own limit, and the setting for lists applies to the lists in it and to an answer that
+/// is one, whether or not the server gives the size.
+#[tokio::test]
+async fn an_archive_and_a_list_have_limits_of_their_own() {
+    let small: &[u8] = b"a.example\n";
+    // Twice the limit of a list (1 MiB), which a list may not be and an archive may.
+    let large = vec![b'a'; 2 << 20];
+    let tar = |member: &[u8]| {
+        picket_provider_sdk::testkit::tar(&[(b"list", b'0', member), (b"other", b'0', &vec![b'x'; 2 << 20])])
+    };
+    let bodies = [
+        ("list", large.clone()),
+        ("tar", tar(small)),
+        ("large", tar(&large)),
+    ];
+    let srv = TestServer::start(&[HOST], move |s: &Seen| {
+        if s.path == "/slow" {
+            // The rest would take minutes.
+            return Reply {
+                status: 200,
+                headers: vec![("content-length".into(), (2 << 20).to_string())],
+                body: ReplyBody::Slow {
+                    chunk: vec![b'a'; 4096].into(),
+                    count: 512,
+                    delay: Duration::from_secs(1),
+                },
+            };
+        }
+        let (name, sized) = s.path[1..].split_once('/').unwrap();
+        let body = bodies.iter().find(|(n, _)| *n == name).unwrap().1.clone();
+        let reply = Reply::ok(body);
+        if sized == "sized" { reply } else { reply.gzip() }
+    })
+    .await;
+    let dir = Staging::new();
+    let check = async |archive: &str, path: String, limit: u64| {
+        let cfg = json!({"url": format!("https://{HOST}/{path}"), "archive": archive, "archive_limits": {"compressed_bytes": limit}});
+        let file = if path.starts_with("list") || path == "slow" {
+            FILE
+        } else {
+            "list"
+        };
+        let feeds = [FileCheck {
+            file: file.into(),
+            last: None,
+        }];
+        let ctx = ctx(srv.client(), dir.path(), None);
+        let checked = Module.check(&ctx, &cfg, None, &feeds, &[]).await;
+        match checked.and_then(|mut check| check.files.remove(0).1) {
+            Ok(CheckOutcome::Changed { file, .. }) => format!("{} bytes", file.size()),
+            Ok(other) => panic!("{archive} {path}: {other:?}"),
+            Err(CheckError::OverDownloadLimit(over)) => format!("over the {} MiB of a list", over.0 >> 20),
+            Err(e) => e.to_string(),
+        }
+    };
+    let over_list = "over the 1 MiB of a list";
+    let over_archive = "archive over its compressed size limit: more than 1048576 bytes";
+    for size in ["sized", "unsized"] {
+        for (archive, body, limit, want) in [
+            ("auto", "tar", 4 << 20, "10 bytes"),
+            ("auto", "tar", 1 << 20, over_archive),
+            ("tar", "tar", 4 << 20, "10 bytes"),
+            ("tar", "tar", 1 << 20, over_archive),
+            ("tar", "large", 8 << 20, over_list),
+            ("gzip", "list", 1 << 20, over_archive),
+            ("auto", "list", 4 << 20, over_list),
+            ("none", "list", 4 << 20, over_list),
+            ("none", "tar", 4 << 20, over_list),
+        ] {
+            let got = check(archive, format!("{body}/{size}"), limit).await;
+            assert_eq!(got, want, "{archive} {body} {size}");
+        }
+    }
+    for archive in ["auto", "none"] {
+        assert_eq!(check(archive, "slow".into(), 4 << 20).await, over_list);
+    }
+    assert_eq!(dir.files(), 0);
 }

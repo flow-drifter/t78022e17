@@ -11,7 +11,8 @@
 //!    provider's state, the config's `${secret:name}` references resolved just before the call
 //!    (errors redacted of every secret value used), and the `files` patterns as `select`. For
 //!    feeds without a warm start in their epoch, the same job reads `history()` first
-//!    (feed-scheduling.md §6), a few per check.
+//!    (feed-scheduling.md §6), a few per check. The time in which files download doesn't count towards
+//!    its deadline ([`within`]).
 //! 3. **The provider:** the check is recorded (`feed_provider_checks`, with its cause); the
 //!    module's provider state and listing are kept. A check that failed as a whole, or in every
 //!    file, starts or continues the provider's failing streak (`feed_provider_down` after its
@@ -75,17 +76,23 @@ use super::types::RunStatus;
 use super::{Cause, metrics, stale};
 use crate::alerts::{Changes as AlertChanges, RaiseSpec, Severity};
 use crate::config::model::{FeedDef, FeedProviderDef, Trigger};
+use crate::logs::room::{Disk, RESERVE};
+use crate::modules::download::ctx::{ROOM_AHEAD, Room};
 use crate::modules::download::{
     ChangeTime, CheckError, CheckOutcome, Ctx, DownloadModule, FileCheck, LastRun, Listing, NewFiles,
     ProviderCheck, StagedFile,
 };
 use crate::state::SharedState;
 
-/// The longest one file's share of a check may take: the body deadline (5 min,
-/// `client::HttpOptions`) plus the small requests around it.
+/// The longest one file's share of a check may take, its download left out: the small requests around
+/// it (each at most 5 min, `http::ANSWER_DEADLINE`) and what the module does with it.
 pub const FILE_DEADLINE: Duration = Duration::from_secs(8 * 60);
-/// The longest a whole check may take, however many files it covers.
+/// The longest a whole check may take, however many files it covers, its downloads left out.
 pub const MAX_CHECK_DEADLINE: Duration = Duration::from_secs(60 * 60);
+/// The longest a whole check may take, its downloads included.
+pub const LONGEST_CHECK: Duration = Duration::from_secs(3 * 60 * 60);
+/// How often a check with files of its own looks at the free space.
+const ROOM_EVERY: Duration = Duration::from_secs(1);
 /// The longest the warm-start history of one file may take (it pages the commits API).
 const HISTORY_DEADLINE: Duration = Duration::from_secs(120);
 /// Feeds whose warm start one check reads (each pages the commits API; GitHub's quota).
@@ -97,6 +104,99 @@ const MAX_ERROR: usize = 500;
 pub fn check_deadline(files: usize) -> Duration {
     (FILE_DEADLINE + Duration::from_secs(60) * u32::try_from(files.saturating_sub(1)).unwrap_or(u32::MAX))
         .min(MAX_CHECK_DEADLINE)
+}
+
+/// Whether the disk of the data directory has room for that much more, besides what core keeps free for
+/// itself ([`Disk::lacks`]).
+fn room(state: &SharedState) -> Room {
+    let (space, dir) = (state.disk_space, state.data_dir.clone());
+    std::sync::Arc::new(move |more| {
+        // Where the space can't be told, the write itself shows whether there is any.
+        let Ok((free, total)) = space(&dir) else {
+            return Ok(());
+        };
+        let dir = dir.clone();
+        if !(Disk { dir, free, total }).lacks(more) {
+            return Ok(());
+        }
+        let text = format!(
+            "the data directory's disk has {} MiB free, and this needs {} MiB, of which {} MiB stay free",
+            free >> 20,
+            RESERVE.saturating_add(more).div_ceil(1 << 20),
+            RESERVE >> 20
+        );
+        Err(std::io::Error::new(std::io::ErrorKind::StorageFull, text))
+    })
+}
+
+/// The most a check may take that covers `files` files and has begun now: its own work, and all of it.
+struct Limits {
+    own: Duration,
+    ends: tokio::time::Instant,
+}
+
+/// Runs a module's `check` on `ctx` within `limits`. The time in which it downloads files or waits for its
+/// slots after that isn't its own ([`Ctx::uncounted`]). It also ends when the disk runs short of room for
+/// what the module writes into its scratch folder.
+async fn within<T>(
+    ctx: &Ctx,
+    room: Room,
+    limits: &Limits,
+    check: impl Future<Output = Result<T, CheckError>>,
+) -> Result<T, CheckError> {
+    let own = tokio::time::Instant::now() + limits.own;
+    let too_long = async {
+        let mut by = own;
+        loop {
+            tokio::time::sleep_until(by.min(limits.ends)).await;
+            let now = tokio::time::Instant::now();
+            let left = (own + ctx.uncounted()).saturating_duration_since(now);
+            if now >= limits.ends || left.is_zero() {
+                return;
+            }
+            // Little can be left for as long as a file downloads.
+            by = now + left.max(Duration::from_secs(1));
+        }
+    };
+    let too_full = async {
+        loop {
+            tokio::time::sleep(ROOM_EVERY).await;
+            if ctx.scratch_given() {
+                let room = room.clone();
+                let asked = tokio::task::spawn_blocking(move || room(ROOM_AHEAD)).await;
+                if let Ok(Err(e)) = asked {
+                    return e;
+                }
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        r = check => r,
+        () = too_long => Err(CheckError::Failed(anyhow!("the check timed out"))),
+        e = too_full => Err(CheckError::Failed(anyhow!("the check stopped: {e}"))),
+    }
+}
+
+/// What can end the jobs of a check early: its own, and the one that reads new files for their formats.
+#[derive(Clone, Default)]
+struct Bounds {
+    /// [`LONGEST_CHECK`] after the first job began.
+    ends: std::sync::Arc<std::sync::OnceLock<tokio::time::Instant>>,
+}
+
+impl Bounds {
+    fn ends(&self) -> tokio::time::Instant {
+        *self
+            .ends
+            .get_or_init(|| tokio::time::Instant::now() + LONGEST_CHECK)
+    }
+}
+
+/// `ctx` with the slots of the check's lane job.
+pub(super) fn with_slot(ctx: Ctx, slot: crate::scheduler::LightSlot, module: &dyn DownloadModule) -> Ctx {
+    // The first key is the module's.
+    ctx.with_slot(slot.keeping(usize::from(module.keeps_slot_while_downloading())))
 }
 
 /// The feeds a check holds busy; dropping it frees the ones whose run didn't go to the heavy
@@ -485,6 +585,7 @@ struct Trained {
 }
 
 async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &mut Release) -> Result<()> {
+    let bounds = Bounds::default();
     let (pdef, generations) = state
         .feeds
         .with(|i| {
@@ -692,6 +793,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                     incomplete: None,
                     cooldown: None,
                     new_history: HashMap::new(),
+                    bounds,
                 },
             )
             .await;
@@ -728,13 +830,21 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
         state.clone(),
         state.feeds.registry().pause_scope(&pdef.module, &pdef.config),
     );
-    let deadline = check_deadline(checks.len());
+    let own = check_deadline(checks.len());
+    let room_left = room(state);
+    let of_check = bounds.clone();
     let job = move |slot: crate::scheduler::LightSlot| async move {
+        // The module's work on blocking threads hears of the check's end, however it ends.
+        let _ended = ctx.cancel.clone().drop_guard();
+        let limits = Limits {
+            own,
+            ends: of_check.ends(),
+        };
         // A rate limit that started while this check waited: no request (providers.md §2).
         if let Some(u) = s2.feeds.paused_until(&scope) {
             return LaneOut::Paused(u);
         }
-        let ctx = ctx.with_slot(slot);
+        let ctx = with_slot(ctx, slot, m.as_ref());
         let (warm, files): (Vec<String>, Vec<String>) = warm.into_iter().unzip();
         let read = read_history(m.as_ref(), &ctx, &cfg, &files).await;
         let history: Vec<_> = warm.into_iter().zip(read).collect();
@@ -760,24 +870,24 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                 new_history: HashMap::new(),
             };
         }
-        let r =
-            tokio::time::timeout(deadline, m.check(&ctx, &cfg, state_in.as_ref(), &checks, &select)).await;
+        let check = m.check(&ctx, &cfg, state_in.as_ref(), &checks, &select);
+        let r = within(&ctx, room_left, &limits, check).await;
         let new_history = match &r {
-            Ok(Ok(pc)) => {
+            Ok(pc) => {
                 let asked = checks.into_iter().map(|c| c.file).collect();
-                new_history(m.as_ref(), &ctx, &cfg, &pc.files, &asked).await
+                let read = new_history(m.as_ref(), &ctx, &cfg, &pc.files, &asked);
+                tokio::time::timeout_at(limits.ends, read)
+                    .await
+                    .unwrap_or_default()
             }
-            _ => HashMap::new(),
+            Err(_) => HashMap::new(),
         };
         let incomplete = ctx.take_listing_incomplete();
         let cooldown = ctx.take_cooldown();
         drop(ctx);
         LaneOut::Done {
             history,
-            outcome: Box::new(match r {
-                Ok(r) => r,
-                Err(_) => Err(CheckError::Failed(anyhow!("the check timed out"))),
-            }),
+            outcome: Box::new(r),
             incomplete,
             cooldown,
             new_history,
@@ -903,6 +1013,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             incomplete,
             cooldown,
             new_history,
+            bounds,
         },
     )
     .await
@@ -988,6 +1099,7 @@ struct Finish {
     /// A server cooldown the module noted ([`Ctx::note_cooldown`]).
     cooldown: Option<Timestamp>,
     new_history: HashMap<String, Vec<ChangeTime>>,
+    bounds: Bounds,
 }
 
 /// Stores a check's outcome: the provider's record, state, listing and alerts, then each feed's.
@@ -1014,6 +1126,7 @@ async fn finish(
         incomplete,
         cooldown,
         mut new_history,
+        bounds,
     } = fin;
     let (outcome, fetched) = match unread {
         Some(file) => match outcome.and_then(|pc| take_unread(pc, &file)) {
@@ -1042,6 +1155,7 @@ async fn finish(
         just_checked,
         seen_nudge_seq,
         cooldown,
+        bounds,
     };
     // Per-file results, in the order of `feeds`.
     let (pstate_new, listing, results): (
@@ -1197,6 +1311,7 @@ struct Gens {
     /// A server cooldown the module met on a request whose check it kept
     /// ([`Ctx::note_cooldown`]): it pauses the scope like a `RateLimited` result.
     cooldown: Option<Timestamp>,
+    bounds: Bounds,
 }
 
 /// A check that failed as a whole.
@@ -1238,6 +1353,7 @@ async fn finish_feeds(
         just_checked,
         seen_nudge_seq,
         cooldown,
+        bounds,
     } = gens;
     let keep_nudges = just_checked || !left_out.is_empty();
     let any_route_skipped = results
@@ -1414,7 +1530,7 @@ async fn finish_feeds(
             let retry_probe = retry_probe.into_iter().map(|(_, file)| file);
             let to_probe: Vec<String> = fresh_probe.into_iter().chain(retry_probe).take(cap).collect();
             if !to_probe.is_empty() {
-                match probe(state, pdef, &to_probe, provider_gen, true).await {
+                match probe(state, pdef, &to_probe, provider_gen, Some(&bounds)).await {
                     Ok(probes) => {
                         probed_detected |= probes.iter().any(|(p, _)| p.outcome == "detected");
                         fetched.extend(probes.into_iter().filter_map(|(_, f)| f));
@@ -2136,22 +2252,23 @@ pub async fn probe_files(
     files: &[String],
     expected_source_gen: Option<i64>,
 ) -> Result<Vec<FileFormatProbe>> {
-    let probes = probe(state, pdef, files, expected_source_gen, false).await?;
+    let probes = probe(state, pdef, files, expected_source_gen, None).await?;
     Ok(probes.into_iter().map(|(p, _)| p).collect())
 }
 
-/// [`probe_files`], giving back the files whose format it detected when `keep`, for the feeds the
-/// caller adds.
+/// [`probe_files`]. As a part of a check, it gives back the files whose format it detected, for the feeds
+/// the check adds, and has a check's time to download them. A request waits for it otherwise.
 async fn probe(
     state: &SharedState,
     pdef: &FeedProviderDef,
     files: &[String],
     expected_source_gen: Option<i64>,
-    keep: bool,
+    check: Option<&Bounds>,
 ) -> Result<Vec<(FileFormatProbe, Option<Fetched>)>> {
     if files.is_empty() {
         return Ok(Vec::new());
     }
+    let keep = check.is_some();
     let module = state
         .feeds
         .registry()
@@ -2203,34 +2320,38 @@ async fn probe(
             last: None,
         })
         .collect();
-    let deadline = check_deadline(checks.len());
+    let own = check_deadline(checks.len());
+    let room_left = room(state);
     let state_in = pstate.state.clone();
     let key = format!("feed:{}", pdef.module);
     let keys = [key.as_str(), crate::modules::download::FEED_SHARE_KEY];
     let (s2, scope2) = (state.clone(), scope.clone());
     let (out_tx, out_rx) = tokio::sync::oneshot::channel();
+    let ends = check.map(Bounds::ends);
     let job = move |slot: crate::scheduler::LightSlot| async move {
         let out = if let Some(until) = s2.feeds.paused_until(&scope2) {
             (Err(CheckError::RateLimited { until }), HashMap::new(), None)
         } else {
-            let ctx = ctx.with_slot(slot);
-            let r = tokio::time::timeout(
-                deadline,
-                module.check(&ctx, &cfg, state_in.as_ref(), &checks, &[]),
-            )
-            .await;
-            let history = match &r {
-                Ok(Ok(pc)) if keep => {
-                    new_history(module.as_ref(), &ctx, &cfg, &pc.files, &BTreeSet::new()).await
+            let _ended = ctx.cancel.clone().drop_guard();
+            let limits = Limits {
+                own,
+                ends: ends.unwrap_or_else(|| tokio::time::Instant::now() + own),
+            };
+            let ctx = with_slot(ctx, slot, module.as_ref());
+            let check = module.check(&ctx, &cfg, state_in.as_ref(), &checks, &[]);
+            let outcome = within(&ctx, room_left, &limits, check).await;
+            let history = match &outcome {
+                Ok(pc) if keep => {
+                    let none = BTreeSet::new();
+                    let read = new_history(module.as_ref(), &ctx, &cfg, &pc.files, &none);
+                    tokio::time::timeout_at(limits.ends, read)
+                        .await
+                        .unwrap_or_default()
                 }
                 _ => HashMap::new(),
             };
             let cooldown = ctx.take_cooldown();
             drop(ctx);
-            let outcome = match r {
-                Ok(r) => r,
-                Err(_) => Err(CheckError::Failed(anyhow!("probing provider files timed out"))),
-            };
             (outcome, history, cooldown)
         };
         #[expect(
@@ -2243,15 +2364,24 @@ async fn probe(
         .feeds
         .claims
         .claim(format!("probe:{}", pdef.id), crate::scheduler::LightLane::CAP);
-    let Some(handle) = claim
+    let Some(mut handle) = claim
         .ok()
         .and_then(|claim| claim.spawn(&state.scheduler.light, &keys, job))
     else {
         anyhow::bail!("provider probe queue is busy; try again shortly");
     };
-    handle
-        .await
-        .map_err(|e| anyhow!("probing provider files failed: {e}"))?;
+    let joined = match check {
+        Some(bounds) => {
+            // It can still wait for its slots when the check's time is up.
+            let Ok(joined) = tokio::time::timeout_at(bounds.ends(), &mut handle).await else {
+                handle.abort();
+                anyhow::bail!("the check timed out before its new files were read");
+            };
+            joined
+        }
+        None => handle.await,
+    };
+    joined.map_err(|e| anyhow!("probing provider files failed: {e}"))?;
     let (outcome, mut history, cooldown) = out_rx
         .await
         .map_err(|_| anyhow!("probing provider files ended without an outcome"))?;
@@ -2561,6 +2691,7 @@ pub(super) async fn prepare(
     )
     .with_now(state.clock.now(), last_ok)
     .with_clock(state.clock.clone())
+    .with_room(room(state))
     .with_store(provider_store);
     if !cooldown_gate {
         // A maintenance task: a cooldown it meets leaves the provider's checks alone.
@@ -2701,6 +2832,14 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
         return on_unchanged(fc, c.bytes, c.method, times, Some(new_last), seen).await;
     }
     settle_bare_ips(fc, &c.file).await?;
+    let mut file = match c.file.compressed().await {
+        Err(e) if e.kind() == std::io::ErrorKind::StorageFull => {
+            let e = anyhow!("cannot compress the list: {e}");
+            on_failure(fc, CheckError::Failed(e), false).await?;
+            return Ok(false);
+        }
+        r => r?,
+    };
     let obs = obs_of(now, &times);
     // The new file's `! Expires:` is known once it is parsed: its run applies the floor
     // (feeds.md §5).
@@ -2729,7 +2868,6 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
     let alerts = state.alerts.clone();
     let sgen = fc.source_gen;
     let stale_in = fc.stale_input(&tr);
-    let mut file = c.file.compressed().await?;
     let ask = tr.ask;
     let (s2, trained) = (state.clone(), tr.learner);
     let adopted_at = crate::util::ts(&now);
@@ -3615,6 +3753,116 @@ mod tests {
         let probe = FileFormatProbe::failed("list.txt", &"x".repeat(1 << 20), false);
         let error = probe.error.unwrap();
         assert!(error.len() <= MAX_ERROR + '…'.len_utf8(), "{}", error.len());
+    }
+
+    const MIN: Duration = Duration::from_secs(60);
+
+    /// A client whose every answer is this many chunks, 20 s apart.
+    struct Trickle(u32);
+
+    #[async_trait::async_trait]
+    impl crate::modules::download::HttpClient for Trickle {
+        async fn send(
+            &self,
+            req: crate::modules::download::Req,
+        ) -> Result<crate::modules::download::Resp, crate::modules::download::HttpError> {
+            let chunks = futures_util::stream::unfold(self.0, |left| async move {
+                let left = left.checked_sub(1)?;
+                tokio::time::sleep(Duration::from_secs(20)).await; // flaky-ok: a paused clock
+                Some((Ok(bytes::Bytes::from_static(b"a.example\n")), left))
+            });
+            Ok(crate::modules::download::Resp {
+                status: http::StatusCode::OK,
+                headers: Default::default(),
+                url: req.url,
+                redirects: 0,
+                body: Box::pin(chunks),
+            })
+        }
+    }
+
+    /// Runs a check that downloads `files` files of `minutes` each and then works for `own`: whether it
+    /// ended well, and how long it took.
+    async fn timed(files: u32, minutes: u32, own: Duration) -> (Result<(), String>, Duration) {
+        let dir = tempfile::tempdir().unwrap();
+        let http = std::sync::Arc::new(Trickle(minutes * 3));
+        let ctx = Ctx::new(http, "p", dir.path(), 1 << 20, Default::default());
+        let began = tokio::time::Instant::now();
+        let limits = Limits {
+            own: FILE_DEADLINE,
+            ends: began + LONGEST_CHECK,
+        };
+        let check = async {
+            for _ in 0..files {
+                let req = crate::modules::download::Req::get("https://lists.example/a".parse().unwrap());
+                ctx.stage(ctx.send(req).await?).await?;
+            }
+            tokio::time::sleep(own).await; // flaky-ok: a paused clock
+            Ok(())
+        };
+        let r = within(&ctx, std::sync::Arc::new(|_| Ok(())), &limits, check).await;
+        (r.map_err(|e| e.to_string()), began.elapsed())
+    }
+
+    /// Downloads don't count towards a check's own time, but it doesn't take longer than three hours.
+    #[tokio::test(start_paused = true)]
+    async fn a_checks_deadline_leaves_its_downloads_out() {
+        let timed_out = Err("the check timed out".to_owned());
+        let within_a_second = |took: Duration, want: Duration| {
+            assert!(
+                took >= want && took < want + Duration::from_secs(1),
+                "{took:?}, not {want:?}"
+            );
+        };
+        let (r, took) = timed(1, 55, 7 * MIN).await;
+        assert_eq!(r, Ok(()));
+        within_a_second(took, 62 * MIN);
+        let (r, took) = timed(1, 55, 9 * MIN).await;
+        assert_eq!(r, timed_out);
+        within_a_second(took, 63 * MIN);
+        let (r, took) = timed(0, 0, 9 * MIN).await;
+        assert_eq!(r, timed_out);
+        within_a_second(took, 8 * MIN);
+        let (r, took) = timed(4, 50, MIN).await;
+        assert_eq!(r, timed_out);
+        within_a_second(took, 180 * MIN);
+    }
+
+    /// What a module writes into its scratch folder itself ends the check too once the disk runs short. A
+    /// check without one isn't asked: it may write nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_check_ends_when_its_own_files_fill_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(
+            std::sync::Arc::new(Trickle(1)),
+            "p",
+            dir.path(),
+            1 << 20,
+            Default::default(),
+        );
+        let limits = Limits {
+            own: FILE_DEADLINE,
+            ends: tokio::time::Instant::now() + LONGEST_CHECK,
+        };
+        let full: Room = std::sync::Arc::new(|more| {
+            assert_eq!(more, ROOM_AHEAD);
+            Err(std::io::Error::other("full"))
+        });
+        let check = async {
+            tokio::time::sleep(MIN).await; // flaky-ok: a paused clock
+            Ok(())
+        };
+        within(&ctx, full.clone(), &limits, check).await.unwrap();
+        let check = async {
+            let scratch = ctx.scratch().await?;
+            std::future::pending::<()>().await;
+            drop(scratch);
+            Ok(())
+        };
+        let e = within(&ctx, full, &limits, check).await.unwrap_err();
+        assert_eq!(e.to_string(), "the check stopped: full");
+        drop(ctx);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     /// A module may give each download as changed and leave the comparison to core: the bytes it

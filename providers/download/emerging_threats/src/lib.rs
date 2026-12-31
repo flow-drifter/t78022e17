@@ -463,27 +463,11 @@ impl DownloadModule for Module {
         if resp.status != http::StatusCode::OK {
             return Err(bad_status(&resp));
         }
-        if resp.is_html() {
-            return Err(CheckError::from(HttpError::Refused(
-                "the server answered with text/html (a captive portal or an error page)".into(),
-            )));
-        }
         let archive_etag = etag_of(&resp);
         let archive_lm = last_modified_of(&resp);
-        let max_compressed = cfg.archive_limits.compressed_bytes;
-        let mut writer = ctx.stage_file().await?;
         let mut hasher = md5::Md5::new(); // NOSONAR: Emerging Threats Open publishes MD5 sidecars for transfer integrity over HTTPS
-        resp.stream_checked(&mut writer, &ctx.cancel, |chunk, total| {
-            if total > max_compressed {
-                return Err(HttpError::Refused(
-                    archive::compressed_too_large(max_compressed).to_string(),
-                ));
-            }
-            hasher.update(chunk);
-            Ok(())
-        })
-        .await?;
-        let staged_archive = writer.finish().await?;
+        let staged_archive =
+            archive::download(ctx, resp, &cfg.archive_limits, |chunk| hasher.update(chunk)).await?;
         let transfer_bytes = staged_archive.size();
         let actual_md5 = hasher.finalize_hex();
 

@@ -939,6 +939,8 @@ pub struct LightLane {
     timing: Arc<Mutex<Timings>>,
     concurrency: usize,
     global: Arc<Semaphore>,
+    /// The places of slow downloads ([`LightSlot::downloading`]).
+    downloads: Arc<Semaphore>,
     keyed: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
     snapshot: Arc<Mutex<JobsSnapshot>>,
     cap: usize,
@@ -968,6 +970,11 @@ impl LightLane {
     pub const CAP: usize = 10_000;
     /// The per-key limit when none was set.
     pub const DEFAULT_KEY_LIMIT: usize = 4;
+    /// The jobs that can download without a slot at once.
+    pub const DOWNLOADS: usize = 8;
+    /// How long a download keeps its job's slots. Most files are here by then, so a job with many of them
+    /// doesn't queue again after each.
+    pub const SLOW_DOWNLOAD: Duration = Duration::from_secs(10);
 
     pub fn new(concurrency: usize, cap: usize) -> Self {
         Self::with_snapshot(concurrency, cap, Arc::new(Mutex::new(JobsSnapshot::new())))
@@ -980,6 +987,7 @@ impl LightLane {
             sequence: Default::default(),
             concurrency,
             global: Arc::new(Semaphore::new(concurrency)),
+            downloads: Arc::new(Semaphore::new(Self::DOWNLOADS)),
             keyed: Arc::new(Mutex::new(HashMap::new())),
             snapshot,
             cap,
@@ -1076,7 +1084,11 @@ impl LightLane {
             let slot = LightSlot {
                 lane,
                 keys,
-                permit: Arc::new(tokio::sync::Mutex::new(Some(permit))),
+                kept: 0,
+                held: Arc::new(Held {
+                    slots: Mutex::new(HeldSlots { away: 0, permit }),
+                    taking: tokio::sync::Mutex::new(()),
+                }),
             };
             // The job's slots are held until it ends, whatever `f` does with its handle.
             let _held = slot.clone();
@@ -1105,10 +1117,7 @@ impl LightLane {
             }
         }
         let global = self.global.clone().acquire_owned().await.ok();
-        LightPermit {
-            _keyed: held,
-            _global: global,
-        }
+        LightPermit { keyed: held, global }
     }
 
     pub(crate) fn is_full(&self) -> bool {
@@ -1149,35 +1158,117 @@ impl LightLane {
 
 /// A light-lane job's slots (its keys' and a global one); dropping it frees them.
 struct LightPermit {
-    _keyed: Vec<tokio::sync::OwnedSemaphorePermit>,
-    _global: Option<tokio::sync::OwnedSemaphorePermit>,
+    keyed: Vec<tokio::sync::OwnedSemaphorePermit>,
+    global: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
-/// A running light-lane job's hold on its slots.
+/// A running light-lane job's hold on its slots. Parts of the job can give them back at once, one
+/// within another too: the job has them again once none is away.
 #[derive(Clone)]
 pub struct LightSlot {
     lane: LightLane,
     keys: Arc<[String]>,
-    permit: Arc<tokio::sync::Mutex<Option<LightPermit>>>,
+    /// How many of the keys' slots, from the first, the job never gives back.
+    kept: usize,
+    held: Arc<Held>,
+}
+
+struct Held {
+    slots: Mutex<HeldSlots>,
+    /// Held while a part takes the job's slots again. Two at once could wait for one another.
+    taking: tokio::sync::Mutex<()>,
+}
+
+struct HeldSlots {
+    /// The parts that wait or download without the job's slots.
+    away: usize,
+    permit: LightPermit,
+}
+
+impl Held {
+    fn slots(&self) -> std::sync::MutexGuard<'_, HeldSlots> {
+        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A part of a job that needs none of its slots.
+struct Away<'a>(&'a Held);
+
+impl Drop for Away<'_> {
+    fn drop(&mut self) {
+        self.0.slots().away -= 1;
+    }
 }
 
 #[async_trait::async_trait]
 impl picket_download::ctx::WaitSlot for LightSlot {
-    async fn released(&self, wait: futures_util::future::BoxFuture<'_, ()>) {
+    async fn released(&self, wait: BoxFuture<'_, ()>) {
         LightSlot::released(self, wait).await;
+    }
+
+    async fn downloading(&self, mut download: BoxFuture<'_, ()>) {
+        if tokio::time::timeout(LightLane::SLOW_DOWNLOAD, &mut download)
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        let place = tokio::select! {
+            biased;
+            () = &mut download => return,
+            p = self.lane.downloads.acquire() => p,
+        };
+        let away = self.away();
+        download.await;
+        // Its place goes first: a job that waits for slots must not keep another's download on its own.
+        drop(place);
+        drop(away);
+        self.take_again().await;
     }
 }
 
 impl LightSlot {
+    /// This hold, for a job that never gives back the slots of its first `keys` keys.
+    pub fn keeping(self, keys: usize) -> Self {
+        Self { kept: keys, ..self }
+    }
+
     /// Runs `fut` (a wait on another job, such as a shared request in flight) without holding
-    /// the job's slots, then waits for them again (README §2 capped shares: waiting holds no
-    /// slot another job could use).
+    /// the job's slots, then waits for them again: waiting holds no slot another job could use.
     pub async fn released<T>(&self, fut: impl Future<Output = T>) -> T {
-        let mut g = self.permit.lock().await;
-        *g = None;
+        let away = self.away();
         let out = fut.await;
-        *g = Some(self.lane.acquire(&self.keys).await);
+        drop(away);
+        self.take_again().await;
         out
+    }
+
+    /// Gives the job's slots back for a part of it.
+    fn away(&self) -> Away<'_> {
+        let mut slots = self.held.slots();
+        slots.away += 1;
+        slots.permit.keyed.truncate(self.kept);
+        slots.permit.global = None;
+        Away(&self.held)
+    }
+
+    /// Waits for the slots that the job lacks, unless a part of it is away.
+    async fn take_again(&self) {
+        let _taking = self.held.taking.lock().await;
+        let have = {
+            let slots = self.held.slots();
+            if slots.away > 0 || slots.permit.global.is_some() {
+                return;
+            }
+            slots.permit.keyed.len()
+        };
+        let missing = self.lane.acquire(&self.keys[have..]).await;
+        let mut slots = self.held.slots();
+        // Another part may have started to wait or download meanwhile, and takes them later.
+        if slots.away == 0 {
+            slots.permit.keyed.extend(missing.keyed);
+            slots.permit.global = missing.global;
+        }
     }
 }
 
@@ -2193,6 +2284,283 @@ mod tests {
         assert_eq!(other, 1);
         gate.notify_one();
         assert_eq!(waiter.await.unwrap(), "woke");
+    }
+
+    /// The internet of a check: each answer is a body that ends once the test says so.
+    struct Bodies(Mutex<Vec<tokio::sync::oneshot::Receiver<()>>>);
+
+    #[async_trait::async_trait]
+    impl picket_download::HttpClient for Bodies {
+        async fn send(
+            &self,
+            req: picket_download::Req,
+        ) -> Result<picket_download::Resp, picket_download::HttpError> {
+            let end = self.0.lock().unwrap().remove(0);
+            let body = futures_util::stream::once(async move {
+                end.await.ok();
+                Ok(bytes::Bytes::from_static(b"a.example\n"))
+            });
+            Ok(picket_download::Resp {
+                status: http::StatusCode::OK,
+                headers: Default::default(),
+                url: req.url,
+                redirects: 0,
+                body: Box::pin(body),
+            })
+        }
+    }
+
+    /// The checks of a test: jobs of one lane that each download a file.
+    struct Checks {
+        lane: LightLane,
+        dir: tempfile::TempDir,
+    }
+
+    type Ends = tokio::sync::oneshot::Sender<()>;
+
+    impl Checks {
+        /// A lane with core's shares: two checks for a module, four in all.
+        fn new() -> Self {
+            let lane = LightLane::new(8, 100);
+            lane.set_limit("feeds", 4);
+            for module in ["feed:a", "feed:b", "feed:c", "feed:d", "feed:e"] {
+                lane.set_limit(module, 2);
+            }
+            let dir = tempfile::tempdir().unwrap();
+            Self { lane, dir }
+        }
+
+        /// A context whose downloads end when the senders say so.
+        fn ctx(&self, downloads: usize) -> (picket_download::Ctx, Vec<Ends>) {
+            let (ends, bodies) = (0..downloads).map(|_| tokio::sync::oneshot::channel()).unzip();
+            let http = Arc::new(Bodies(Mutex::new(bodies)));
+            let ctx = picket_download::Ctx::new(http, "p", self.dir.path(), 1 << 20, Default::default());
+            (ctx, ends)
+        }
+
+        /// Starts a check of `module` that downloads one file, and gives what ends the download.
+        fn slow(&self, module: &str) -> (Ends, JoinHandle<()>) {
+            self.start(module, 0)
+        }
+
+        fn start(&self, module: &str, kept: usize) -> (Ends, JoinHandle<()>) {
+            let (ctx, mut ends) = self.ctx(1);
+            let check = self
+                .lane
+                .spawn_slotted(&[module, "feeds"], move |slot| async move {
+                    let ctx = ctx.with_slot(slot.keeping(kept));
+                    stage(&ctx).await;
+                });
+            (ends.remove(0), check.unwrap())
+        }
+
+        /// Runs a check of `module` that needs no download, unless its slots stay taken.
+        async fn runs(&self, module: &str) -> bool {
+            let mut check = self.lane.spawn_slotted(&[module, "feeds"], |_| async {}).unwrap();
+            let ran = tokio::time::timeout(Duration::from_millis(100), &mut check)
+                .await
+                .is_ok();
+            check.abort();
+            ran
+        }
+
+        fn free(&self) -> (usize, usize, usize) {
+            let key = |k| self.lane.key_semaphore(k).unwrap().available_permits();
+            (
+                key("feed:a"),
+                key("feeds"),
+                self.lane.downloads.available_permits(),
+            )
+        }
+    }
+
+    async fn stage(ctx: &picket_download::Ctx) {
+        let req = picket_download::Req::get("https://lists.example/a".parse().unwrap());
+        let resp = ctx.send(req).await.unwrap();
+        ctx.stage(resp).await.unwrap();
+    }
+
+    /// Lets every job get as far as it can, `secs` later.
+    async fn pass(secs: u64) {
+        tokio::time::sleep(Duration::from_secs(secs)).await; // flaky-ok: a paused clock
+    }
+
+    /// Slow downloads leave the checks' slots to others, of the same module and of another one. A small
+    /// file keeps them, so that its check doesn't queue again.
+    #[tokio::test(start_paused = true)]
+    async fn slow_downloads_leave_the_slots_to_others() {
+        let checks = Checks::new();
+        let slow = ["feed:a", "feed:a", "feed:b", "feed:b"].map(|m| checks.slow(m));
+        pass(9).await;
+        assert!(!checks.runs("feed:a").await);
+        assert!(!checks.runs("feed:c").await);
+        pass(2).await;
+        assert!(checks.runs("feed:a").await);
+        assert!(checks.runs("feed:c").await);
+        assert_eq!(checks.free(), (2, 4, 4));
+        for (end, check) in slow {
+            end.send(()).unwrap();
+            check.await.unwrap();
+        }
+        assert_eq!(checks.free(), (2, 4, LightLane::DOWNLOADS));
+    }
+
+    /// A ninth slow download goes on under its check's slots, and changes over when one ends. One that
+    /// ends itself frees its place before its check waits for the slots.
+    #[tokio::test(start_paused = true)]
+    async fn a_ninth_slow_download_keeps_its_slots_until_one_ends() {
+        let checks = Checks::new();
+        let mut slow = Vec::new();
+        for module in ["feed:a", "feed:b", "feed:c", "feed:d"] {
+            slow.extend([checks.slow(module), checks.slow(module)]);
+            pass(11).await;
+        }
+        assert_eq!(checks.free(), (2, 4, 0));
+        let (ninth_ends, ninth) = checks.slow("feed:a");
+        let (tenth_ends, tenth) = checks.slow("feed:a");
+        pass(60).await;
+        assert_eq!(checks.free(), (0, 2, 0), "they download on under their own slots");
+        tenth_ends.send(()).unwrap();
+        tenth.await.unwrap();
+        assert_eq!(checks.free(), (1, 3, 0));
+
+        // The others hold every slot now, so the first check waits for them after its download.
+        let (stop, _) = tokio::sync::broadcast::channel::<()>(1);
+        for module in ["feed:b", "feed:c", "feed:d"] {
+            let mut stopped = stop.subscribe();
+            checks
+                .lane
+                .spawn_slotted(
+                    &[module, "feeds"],
+                    |_| async move { stopped.recv().await.is_ok() },
+                )
+                .unwrap();
+        }
+        pass(1).await;
+        let (end, first) = slow.swap_remove(7);
+        end.send(()).unwrap();
+        pass(1).await;
+        // The ninth has the place, and its slot let the first check end.
+        assert_eq!(checks.free(), (2, 1, 0));
+        assert!(first.is_finished());
+        ninth_ends.send(()).unwrap();
+        stop.send(()).unwrap();
+        ninth.await.unwrap();
+        for (end, check) in slow {
+            end.send(()).unwrap();
+            check.await.unwrap();
+        }
+        assert_eq!(checks.free(), (2, 4, LightLane::DOWNLOADS));
+    }
+
+    /// Two checks of a module that keeps its slot (`misp`) never overlap. Other modules use the shared one.
+    #[tokio::test(start_paused = true)]
+    async fn a_module_can_keep_its_own_slot_while_it_downloads() {
+        let checks = Checks::new();
+        checks.lane.set_limit("feed:a", 1);
+        let (end, first) = checks.start("feed:a", 1);
+        pass(11).await;
+        assert_eq!(checks.free(), (0, 4, 7));
+        assert!(!checks.runs("feed:a").await);
+        assert!(checks.runs("feed:b").await);
+        end.send(()).unwrap();
+        first.await.unwrap();
+        assert!(checks.runs("feed:a").await);
+    }
+
+    /// A download within a wait, side by side with another and given up halfway: the check goes on
+    /// without its slots until none of them is under way, and has them then.
+    #[tokio::test(start_paused = true)]
+    async fn parts_of_a_check_can_be_away_together() {
+        let checks = Checks::new();
+        let (ctx, mut ends) = checks.ctx(4);
+        let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+        let check = checks
+            .lane
+            .spawn_slotted(&["feed:a", "feeds"], move |slot| async move {
+                let ctx = ctx.with_slot(slot);
+                ctx.waiting(stage(&ctx)).await;
+                tell.send("nested").unwrap();
+                let one = async {
+                    stage(&ctx).await;
+                    tell.send("one").unwrap();
+                };
+                let two = async {
+                    stage(&ctx).await;
+                    tell.send("two").unwrap();
+                };
+                tokio::join!(one, two);
+                let given_up = tokio::time::timeout(Duration::from_secs(30), stage(&ctx)).await;
+                assert!(given_up.is_err());
+                // The next wait of the check brings them back.
+                ctx.waiting(async {}).await;
+                tell.send("given up").unwrap();
+                std::future::pending::<()>().await;
+            });
+        let check = check.unwrap();
+        pass(1).await;
+        assert_eq!(checks.free(), (2, 4, 8), "a wait gives them back at once");
+        ends.remove(0).send(()).unwrap();
+        assert_eq!(told.recv().await, Some("nested"));
+        assert_eq!(checks.free(), (1, 3, 8));
+        pass(11).await;
+        assert_eq!(checks.free(), (2, 4, 6));
+        ends.remove(0).send(()).unwrap();
+        assert_eq!(told.recv().await, Some("one"));
+        assert_eq!(checks.free(), (2, 4, 7), "the other still downloads");
+        ends.remove(0).send(()).unwrap();
+        assert_eq!(told.recv().await, Some("two"));
+        assert_eq!(told.recv().await, Some("given up"));
+        assert_eq!(checks.free(), (1, 3, 8));
+        check.abort();
+        assert!(check.await.unwrap_err().is_cancelled());
+        assert_eq!(checks.free(), (2, 4, 8));
+    }
+
+    /// A download that starts while another part of its check waits for the slots goes on, and so does that
+    /// part. A check that ends meanwhile holds nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_download_starts_while_the_slots_are_taken_again() {
+        let checks = Checks::new();
+        checks.lane.set_limit("feed:a", 1);
+        let (ctx, mut ends) = checks.ctx(2);
+        let (go, started) = tokio::sync::oneshot::channel::<()>();
+        let check = checks
+            .lane
+            .spawn_slotted(&["feed:a", "feeds"], move |slot| async move {
+                let ctx = ctx.with_slot(slot);
+                let later = async {
+                    started.await.unwrap();
+                    stage(&ctx).await;
+                };
+                tokio::join!(stage(&ctx), later);
+                ctx.uncounted()
+            });
+        pass(11).await;
+        // Another check has the module's slot when the first download ends.
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let other = checks
+            .lane
+            .spawn_slotted(&["feed:a", "feeds"], |_| async { stopped.await.is_ok() })
+            .unwrap();
+        pass(1).await;
+        ends.remove(0).send(()).unwrap();
+        pass(1).await;
+        go.send(()).unwrap();
+        pass(20).await;
+        assert_eq!(checks.free(), (0, 3, 7), "the second one has a place");
+        stop.send(()).unwrap();
+        assert!(other.await.unwrap());
+        pass(1).await;
+        assert_eq!(
+            checks.free(),
+            (1, 4, 7),
+            "nothing is held for the part that waited"
+        );
+        ends.remove(0).send(()).unwrap();
+        // Neither the downloads nor the wait for the slots count towards the check's deadline.
+        assert_eq!(check.unwrap().await.unwrap(), Duration::from_secs(34));
+        assert_eq!(checks.free(), (1, 4, 8));
     }
 
     /// A job whose step panics.

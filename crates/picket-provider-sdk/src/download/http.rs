@@ -7,7 +7,7 @@
 //! another origin (a redirect that would do so fails the request), deadlines on every exchange, and
 //! the provider's proxy applied without the module seeing it. Bodies are decoded as they stream and
 //! bounded by the reader: [`Ctx::bytes_limited`] for small API answers, [`Ctx::stage`] for
-//! downloads.
+//! lists and [`Ctx::download`] for source files.
 //!
 //! With [`OnRedirect::Return`] ([`Req::on_redirect`]) a request is sent once, and a redirect comes
 //! back like any other response, its `Location` neither checked nor followed. The rest stays as
@@ -20,6 +20,7 @@
 //! - It keeps `Location` out of logs, error texts and stored state: the URL may hold a token.
 //!
 //! [`Ctx::bytes_limited`]: super::Ctx::bytes_limited
+//! [`Ctx::download`]: super::Ctx::download
 //! [`Ctx::http`]: super::Ctx::http
 //! [`Ctx::stage`]: super::Ctx::stage
 
@@ -31,7 +32,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use jiff::Timestamp;
 use url::Url;
 
-use super::{CheckError, OverDownloadLimit, StageWriter, dates};
+use super::{CheckError, OverDownloadLimit, dates};
 
 /// An HTTP failure, without any URL or secret in its text.
 #[derive(Debug, thiserror::Error)]
@@ -46,7 +47,7 @@ pub enum HttpError {
     RouteUnavailable(String),
     #[error("provider route changed")]
     RouteChanged,
-    /// A body over the size its reader allows ([`Resp::bytes_limited`]).
+    /// A body over the size its reader allows ([`Resp::bytes_limited`], [`super::Ctx::download`]).
     #[error("the body is larger than {0} bytes")]
     TooLarge(u64),
     /// A staged file over the download limit.
@@ -179,11 +180,15 @@ fn make_header(name: &str, value: &str, credential: bool) -> Result<Header, Http
 
 /// A response body: decoded chunks, each within the client's deadlines. The host's client fails
 /// a chunk that takes longer than its idle timeout and a body that takes longer than its body
-/// deadline (five minutes) from the first read; the testkit's client has the idle timeout only.
+/// deadline (an hour) from the first read; the testkit's client has the idle timeout only.
 pub type Body = Pin<Box<dyn Stream<Item = Result<Bytes, HttpError>> + Send>>;
 
+/// The longest that an answer kept in memory may take ([`Resp::bytes_limited`]).
+pub const ANSWER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 /// A response whose head has arrived; the body is read with
-/// [`Ctx::bytes_limited`](super::Ctx::bytes_limited) or [`Ctx::stage`](super::Ctx::stage).
+/// [`Ctx::bytes_limited`](super::Ctx::bytes_limited), [`Ctx::stage`](super::Ctx::stage) (a list) or
+/// [`Ctx::download`](super::Ctx::download) (a source file).
 pub struct Resp {
     pub status: StatusCode,
     pub headers: HeaderMap,
@@ -209,6 +214,12 @@ impl Resp {
         self.headers.get(name).and_then(|v| v.to_str().ok())
     }
 
+    /// The size of the decoded body, when the server gives it: the client leaves `Content-Length` out
+    /// where it decodes.
+    pub fn content_length(&self) -> Option<u64> {
+        self.header("content-length")?.trim().parse().ok()
+    }
+
     /// The media type, lowercased, without parameters.
     pub fn media_type(&self) -> Option<String> {
         self.header("content-type")
@@ -222,53 +233,23 @@ impl Resp {
 
     /// Reads the whole (decoded) body, at most `max` bytes. It doesn't notice a cancelled check: a
     /// check reads with [`Ctx::bytes_limited`](super::Ctx::bytes_limited).
+    ///
+    /// It takes [`ANSWER_DEADLINE`] at most.
     pub async fn bytes_limited(mut self, max: usize) -> Result<Bytes, HttpError> {
-        let mut out = BytesMut::new();
-        while let Some(chunk) = self.body.next().await {
-            let chunk = chunk?;
-            if out.len() + chunk.len() > max {
-                return Err(HttpError::TooLarge(max as u64));
-            }
-            out.extend_from_slice(&chunk);
-        }
-        Ok(out.freeze())
-    }
-
-    /// Streams the decoded body into `w`, chunk by chunk; `w` enforces the size cap. Returns the
-    /// bytes written.
-    pub async fn stream_into(
-        self,
-        w: &mut StageWriter,
-        cancel: &tokio_util::sync::CancellationToken,
-    ) -> Result<u64, HttpError> {
-        self.stream_checked(w, cancel, |_, _| Ok(())).await
-    }
-
-    /// [`Self::stream_into`], calling `check` with each chunk and the bytes so far before it is
-    /// written; an error from `check` ends the body there.
-    pub async fn stream_checked(
-        mut self,
-        w: &mut StageWriter,
-        cancel: &tokio_util::sync::CancellationToken,
-        mut check: impl FnMut(&[u8], u64) -> Result<(), HttpError>,
-    ) -> Result<u64, HttpError> {
-        let mut total = 0u64;
-        loop {
-            let next = tokio::select! {
-                _ = cancel.cancelled() => return Err(HttpError::Cancelled),
-                n = self.body.next() => n,
-            };
-            match next {
-                None => break,
-                Some(chunk) => {
-                    let chunk = chunk?;
-                    total += chunk.len() as u64;
-                    check(&chunk, total)?;
-                    w.write(&chunk).await?;
+        let read = async {
+            let mut out = BytesMut::new();
+            while let Some(chunk) = self.body.next().await {
+                let chunk = chunk?;
+                if out.len() + chunk.len() > max {
+                    return Err(HttpError::TooLarge(max as u64));
                 }
+                out.extend_from_slice(&chunk);
             }
-        }
-        Ok(total)
+            Ok(out.freeze())
+        };
+        tokio::time::timeout(ANSWER_DEADLINE, read)
+            .await
+            .unwrap_or(Err(HttpError::Timeout("reading the body")))
     }
 
     /// Drops the body unread (a probe that didn't want it).

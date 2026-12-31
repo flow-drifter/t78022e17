@@ -2183,7 +2183,10 @@ async fn merge_provider(
             break;
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(SaveError::Busy("the feed's runs keep it busy"));
+            return Err(SaveError::Busy(
+                "a check or run of the feed is still under way, which can be a slow download; nothing was \
+                 imported, so try again later",
+            ));
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }

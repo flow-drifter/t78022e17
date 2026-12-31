@@ -41,6 +41,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use event::{Counts, Event, Filter};
@@ -132,6 +133,18 @@ pub struct State {
 #[derive(Default)]
 pub struct Module;
 
+/// An answer read on a blocking thread, which ends with its check: the next one needs the memory.
+struct WhileChecked<R>(R, CancellationToken);
+
+impl<R: std::io::Read> std::io::Read for WhileChecked<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.1.is_cancelled() {
+            return Err(std::io::Error::other(HttpError::Cancelled));
+        }
+        self.0.read(buf)
+    }
+}
+
 /// The base URL as a directory, so `events/index` joins under any path prefix.
 pub fn base_url(url: &str) -> Result<Url, String> {
     let mut u = check_url(url)?;
@@ -221,8 +234,9 @@ impl Module {
         }
         let body = ctx.stage(resp).await?;
         let path = body.path().to_path_buf();
+        let cancel = ctx.cancel.clone();
         let (events, skipped) = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
-            event::parse_index(std::fs::File::open(&path)?)
+            event::parse_index(WhileChecked(std::fs::File::open(&path)?, cancel))
         })
         .await
         .map_err(|e| failed(format_args!("reading the event index failed: {e}")))?
@@ -272,8 +286,10 @@ impl Module {
         let path = body.path().to_path_buf();
         let uuid = ev.uuid.clone();
         let keep = filter.clone();
+        let cancel = ctx.cancel.clone();
         let (plain, conv) = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
-            let conv = event::convert(std::fs::File::open(&path)?, &uuid, &keep, |b| out.write(b))?;
+            let answer = WhileChecked(std::fs::File::open(&path)?, cancel);
+            let conv = event::convert(answer, &uuid, &keep, |b| out.write(b))?;
             Ok((out.finish()?, conv))
         })
         .await
@@ -355,9 +371,12 @@ impl DownloadModule for Module {
     }
 
     /// One at a time: an answer at the limits takes most of a gigabyte to read. The others wait for
-    /// it until its deadline; other modules don't.
+    /// it, also while it downloads; other modules don't.
     fn max_concurrent(&self) -> usize {
         1
+    }
+    fn keeps_slot_while_downloading(&self) -> bool {
+        true
     }
 
     /// It writes `plain` lists.

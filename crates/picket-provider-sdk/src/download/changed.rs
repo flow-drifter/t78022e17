@@ -76,7 +76,7 @@ mod tests {
         let ctx = staging.ctx(&srv);
         let url = "https://lists.example/changed.tar".parse().unwrap();
         let archive = ctx
-            .stage(ctx.send(crate::download::Req::get(url)).await.unwrap())
+            .download(ctx.send(crate::download::Req::get(url)).await.unwrap(), 1 << 20)
             .await
             .unwrap();
         let feeds = ["quiet", "changed"].map(|file| FileCheck {

@@ -54,8 +54,9 @@ impl DownloadModule for Folder {
     ) -> Result<ProviderCheck, CheckError> {
         let get = |path: String| Req::get(format!("https://folder.example/{path}").parse().unwrap());
         if cfg["archive"] == true {
-            let archive = ctx.stage(ctx.send(get("all.tar".into())).await?).await?;
             let limits = Limits::default();
+            let answer = ctx.send(get("all.tar".into())).await?;
+            let archive = ctx.download(answer, limits.compressed_bytes).await?;
             let asked = feeds.iter().map(|f| f.file.clone()).collect();
             let members = extract_staged(ctx, archive, Format::Tar, &limits, asked).await?;
             let (mut check, _) = ProviderCheck::of_changed(feeds, members.names);

@@ -19,7 +19,10 @@ use serde_json::Value;
 
 pub use crate::secrets::is_secret_ref;
 pub use crate::{parse_config, sanitize_for_message, schema_of};
-pub use ctx::{BlobFile, CooldownGate, Ctx, NewFiles, StageWriter, StagedFile, SyncStageWriter, WaitSlot};
+pub use ctx::{
+    BlobFile, CooldownGate, Ctx, MAX_SOURCE_BYTES, NewFiles, Scratch, SourceFile, StageWriter, StagedFile,
+    SyncStageWriter, WaitSlot,
+};
 pub use http::{Header, HttpClient, HttpError, OnRedirect, Req, Resp};
 pub use sqs::{SqsAttribute, SqsAttributeValue, SqsBodyError, SqsDelivery, SqsMessage};
 
@@ -413,8 +416,18 @@ pub trait DownloadModule: Send + Sync {
     /// The most checks through this module that run at once (its share of the feed checks'
     /// part of the light lane, core.md §3): two, so two modules can fill the feed checks' share
     /// (four slots in core) and none holds it alone.
+    ///
+    /// A check whose file downloads slowly ([`Ctx::stage`], [`Ctx::download`]) gives its place to
+    /// another one meanwhile, and waits for a place again before it goes on: more checks can be under way
+    /// then, but no more of them do anything else. If memory or the server doesn't allow that, see
+    /// [`Self::keeps_slot_while_downloading`].
     fn max_concurrent(&self) -> usize {
         2
+    }
+    /// Whether a check with a slow download still counts towards [`Self::max_concurrent`]. Checks of
+    /// other modules can take its place either way.
+    fn keeps_slot_while_downloading(&self) -> bool {
+        false
     }
 }
 

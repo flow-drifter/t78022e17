@@ -3,6 +3,7 @@
 
 mod changes;
 mod down_alerts;
+mod downloads;
 mod ingest;
 mod live_defaults;
 mod maintenance;

@@ -21,6 +21,7 @@ serde_json.workspace = true
 tracing.workspace = true
 url.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 
 [dev-dependencies]
 picket-provider-sdk = { workspace = true, features = ["testkit"] }

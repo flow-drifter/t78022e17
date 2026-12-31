@@ -58,7 +58,8 @@ use picket_provider_sdk::download::http::{
 };
 use picket_provider_sdk::download::{
     ChangeTime, CheckError, CheckOutcome, Ctx, DownloadModule, FileCheck, LITERAL_HEADERS, LastRun, Listing,
-    Normalized, ProviderCheck, StagedFile, config_of, dates, parse_config, schema_of,
+    MAX_SOURCE_BYTES, Normalized, OverDownloadLimit, ProviderCheck, SourceFile, config_of, dates,
+    parse_config, schema_of,
 };
 
 /// How much of a list's head the `range` rung reads.
@@ -198,7 +199,7 @@ enum Transfer {
 struct Full {
     target_hash: String,
     kind: Format,
-    file: StagedFile,
+    file: SourceFile,
     etag: Option<String>,
     last_modified: Option<(String, Timestamp)>,
     date_line: Option<Timestamp>,
@@ -216,33 +217,48 @@ async fn full_from(
     resp: Resp,
     re: Option<&regex::Regex>,
 ) -> Result<Full, CheckError> {
-    if resp.is_html() {
-        return Err(CheckError::from(HttpError::Refused(
-            "the server answered with text/html (a captive portal or an error page)".into(),
-        )));
-    }
     let target_hash = target_hash(&resp);
     let etag = etag_of(&resp);
     let last_modified = last_modified_of(&resp);
-    let mut writer = ctx.stage_file().await?;
+    let size = resp.content_length().unwrap_or(0);
     let head_bytes = usize::try_from(HEAD_BYTES).map_err(anyhow::Error::from)?;
     let mut head = Vec::with_capacity(head_bytes);
-    resp.stream_checked(&mut writer, &ctx.cancel, |chunk, total| {
+    let over_list = OverDownloadLimit(ctx.max_download);
+    let over_archive = || {
+        let limit = cfg.archive_limits.compressed_bytes;
+        HttpError::Refused(archive::compressed_too_large(limit).to_string())
+    };
+    // Its first bytes tell whether it is a list or an archive, which have limits of their own.
+    let within_limit = |chunk: &[u8], total: u64| {
         head.extend_from_slice(&chunk[..chunk.len().min(head_bytes - head.len())]);
+        if cfg.archive == Format::Auto && head.len() < archive::DETECT_BYTES {
+            return Ok(());
+        }
         let archive = match cfg.archive {
             Format::Auto => archive::detect(&head) != Format::None,
             Format::None => false,
             _ => true,
         };
-        if archive && total > cfg.archive_limits.compressed_bytes {
-            return Err(HttpError::Refused(
-                archive::compressed_too_large(cfg.archive_limits.compressed_bytes).to_string(),
-            ));
+        let size = size.max(total);
+        if archive && size > cfg.archive_limits.compressed_bytes {
+            return Err(over_archive());
+        }
+        if !archive && size > ctx.max_download {
+            return Err(over_list.into());
         }
         Ok(())
-    })
-    .await?;
-    let file = writer.finish().await?;
+    };
+    // What the setting says it is needs no look at its first bytes.
+    let (limit, archive) = match cfg.archive {
+        Format::None => (ctx.max_download, false),
+        Format::Auto => (MAX_SOURCE_BYTES, false),
+        _ => (cfg.archive_limits.compressed_bytes, true),
+    };
+    let file = match ctx.download_checked(resp, limit, within_limit).await {
+        Err(HttpError::TooLarge(_)) if archive => return Err(over_archive().into()),
+        Err(HttpError::TooLarge(_)) => return Err(CheckError::OverDownloadLimit(over_list)),
+        r => r?,
+    };
     let kind = match cfg.archive {
         Format::Auto => archive::detect(&head),
         other => other,
@@ -268,14 +284,14 @@ fn missing_or_bad(resp: &Resp) -> CheckError {
 
 impl Module {
     /// The outcome of a full download, given the previous state.
-    fn outcome(
+    async fn outcome(
         &self,
         ctx: &Ctx,
         full: Full,
         method_state: Option<String>,
         prev: &State,
         method: &'static str,
-    ) -> CheckOutcome {
+    ) -> Result<CheckOutcome, CheckError> {
         let state = State {
             method: method_state,
             etag: full.etag.clone(),
@@ -290,12 +306,12 @@ impl Module {
         let bytes = full.file.size() + HEAD_COST;
         let state_json = serde_json::to_value(&state).unwrap_or(Value::Null);
         if prev.sha256.as_deref() == Some(full.file.sha256()) {
-            return CheckOutcome::Unchanged {
+            return Ok(CheckOutcome::Unchanged {
                 state: Some(state_json),
                 observed: vec![],
                 bytes,
                 method,
-            };
+            });
         }
         let exact = full.last_modified.as_ref().map(|(_, t)| *t).or(full.date_line);
         let change_times = match (exact, ctx.last_ok) {
@@ -303,18 +319,16 @@ impl Module {
             (None, Some(lo)) => vec![ChangeTime::Interval { lo, hi: ctx.now }],
             (None, None) => vec![],
         };
-        CheckOutcome::Changed {
+        let file = full.file.into_list(ctx).await?;
+        Ok(CheckOutcome::Changed {
             updated_at: exact.unwrap_or(ctx.now),
-            version: full
-                .etag
-                .clone()
-                .unwrap_or_else(|| full.file.sha256().to_string()),
+            version: full.etag.unwrap_or_else(|| file.sha256().to_string()),
             state: state_json,
             change_times,
-            file: full.file,
+            file,
             bytes,
             method,
-        }
+        })
     }
 
     /// First check: plain GET, then the conditional and Range probes (providers.md §3). A probe
@@ -379,7 +393,9 @@ impl Module {
             }
         }
         let method = (!cut_short).then(|| method.to_string());
-        Ok(Transfer::File(self.outcome(ctx, full, method, prev, "probe")))
+        Ok(Transfer::File(
+            self.outcome(ctx, full, method, prev, "probe").await?,
+        ))
     }
 
     async fn full_check(
@@ -397,13 +413,8 @@ impl Module {
                 if full.kind != Format::None {
                     return Ok(Transfer::Archive(full));
                 }
-                Ok(Transfer::File(self.outcome(
-                    ctx,
-                    full,
-                    st.method.clone(),
-                    st,
-                    "full",
-                )))
+                let method = st.method.clone();
+                Ok(Transfer::File(self.outcome(ctx, full, method, st, "full").await?))
             }
             _ => Err(missing_or_bad(&resp)),
         }
@@ -483,13 +494,10 @@ impl Module {
                             if full.kind != Format::None {
                                 return Ok(Transfer::Archive(full));
                             }
-                            return Ok(Transfer::File(self.outcome(
-                                ctx,
-                                full,
-                                Some("full".into()),
-                                &st,
-                                "full",
-                            )));
+                            let method = Some("full".into());
+                            return Ok(Transfer::File(
+                                self.outcome(ctx, full, method, &st, "full").await?,
+                            ));
                         }
                         _ => return Err(missing_or_bad(&resp)),
                     }
@@ -655,7 +663,8 @@ impl DownloadModule for Module {
                 let prev = last
                     .and_then(|l| serde_json::from_value(l.state.clone()).ok())
                     .unwrap_or_default();
-                plain_result(feeds, Ok(self.outcome(ctx, full, None, &prev, "full")), true)
+                let result = self.outcome(ctx, full, None, &prev, "full").await;
+                plain_result(feeds, result, true)
             };
             if previous.multi && !self.retain_listing(&result.state) {
                 // Apply the singleton selection once. Core clears the old browsable
