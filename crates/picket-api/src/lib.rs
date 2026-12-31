@@ -15,6 +15,7 @@
     )
 )]
 
+pub mod answers;
 pub mod bypass;
 pub mod diag;
 pub use picket_helper_api::diag_relay;
