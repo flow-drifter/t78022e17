@@ -55,7 +55,7 @@ try {
   await panelOf(page).getByRole("alert").filter({ hasText: "another processor" }).waitFor();
   await upload(page, "office_lists-0.9.1");
   await panelOf(page).getByText("Older than the installed one").waitFor();
-  assert.equal(await panelOf(page).getByRole("group", { name: "Check before you install" }).evaluate((el) => el === document.activeElement), true);
+  assert.equal(await panelOf(page).getByRole("region", { name: "Check before you install" }).evaluate((el) => el === document.activeElement), true);
   await button(page, "Cancel").click();
   await panelOf(page).getByText("This plugin can't run").waitFor();
   // Closing the form gives the focus back to what opened it.

@@ -176,7 +176,7 @@ describe("uploading a plugin", () => {
     expect(within(panel).getByRole("status")).toHaveTextContent("Picket checks the plugin.");
 
     await upload.answer();
-    const step = await within(panel).findByRole("group", { name: "Check before you install" });
+    const step = await within(panel).findByRole("region", { name: "Check before you install" });
     expect(step).toHaveFocus();
     expect(step).toHaveTextContent("Version1.5.0ReplacesVersion 1.4.0");
     const effects = within(panel).getAllByRole("listitem").map((item) => item.textContent);

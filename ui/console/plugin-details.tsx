@@ -66,7 +66,7 @@ export function PluginDetails({ plugin, ctx }: Readonly<{ plugin: Data["plugins"
       tab={ctx.tab}
       setTab={ctx.setTab}
       go={go}
-      upload={(close) => <DemoPluginUpload ctx={ctx} replacing={plugin.module} installed={close} close={close} />}
+      renderUpload={(close) => <DemoPluginUpload ctx={ctx} replacing={plugin.module} installed={close} close={close} />}
       remove={(password, providers) => {
         demo.plugins.remove(password, plugin.module);
         if (providers.length === 0) go("plugins");
@@ -96,10 +96,10 @@ export function DemoPluginSettings({
   waiting,
   value,
   ctx,
-  secret,
+  renderSecret,
   isNew,
   onChange,
-}: Readonly<{ isNew: boolean; module: string; waiting: string | null | undefined; value: string; ctx: Ctx; secret: SecretPicker; onChange: (next: string) => void }>) {
+}: Readonly<{ isNew: boolean; module: string; waiting: string | null | undefined; value: string; ctx: Ctx; renderSecret: SecretPicker; onChange: (next: string) => void }>) {
   const { config, draft = NO_EDITS } = parsePluginValue(value);
   if (waiting) {
     return <WaitingSettings config={config} waiting={waiting} action={<HeaderLink label="Open plugin" link={ctx.go.link("plugins", module)} />} />;
@@ -111,7 +111,7 @@ export function DemoPluginSettings({
       stored={isNew ? undefined : config}
       draft={draft}
       errors={{}}
-      secret={secret}
+      renderSecret={renderSecret}
       onChange={(next) => {
         const edited = Object.keys(next.edits).length > 0 || next.reset.length > 0;
         const same = !edited && Object.keys(config).length === 0;

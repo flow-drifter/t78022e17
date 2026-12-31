@@ -814,7 +814,7 @@ function PluginSource({
       fromPreset={fromPreset}
       draft={{ edits: draft.plugin ?? {}, reset: draft.resetConfig ?? [] }}
       errors={fieldErrors}
-      secret={({ label, value, optional, onChange: choose }) => (
+      renderSecret={({ label, value, optional, onChange: choose }) => (
         <CredentialSelect
           label={label}
           raw={value}

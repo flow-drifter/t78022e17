@@ -1254,7 +1254,7 @@ export function CatalogEditor({
           waiting={item?.waiting}
           value={value}
           ctx={ctx}
-          secret={({ label, value: reference, optional, onChange }) => (
+          renderSecret={({ label, value: reference, optional, onChange }) => (
             <Choice
               label={label}
               value={secretNameOf(reference) ?? ""}
