@@ -408,8 +408,7 @@ export function resetIntentPath(draft: LookupIntentDraft, path: readonly string[
   };
 }
 
-/** `schema` describes the settings of a plugin's module. */
-export function emptyLookupIntent(module = "dns", schema?: unknown): LookupIntentDraft {
+export function emptyLookupIntent(module = "dns"): LookupIntentDraft {
   if (module === "http_json") {
     return {
       name: "",
@@ -428,8 +427,7 @@ export function emptyLookupIntent(module = "dns", schema?: unknown): LookupInten
     };
   }
   if (module !== "dns") {
-    const stored = { config: untouchedSwitches(schema, {}) };
-    return { name: "", module, preset: null, trustStore: undefined, stored, clearCachedOnSave: false };
+    return { name: "", module, preset: null, trustStore: undefined, stored: { config: {} }, clearCachedOnSave: false };
   }
   return {
     name: "",
@@ -499,6 +497,13 @@ function cleanHttpVerdictNulls(stored: Record<string, unknown>): Record<string, 
 /** `draft` with only the edits of settings that the plugin has now. Without its schema nobody knows which. */
 export const withKnownEdits = (draft: LookupIntentDraft, schema: unknown): LookupIntentDraft =>
   draft.pluginDraft && schema !== undefined ? { ...draft, pluginDraft: { ...draft.pluginDraft, edits: knownEdits(schema, draft.pluginDraft.edits) } } : draft;
+
+/** `draft` of a new provider with the switches of its plugin that need a value and that nobody touched. */
+export function withUntouchedSwitches(draft: LookupIntentDraft, schema: unknown): LookupIntentDraft {
+  if (hasOwnLookupForm(draft.module)) return draft;
+  const config = { ...asRecord(draft.stored.config), ...untouchedSwitches(schema, draft.pluginDraft?.edits ?? {}) };
+  return { ...draft, stored: { ...draft.stored, config } };
+}
 
 export function buildLookupPayload(id: string, draft: LookupIntentDraft): LookupProviderDef {
   let { stored } = draft;

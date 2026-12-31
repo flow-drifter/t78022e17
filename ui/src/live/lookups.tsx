@@ -90,6 +90,7 @@ import {
   setNested,
   validateLookupDraft,
   withKnownEdits,
+  withUntouchedSwitches,
   type HeaderDraft,
   type LookupChoiceQueryState,
   type LookupIntentDraft,
@@ -1188,7 +1189,7 @@ function NewLookupProviderDialog({
     }
     const createdId = generatedId;
     try {
-      await saveProvider.mutateAsync({ body: buildLookupPayload(createdId, edited) });
+      await saveProvider.mutateAsync({ body: buildLookupPayload(createdId, withUntouchedSwitches(edited, schema)) });
       notify("Lookup provider created");
       onCreated(createdId);
       onClose();
@@ -1256,7 +1257,7 @@ function NewLookupProviderDialog({
                 preview.cancel(true);
                 clearErrors();
                 const next: LookupIntentDraft = {
-                  ...emptyLookupIntent(mod, moduleOf(modules, mod)?.config_schema),
+                  ...emptyLookupIntent(mod),
                   name: draft.name,
                 };
                 setDraft(next);
