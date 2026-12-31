@@ -197,6 +197,32 @@ describe("a lookup provider of a plugin", () => {
     await waitFor(() => expect(screen.getByLabelText("Lowest score")).toHaveValue(20));
   });
 
+  it("stores no old default of an object when the plugin's defaults change while it is edited", async () => {
+    let defaults = { limits: { minimum: 80, strict: true } };
+    const provider = { ...PROVIDER, config: { limits: { minimum: 90 } } };
+    const body = () => ({ stored: provider, effective: overlay({ config: defaults }, provider), inherited: { config: defaults }, provenance: {}, chain: [], revision: "r1" });
+    const sent = setUp({
+      provider,
+      modules: [{ ...plugin(), config_schema: { type: "object", properties: { limits: { type: "object", properties: {}, title: "Limits" } } } }],
+      routes: [
+        { path: "/lookup-providers/rep/resolved", body },
+        { method: "POST", path: "/lookup-modules/name_reputation/resolve", body },
+      ],
+    });
+    const { qc } = renderLive("/lookup-providers/rep/settings");
+    await screen.findByLabelText("Limits");
+    type("Background timeout (ms)", "5000");
+    defaults = { limits: { minimum: 80, strict: false } };
+    await qc.invalidateQueries();
+    type("Limits", '{"minimum": 95, "strict": true}');
+    // Core resolves the draft with the new defaults.
+    fireEvent.click(screen.getByRole("button", { name: "Reset Background timeout (ms) to default" }));
+    await waitFor(() => expect(screen.queryByText("Loading inherited defaults")).toBeNull());
+    type("Limits", '{"minimum": 96, "strict": true}');
+    save();
+    await waitFor(() => expect(sent("PUT")[0]?.config).toEqual({ limits: { minimum: 96 } }));
+  });
+
   it("doesn't bring back a name, trust store or preset that only the list still has", async () => {
     const stale = { ...PROVIDER, name: "Old name", trust_store: "old-store", preset: { id: "old", params: {} } };
     const sent = setUp({ routes: [{ path: "/lookup-providers", method: "GET", body: { items: [stale], next_cursor: null } }] });
