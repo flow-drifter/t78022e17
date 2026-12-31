@@ -16,6 +16,8 @@ use picket_core::clock::Clock;
 use picket_core::config::model::Trigger;
 use picket_core::feeds::schedule;
 use picket_download::client::Http;
+use picket_download::plugin::Plugin;
+use picket_download::process::Program;
 use picket_download::{
     CheckError, CheckOutcome, Ctx, DownloadModule, FeedFormat, FileCheck, LastRun, ProviderCheck, dates,
 };
@@ -59,20 +61,37 @@ struct Checked {
     listing_incomplete: bool,
 }
 
+/// The plugin in the file `path`, ready to work with `config`.
+async fn plugin(path: &str, config: &Value) -> Result<Arc<dyn DownloadModule>> {
+    let program = Program::new(path);
+    let described = program
+        .describe_module()
+        .await
+        .map_err(|e| anyhow!("{path}: {e}"))?;
+    let plugin = Plugin::new(path.to_owned(), described.module, [], Ok(Arc::new(program)));
+    plugin.describe(config).await;
+    Ok(Arc::new(plugin))
+}
+
 impl Provider {
-    fn new(
+    async fn new(
         runner: &Runner,
         module: &str,
         config: &Path,
         with_sqs: bool,
         every: Option<Duration>,
     ) -> Result<Self> {
-        let m = runner
-            .modules
-            .downloads
-            .get(module)
-            .ok_or_else(|| anyhow!("{module:?} is not a download module ({})", ids(runner)))?;
         let cfg = RunConfig::load(config)?;
+        // No module's id has a slash.
+        let m = if module.contains('/') {
+            tokio::select! {
+                m = plugin(module, &cfg.config) => m?,
+                () = runner.shutdown.cancelled() => bail!("stopped"),
+            }
+        } else {
+            let linked = runner.modules.downloads.get(module);
+            linked.ok_or_else(|| anyhow!("{module:?} is not a download module ({})", ids(runner)))?
+        };
         if with_sqs && cfg.sqs.is_some() && every.is_some() {
             bail!(
                 "cannot use --every with an sqs trigger in the config; set sqs.backstop for the fallback interval"
@@ -364,7 +383,7 @@ pub async fn check(
     stage_dir: Option<PathBuf>,
     out: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let p = Provider::new(runner, module, config, false, None)?;
+    let p = Provider::new(runner, module, config, false, None).await?;
     let stage_dir = stage_dir.unwrap_or_else(std::env::temp_dir);
     say(out, format_args!("route: {}", p.prepared.route))?;
     // No database, so no provider store: a module that needs one fails here (`collect` keeps
@@ -481,7 +500,7 @@ pub async fn collect(
     every: Option<Duration>,
     out: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let mut p = Provider::new(runner, module, config, true, every)?;
+    let mut p = Provider::new(runner, module, config, true, every).await?;
     p.files_dir = files_dir;
     if p.files.is_empty() && p.patterns.is_empty() {
         bail!(

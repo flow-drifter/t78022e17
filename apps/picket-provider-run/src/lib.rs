@@ -49,6 +49,7 @@ pub enum Command {
     /// One download check: prints each file's outcome, its version, and a changed file's staged
     /// path, size and line count.
     Check {
+        /// The module's id, or the path of a plugin (with a slash: `./my-plugin`).
         #[arg(long)]
         module: String,
         /// The run's configuration (README "cfg.json").
@@ -61,6 +62,7 @@ pub enum Command {
     /// Checks once, on an interval (`--every`), or on SQS triggers (`sqs` in `cfg.json`),
     /// recording every line in a SQLite file.
     Collect {
+        /// As for `check`.
         #[arg(long)]
         module: String,
         #[arg(long)]
