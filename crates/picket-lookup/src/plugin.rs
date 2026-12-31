@@ -178,9 +178,7 @@ impl LookupModule for Plugin {
     }
     async fn lookup(&self, ctx: &LookupCtx, config: &Value, name: &str) -> Result<Answer, LookupError> {
         let mut answers = self.run(ctx, config, &[name], false).await?;
-        answers
-            .remove(name)
-            .ok_or_else(|| LookupError::Failed(anyhow::anyhow!("the plugin gave no answer for the name")))
+        answers.remove(name).ok_or_else(no_answer)
     }
     fn batch_settings(&self, config: &Value) -> Option<BatchSettings> {
         self.described(config)?.batch
@@ -196,6 +194,11 @@ impl LookupModule for Plugin {
     fn self_test(&self, config: &Value) -> Option<SelfTest> {
         self.described(config)?.self_test.clone()
     }
+}
+
+/// The plugin answered, but not for the name that it was asked about.
+pub fn no_answer() -> LookupError {
+    LookupError::Failed(anyhow::anyhow!("the plugin gave no answer for the name"))
 }
 
 /// Refuses a description of a module that the host couldn't work with.

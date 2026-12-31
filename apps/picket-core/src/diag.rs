@@ -6,6 +6,8 @@
 //!   ([`picket_provider_sdk::secrets::redact_line`]).
 //! - **Capped.** A line, a dependency's included, is bounded as it is formatted and cut at
 //!   [`picket_api::diag::MAX_LINE`] once redacted, whatever the filter.
+//! - **Plugins.** A line that a plugin wrote says so ([`Component`]). One that can hold names that people looked
+//!   up goes to the buffer alone, whatever the filter ([`plugin_line`]).
 //! - **The buffer.** Beside stderr, unchanged, each line is kept in memory, newest
 //!   [`BUFFER_BYTES`], as plain text (no ANSI sequences or control characters) for the UI's
 //!   diagnostics viewer ([`Buffer::page`]). Core reads neither the host's journal nor Docker's
@@ -150,9 +152,103 @@ impl From<Severity> for picket_api::diag::Severity {
     }
 }
 
+/// The part of Core that a line is from: the modules' paths are too many to choose from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "DiagArea")]
+pub enum Area {
+    /// Feed providers, their checks and lists.
+    Feeds,
+    /// Lookup providers and their queue.
+    Lookups,
+    /// Gateways, their sessions and UniFi.
+    Gateways,
+    /// The rules that gateways get, and the stores behind them.
+    Rules,
+    /// DNSSEC checks and Core's own DNS.
+    Dns,
+    /// The query log and alerts.
+    Logs,
+    /// The console, its API and sign-in.
+    Web,
+    /// Everything else: the configuration, the databases, metrics, backups.
+    System,
+    /// A plugin's own lines.
+    Plugin,
+}
+
+impl Area {
+    /// The area of a line that `target` wrote, a module's path.
+    fn of(target: &str) -> Self {
+        let mut path = target.split("::");
+        let name = path.next().unwrap_or_default();
+        let part = if name == "picket_core" {
+            path.next().unwrap_or_default()
+        } else {
+            name
+        };
+        match part {
+            "feeds" | "lists" | "modules" | "plugins" | "picket_git" => Self::Feeds,
+            "lookups" => Self::Lookups,
+            "edges" | "edge_api" | "unifi" | "lanca" => Self::Gateways,
+            "compiler" | "store" | "entries" | "blobs" | "picket_rules" | "picket_bundle" => Self::Rules,
+            "dnssec" => Self::Dns,
+            "logs" | "alerts" => Self::Logs,
+            "web" => Self::Web,
+            p if p.starts_with("picket_download") => Self::Feeds,
+            p if p.starts_with("picket_lookup") => Self::Lookups,
+            p if p.starts_with("hickory") => Self::Dns,
+            _ => Self::System,
+        }
+    }
+}
+
+/// What wrote a line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Component {
+    Core(Area),
+    /// By its module.
+    Plugin(String),
+}
+
+impl Component {
+    /// An area's name, or `plugin:` and a module.
+    pub fn parse(s: &str) -> Option<Self> {
+        if let Some(module) = s.strip_prefix("plugin:") {
+            return (!module.is_empty()).then(|| Self::Plugin(module.to_owned()));
+        }
+        let area = serde_json::from_value(s.into()).ok()?;
+        (area != Area::Plugin).then_some(Self::Core(area))
+    }
+}
+
+/// Where the lines of plugins come from on stderr. The buffer gets them with their module ([`plugin_line`]). No
+/// module of Core has this path.
+const PLUGINS: &str = "picket_core::plugin_output";
+
+/// Keeps a line of the plugin `module`, for the feed provider `provider` unless that is empty. With `names` it can
+/// hold names that people looked up: it stays out of stderr then, which journald or Docker would keep.
+pub fn plugin_line(module: &str, provider: &str, severity: Severity, text: &str, names: bool) {
+    let of = if provider.is_empty() {
+        String::new()
+    } else {
+        format!(" provider={provider}")
+    };
+    let component = Component::Plugin(module.to_owned());
+    BUFFER.keep(component, severity, "", &format!("{text}{of}"));
+    match severity {
+        _ if names => {}
+        Severity::Warn | Severity::Error => {
+            tracing::warn!(target: PLUGINS, module, provider, "plugin: {text}")
+        }
+        _ => tracing::info!(target: PLUGINS, module, provider, "plugin: {text}"),
+    }
+}
+
 /// One line in the buffer.
 #[derive(Clone, Debug)]
 struct Record {
+    component: Component,
     seq: u64,
     at: Timestamp,
     severity: Severity,
@@ -174,7 +270,11 @@ pub struct DiagRecord {
     /// When core wrote it (RFC 3339).
     pub at: String,
     pub severity: Severity,
-    /// The module that wrote it.
+    /// What wrote it.
+    pub area: Area,
+    /// The module of the plugin that wrote it; null for Core's own lines.
+    pub plugin: Option<String>,
+    /// The part of Core that wrote it; empty for a plugin's line.
     pub target: String,
     /// The line, redacted, as plain text: the message and its fields.
     pub text: String,
@@ -183,6 +283,8 @@ pub struct DiagRecord {
 /// Which lines a page holds.
 #[derive(Clone, Debug, Default)]
 pub struct Filter {
+    /// What one of these wrote; empty for all.
+    pub components: Vec<Component>,
     /// This severity or a worse one.
     pub severity: Option<Severity>,
     /// Written at or after this time.
@@ -195,7 +297,8 @@ pub struct Filter {
 
 impl Filter {
     fn matches(&self, r: &Record) -> bool {
-        self.severity.is_none_or(|s| r.severity >= s)
+        (self.components.is_empty() || self.components.contains(&r.component))
+            && self.severity.is_none_or(|s| r.severity >= s)
             && self.from.is_none_or(|t| r.at >= t)
             && self.to.is_none_or(|t| r.at < t)
             && self
@@ -266,13 +369,10 @@ struct Ring {
 }
 
 impl Ring {
-    fn push(&mut self, at: Timestamp, severity: Severity, target: &str, text: String, cap: usize) {
+    fn push(&mut self, new: Record, cap: usize) {
         let r = Record {
             seq: self.next_seq,
-            at,
-            severity,
-            target: target.to_owned(),
-            text,
+            ..new
         };
         self.next_seq += 1;
         self.bytes += r.cost();
@@ -309,11 +409,23 @@ impl Buffer {
         }
     }
 
-    /// Keeps `text`, written by `target` at `severity` now: redacted, as plain text.
+    /// Keeps `text`, written by Core's `target` at `severity` now: redacted, as plain text.
     pub fn push(&self, severity: Severity, target: &str, text: &str) {
+        self.keep(Component::Core(Area::of(target)), severity, target, text);
+    }
+
+    fn keep(&self, component: Component, severity: Severity, target: &str, text: &str) {
         let text = plain(&redacted(text));
         let mut ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
-        ring.push(crate::clock::host_now(), severity, target, text, self.cap);
+        let new = Record {
+            component,
+            seq: 0,
+            at: crate::clock::host_now(),
+            severity,
+            target: target.to_owned(),
+            text,
+        };
+        ring.push(new, self.cap);
     }
 
     /// The newest lines `filter` matches, older than `cursor` when one is given: at most `limit`
@@ -354,6 +466,14 @@ impl Buffer {
                 .encode(),
                 at: crate::util::ts(&r.at),
                 severity: r.severity,
+                area: match &r.component {
+                    Component::Core(area) => *area,
+                    Component::Plugin(_) => Area::Plugin,
+                },
+                plugin: match &r.component {
+                    Component::Core(_) => None,
+                    Component::Plugin(module) => Some(module.clone()),
+                },
                 target: r.target.clone(),
                 text: r.text.clone(),
             });
@@ -389,7 +509,10 @@ impl Buffer {
                 "{} {:<5} {}: {}\n",
                 crate::util::ts(&r.at),
                 format!("{:?}", r.severity).to_uppercase(),
-                r.target,
+                match &r.component {
+                    Component::Core(_) => r.target.clone(),
+                    Component::Plugin(module) => format!("plugin:{module}"),
+                },
                 r.text
             );
             if bytes + line.len() > cap {
@@ -487,7 +610,8 @@ impl Write for Captured {
 
 impl Drop for Captured {
     fn drop(&mut self) {
-        if self.buf.is_empty() {
+        // A plugin's line is there already, with its module.
+        if self.buf.is_empty() || self.target == PLUGINS {
             return;
         }
         BUFFER.push(self.severity, &self.target, &String::from_utf8_lossy(&self.buf));
@@ -697,6 +821,75 @@ mod tests {
         assert!(!r.text.chars().any(char::is_control), "{}", r.text);
         assert!(r.text.starts_with("marker-7f3a "), "{}", r.text);
         assert!(r.text.ends_with(" authorization: [redacted]"), "{}", r.text);
+    }
+
+    #[test]
+    fn an_area_for_every_target() {
+        for (target, area) in [
+            ("picket_core::feeds::check", Area::Feeds),
+            ("picket_download_misp", Area::Feeds),
+            ("picket_lookup::client", Area::Lookups),
+            ("picket_core::edges::hub", Area::Gateways),
+            ("picket_core::web", Area::Web),
+            ("hickory_net::dnssec", Area::Dns),
+            ("picket_core", Area::System),
+            ("picket_core::db::upgrade", Area::System),
+            ("h2::codec", Area::System),
+        ] {
+            assert_eq!(Area::of(target), area, "{target}");
+        }
+        let plugin = Component::Plugin("feeds".into());
+        assert_eq!(Component::parse("plugin:feeds"), Some(plugin));
+        assert_eq!(Component::parse("feeds"), Some(Component::Core(Area::Feeds)));
+        for no in ["", "plugin", "plugin:", "Feeds", "core"] {
+            assert_eq!(Component::parse(no), None, "{no}");
+        }
+    }
+
+    /// A plugin's lines are found by its module. Those that can hold names that people looked up don't reach
+    /// stderr, which others keep.
+    #[test]
+    fn a_plugins_lines() {
+        let sink = Sink::default();
+        let make = {
+            let sink = sink.clone();
+            move || Line::new(sink.clone())
+        };
+        let _log = subscriber("trace".parse().unwrap(), make).set_default();
+        tracing::info!(target: "picket_core::plugins", "marker-51c a plugin was installed");
+        let own = Filter {
+            text: Some("marker-51c".into()),
+            ..Filter::default()
+        };
+        assert_eq!(
+            BUFFER.page(&own, None, 9).items.len(),
+            1,
+            "Core's own line about plugins"
+        );
+        plugin_line("one", "p", Severity::Info, "a line of one", false);
+        plugin_line("two", "", Severity::Warn, "asked about secret.example", true);
+        let err = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(err.contains("plugin: a line of one"), "{err}");
+        assert!(!err.contains("secret.example"), "{err}");
+        let of = |components: &[&str]| {
+            let filter = Filter {
+                components: components.iter().map(|c| Component::parse(c).unwrap()).collect(),
+                ..Filter::default()
+            };
+            let items = BUFFER.page(&filter, None, PAGE_RECORDS).items;
+            items
+                .into_iter()
+                .map(|r| (r.plugin.unwrap(), r.text))
+                .collect::<Vec<_>>()
+        };
+        let one = ("one".to_owned(), "a line of one provider=p".to_owned());
+        let two = ("two".to_owned(), "asked about secret.example".to_owned());
+        assert_eq!(
+            of(&["plugin:one"]),
+            std::slice::from_ref(&one),
+            "once, though it is on stderr too"
+        );
+        assert_eq!(of(&["plugin:one", "plugin:two"]), [two, one]);
     }
 
     #[test]

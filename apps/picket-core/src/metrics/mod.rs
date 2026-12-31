@@ -280,6 +280,8 @@ pub const CORE_SERIES: &[Series] = &[
     // core.md §10: core's resources and work
     s("core_rss", CoreGauge, NONE),
     s("core_cpu_ms", CoreCounter, NONE),
+    s("plugin_mem", CoreGauge, &["module"]),
+    s("plugin_cpu_ms", CoreCounter, &["module"]),
     s("core_disk_used", CoreGauge, NONE),
     s("core_disk_free", CoreGauge, NONE),
     // A-15: core's host, cgroup and data disk.
@@ -317,7 +319,9 @@ pub fn scope_of(name: &str) -> Option<&'static str> {
         | "cpu_ms.helper"
         | "cgroup_mem.helper_rss"
         | "core_rss"
-        | "core_cpu_ms" => "process",
+        | "core_cpu_ms"
+        | "plugin_mem"
+        | "plugin_cpu_ms" => "process",
         "cgroup_mem.unit" | "cgroup_mem_limit" | "cgroup_cpu_throttled_ms" | "core_cgroup_mem_limit" => {
             "service"
         }
@@ -383,7 +387,7 @@ fn check_labels(name: &str, l: &Labels) {
     }
 }
 
-/// Ids of the entities core's series name in their `provider`, `feed`, `bundle` and `profile`
+/// Ids of the entities core's series name in their `provider`, `feed`, `bundle`, `profile` and `module`
 /// labels. Series of entities that no longer exist leave the export (README §2 Bounded: a
 /// deleted provider's breaker gauge must not stay 1 forever).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -392,6 +396,8 @@ pub struct Entities {
     pub feeds: std::collections::HashSet<String>,
     pub bundles: std::collections::HashSet<String>,
     pub profiles: std::collections::HashSet<String>,
+    /// The plugins.
+    pub modules: std::collections::HashSet<String>,
 }
 
 impl Entities {
@@ -401,6 +407,7 @@ impl Entities {
             feeds: m.feeds.keys().cloned().collect(),
             bundles: m.bundles.keys().cloned().collect(),
             profiles: m.profiles.keys().cloned().collect(),
+            modules: m.modules.plugins().into_iter().collect(),
         }
     }
 
@@ -411,6 +418,7 @@ impl Entities {
             ("feed", &self.feeds),
             ("bundle", &self.bundles),
             ("profile", &self.profiles),
+            ("module", &self.modules),
         ]
         .iter()
         .all(|(k, ids)| l.get(*k).is_none_or(|v| v.is_empty() || ids.contains(v)))

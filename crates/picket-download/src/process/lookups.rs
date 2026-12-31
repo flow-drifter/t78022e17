@@ -28,6 +28,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use super::usage::memory_of;
 use super::{
     AnyModule, DescribedLookup, End, OTHER_RESULT, Place, Process, Program, json, lock, messages_of, short,
 };
@@ -264,11 +265,6 @@ impl LookupProgram {
         }
     }
 
-    /// [`Program::log`]. It can hold names that people looked up.
-    pub fn log(&self) -> Vec<String> {
-        self.program.log()
-    }
-
     /// One lookup, or a batch, as the methods of [`LookupModule`](picket_provider_sdk::lookup::LookupModule).
     /// Its caller limits its time by dropping it.
     pub async fn lookup(&self, ctx: &LookupCtx, config: &Value, names: &[&str], batch: bool) -> Answers {
@@ -351,13 +347,6 @@ fn shortened(e: LookupError) -> LookupError {
     }
 }
 
-fn memory_of(pid: i32) -> Option<u64> {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    let line = status.lines().find_map(|l| l.strip_prefix("RssAnon:"))?;
-    let kib: u64 = line.trim().strip_suffix(" kB")?.parse().ok()?;
-    kib.checked_mul(1024)
-}
-
 /// Has the process from its start to its end.
 async fn run(
     program: Program,
@@ -367,7 +356,6 @@ async fn run(
 ) {
     let started = Instant::now();
     let place = Place {
-        provider: "lookups".into(),
         names: true,
         ..Place::default()
     };

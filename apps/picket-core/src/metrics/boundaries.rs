@@ -142,6 +142,10 @@ pub fn for_chart(
                     out.push(limit("Memory limit", bytes(t), "bytes", None, "cgroup"));
                 }
             }
+            "plugin_mem" => {
+                let most = picket_download::process::MEMORY;
+                out.push(limit("Memory limit", bytes(most), "bytes", None, "plugin"));
+            }
             "core_host_mem_available" => {
                 if let Some(t) = picket_api::host::this_host().mem_total {
                     out.push(limit("Host memory", bytes(t), "bytes", None, "host"));

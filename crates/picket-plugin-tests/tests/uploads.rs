@@ -166,7 +166,6 @@ async fn a_removed_plugin_goes_with_its_last_provider() {
         !c.state.feeds.is_checking("list") && c.state.feeds.last_check("list").is_some()
     })
     .await;
-    c.get("/plugins/example_list/log").await;
     let body = json!({"providers": ["list"]});
     let (status, _) = c.send(Method::DELETE, "/plugins/example_list", body).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
@@ -602,10 +601,10 @@ async fn a_start_after_a_kill_or_a_damaged_disk() {
     std::fs::remove_file(&file).unwrap();
     std::fs::write(&file, "damaged").unwrap();
     assert!(!c.check().await);
-    let plugin = c.plugin().await;
-    assert_eq!(
-        plugin["last_error"]["message"], "the plugin's file is damaged",
-        "{plugin}"
+    let log = c.log_of("example_list").await;
+    assert!(
+        log.contains("a call failed: the plugin's file is damaged"),
+        "{log}"
     );
     let again = c.upload("example_list", "1.0.0").await;
     assert_eq!(again["already_installed"], false);
@@ -652,4 +651,83 @@ async fn a_full_drive_takes_no_plugin() {
         "{body}"
     );
     assert_eq!(c.files(), (0, 0));
+}
+
+/// What a plugin uses is in Core's samples: of its short runs too, in one series however often it is replaced, and
+/// not before it is installed.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_plugin_uses_is_sampled() {
+    let srv = server().await;
+    let c = start(options(&srv)).await;
+    let base = picket_core::metrics::resources::CpuBase::default();
+    // Core's own sampler takes some of it, so all samples count.
+    let sampled = async || {
+        picket_core::metrics::resources::write(&c.state, &base).await;
+        let read = c.state.metrics_db.write(|db| {
+            let sql = "SELECT count(DISTINCT s.id), coalesce(max(p.value), 0), count(*)
+                       FROM points p JOIN series s ON s.id = p.series_id
+                       WHERE s.name = 'plugin_mem' AND s.labels_json = '{\"module\":\"example_list\"}'";
+            Ok::<_, anyhow::Error>(db.query_row(sql, [], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, i64>(2)?))
+            })?)
+        });
+        read.await.unwrap()
+    };
+    let permit = c.permit().await;
+    let (status, _) = c.put(&permit, program("example_list", "1.0.0")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sampled().await, (0, 0.0, 0), "only uploaded");
+
+    c.upload("example_list", "1.0.0").await;
+    let (series, memory, _) = sampled().await;
+    assert_eq!((series, memory), (1, 0.0), "it hasn't run yet");
+    let list = provider("https://lists.example/open");
+    let (status, body) = c.send(Method::POST, "/feed-providers", list).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(c.checked_after(&Value::Null).await);
+    let (_, memory, _) = sampled().await;
+    assert!(memory > 100_000.0, "{memory}");
+    c.upload("example_list", "2.0.0").await;
+    let (series, ..) = sampled().await;
+    assert_eq!(series, 1);
+
+    // Its provider waits for it from now on.
+    let removed = json!({"providers": ["list"]});
+    let (status, body) = c.send(Method::DELETE, "/plugins/example_list", removed).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    until("its values to leave the export", async || {
+        let all = c.state.metrics.counters.gauges();
+        !all.iter().any(|((name, _), _)| name == "plugin_mem")
+    })
+    .await;
+    let (.., points) = sampled().await;
+    let (.., later) = sampled().await;
+    assert_eq!(points, later, "no further samples");
+}
+
+/// A build that is refused at its installation was asked about the providers once more. That isn't the use of the
+/// plugin that stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_build_counts_nowhere() {
+    let srv = server().await;
+    let c = start(options(&srv)).await;
+    c.upload("versions", "1.0.0").await;
+    let permit = c.permit().await;
+    let (status, body) = c.put(&permit, program("versions", "4.0.0")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Somebody adds a provider that the new build doesn't take.
+    let mut strict = provider("");
+    strict["module"] = "versions".into();
+    strict["config"] = json!({"strict": true});
+    strict["enabled"] = false.into();
+    strict.as_object_mut().unwrap().remove("files");
+    let (status, body) = c.send(Method::POST, "/feed-providers", strict).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let programs = &c.state.plugins.programs;
+    programs.take_used(&[]);
+    let install = format!("/plugin-uploads/{permit}/install");
+    let (status, body) = c.send(Method::POST, &install, json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(programs.take_used(&[]), []);
 }

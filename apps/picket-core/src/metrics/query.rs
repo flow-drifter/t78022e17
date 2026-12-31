@@ -446,11 +446,11 @@ fn covered(samples: &[(i64, String, i64)], ts: i64) -> Option<(i64, String)> {
 }
 
 fn is_core_cpu_series(name: &str) -> bool {
-    matches!(name, "core_host_cpu_busy_ratio" | "core_cpu_ms")
+    matches!(name, "core_host_cpu_busy_ratio" | "core_cpu_ms" | "plugin_cpu_ms")
 }
 
-/// Spans for Core's paired host and process CPU series (`core_host_cpu_busy_ratio` and
-/// `core_cpu_ms`). Both are written in the same transaction as Core's `samples` row, so
+/// Spans for Core's paired host and process CPU series (`core_host_cpu_busy_ratio`,
+/// `core_cpu_ms` and `plugin_cpu_ms`). All are written in the same transaction as Core's `samples` row, so
 /// aggregating them over identical `[prev_sample_ts, ts]` spans gives comparable step coverage.
 fn core_cpu_spans(c: &Connection, kind: Kind, id: i64, grid: Grid) -> rusqlite::Result<Vec<Span>> {
     let from = grid.start_ms;
@@ -811,6 +811,9 @@ pub fn chart_span(
                             }
                             if kind == Kind::CoreCounter {
                                 *v[i].get_or_insert(0.0) += x;
+                            } else if req.name == "plugin_mem" {
+                                // Most plugins run for seconds: the last sample would hide them.
+                                last.entry(i).and_modify(|most| *most = most.max(x)).or_insert(x);
                             } else {
                                 last.insert(i, x);
                             }
@@ -1302,6 +1305,7 @@ mod tests {
         let host_id = core_series(&c, "core_host_cpu_busy_ratio");
         let proc_id = core_series(&c, "core_cpu_ms");
         let rss_id = core_series(&c, "core_rss");
+        let plugin_id = core_series(&c, "plugin_mem");
 
         // Three 5-minute (300 s) steps on a 2-core host:
         // Step 0: early burst (first 30 s at 100% host / 60_000 ms Core = 100% of 2 cores),
@@ -1350,6 +1354,12 @@ mod tests {
                 rusqlite::params![rss_id, ts, rss],
             )
             .unwrap();
+            // A plugin that ran for a moment in the step's fourth interval.
+            c.execute(
+                "INSERT INTO points(series_id, ts, value) VALUES (?1, ?2, ?3)",
+                rusqlite::params![plugin_id, ts, if idx % 10 == 4 { rss } else { 0.0 }],
+            )
+            .unwrap();
         }
 
         let span = ChartSpan {
@@ -1372,6 +1382,7 @@ mod tests {
                 "core_host_cpu_busy_ratio".into(),
                 "core_cpu_ms".into(),
                 "core_rss".into(),
+                "plugin_mem".into(),
             ],
             span,
             &EdgeSel::All,
@@ -1440,6 +1451,8 @@ mod tests {
             Some(150.0),
             "step 2 keeps last in-step sample before exclusive end"
         );
+        // A plugin's memory is the most of the step.
+        assert_eq!(line("plugin_mem"), [Some(110.0), Some(120.0), Some(150.0)]);
     }
 
     #[test]

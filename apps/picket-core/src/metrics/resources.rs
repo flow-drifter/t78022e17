@@ -4,6 +4,9 @@
 //! - `core_rss` (bytes, from `/proc/self/status` `VmRSS`) and `core_cpu_ms` (CPU time from
 //!   `/proc/self/stat`, `utime + stime`, counted as the milliseconds used since the previous
 //!   sample, so a chart step's value over its length is the CPU share; 100 % is one core);
+//! - `plugin_cpu_ms{module}` and `plugin_mem{module}`, for each plugin that can run: the CPU time of its processes since
+//!   the previous sample, and the most memory of their own (without mapped files) that they were seen with at once
+//!   since then. Core's own series leave them out. Both are 0 while none runs;
 //! - `core_disk_used` (the data directory's size, walked with a bound) and `core_disk_free`
 //!   (`statvfs` free bytes on its filesystem);
 //! - `store_bytes{part}`: what that walk found per part of the file stores
@@ -451,6 +454,20 @@ async fn flush_upstream_metrics(state: &AppState) {
     state.metrics.histograms(&state.metrics_db, hists).await;
 }
 
+/// What each plugin used since the previous sample.
+fn plugins(state: &AppState) -> Vec<(String, super::Labels, f64)> {
+    let mut points = Vec::new();
+    for (module, used) in state.plugins.programs.take_used(&state.config.modules.plugins()) {
+        let l = super::labels("", &[("module", &module)]);
+        let (cpu, memory) = (used.cpu_ms as f64, used.memory as f64);
+        state.metrics.counters.add("plugin_cpu_ms", l.clone(), cpu);
+        state.metrics.counters.set_gauge("plugin_mem", l.clone(), memory);
+        points.push(("plugin_cpu_ms".into(), l.clone(), cpu));
+        points.push(("plugin_mem".into(), l, memory));
+    }
+    points
+}
+
 /// Writes one sample's presence row, gauges, CPU time used since the previous sample, lane depths
 /// and job durations.
 pub async fn write(state: &AppState, base: &CpuBase) {
@@ -526,6 +543,7 @@ pub async fn write(state: &AppState, base: &CpuBase) {
     }
     let cpu_delta = base.observe_cpu_ms(s.cpu_ms);
     let mut points = gauges;
+    points.extend(plugins(state));
     if let Some(used) = cpu_delta {
         let used = used as f64;
         state.metrics.counters.add("core_cpu_ms", l(&[]), used);

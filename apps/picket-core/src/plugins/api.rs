@@ -1,4 +1,4 @@
-//! `plugins` of the UI API: the list, a plugin's log, the three steps of an upload, and the removal.
+//! `plugins` of the UI API: the list, the three steps of an upload, and the removal.
 
 use axum::Json;
 use axum::extract::{DefaultBodyLimit, State};
@@ -44,8 +44,6 @@ pub struct PluginView {
     /// Its program was removed. It is listed while a provider names the module.
     pub removed: bool,
     pub providers: Vec<Named>,
-    /// Its last call that failed since Core started.
-    pub last_error: Option<LastError>,
     /// Of a lookup plugin, whose process stays while it is used. Null for a download plugin, which is started for
     /// each check.
     pub process: Option<ProcessView>,
@@ -59,12 +57,6 @@ pub struct ProcessView {
     pub crashes: u32,
     /// Its own memory in bytes; null while it doesn't run.
     pub memory: Option<u64>,
-}
-
-#[derive(Clone, Debug, Serialize, JsonSchema)]
-pub struct LastError {
-    pub at: String,
-    pub message: String,
 }
 
 #[derive(Clone, Debug, Serialize, JsonSchema)]
@@ -113,12 +105,6 @@ async fn list(State(s): State<SharedState>) -> ApiResult<Json<PluginList>> {
                     crashes: st.crashes,
                     memory: st.memory,
                 }),
-                last_error: program
-                    .and_then(|p| p.last_error())
-                    .map(|(at, message)| LastError {
-                        at: crate::util::ts(&at),
-                        message,
-                    }),
                 built_in: (r.kind == Kind::Download && downloads.has_built_in(&r.module))
                     .then(|| picket_api::release_version().to_owned()),
                 set_aside: r.kind == Kind::Download && downloads.plugin(&r.module).is_none(),
@@ -136,21 +122,6 @@ async fn list(State(s): State<SharedState>) -> ApiResult<Json<PluginList>> {
     Ok(Json(PluginList {
         max_size: MAX_FILE,
         items,
-    }))
-}
-
-/// The last lines that a plugin wrote since Core started, the oldest first.
-#[derive(Clone, Debug, Serialize, JsonSchema)]
-pub struct PluginLog {
-    pub lines: Vec<String>,
-}
-
-async fn log(State(s): State<SharedState>, ApiPath(module): ApiPath<String>) -> ApiResult<Json<PluginLog>> {
-    let (identity, _) =
-        super::running(&s, &module).ok_or_else(|| ApiError::not_found(format!("no plugin {module:?}")))?;
-    let program = s.plugins.programs.running(&identity);
-    Ok(Json(PluginLog {
-        lines: program.map(|p| p.log()).unwrap_or_default(),
     }))
 }
 
@@ -388,10 +359,6 @@ pub fn routes() -> Routes {
             Op::get("/plugins", "listPlugins", "The plugins", "feeds")
                 .ok::<PluginList>(),
             list,
-        )
-        .route(
-            Op::get("/plugins/{module}/log", "getPluginLog", "The last lines a plugin wrote", "feeds").ok::<PluginLog>(),
-            log,
         )
         .route(
             Op::get("/plugins/{module}/built-in", "getPluginGoBack", "What going back to the built-in module of this name does", "feeds").ok::<super::go_back::GoBack>(),

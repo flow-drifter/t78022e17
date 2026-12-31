@@ -239,7 +239,7 @@ async fn open_after_recovery(
         SecretsKey::load(data_dir).map_err(|e| failed(format!("cannot read secrets.key: {e:#}")))?;
 
     // The plugins core knows, before anything asks for a provider's module.
-    let programs = crate::modules::programs::Programs::new(data_dir, clock.clone());
+    let programs = crate::modules::programs::Programs::new(data_dir);
     let found = programs.clone();
     let modules = opts.modules.clone();
     let now = clock.now();

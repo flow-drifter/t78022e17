@@ -41,9 +41,10 @@ a row that ended without answering anything count as a provider that is down, wi
 **A sign of life after a timeout.** When a lookup runs out of time, the plugin has 5 seconds to answer a ping. A module that waits for its
 service answers; one that blocks all four threads doesn't, and is ended. Without a timeout nothing is pinged.
 
-**Names stay out of Core's log.** What a lookup plugin writes to stderr can hold them. Core logs it at `debug` only. The plugin's own
-page shows its last lines, to administrators. The error of a lookup that a crash ended leaves them out, as such an error can get
-into an alert.
+**Names stay out of what others keep.** What a lookup plugin writes to stderr can hold them. Its lines go into the log that Core has in
+memory for Diagnostics, which administrators read, and never to Core's own stderr, which journald or Docker would keep, whatever the
+level. The same goes for its failed calls. The error of a lookup that a crash ended leaves them out, as such an
+error can get into an alert.
 
 **Stored answers, uploads and removal** work as for download modules (0380, 0410). The answers (batch size, self-test) are in the rows of
 the lookup providers. The plugin is asked about a configuration with placeholders for the secrets. An

@@ -174,7 +174,7 @@ fn find(row: &Row, programs: Option<&Programs>) -> Result<Arc<Installed>, Fault>
     }
     let programs =
         programs.ok_or_else(|| Fault::lasting(format!("the plugin {module:?} doesn't run here")))?;
-    match programs.find(&row.identity, row.protocol) {
+    match programs.find(module, &row.identity, row.protocol) {
         Ok(program) => Ok(program),
         Err(Fault { why, may_pass }) => Err(Fault {
             why: format!(

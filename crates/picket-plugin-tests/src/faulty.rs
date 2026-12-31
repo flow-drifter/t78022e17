@@ -8,7 +8,10 @@ use std::time::Duration;
 use picket_provider_sdk::download::{
     CheckError, CheckOutcome, Ctx, DownloadModule, FileCheck, Normalized, ProviderCheck, Req, StagedFile,
 };
-use picket_provider_sdk::plugin::messages::{Hello, MAX_TO_PLUGIN, Outcome, PROTOCOL, ToHost, ToPlugin};
+use picket_provider_sdk::lookup::{Answer, Verdict};
+use picket_provider_sdk::plugin::messages::{
+    Hello, Lookups, MAX_TO_PLUGIN, Outcome, PROTOCOL, ToHost, ToPlugin,
+};
 use picket_provider_sdk::plugin::messages::{frame, read};
 use serde_json::{Value, json};
 
@@ -295,6 +298,34 @@ pub fn without_the_sdk(name: &str) -> ExitCode {
             job();
             let done = ToHost::Done(Box::new(Outcome::Maintain(Ok(()))));
             say(&frame(&done, &[]).unwrap_or_default());
+        }
+        // Lookups. The name says how the answer to it is wrong.
+        "wrong_answers" => {
+            say(&hello(PROTOCOL));
+            let found = |call, name: &str| {
+                let answer = Answer {
+                    verdict: Verdict::Clean,
+                    detail: None,
+                };
+                let answers = Ok(vec![(name.to_owned(), answer)]);
+                say(&frame(&ToHost::Found { call, answers }, &[]).unwrap_or_default());
+            };
+            while let Ok((message, ..)) = read::<ToPlugin>(&mut std::io::stdin(), MAX_TO_PLUGIN) {
+                let ToPlugin::Lookups(Lookups::Call { call, names, .. }) = message else {
+                    continue;
+                };
+                match names[0].as_str() {
+                    "another-name.test" => found(call, "nobody-asked.test"),
+                    "another-call.test" => {
+                        found(call + 1000, "another-call.test");
+                        found(call, "another-call.test");
+                    }
+                    name => {
+                        found(call, name);
+                        found(call, "again.test");
+                    }
+                }
+            }
         }
         "endless" => {
             say(&hello(PROTOCOL));
