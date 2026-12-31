@@ -1423,8 +1423,7 @@ async fn list_presets(State(s): State<SharedState>) -> ApiResult<Json<Vec<preset
     let model = s.config.model_of(crate::config::EntityKind::Feed).await?;
     let mut waiting = s.db.read(presets::all_pending).await?;
     Ok(Json(
-        presets::all()
-            .iter()
+        presets::offered()
             .filter(|preset| {
                 preset
                     .provider

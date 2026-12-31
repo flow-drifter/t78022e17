@@ -655,17 +655,38 @@ fn ls_refs_request(
 }
 
 /// The answer to an `ls-refs` request being sent, its body not read yet. The deadline is the head's.
-async fn ls_refs_answer(sent: impl Future<Output = Result<Resp, CheckError>>) -> Result<Resp, CheckError> {
+/// GitHub answers `401` for a repository that isn't there when no token is sent, and for a token it
+/// doesn't take whatever the repository; `404` for one that the token can't see.
+async fn ls_refs_answer(
+    owner: &str,
+    repo: &str,
+    token: Option<&str>,
+    sent: impl Future<Output = Result<Resp, CheckError>>,
+) -> Result<Resp, CheckError> {
     let resp = tokio::time::timeout(LS_REFS_DEADLINE, sent)
         .await
         .map_err(|_| failed("git ls-refs timed out"))??;
-    if resp.status != http::StatusCode::OK {
-        return Err(failed(format!(
-            "git ls-refs answered HTTP {} (repository missing or private?)",
-            resp.status.as_u16()
-        )));
-    }
-    Ok(resp)
+    let status = resp.status.as_u16();
+    let why = match (status, token) {
+        (200, _) => return Ok(resp),
+        (401 | 404, None) => "not found: it doesn't exist, was moved or is private",
+        (401, Some(_)) => "not read: GitHub refused the token, which is invalid or expired",
+        (404, Some(_)) => "not found: it doesn't exist, was moved, or the token can't read it",
+        (403, _) => "not read: GitHub refused access to it",
+        _ => return Err(failed(format!("git ls-refs answered HTTP {status}"))),
+    };
+    Err(failed(format!(
+        "GitHub repository {owner}/{repo} {why} (git ls-refs answered HTTP {status})"
+    )))
+}
+
+/// A `404` from the REST API for a commit of the repository. `ls-refs` may have found it just
+/// before: the API can lag behind it.
+fn api_not_found(c: &Config, api: &str) -> CheckError {
+    failed(format!(
+        "the {api} API answered HTTP 404 for GitHub repository {}/{}: it doesn't exist, was moved or is private, or GitHub doesn't serve this commit yet",
+        c.owner, c.repo
+    ))
 }
 
 /// The name of a repository's default branch (one `ls-refs` with `symrefs`): adding a feed by
@@ -678,7 +699,7 @@ pub async fn default_branch(
     token: Option<&str>,
 ) -> Result<String, CheckError> {
     let req = ls_refs_request(owner, repo, None, token)?;
-    let answer = ls_refs_answer(async {
+    let answer = ls_refs_answer(owner, repo, token, async {
         let resp = http.send(req).await?;
         match rate_limit_until(&resp, Timestamp::now()) {
             Some(until) => Err(CheckError::RateLimited { until }),
@@ -697,7 +718,8 @@ impl Module {
     /// The branch head: one `ls-refs`.
     async fn head(&self, ctx: &Ctx, c: &Config, token: Option<&str>) -> Result<String, CheckError> {
         let req = ls_refs_request(&c.owner, &c.repo, c.branch.as_deref(), token)?;
-        let answer = ls_refs_answer(ctx.send_with(req, rate_limit_until)).await?;
+        let sent = ctx.send_with(req, rate_limit_until);
+        let answer = ls_refs_answer(&c.owner, &c.repo, token, sent).await?;
         let answer = ctx.bytes_limited(answer, MAX_LS_REFS).await?;
         let refname = match &c.branch {
             Some(b) => format!("refs/heads/{b}"),
@@ -776,7 +798,7 @@ impl Module {
         let body = self
             .rest(ctx, url, token, MAX_COMMITS)
             .await?
-            .ok_or_else(|| failed("the commits API answered HTTP 404"))?;
+            .ok_or_else(|| api_not_found(c, "commits"))?;
         parse_commits(&body).map_err(failed)
     }
 
@@ -794,7 +816,7 @@ impl Module {
         let body = self
             .rest(ctx, url, token, MAX_TREE)
             .await?
-            .ok_or_else(|| failed("the trees API answered HTTP 404"))?;
+            .ok_or_else(|| api_not_found(c, "trees"))?;
         let n = body.len() as u64;
         Ok((parse_tree(&body).map_err(failed)?, n))
     }

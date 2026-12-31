@@ -833,6 +833,60 @@ async fn blob_mismatch_and_rate_limits() {
     ));
 }
 
+/// A repository that isn't there: `401` without a token, `404` with one that can't see it. A token that
+/// GitHub doesn't take is a `401` too. The error names the repository and what to look at.
+#[tokio::test]
+async fn a_repository_that_is_not_found_is_named() {
+    let d = Staging::new();
+    let public = json!({"owner": "hagezi", "repo": "dns-blocklists"});
+    let error = async |status: u16, host: &'static str, cfg: &serde_json::Value| {
+        let srv = TestServer::start(&["github.com", "api.github.com"], move |s: &Seen| {
+            match s.host.as_str() {
+                "github.com" if host != "github.com" => Reply::ok(LS_REFS_HEAD.replace("{OID}", H1)),
+                _ => Reply::status(status),
+            }
+        })
+        .await;
+        let ctx = ctx(&srv.client(), d.path(), None);
+        Module
+            .check(&ctx, cfg, None, &[fc("adblock/tif.txt", None)], &[])
+            .await
+            .unwrap_err()
+            .to_string()
+    };
+    for (status, host, cfg, want) in [
+        (
+            401,
+            "github.com",
+            &public,
+            "doesn't exist, was moved or is private",
+        ),
+        (404, "github.com", &cfg(), "was moved, or the token can't read it"),
+        (
+            401,
+            "github.com",
+            &cfg(),
+            "refused the token, which is invalid or expired",
+        ),
+        (403, "github.com", &public, "refused access"),
+        (
+            404,
+            "api.github.com",
+            &public,
+            "doesn't exist, was moved or is private",
+        ),
+    ] {
+        let e = error(status, host, cfg).await;
+        assert!(
+            e.contains("hagezi/dns-blocklists") && e.contains(want) && e.contains(&format!("HTTP {status}")),
+            "{e}"
+        );
+    }
+    // Any other failure says nothing about the repository.
+    let e = error(503, "github.com", &public).await;
+    assert_eq!(e, "git ls-refs answered HTTP 503");
+}
+
 #[tokio::test]
 async fn history_skips_root_commits() {
     let (srv, repo) = fake().await;

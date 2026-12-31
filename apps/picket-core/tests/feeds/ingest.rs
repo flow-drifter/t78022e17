@@ -3179,7 +3179,7 @@ async fn in_block_common(c: &Core, feed: &str) -> bool {
 async fn presets_install_and_restore() {
     let c = core_with(None, None).await;
     let list = get_json(&c, "/feed-presets").await;
-    assert_eq!(list.as_array().unwrap().len(), 10);
+    assert_eq!(list.as_array().unwrap().len(), 11);
     let r = ui(&c, Method::POST, "/feed-presets/private-ipv4")
         .json(&json!({}))
         .send()
@@ -3398,71 +3398,6 @@ async fn presets_install_and_restore() {
         .await
         .unwrap();
     assert_eq!(get_json(&c, "/feeds/firehol").await["name"], "Mine");
-    // A GitHub preset's feeds come with its first listing, named by the preset; installing it
-    // again names a feed still on its default name, and keeps a name the admin gave.
-    let r = ui(&c, Method::POST, "/feed-presets/hagezi")
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-    c.state
-        .db
-        .write(|db| {
-            db.execute(
-                "UPDATE feed_provider_state SET listing_json = ?1 WHERE provider_id = 'hagezi'",
-                [r#"{"files": ["adblock/tif.txt", "adblock/ultimate.txt"], "whole": true}"#],
-            )?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .unwrap();
-    // The listing applied (as a check that listed applies it): the provider saved as it is.
-    let hz = get_json(&c, "/feed-providers/hagezi").await;
-    let r = ui(&c, Method::PUT, "/feed-providers/hagezi")
-        .json(&hz)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-    let name = |id: &'static str| {
-        let c = &c;
-        async move { get_json(c, &format!("/feeds/{id}")).await["name"].clone() }
-    };
-    assert_eq!(
-        name("hagezi-adblock-tif").await,
-        "HaGeZi Threat Intelligence Feeds"
-    );
-    assert_eq!(name("hagezi-adblock-ultimate").await, "HaGeZi Multi ULTIMATE");
-    for (id, n) in [
-        ("hagezi-adblock-tif", "adblock/tif.txt"),
-        ("hagezi-adblock-ultimate", "Mine too"),
-    ] {
-        let mut f = get_json(&c, &format!("/feeds/{id}")).await;
-        f["name"] = json!(n);
-        let r = ui(&c, Method::PUT, &format!("/feeds/{id}"))
-            .json(&f)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::OK);
-    }
-    let r = ui(&c, Method::POST, "/feed-presets/hagezi")
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-    assert_eq!(
-        name("hagezi-adblock-tif").await,
-        "HaGeZi Threat Intelligence Feeds",
-        "a feed on its default name (its file's) takes the preset's"
-    );
-    assert_eq!(
-        name("hagezi-adblock-ultimate").await,
-        "Mine too",
-        "an admin's name stays"
-    );
 }
 
 /// #73: a provider with a preset's id and module that reads another source is the admin's, not
@@ -3483,7 +3418,7 @@ async fn preset_install_refuses_a_provider_of_another_source() {
     };
     let snapshot = || async {
         (
-            get_json(&c, "/feed-providers/hagezi").await,
+            get_json(&c, "/feed-providers/oisd-big").await,
             get_json(&c, "/feeds").await,
             get_json(&c, "/bundles/block-common").await,
         )
@@ -3500,14 +3435,14 @@ async fn preset_install_refuses_a_provider_of_another_source() {
             (status, r.json::<Value>().await.unwrap())
         }
     };
-    // The admin's own GitHub provider named `hagezi`, of an unrelated repository, excluding a
+    // The admin's own GitHub provider named `oisd-big`, of an unrelated repository, excluding a
     // file the preset selects.
     let r = ui(&c, Method::POST, "/feed-providers")
         .json(
-            &json!({"id": "hagezi", "name": "Mine", "module": "github", "enabled": false,
+            &json!({"id": "oisd-big", "name": "Mine", "module": "github", "enabled": false,
                       "config": {"owner": "someone", "repo": "lists"},
                       "files": [{"match": "mine.txt", "feed": {"format": "plain", "category": "mixed"}}],
-                      "exclude": ["adblock/tif.txt"]}),
+                      "exclude": ["abp_big.txt"]}),
         )
         .send()
         .await
@@ -3518,31 +3453,34 @@ async fn preset_install_refuses_a_provider_of_another_source() {
             json!({"owner": "someone", "repo": "lists"}),
             "another owner and repository",
         ),
-        (json!({"owner": "hagezi", "repo": "lists"}), "another repository"),
         (
-            json!({"owner": "someone", "repo": "dns-blocklists"}),
+            json!({"owner": "sjhgvr", "repo": "lists", "branch": "main"}),
+            "another repository",
+        ),
+        (
+            json!({"owner": "someone", "repo": "oisd", "branch": "main"}),
             "another owner",
         ),
         (
-            json!({"owner": "hagezi", "repo": "dns-blocklists", "branch": "release"}),
-            "an explicit branch, not the default the preset follows",
+            json!({"owner": "sjhgvr", "repo": "oisd"}),
+            "the default branch, not the explicit one the preset follows",
         ),
     ] {
-        let mut p = get_json(&c, "/feed-providers/hagezi").await;
+        let mut p = get_json(&c, "/feed-providers/oisd-big").await;
         p["config"] = config;
-        let r = ui(&c, Method::PUT, "/feed-providers/hagezi")
+        let r = ui(&c, Method::PUT, "/feed-providers/oisd-big")
             .json(&p)
             .send()
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK, "{why}: {}", r.text().await.unwrap());
         assert_eq!(
-            installed(get_json(&c, "/feed-presets").await, "hagezi"),
+            installed(get_json(&c, "/feed-presets").await, "oisd-big"),
             false,
             "{why}"
         );
         let before = snapshot().await;
-        let (status, body) = try_install("hagezi").await;
+        let (status, body) = try_install("oisd-big").await;
         assert_eq!(status, StatusCode::CONFLICT, "{why}: {body}");
         let msg = body["error"]["message"].as_str().unwrap();
         assert!(
@@ -3558,20 +3496,20 @@ async fn preset_install_refuses_a_provider_of_another_source() {
     // The preset's source in another spelling (GitHub names are case-insensitive) is the
     // preset, installed; a reinstall brings back its files and keeps the admin's name, files
     // entry and other exclusions.
-    let mut p = get_json(&c, "/feed-providers/hagezi").await;
-    p["config"] = json!({"owner": "HaGeZi", "repo": "DNS-Blocklists"});
-    p["exclude"] = json!(["adblock/tif.txt", "other.txt"]);
-    let r = ui(&c, Method::PUT, "/feed-providers/hagezi")
+    let mut p = get_json(&c, "/feed-providers/oisd-big").await;
+    p["config"] = json!({"owner": "SJHGVR", "repo": "OISD", "branch": "main"});
+    p["exclude"] = json!(["abp_big.txt", "other.txt"]);
+    let r = ui(&c, Method::PUT, "/feed-providers/oisd-big")
         .json(&p)
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
-    assert_eq!(installed(get_json(&c, "/feed-presets").await, "hagezi"), true);
-    let (status, body) = try_install("hagezi").await;
+    assert_eq!(installed(get_json(&c, "/feed-presets").await, "oisd-big"), true);
+    let (status, body) = try_install("oisd-big").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["created"], false);
-    let p = get_json(&c, "/feed-providers/hagezi").await;
+    let p = get_json(&c, "/feed-providers/oisd-big").await;
     assert_eq!(p["name"], "Mine");
     assert_eq!(p["exclude"], json!(["other.txt"]));
     let files: Vec<&str> = p["files"]
@@ -3580,7 +3518,7 @@ async fn preset_install_refuses_a_provider_of_another_source() {
         .iter()
         .map(|f| f["match"].as_str().unwrap())
         .collect();
-    assert_eq!(files, ["mine.txt", "adblock/tif.txt", "adblock/ultimate.txt"]);
+    assert_eq!(files, ["mine.txt", "abp_big.txt"]);
 
     // http: another URL under the preset's provider id is refused; the same canonical URL (host
     // case, the scheme's default port spelled out) is the preset.
@@ -4255,18 +4193,16 @@ async fn restarted_with(c: Core, srv: &TestServer) -> Core {
 }
 
 const PRESET_FILES: &[(&str, &str)] = &[
-    ("adblock/tif.txt", "||tif.example^\n"),
-    ("adblock/ultimate.txt", "||ultimate.example^\n"),
     ("adblock/other.txt", "||other.example^\n"),
     ("abp_big.txt", "||big.example^\n"),
     ("Filters/filter.txt", "||filter.example^\n"),
 ];
 
-/// A fresh HaGeZi install while GitHub is down waits (nothing reported as done), survives a
+/// A fresh OISD big install while GitHub is down waits (nothing reported as done), survives a
 /// failed listing, repeated installs and a restart, and completes with the next listing: just
-/// the preset's two feeds in `block-common`, not announced for review. A file the admin selects
+/// the preset's feed in `block-common`, not announced for review. A file the admin selects
 /// later stays out of the bundle; a feed the admin takes out stays out until the preset is
-/// installed again.
+/// installed again, which also names a feed still on its default name and keeps the admin's.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_github_preset_joins_its_bundle_once_listed() {
     let (srv, repo) = common::github::fake().await;
@@ -4276,41 +4212,44 @@ async fn a_github_preset_joins_its_bundle_once_listed() {
         r.down = true;
     }
     let c = core_with(Some(&srv), None).await;
-    let (st, v) = install_preset(&c, "hagezi").await;
+    let (st, v) = install_preset(&c, "oisd-big").await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["feeds"], json!([]), "{v}");
     assert_eq!(v["bundle_added"], false, "{v}");
-    let waiting = json!({"bundle": "block-common", "files": ["adblock/tif.txt", "adblock/ultimate.txt"], "state": "waiting"});
+    let waiting = json!({"bundle": "block-common", "files": ["abp_big.txt"], "state": "waiting"});
     assert_eq!(v["pending"], waiting, "{v}");
-    assert_eq!(preset_pending(&c, "hagezi").await, waiting);
+    assert_eq!(preset_pending(&c, "oisd-big").await, waiting);
     // The first listing fails; the intent stays.
     wait_until("the failed first check", || async {
         sql_i64(
             &c,
-            "SELECT count(*) FROM feed_provider_state WHERE provider_id = 'hagezi' AND failing_since IS NOT NULL",
+            "SELECT count(*) FROM feed_provider_state WHERE provider_id = 'oisd-big' AND failing_since IS NOT NULL",
         )
         .await
             == 1
-            && !c.state.feeds.is_checking("hagezi")
+            && !c.state.feeds.is_checking("oisd-big")
     })
     .await;
     // Installing again changes nothing: still one intent, waiting.
-    let (st, v) = install_preset(&c, "hagezi").await;
+    let (st, v) = install_preset(&c, "oisd-big").await;
     assert_eq!((st, v["pending"].clone()), (StatusCode::OK, waiting.clone()));
     assert_eq!(sql_i64(&c, "SELECT count(*) FROM preset_pending").await, 1);
-    assert!(provider_feed_ids(&c, "hagezi").is_empty());
+    assert!(provider_feed_ids(&c, "oisd-big").is_empty());
     // A restart, with GitHub back: the next listing adds the feeds and puts them in the bundle.
     repo.lock().unwrap().down = false;
     let c = restarted_with(c, &srv).await;
-    assert_eq!(preset_pending(&c, "hagezi").await, waiting);
-    common::feeds::check_provider(&c, "hagezi").await;
+    assert_eq!(preset_pending(&c, "oisd-big").await, waiting);
+    common::feeds::check_provider(&c, "oisd-big").await;
     wait_until("the listing's feeds", || async {
-        provider_feed_ids(&c, "hagezi").len() == 2 && !c.state.feeds.is_checking("hagezi")
+        provider_feed_ids(&c, "oisd-big").len() == 1 && !c.state.feeds.is_checking("oisd-big")
     })
     .await;
-    let feeds = provider_feed_ids(&c, "hagezi");
-    assert_eq!(bundled(&c, "hagezi").await, feeds);
-    assert_eq!(preset_pending(&c, "hagezi").await, Value::Null);
+    let feeds = provider_feed_ids(&c, "oisd-big");
+    assert_eq!(feeds, ["oisd-big-abp-big"]);
+    assert_eq!(bundled(&c, "oisd-big").await, feeds);
+    let mut feed = get_json(&c, "/feeds/oisd-big-abp-big").await;
+    assert_eq!(feed["name"], "OISD big", "named by the preset");
+    assert_eq!(preset_pending(&c, "oisd-big").await, Value::Null);
     assert_eq!(sql_i64(&c, "SELECT count(*) FROM preset_pending").await, 0);
     for f in &feeds {
         assert_eq!(
@@ -4324,27 +4263,27 @@ async fn a_github_preset_joins_its_bundle_once_listed() {
         );
     }
     // The admin selects another file of the repository: its feed is theirs to review.
-    let mut p = get_json(&c, "/feed-providers/hagezi").await;
+    let mut p = get_json(&c, "/feed-providers/oisd-big").await;
     p["files"]
         .as_array_mut()
         .unwrap()
         .push(json!({"match": "adblock/other.txt", "feed": {"format": "adblock", "category": "mixed"}}));
-    let r = ui(&c, Method::PUT, "/feed-providers/hagezi")
+    let r = ui(&c, Method::PUT, "/feed-providers/oisd-big")
         .json(&p)
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
     wait_until("the new file's feed", || async {
-        provider_feed_ids(&c, "hagezi").len() == 3 && !c.state.feeds.is_checking("hagezi")
+        provider_feed_ids(&c, "oisd-big").len() == 2 && !c.state.feeds.is_checking("oisd-big")
     })
     .await;
     assert_eq!(
-        bundled(&c, "hagezi").await,
+        bundled(&c, "oisd-big").await,
         feeds,
         "the new file's feed isn't bundled"
     );
-    // The admin takes one preset feed out of the bundle: it stays out through later listings.
+    // The admin takes the preset's feed out of the bundle: it stays out through later listings.
     let mut b = get_json(&c, "/bundles/block-common").await;
     b["feeds"]
         .as_array_mut()
@@ -4357,24 +4296,127 @@ async fn a_github_preset_joins_its_bundle_once_listed() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
     repo.lock().unwrap().set(2, PRESET_FILES);
-    common::feeds::check_provider(&c, "hagezi").await;
+    common::feeds::check_provider(&c, "oisd-big").await;
     wait_until("the next check", || async {
         sql_i64(
             &c,
-            "SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'hagezi' AND ok = 1",
+            "SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'oisd-big' AND ok = 1",
         )
         .await
             >= 2
-            && !c.state.feeds.is_checking("hagezi")
+            && !c.state.feeds.is_checking("oisd-big")
     })
     .await;
-    assert_eq!(bundled(&c, "hagezi").await, vec![feeds[1].clone()]);
-    // Installing the preset again asks again: both back, done at once.
-    let (st, v) = install_preset(&c, "hagezi").await;
+    assert!(bundled(&c, "oisd-big").await.is_empty());
+    // Installing the preset again asks again: the feed is back, done at once. A feed on its
+    // default name (its file's) takes the preset's.
+    let mut rename = async |name: &str| {
+        feed["name"] = json!(name);
+        let r = ui(&c, Method::PUT, "/feeds/oisd-big-abp-big")
+            .json(&feed)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    };
+    rename("abp_big.txt").await;
+    let (st, v) = install_preset(&c, "oisd-big").await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["bundle_added"], true, "{v}");
     assert!(v.get("pending").is_none(), "{v}");
-    assert_eq!(bundled(&c, "hagezi").await, feeds);
+    assert_eq!(bundled(&c, "oisd-big").await, feeds);
+    assert_eq!(get_json(&c, "/feeds/oisd-big-abp-big").await["name"], "OISD big");
+    rename("Mine").await;
+    let (st, v) = install_preset(&c, "oisd-big").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(get_json(&c, "/feeds/oisd-big-abp-big").await["name"], "Mine");
+}
+
+/// The `hagezi` preset is no longer offered. A provider installed from it keeps its source, feeds
+/// and settings through a restart and a save, and the presets that replace it install beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_of_a_retired_preset_works_beside_its_replacements() {
+    let mut repo = common::github::Repo::default();
+    repo.set(
+        1,
+        &[
+            ("adblock/tif.txt", "||tif.example^\n"),
+            ("adblock/ultimate.txt", "||ultimate.example^\n"),
+        ],
+    );
+    let hosts: Vec<&str> = common::github::HOSTS
+        .iter()
+        .copied()
+        .chain(["gitlab.com"])
+        .collect();
+    let srv = TestServer::start(&hosts, move |s: &Seen| match s.host.as_str() {
+        "gitlab.com" => Reply::ok("||mirror.example^\n"),
+        _ => common::github::handle(&repo, s),
+    })
+    .await;
+    let c = core_with(Some(&srv), None).await;
+    // As an earlier release installed it.
+    let r = ui(&c, Method::POST, "/feed-providers")
+        .json(
+            &json!({"id": "hagezi", "name": "HaGeZi DNS blocklists", "module": "github",
+                      "preset": {"id": "hagezi"},
+                      "files": [{"match": "adblock/tif.txt", "feed": {"format": "adblock", "category": "security"}},
+                                {"match": "adblock/ultimate.txt", "feed": {"format": "adblock", "category": "mixed"}}]}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
+    let old = ["hagezi-adblock-tif", "hagezi-adblock-ultimate"];
+    wait_until("the listing's feeds", || async {
+        provider_feed_ids(&c, "hagezi") == old && !c.state.feeds.is_checking("hagezi")
+    })
+    .await;
+
+    let c = restarted_with(c, &srv).await;
+    assert_eq!(provider_feed_ids(&c, "hagezi"), old);
+    let v = get_json(&c, "/feed-providers/hagezi/resolved").await;
+    assert!(v.get("preset_problem").is_none(), "{v}");
+    let mut body = v["stored"].clone();
+    body["name"] = json!("Mine");
+    let r = ui(&c, Method::PUT, "/feed-providers/hagezi")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    let saved = get_json(&c, "/feed-providers/hagezi").await;
+    assert_eq!(saved["preset"], json!({"id": "hagezi"}));
+    assert_eq!(saved["config"]["owner"], "hagezi");
+    assert_eq!(saved["config"]["repo"], "dns-blocklists");
+
+    let (st, v) = install_preset(&c, "hagezi").await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
+    let presets = get_json(&c, "/feed-presets").await;
+    let listed: Vec<(&str, bool)> = presets
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["id"].as_str().unwrap(), p["installed"].as_bool().unwrap()))
+        .filter(|(id, _)| id.starts_with("hagezi"))
+        .collect();
+    assert_eq!(listed, [("hagezi-tif", false), ("hagezi-ultimate", false)]);
+    for (id, name, category) in [
+        ("hagezi-tif", "HaGeZi Threat Intelligence Feeds", "security"),
+        ("hagezi-ultimate", "HaGeZi Multi ULTIMATE", "mixed"),
+    ] {
+        let (st, v) = install_preset(&c, id).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["feeds"], json!([id]), "{v}");
+        assert_eq!(bundled(&c, id).await, [id]);
+        let feed = get_json(&c, &format!("/feeds/{id}")).await;
+        assert_eq!(
+            (&feed["name"], &feed["category"]),
+            (&json!(name), &json!(category))
+        );
+    }
+    assert_eq!(get_json(&c, "/feed-providers/hagezi").await, saved);
+    assert_eq!(provider_feed_ids(&c, "hagezi"), old);
 }
 
 /// The first check of a newly installed provider has run and ended (its state row, dropped with
