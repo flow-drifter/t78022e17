@@ -173,10 +173,11 @@ pub async fn inspect(
     state: &SharedState,
     id: &str,
     session: &Key,
+    actor: &Actor,
     file: StagedFile,
     file_name: String,
 ) -> CoreResult<Summary> {
-    let r = look_at(state, file, file_name).await;
+    let r = look_at(state, id, session, actor, file, file_name).await;
     let ends = r.as_ref().map_or(true, |(s, _)| s.already_installed);
     if ends {
         state.plugins.end(id);
@@ -188,7 +189,47 @@ pub async fn inspect(
     Ok(summary)
 }
 
-async fn look_at(state: &SharedState, file: StagedFile, file_name: String) -> CoreResult<(Summary, Step)> {
+/// Journals that the uploaded `file` runs now, if the permit `id` still counts after the wait for the database.
+/// What the file can do, it can do from its first start, also if nobody installs it.
+async fn journal_start(
+    state: &SharedState,
+    id: &str,
+    session: &Key,
+    actor: &Actor,
+    file: &StagedFile,
+    file_name: &str,
+) -> CoreResult<()> {
+    let (now, actor, blake3) = (state.clock.now(), actor.clone(), file.blake3().to_owned());
+    let (s, id, session) = (state.clone(), id.to_owned(), *session);
+    let diff = serde_json::json!({"op": "start", "file": file_name, "size": file.size(), "blake3": blake3});
+    state
+        .db
+        .write(move |c| {
+            held(&s, &id, &session, |_| ())?;
+            let tx = c.transaction()?;
+            switch::journal(&tx, now, &actor, "plugin_upload", &blake3, diff)?;
+            tx.commit()?;
+            Ok::<_, CoreError>(())
+        })
+        .await?;
+    // The name last: whoever chose it can make the log take what follows for a credential, and leave it out.
+    tracing::info!(
+        size = file.size(),
+        blake3 = file.blake3(),
+        file = file_name,
+        "an uploaded plugin is started"
+    );
+    Ok(())
+}
+
+async fn look_at(
+    state: &SharedState,
+    permit: &str,
+    session: &Key,
+    actor: &Actor,
+    file: StagedFile,
+    file_name: String,
+) -> CoreResult<(Summary, Step)> {
     let path = file.path().to_owned();
     tokio::task::spawn_blocking(move || {
         use std::os::unix::fs::PermissionsExt;
@@ -200,6 +241,7 @@ async fn look_at(state: &SharedState, file: StagedFile, file_name: String) -> Co
     .await
     .map_err(anyhow::Error::from)?
     .map_err(unusable)?;
+    journal_start(state, permit, session, actor, &file, &file_name).await?;
     let program = Program::new(file.path());
     let described = program.describe_any().await.map_err(unusable)?;
     let (id, kind) = match &described {

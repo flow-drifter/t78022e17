@@ -452,7 +452,7 @@ async fn commit(
                         "version": version, "replaces": replaced, "file": upload.file_name,
                         "blake3": upload.identity,
                     });
-                    journal(tx, now, actor, module, diff)?;
+                    journal(tx, now, actor, "plugin", module, diff)?;
                 }
                 let actor = actor.unwrap_or_else(Actor::system);
                 store(tx, now, &actor, &before, &mut after, &plugin, changed).map_err(CoreError::Other)?;
@@ -544,15 +544,16 @@ pub fn journal(
     tx: &Transaction<'_>,
     now: jiff::Timestamp,
     actor: &Actor,
-    module: &str,
+    entity: &str,
+    id: &str,
     mut diff: Value,
 ) -> rusqlite::Result<()> {
     if let Some(d) = diff.as_object_mut() {
         d.insert("source".into(), Value::String(actor.source.clone()));
     }
     tx.execute(
-        "INSERT INTO config_changes(at, source_ip, entity, entity_id, diff_json) VALUES (?1, ?2, 'plugin', ?3, ?4)",
-        params![crate::util::ts(&now), actor.ip, module, diff.to_string()],
+        "INSERT INTO config_changes(at, source_ip, entity, entity_id, diff_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![crate::util::ts(&now), actor.ip, entity, id, diff.to_string()],
     )?;
     Ok(())
 }
@@ -805,6 +806,7 @@ pub(super) fn remove_row(
         tx,
         now,
         actor,
+        "plugin",
         module,
         json!({"op": "delete", "version": version}),
     )?;

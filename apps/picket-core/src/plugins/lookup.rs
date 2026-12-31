@@ -267,7 +267,7 @@ async fn commit(state: &SharedState, plan: Plan, upload: &Upload, actor: &Actor)
                     "version": upload.version, "replaces": replaced, "file": upload.file_name,
                     "blake3": upload.identity,
                 });
-                journal(tx, now, &actor, &upload.module.id, diff)?;
+                journal(tx, now, &actor, "plugin", &upload.module.id, diff)?;
                 crate::config::change::bump_revision(tx)?;
                 Ok(true)
             },

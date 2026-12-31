@@ -238,6 +238,73 @@ async fn what_is_wrong_with_an_upload_changes_nothing() {
     assert_eq!(c.get("/plugins").await["items"], json!([]));
 }
 
+/// An uploaded file runs before anybody installs it, so its start is in the journal first, whatever comes of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_start_of_an_uploaded_file_is_in_the_journal() {
+    let srv = server().await;
+    let c = start(options(&srv)).await;
+    let journal = async || {
+        let page = c.get("/config-changes?entity=plugin_upload").await;
+        page["items"].as_array().unwrap().clone()
+    };
+    // A name that a line or a path could break on is refused before anything is sent.
+    let permit = c.permit().await;
+    for name in ["a%0Ab", "a%1B%5B2J", "a%2Fb", "", &"a".repeat(256)] {
+        let path = format!("/plugin-uploads/{permit}?file_name={name}");
+        let request = c.request(Method::PUT, &path);
+        let request = request.header("content-type", "application/octet-stream");
+        let (status, body) = answer(request.body("a file")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {body}");
+    }
+    assert_eq!(journal().await, Vec::<Value>::new());
+
+    // One that is dropped afterwards, and one that says nothing that Core can read.
+    let name = "a\"quoted\" \u{202e}name";
+    let file = program("example_list", "1.0.0");
+    let path = format!("/plugin-uploads/{permit}");
+    let named = format!("{path}?file_name=a%22quoted%22%20%E2%80%AEname");
+    let request = c.request(Method::PUT, &named);
+    let request = request.header("content-type", "application/octet-stream");
+    let (status, body) = answer(request.body(file.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = c.send(Method::DELETE, &path, json!({})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let entries = journal().await;
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let diff = &entries[0]["diff"];
+    assert_eq!(entries[0]["entity_id"], diff["blake3"]);
+    assert_eq!(diff["blake3"].as_str().unwrap().len(), 64);
+    assert_eq!(
+        (&diff["op"], &diff["file"], &diff["size"]),
+        (&json!("start"), &json!(name), &json!(file.len()))
+    );
+    assert!(entries[0]["source_ip"].is_string(), "{entries:?}");
+    let permit = c.permit().await;
+    let (status, body) = c.put(&permit, program("rubbish", "1")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(journal().await.len(), 2);
+
+    // Without its entry it isn't started, or this one would be refused for what it says, and the upload ends.
+    c.state
+        .db
+        .write(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER no_journal BEFORE INSERT ON config_changes
+                 BEGIN SELECT RAISE(ABORT, 'no journal'); END",
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let permit = c.permit().await;
+    let (status, body) = c.put(&permit, program("rubbish", "1")).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    let install = format!("/plugin-uploads/{permit}/install");
+    let (status, _) = c.send(Method::POST, &install, json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!((c.files(), journal().await.len()), ((0, 0), 2));
+}
+
 /// The configuration, the state and the source generation of each provider, by id.
 async fn stored(c: &Core) -> Vec<(String, String, Option<String>, i64)> {
     c.state
@@ -412,7 +479,7 @@ async fn only_a_signed_in_console_uploads_and_removes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_whose_session_ends_while_it_is_sent_never_runs() {
     let srv = server().await;
-    let c = start(options(&srv)).await;
+    let mut c = start(options(&srv)).await;
     let (permit, file) = (c.permit().await, program("example_list", "1.0.0"));
     let head = format!(
         "PUT /api/ui/v1/plugin-uploads/{permit}?file_name=example HTTP/1.1\r\nHost: 127.0.0.1\r\n\
@@ -436,6 +503,9 @@ async fn a_file_whose_session_ends_while_it_is_sent_never_runs() {
     let answered = answered.await.unwrap();
     assert!(answered.starts_with("HTTP/1.1 404"), "{answered}");
     assert_eq!(c.files(), (0, 0));
+    c.session = session(&c.state);
+    let journal = c.get("/config-changes?entity=plugin_upload").await;
+    assert_eq!(journal["items"], json!([]));
 }
 
 /// A permit ends with the session, the password and the time: what was uploaded can't be installed then.

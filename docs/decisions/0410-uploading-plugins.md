@@ -31,7 +31,8 @@ and its end when it is idle or old, at a sign-out and with a change of the passw
    its session, for 15 minutes, and until somebody gets another one. The size is asked for here, because a browser often
    sees a refusal during the sending as a broken connection only.
 2. **The file** goes into `staging/`, at most 200 MiB. Core checks that it is a program for this processor, starts it to ask
-   what it is, and asks it about each provider of its module. That runs it already.
+   what it is, and asks it about each provider of its module. That runs it already, so the start is in the journal first;
+   without that entry it isn't started.
    The answer says what would happen: which settings change, and which providers would read from another host. The
    console warns where such a provider has secrets, as they would go to that host. The hosts are what the two builds say of
    themselves; one that isn't known is said to be unknown. Whatever is wrong ends the permit and removes the file.
@@ -61,7 +62,8 @@ waits for. It goes with the last of them.
 **A secret in a plugin's settings** is marked in its schema with `"format": "password"`. Core takes only one
 `${secret:name}` reference there, wherever in the schema the mark is, and the console offers the secrets.
 
-**Traces.** In the journal (`config_changes`, `GET /config-changes`) are each installation, replacement and removal. Entries stay for as long as
+**Traces.** In the journal (`config_changes`, `GET /config-changes`) are the first start of each uploaded file, with its name,
+size and hash, also if nobody installs it, and each installation, replacement and removal. Entries stay for as long as
 `retention.short_term` says, 72 hours by default. The console doesn't show the journal.
 
 ## Not chosen

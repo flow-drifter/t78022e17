@@ -146,7 +146,7 @@ impl TakeOver {
         tx.execute("DELETE FROM plugins WHERE module = ?1", [module])?;
         let release = picket_api::release_version();
         let diff = json!({"op": "delete", "version": version, "built_in": release});
-        journal(tx, now, actor, module, diff)?;
+        journal(tx, now, actor, "plugin", module, diff)?;
         for c in &self.changed {
             let kind = EntityKind::FeedProvider;
             change::journal_diff(tx, now, actor, &self.before, &self.after, kind, &c.provider.id)?;
