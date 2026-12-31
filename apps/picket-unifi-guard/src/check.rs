@@ -2147,28 +2147,42 @@ pub fn traffic_faults(cfg: &GuardConfig) -> Result<(BTreeSet<String>, bool)> {
         (&cfg.picket.user, picket, true),
     ] {
         let (targets, outcomes) = run_probe_suite(cfg, name, uid, gid, v6);
-        for (target, outcome) in targets.iter().zip(outcomes) {
-            // Picket may be allowed to reach only some addresses.
-            if name == &cfg.picket.user && !picket_may_reach(cfg, target) {
-                continue;
-            }
-            let fault = match outcome {
-                ProbeOutcome::BlockedLocal(_) if may_pass => "is blocked",
-                ProbeOutcome::Leaked(_) if !may_pass => "isn't blocked",
-                ProbeOutcome::BlockedLocal(_) | ProbeOutcome::Leaked(_) => continue,
-                // An error is this program's own.
-                ProbeOutcome::Inconclusive(_) | ProbeOutcome::Error(_) => {
-                    conclusive = false;
-                    continue;
-                }
-            };
-            faults.insert(format!("{name} to {}:{} {fault}", target.host, target.port));
-        }
+        conclusive &= judge_probes(cfg, name, may_pass, targets.iter().zip(&outcomes), &mut faults);
     }
     if picket_is_cut_off(cfg.backstop.blackhole_ipv4, Some(uids.picket_uid)) {
         faults.insert("the SNAT rules in UniFi catch Picket's traffic too".to_string());
     }
     Ok((faults, conclusive))
+}
+
+/// Adds what is wrong with the probes as the user `name`, whose traffic passes if it `may_pass`. Whether every probe
+/// had a result.
+fn judge_probes<'a>(
+    cfg: &GuardConfig,
+    name: &str,
+    may_pass: bool,
+    probes: impl IntoIterator<Item = (&'a ProbeTarget, &'a ProbeOutcome)>,
+    faults: &mut BTreeSet<String>,
+) -> bool {
+    let mut conclusive = true;
+    for (target, outcome) in probes {
+        // Picket may be allowed to reach only some addresses.
+        if name == cfg.picket.user && !picket_may_reach(cfg, target) {
+            continue;
+        }
+        let fault = match outcome {
+            ProbeOutcome::BlockedLocal(_) if may_pass => "is blocked",
+            ProbeOutcome::Leaked(_) if !may_pass => "isn't blocked",
+            ProbeOutcome::BlockedLocal(_) | ProbeOutcome::Leaked(_) => continue,
+            // An error is this program's own.
+            ProbeOutcome::Inconclusive(_) | ProbeOutcome::Error(_) => {
+                conclusive = false;
+                continue;
+            }
+        };
+        faults.insert(format!("{name} to {}:{} {fault}", target.host, target.port));
+    }
+    conclusive
 }
 
 fn picket_may_reach(cfg: &GuardConfig, target: &ProbeTarget) -> bool {
