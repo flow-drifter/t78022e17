@@ -79,6 +79,7 @@ async fn try_update(state: &SharedState, model: &Model) -> anyhow::Result<()> {
                 }
             }
             tx.commit()?;
+            alerts.committed(&changes);
             Ok::<_, anyhow::Error>(changes)
         })
         .await?;
