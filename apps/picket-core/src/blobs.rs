@@ -256,15 +256,17 @@ fn remove_files(data_dir: &Path, b3: &str) -> std::io::Result<()> {
 }
 
 /// Moves the finished file `tmp` (under `staging/`, synced) into the store at `dst`, one of
-/// blob `b3`'s paths, and makes it durable ([`make_durable`]).
+/// blob `b3`'s paths, and makes it durable ([`make_durable`]). If it can't be moved, it is removed.
 fn place(data_dir: &Path, b3: &str, tmp: &Path, dst: &Path) -> Result<()> {
     let dir = dst.parent().context("blob dir")?;
-    crate::util::ensure_dir(dir)?;
-    if let Err(e) = std::fs::rename(tmp, dst) {
+    let moved = crate::util::ensure_dir(dir)
+        .and_then(|()| Ok(std::fs::rename(tmp, dst)?))
+        .with_context(|| format!("move a blob into {}", dir.display()));
+    if moved.is_err() {
         #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
         let _ = std::fs::remove_file(tmp);
-        return Err(e).with_context(|| format!("move a blob into {}", dir.display()));
     }
+    moved?;
     make_durable(data_dir, b3)
 }
 
@@ -1349,6 +1351,45 @@ mod tests {
             try_has_text(d.path(), &b3).is_err(),
             "symlink loop must surface as Err rather than pretending the blob is absent"
         );
+    }
+
+    fn staged(data_dir: &Path) -> Vec<std::ffi::OsString> {
+        let left = std::fs::read_dir(data_dir.join("staging")).unwrap();
+        left.map(|f| f.unwrap().file_name()).collect()
+    }
+
+    /// A limit on the size of a file stands for the full disk. It is the whole process's, and each test has one of
+    /// its own.
+    #[tokio::test]
+    async fn a_blob_that_there_is_no_room_for_leaves_no_file() {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+        // Without a handler SIGXFSZ ends the process, and the write returns no error.
+        let size_exceeded = rustix::process::Signal::XFSZ.as_raw();
+        let _handled =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(size_exceeded)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let saved = getrlimit(Resource::Fsize);
+        let current = Some(64 << 10);
+        setrlimit(Resource::Fsize, Rlimit { current, ..saved }).unwrap();
+        let written = write_file(dir.path(), &vec![b'x'; 1 << 20]);
+        setrlimit(Resource::Fsize, saved).unwrap();
+        written.unwrap_err();
+        assert_eq!(staged(dir.path()), [""; 0]);
+    }
+
+    /// Nor does one whose folder can't be made, as a full disk has no room for that either.
+    #[test]
+    fn a_blob_without_a_folder_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let b3 = picket_api::ids::object_id(b"a blob");
+        let dst = path(dir.path(), &b3).unwrap();
+        std::fs::create_dir(dir.path().join(BLOBS_DIR)).unwrap();
+        std::fs::write(dst.parent().unwrap(), "in its place").unwrap();
+        let staging = dir.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(staging.join("blob.tmp"), "a blob").unwrap();
+        place(dir.path(), &b3, &staging.join("blob.tmp"), &dst).unwrap_err();
+        assert_eq!(staged(dir.path()), [""; 0]);
     }
 }
 
