@@ -244,6 +244,117 @@ describe("adding a provider with a plugin", () => {
     // A default isn't stored, so that a later version of the plugin can change it.
     await waitFor(() => expect(sent("POST")[0]).toMatchObject({ name: "New threats", module: "example_list", config: { url: "https://lists.example/new" } }));
   });
+
+  /** Opens the form with a plugin in the place of the built-in module `id`, whose settings `properties` describe. */
+  async function openInPlace(id: string, properties: Record<string, unknown>, required: string[], extra: string[] = []) {
+    const inPlace = {
+      id, lists_files: true, formats: ["plain"], plugin: true, built_in: true, waiting: null, extra_settings: extra, config_schema: { type: "object", properties, required },
+    };
+    const { sent } = setUp({}, undefined, [
+      { path: "/download-modules", body: [MODULES[0], inPlace] },
+      { path: "/feed-presets", body: [] },
+      { path: "/feed-providers", method: "POST", body: { id: "new" }, status: 201 },
+    ]);
+    renderLive("/new/feed-providers");
+    const panel = await screen.findByRole("dialog", { name: "New feed provider" });
+    await chooseComboboxOption("Module", `${id} · plugin`);
+    fireEvent.change(within(panel).getByLabelText("Name"), { target: { value: "New" } });
+    const create = async () => {
+      fireEvent.click(within(panel).getByRole("button", { name: "Create provider" }));
+      await waitFor(() => expect(sent("POST")).toHaveLength(1));
+      return sent("POST")[0]?.config;
+    };
+    return { panel, create };
+  }
+
+  const MISP = {
+    url: { type: "string" },
+    types: { type: "array", items: { enum: ["domain", "hostname", "ip-dst"] }, default: ["domain"] },
+    published_only: { type: "boolean", default: true },
+    to_ids_only: { type: "boolean" },
+    archived: { type: "boolean" },
+  };
+
+  it("starts with the defaults and required switches of a plugin in the place of a built-in module", async () => {
+    const { panel, create } = await openInPlace("misp", MISP, ["url", "to_ids_only", "archived"], ["archived"]);
+    const published = within(panel).getByRole("switch", { name: "Published events only" });
+    const ids = within(panel).getByRole("switch", { name: "IDS-flagged attributes only" });
+    expect(published).toBeChecked();
+    // The built-in module has it on. The plugin names no default, so nobody chose it.
+    expect(ids).not.toBeChecked();
+    fireEvent.change(within(panel).getByLabelText("MISP base URL"), { target: { value: "https://misp.example" } });
+    fireEvent.click(published);
+    fireEvent.click(ids);
+    fireEvent.click(ids);
+    expect(await create()).toEqual({ url: "https://misp.example", published_only: false, to_ids_only: false, archived: false });
+  });
+
+  it("stores no default of a plugin in the place of a built-in module", async () => {
+    const { url, types, published_only } = MISP;
+    const { panel, create } = await openInPlace("misp", { url, types, published_only }, ["url"]);
+    const published = within(panel).getByRole("switch", { name: "Published events only" });
+    fireEvent.click(published);
+    fireEvent.click(published);
+    expect(published).toBeChecked();
+    fireEvent.change(within(panel).getByLabelText("MISP base URL"), { target: { value: "https://misp.example" } });
+    expect(await create()).toEqual({ url: "https://misp.example" });
+  });
+
+  it("stores what the form shows where such a plugin names no default", async () => {
+    const { panel, create } = await openInPlace("misp", { url: { type: "string" }, to_ids_only: { type: ["boolean", "null"], default: null }, published_only: { type: "boolean" } }, ["url"]);
+    fireEvent.change(within(panel).getByLabelText("MISP base URL"), { target: { value: "https://misp.example" } });
+    expect(within(panel).getByRole("switch", { name: "IDS-flagged attributes only" })).not.toBeChecked();
+    fireEvent.click(within(panel).getByRole("switch", { name: "Published events only" }));
+    expect(await create()).toEqual({ url: "https://misp.example", to_ids_only: false, published_only: true });
+  });
+
+  it("stores the server that the form shows where such a plugin requires one", async () => {
+    const { panel, create } = await openInPlace("gitlab", { base_url: { type: "string" }, project: { type: "string" } }, ["base_url", "project"]);
+    expect(within(panel).getByLabelText("GitLab server")).toHaveValue("https://gitlab.com");
+    fireEvent.change(within(panel).getByLabelText("Project path"), { target: { value: "group/lists" } });
+    expect(await create()).toEqual({ base_url: "https://gitlab.com", project: "group/lists" });
+  });
+
+  it("shows and stores no more than the plugin takes, however it describes a setting", async () => {
+    // Without "items" the list is any JSON to the generic form.
+    const { panel, create } = await openInPlace("misp", { url: { type: "string" }, types: { type: "array", default: ["domain"] } }, ["url"]);
+    expect(within(panel).getByRole("combobox", { name: "Attribute types" })).toHaveTextContent(/^domain$/);
+    fireEvent.change(within(panel).getByLabelText("MISP base URL"), { target: { value: "https://misp.example" } });
+    expect(await create()).toEqual({ url: "https://misp.example" });
+  });
+
+  it("goes by the modules that Core names last, also after a choice and an edit", async () => {
+    const emerging = (more: object) => ({ id: "emerging_threats", lists_files: true, formats: ["plain"], built_in: true, waiting: null, extra_settings: [], config_schema: {}, ...more });
+    const inPlace = (properties: Record<string, unknown>, extra: string[]) =>
+      emerging({ plugin: true, extra_settings: extra, config_schema: { type: "object", properties: { suricata_version: { type: "string", default: "9.0.0" }, ...properties } } });
+    let modules = [MODULES[0], emerging({ plugin: false })];
+    const { sent } = setUp({}, undefined, [
+      { path: "/download-modules", body: () => modules },
+      { path: "/feed-presets", body: [] },
+      { path: "/feed-providers", method: "POST", body: { id: "new" }, status: 201 },
+    ]);
+    const { qc } = renderLive("/new/feed-providers");
+    const panel = await screen.findByRole("dialog", { name: "New feed provider" });
+    await chooseComboboxOption("Module", "emerging_threats");
+    const version = () => within(panel).getByLabelText("Suricata version");
+    expect(version()).toHaveValue("8.0.7");
+    modules = [MODULES[0], inPlace({ mirror: { type: "string" } }, ["mirror"])];
+    await qc.invalidateQueries({ queryKey: ["modules", "download"] });
+    await waitFor(() => expect(version()).toHaveValue("9.0.0"));
+    fireEvent.change(within(panel).getByLabelText("Mirror"), { target: { value: "dropped" } });
+    modules = [MODULES[0], inPlace({}, [])];
+    await qc.invalidateQueries({ queryKey: ["modules", "download"] });
+    await waitFor(() => expect(within(panel).queryByLabelText("Mirror")).toBeNull());
+    fireEvent.change(within(panel).getByLabelText("Name"), { target: { value: "New" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "Create provider" }));
+    await waitFor(() => expect(sent("POST")[0]?.config).toEqual({}));
+  });
+
+  it("shows the version that such a plugin takes, and not the built-in module's", async () => {
+    const { panel, create } = await openInPlace("emerging_threats", { suricata_version: { type: "string", default: "9.0.0" } }, []);
+    expect(within(panel).getByLabelText("Suricata version")).toHaveValue("9.0.0");
+    expect(await create()).toEqual({});
+  });
 });
 
 describe("the way from a provider or an alert to the plugin", () => {
