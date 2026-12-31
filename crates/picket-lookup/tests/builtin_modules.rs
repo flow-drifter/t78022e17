@@ -48,8 +48,8 @@ fn spec_cfg() -> Value {
 #[test]
 fn builtins_register_and_validate() {
     let r = builtin();
-    assert_eq!(r.ids().collect::<Vec<_>>(), ["dns", "http_json"]);
-    for id in r.ids() {
+    assert_eq!(r.ids(), ["dns", "http_json"]);
+    for id in &r.ids() {
         let m = r.get(id).unwrap();
         assert_eq!(m.id(), id);
         assert!(m.config_schema().as_object().is_some(), "{id}");

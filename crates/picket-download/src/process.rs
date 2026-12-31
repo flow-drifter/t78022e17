@@ -9,7 +9,9 @@
 //! the call fails with how it ended and the last lines of its log. Dropping a call kills the process with
 //! its children, and then removes the folder.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+pub mod lookups;
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
@@ -26,7 +28,7 @@ use picket_provider_sdk::plugin::messages::{
     self, Context, Head, Hello, Job, MAX_TO_HOST, MAX_TO_PLUGIN, Now, Outcome, PIECE, Question, ToHost,
     ToPlugin, When,
 };
-pub use picket_provider_sdk::plugin::messages::{Described, PROTOCOL};
+pub use picket_provider_sdk::plugin::messages::{Described, DescribedLookup, PROTOCOL};
 use picket_provider_sdk::sanitize_for_message;
 use picket_provider_sdk::secrets::{Redactor, redact_line, redact_resolved, remembered_in};
 use rustix::process::{Pid, Resource, Rlimit, Signal, getrlimit, kill_process_group, prlimit};
@@ -62,7 +64,8 @@ const DESCRIPTIONS: usize = 4;
 /// included. Together they may have as many bytes as one message.
 const MAX_OPEN: usize = 256;
 
-/// The lines of its log that a host keeps of a plugin, and that one run adds to the host's own log.
+/// The lines of its log that a host keeps of a plugin, and that one run adds to the host's own log in a
+/// minute.
 const KEPT_LINES: usize = 100;
 const LOGGED_LINES: usize = 100;
 /// The longest line that is read. It is cut to `SHOWN` after secrets are removed from it.
@@ -71,13 +74,22 @@ const SHOWN: usize = 500;
 /// The longest error of a check. Core records 500 characters.
 const MAX_ERROR: usize = 2000;
 
+/// What a plugin says it is.
+pub enum AnyModule {
+    Download(Described),
+    Lookup(DescribedLookup),
+}
+
 /// A plugin's file.
 #[derive(Clone)]
 pub struct Program {
     path: PathBuf,
+    check: Option<Arc<Check>>,
     log: Arc<Mutex<VecDeque<String>>>,
     descriptions: Arc<Semaphore>,
 }
+
+type Check = dyn Fn() -> Result<(), String> + Send + Sync;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -89,8 +101,17 @@ impl Program {
         let path = path.into();
         Self {
             path: std::path::absolute(&path).unwrap_or(path),
+            check: None,
             log: Arc::default(),
             descriptions: Arc::new(Semaphore::new(DESCRIPTIONS)),
+        }
+    }
+
+    /// Has `check` look at the file before each start, on a thread that may block. It can refuse the start.
+    pub fn checked_by(self, check: impl Fn() -> Result<(), String> + Send + Sync + 'static) -> Self {
+        Self {
+            check: Some(Arc::new(check)),
+            ..self
         }
     }
 
@@ -102,16 +123,25 @@ impl Program {
     /// Starts the plugin and has it describe its module. The error is a sentence that says why it can't
     /// run.
     pub async fn describe_module(&self) -> Result<Described, String> {
+        match self.describe_any().await? {
+            AnyModule::Download(d) => Ok(d),
+            AnyModule::Lookup(_) => Err("the plugin has a lookup module".into()),
+        }
+    }
+
+    /// [`Self::describe_module`] for either kind of module.
+    pub async fn describe_any(&self) -> Result<AnyModule, String> {
         let described = tokio::time::timeout(DESCRIBE, self.describe_by(Job::DescribeModule)).await;
         match described.map_err(|_| "the plugin didn't describe its module in time")?? {
             Outcome::Module(d) => {
                 check_module(&d.module)?;
-                if d.version.len() > MAX_VERSION || d.version.chars().any(char::is_control) {
-                    return Err(format!(
-                        "the plugin's version has more than {MAX_VERSION} characters"
-                    ));
-                }
-                Ok(d)
+                check_version(&d.version)?;
+                Ok(AnyModule::Download(d))
+            }
+            Outcome::LookupModule(d) => {
+                picket_provider_sdk::check_module_id(&d.module.id)?;
+                check_version(&d.version)?;
+                Ok(AnyModule::Lookup(d))
             }
             _ => Err(OTHER_RESULT.into()),
         }
@@ -145,9 +175,10 @@ impl Program {
         let place = Place {
             provider: ctx.provider_id.clone(),
             scratch: Some(ctx.scratch_dir().await?.clone()),
-            secrets: Redactor::new(secrets.clone().into_iter().collect()),
             log_end: ctx.log_end().clone(),
+            ..Place::default()
         };
+        place.secrets.add(&secrets);
         let context = Context {
             provider: ctx.provider_id.clone(),
             max_download: ctx.max_download,
@@ -170,6 +201,16 @@ impl Program {
 
 /// The longest version of a plugin.
 const MAX_VERSION: usize = 64;
+
+fn check_version(version: &str) -> Result<(), String> {
+    if version.len() > MAX_VERSION || version.chars().any(char::is_control) {
+        return Err(format!(
+            "the plugin's version has more than {MAX_VERSION} characters"
+        ));
+    }
+    Ok(())
+}
+
 const OTHER_RESULT: &str = "the plugin gave the result of another job";
 
 #[async_trait::async_trait]
@@ -233,15 +274,17 @@ impl Runner for Program {
     }
 }
 
+/// A text of a plugin's, at most [`MAX_ERROR`] long.
+fn short(text: String) -> String {
+    if text.len() <= MAX_ERROR {
+        return text;
+    }
+    // Secrets go first: a cut could leave a part of one.
+    sanitize_for_message(&redact_resolved(&text), MAX_ERROR)
+}
+
 /// The error of a whole check, at most [`MAX_ERROR`] long: Core copies it for each feed.
 fn shortened(e: CheckError) -> CheckError {
-    let short = |text: String| {
-        if text.len() <= MAX_ERROR {
-            return text;
-        }
-        // Secrets go first: a cut could leave a part of one.
-        sanitize_for_message(&redact_resolved(&text), MAX_ERROR)
-    };
     match e {
         CheckError::Failed(e) => CheckError::Failed(anyhow::Error::msg(short(format!("{e:#}")))),
         CheckError::RouteUnavailable(why) => CheckError::RouteUnavailable(short(why)),
@@ -337,9 +380,27 @@ struct Place {
     provider: String,
     /// Its working directory.
     scratch: Option<Scratch>,
-    /// Those of the configuration, whatever else the host has resolved since ([`redact_resolved`]).
-    secrets: Redactor,
+    secrets: Secrets,
     log_end: LogEnd,
+    /// Its log can hold the names that people looked up. The host keeps them out of its own log, unless
+    /// that has the level `debug`.
+    names: bool,
+}
+
+/// Those of the configurations, whatever else the host has resolved since ([`redact_resolved`]).
+#[derive(Clone, Default)]
+struct Secrets(Arc<Mutex<(BTreeMap<String, String>, Redactor)>>);
+
+impl Secrets {
+    fn add(&self, secrets: &BTreeMap<String, String>) {
+        let mut known = lock(&self.0);
+        known.0.extend(secrets.clone());
+        known.1 = Redactor::new(known.0.clone().into_iter().collect());
+    }
+
+    fn redact(&self, text: &str) -> String {
+        lock(&self.0).1.redact(text)
+    }
 }
 
 /// A started plugin. Dropping it kills it with its children.
@@ -360,6 +421,9 @@ struct Process {
 impl Process {
     /// It blocks.
     fn start(program: &Program, mut place: Place) -> Result<Self, String> {
+        if let Some(check) = &program.check {
+            check()?;
+        }
         let mut command = Command::new(&program.path);
         command
             .env_clear()
@@ -399,8 +463,8 @@ impl Process {
         Ok(process)
     }
 
-    /// Gives the process its job and answers its questions until it is done.
-    async fn serve(&mut self, ctx: Option<&Ctx>, job: Job) -> Result<Outcome, End> {
+    /// Waits for its first message and gives it its job. Returns its output, where the rest comes.
+    async fn greet(&mut self, job: Job) -> Result<BufReader<ChildStdout>, End> {
         let Some(mut output) = self.output.take() else {
             return Err(End::Itself);
         };
@@ -423,7 +487,12 @@ impl Process {
             Ok(Ok(_)) => {}
         }
         self.write(&ToPlugin::Job(Box::new(job)), &[]).await?;
+        Ok(output)
+    }
 
+    /// Gives the process its job and answers its questions until it is done.
+    async fn serve(&mut self, ctx: Option<&Ctx>, job: Job) -> Result<Outcome, End> {
+        let output = self.greet(job).await?;
         let questions = Questions {
             ctx,
             open: Mutex::default(),
@@ -467,6 +536,9 @@ impl Process {
                     }
                 }
                 (ToHost::Done(outcome), ..) => return Ok(*outcome),
+                (ToHost::Found { .. } | ToHost::Alive, ..) => {
+                    return Err(End::Refused(OTHER_RESULT.into()));
+                }
             }
         }
     }
@@ -493,7 +565,12 @@ impl Process {
     }
 
     /// Why there is no result, as a sentence with the last lines of the log.
-    async fn why(mut self, end: End) -> String {
+    async fn why(self, end: End) -> String {
+        let (why, log) = self.why_and_log(end).await;
+        why + &log
+    }
+
+    async fn why_and_log(mut self, end: End) -> (String, String) {
         // Before the wait, for what it started and left behind. How a process ended by itself stays.
         self.kill();
         let status = match self.child.as_mut() {
@@ -506,7 +583,7 @@ impl Process {
             End::Refused(why) => why,
             End::Itself => ended(status, &self.log_end, self.oom_kills),
         };
-        format!("{why}{}", self.log_end)
+        (why, self.log_end.to_string())
     }
 }
 
@@ -728,6 +805,10 @@ impl Questions<'_> {
                 Question::Tasks => json(&ctx.store().tasks().await),
                 Question::Schedule(name, schedule) => json(&ctx.store().schedule(&name, schedule).await),
                 Question::CancelTask(name) => json(&ctx.store().cancel(&name).await),
+                // A check has no lookup provider.
+                Question::LookupHttp { .. } | Question::Dns { .. } => {
+                    return None;
+                }
             };
             Some((id, answer, piece))
         }
@@ -801,24 +882,36 @@ async fn keep_log(from: ChildStderr, kept: Arc<Mutex<VecDeque<String>>>, place: 
         push(&mut lock(&kept), line.clone(), KEPT_LINES);
         line
     };
-    let mut logged = 0;
-    // After the first lines only the last ones count. Removing secrets from all that a plugin prints without
-    // end would keep a thread busy.
-    let mut later = VecDeque::new();
+    let log = |line: &str| {
+        if place.names {
+            tracing::debug!(%provider, "plugin: {line}");
+        } else {
+            tracing::info!(%provider, "plugin: {line}");
+        }
+    };
+    // After the first lines of each minute only the last ones count. Removing secrets from all that a plugin
+    // prints without end would keep a thread busy.
+    let (mut logged, mut since) = (0, tokio::time::Instant::now());
+    let mut later = VecDeque::<Vec<u8>>::new();
     while let Some(line) = next_line(&mut from).await {
         if line.trim_ascii().is_empty() {
             continue;
         }
+        if since.elapsed() >= Duration::from_secs(60) {
+            (logged, since) = (0, tokio::time::Instant::now());
+            for line in later.drain(..) {
+                keep(&line);
+            }
+        }
         if logged < LOGGED_LINES {
             logged += 1;
-            let line = keep(&line);
-            tracing::info!(%provider, "plugin: {line}");
+            log(&keep(&line));
         } else {
+            if later.is_empty() {
+                log("(more lines, which aren't logged)");
+            }
             push(&mut later, line, KEPT_LINES);
         }
-    }
-    if !later.is_empty() {
-        tracing::info!(%provider, "plugin: (more lines, which aren't logged)");
     }
     for line in later {
         keep(&line);

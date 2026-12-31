@@ -23,6 +23,7 @@
 )]
 
 pub mod client;
+pub mod plugin;
 pub mod registry;
 pub mod selftest;
 #[cfg(any(test, feature = "testkit"))]

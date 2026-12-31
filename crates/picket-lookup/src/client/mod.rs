@@ -1503,10 +1503,12 @@ fn build_spec(
             cancel.child_token(),
         ))
     });
+    // A module may answer from what it said of the stored form, so without the secrets.
     let batch = module
         .as_ref()
-        .zip(resolved.as_ref().ok())
-        .and_then(|(m, cfg)| m.batch_settings(cfg))
+        .filter(|_| resolved.is_ok())
+        .zip(secrets::with_placeholders(&spec.config).ok())
+        .and_then(|(m, cfg)| m.batch_settings(&cfg))
         .filter(|b| b.max_size > 1)
         .map(|b| crate::BatchSettings {
             max_size: b.max_size.min(64),
