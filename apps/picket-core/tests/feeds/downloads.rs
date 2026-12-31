@@ -1,4 +1,5 @@
-//! Large downloads: a check ends before the disk is full.
+//! Slow and large downloads: an edit of a provider ends the check that still downloads its old source, with
+//! its slots, files and scratch folder; a check ends before the disk is full.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,12 +7,13 @@ use std::time::Duration;
 use crate::common;
 
 use common::Core;
-use common::feeds::{check_provider, checks, create_feed, wait_until};
+use common::feeds::{check_provider, checks, config_seen, create_feed, ui, wait_until};
 use picket_core::clock::ManualTime;
 use picket_download::{
     CheckError, CheckOutcome, Ctx, DownloadModule, FileCheck, Normalized, ProviderCheck, Req,
 };
 use picket_provider_sdk::testkit::{Reply, ReplyBody, TestServer};
+use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
 const HOST: &str = "lists.example";
@@ -126,10 +128,34 @@ fn url(path: &str) -> String {
     format!("https://{HOST}/{path}")
 }
 
+/// Saves the provider with `change` applied.
+async fn edit(c: &Core, id: &str, change: impl FnOnce(&mut Value)) {
+    let path = format!("/feed-providers/{id}");
+    let r = ui(c, Method::GET, &path).send().await.unwrap();
+    let stored: Value = r.json().await.unwrap();
+    let mut body = json!({});
+    for key in [
+        "id", "name", "module", "config", "files", "exclude", "trigger", "enabled",
+    ] {
+        body[key] = stored[key].clone();
+    }
+    change(&mut body);
+    let r = ui(c, Method::PUT, &path).json(&body).send().await.unwrap();
+    let status = r.status();
+    assert_eq!(status, StatusCode::OK, "{}", r.text().await.unwrap());
+}
+
 /// The files of checks in `staging/`.
 fn staged(c: &Core) -> usize {
     let entries = std::fs::read_dir(c.dir.path().join("staging")).unwrap();
     entries.count()
+}
+
+async fn asked(srv: &TestServer, path: &str, times: usize) {
+    wait_until("the request", || async {
+        srv.seen().iter().filter(|s| s.path == path).count() >= times
+    })
+    .await;
 }
 
 /// The checks recorded for a provider, and the last one's error.
@@ -145,6 +171,90 @@ async fn recorded(c: &Core, id: &str) -> (i64, Option<String>) {
         Ok::<_, anyhow::Error>(row)
     };
     c.state.db.write(read).await.unwrap()
+}
+
+/// An edit of the source ends the check that downloads the old one, and the new source is checked at once.
+/// So does an edit while the check still waits for its slots. Disabling and deleting a provider end its check
+/// too. None of them records a check that failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_of_a_provider_ends_its_check() {
+    let time = ManualTime::new();
+    let (srv, c) = setup(&time).await;
+    create_feed(&c, feed("first", json!({"url": url("slow")}))).await;
+    asked(&srv, "/slow", 1).await;
+    wait_until("the scratch folder", || async { staged(&c) == 1 }).await;
+    // It waits for the module's only slot.
+    create_feed(&c, feed("queued", json!({"url": url("slow")}))).await;
+    wait_until("its check", || async { c.state.feeds.is_checking("queued") }).await;
+
+    edit(&c, "queued", |p| p["enabled"] = json!(false)).await;
+    wait_until("the queued check to end", || async {
+        !c.state.feeds.is_checking("queued")
+    })
+    .await;
+    edit(&c, "queued", |p| p["enabled"] = json!(true)).await;
+    wait_until("its next check", || async { c.state.feeds.is_checking("queued") }).await;
+    edit(&c, "queued", |p| p["config"] = json!({"url": url("list")})).await;
+    // Its old check must be gone before the first one gives its slot away.
+    config_seen(&c).await;
+
+    edit(&c, "first", |p| p["config"] = json!({"url": url("other")})).await;
+    for id in ["first", "queued"] {
+        wait_until("the new source's check", || async {
+            checks(&c, id).await == 1 && !c.state.feeds.is_busy(id) && !c.state.feeds.is_checking(id)
+        })
+        .await;
+        assert_eq!(recorded(&c, id).await, (1, None), "{id}");
+    }
+    assert_eq!(srv.seen().iter().filter(|s| s.path == "/slow").count(), 1);
+    assert_eq!(staged(&c), 0);
+
+    // The first check had the slot, so another can download only once that one has ended.
+    create_feed(&c, feed("gone", json!({"url": url("slow")}))).await;
+    asked(&srv, "/slow", 2).await;
+    // Its feed goes first.
+    for path in ["/feeds/gone", "/feed-providers/gone"] {
+        let r = ui(&c, Method::DELETE, path).send().await.unwrap();
+        assert!(r.status().is_success(), "{path}: {}", r.text().await.unwrap());
+    }
+    wait_until("the deleted provider's check to end", || async {
+        staged(&c) == 0
+    })
+    .await;
+    create_feed(&c, feed("off", json!({"url": url("slow")}))).await;
+    asked(&srv, "/slow", 3).await;
+    edit(&c, "off", |p| p["enabled"] = json!(false)).await;
+    wait_until("the disabled provider's check to end", || async {
+        staged(&c) == 0 && !c.state.feeds.is_checking("off")
+    })
+    .await;
+    assert_eq!(recorded(&c, "off").await, (0, None));
+}
+
+/// "Check now" and an edit of the selection leave a running check alone. A cooldown that the server asked for
+/// is stored also when an edit ends the check.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_an_edit_of_the_source_ends_a_check_and_a_cooldown_outlasts_it() {
+    let time = ManualTime::new();
+    let (srv, c) = setup(&time).await;
+    create_feed(&c, feed("p", json!({"url": url("slow"), "pause": true}))).await;
+    asked(&srv, "/slow", 1).await;
+    let body = check_provider(&c, "p").await;
+    assert_eq!(body["result"], "queued", "{body}");
+    edit(&c, "p", |p| p["name"] = json!("Renamed")).await;
+    config_seen(&c).await;
+    assert!(c.state.feeds.is_checking("p"));
+    assert_eq!(staged(&c), 1);
+
+    edit(&c, "p", |p| p["config"] = json!({"url": url("list")})).await;
+    wait_until("the new source's check", || async { checks(&c, "p").await == 1 }).await;
+    let scopes = |db: &mut rusqlite::Connection| {
+        let scope = db.query_row("SELECT scope FROM rate_limit_pauses", [], |r| {
+            r.get::<_, String>(0)
+        })?;
+        Ok::<_, anyhow::Error>(scope)
+    };
+    assert_eq!(c.state.db.write(scopes).await.unwrap(), url("slow"));
 }
 
 /// A check ends before the disk is full, with an error that says so, and leaves nothing behind. A small file
