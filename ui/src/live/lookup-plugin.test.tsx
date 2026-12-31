@@ -305,10 +305,13 @@ describe("the finder", () => {
 });
 
 describe("a profile with a lookup provider of a plugin", () => {
-  it("asks it after answering only, and says why", async () => {
+  it.each([
+    ["", [...BUILT_IN, plugin()]],
+    [", also when the modules can't be read", () => reply(503, { error: { code: "unavailable", message: "try later" } })],
+  ])("asks it after answering only, and says why%s", async (_, modules) => {
     const profile = makeTestProfile("home", "Home");
     const { calls } = mockApi([
-      { path: "/lookup-modules", body: [...BUILT_IN, plugin()] },
+      { path: "/lookup-modules", body: modules },
       { method: "GET", path: "/lookup-providers", body: { items: [PROVIDER, { id: "q9", name: "Quad9", module: "dns", config: {} }], next_cursor: null } },
       { method: "GET", path: "/profiles", body: { items: [profile], next_cursor: null } },
       { method: "GET", path: "/profiles/home/resolved", body: makeTestResolved(profile) },
