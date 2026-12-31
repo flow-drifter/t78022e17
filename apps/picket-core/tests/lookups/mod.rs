@@ -394,6 +394,7 @@ mod answers;
 mod clocks;
 mod e2e;
 mod flushes;
+mod http_clients;
 mod provider_status;
 mod providers;
 mod queue;

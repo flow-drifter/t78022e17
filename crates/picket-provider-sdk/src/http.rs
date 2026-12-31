@@ -183,12 +183,17 @@ impl Head {
     /// True when the body has a content coding that the client didn't undo: a client drops
     /// `Content-Encoding` where it decodes.
     pub fn is_encoded(&self) -> bool {
-        // Every field, each of which may list several codings.
-        self.headers
-            .get_all(header::CONTENT_ENCODING)
-            .iter()
-            .any(|coding| !coding.as_bytes().trim_ascii().eq_ignore_ascii_case(b"identity"))
+        is_encoded(&self.headers)
     }
+}
+
+/// [`Head::is_encoded`] of an answer's headers.
+pub fn is_encoded(headers: &HeaderMap) -> bool {
+    // Every field, each of which may list several codings.
+    headers
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .any(|coding| !coding.as_bytes().trim_ascii().eq_ignore_ascii_case(b"identity"))
 }
 
 #[cfg(all(test, feature = "download"))]

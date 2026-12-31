@@ -3,10 +3,10 @@
 //! SOCKS5 or CONNECT), so a client routed through a relay dials it itself: hyper's pooled client
 //! over [`MtlsTunnel`], the destination's TLS inside with the client's own roots and the URL's
 //! host as its name. The route guard is checked before every connection, as reqwest's connector
-//! layer does for other routes ([`super::Http::with_route`]).
+//! layer does for other routes ([`super::Exchange`]).
 //!
-//! Bodies are not compressed: the request asks for none (`Accept-Encoding: identity`), and a
-//! response with a content coding anyway is refused rather than read as the body.
+//! Bodies are not decoded: the request asks for none of the codings (`Accept-Encoding: identity`), and a
+//! body that comes compressed all the same is the caller's to refuse, who knows whether it reads it.
 
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -17,7 +17,7 @@ use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use picket_proxy::{MtlsTunnel, Tunnel};
 
-use super::RouteGuard;
+use super::{Pool, RouteGuard};
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -35,8 +35,7 @@ impl RelayClient {
         tls: rustls::ClientConfig,
         guard: Option<RouteGuard>,
         connect_timeout: Duration,
-        idle: Duration,
-        max_idle: usize,
+        pool: Pool,
     ) -> Self {
         let connector = Connector {
             relay,
@@ -46,8 +45,8 @@ impl RelayClient {
         };
         let client = hyper_util::client::legacy::Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
-            .pool_idle_timeout(idle)
-            .pool_max_idle_per_host(max_idle)
+            .pool_idle_timeout(pool.idle)
+            .pool_max_idle_per_host(pool.per_host)
             .build(connector);
         Self {
             client: Arc::new(client),
@@ -62,15 +61,6 @@ impl RelayClient {
             http::HeaderValue::from_static("identity"),
         );
         let resp = self.client.request(req).await?;
-        // Every `Content-Encoding` field, each of which may list several codings.
-        if resp
-            .headers()
-            .get_all(http::header::CONTENT_ENCODING)
-            .iter()
-            .any(|coding| !coding.as_bytes().trim_ascii().eq_ignore_ascii_case(b"identity"))
-        {
-            return Err("the server sent a content-encoded body, though asked for none".into());
-        }
         Ok(reqwest::Response::from(resp.map(reqwest::Body::wrap)))
     }
 }

@@ -12,8 +12,11 @@
 //! Entries are added by hand when Mozilla sets a date. A test fails once `webpki-roots` no
 //! longer holds a listed root, so the entry goes in the bump that drops it.
 
-use rustls_pki_types::TrustAnchor;
+use rustls::RootCertStore;
+use rustls_pki_types::{CertificateDer, TrustAnchor, pem::PemObject};
 use sha2::{Digest, Sha256};
+
+use crate::edge_limits::TRUST_STORE_CERTS;
 
 /// A Mozilla root with a TLS distrust-after date, matched on its public key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +95,57 @@ static MOZILLA: std::sync::LazyLock<Vec<TrustAnchor<'static>>> = std::sync::Lazy
 /// Mozilla's roots as Picket trusts them: `webpki-roots` less [`DISTRUSTED`].
 pub fn mozilla() -> impl Iterator<Item = TrustAnchor<'static>> {
     MOZILLA.iter().cloned()
+}
+
+/// Why a trust store can't be used. Its text names the store as the caller calls it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreError(String);
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+/// The root certificates of a trust store: those in `pem`, alone or beside [`mozilla`]'s as the store's
+/// `mozilla_roots` says (#73), or [`mozilla`]'s without a store. `extra` (DER; tests add a local CA)
+/// goes wherever Mozilla's roots do, and `what` names the store in an error.
+///
+/// Only a store that adds Mozilla's roots may hold no certificate, and then no text either: an empty
+/// or unreadable store never falls back to the public roots. A store with more than
+/// [`TRUST_STORE_CERTS`] certificates is refused, as when core saves it.
+pub fn store(
+    pem: Option<&str>,
+    mozilla_roots: bool,
+    extra: &[Vec<u8>],
+    what: &str,
+) -> Result<RootCertStore, StoreError> {
+    let err = |e: &dyn std::fmt::Display| StoreError(format!("{what}: {e}"));
+    let mut roots = RootCertStore::empty();
+    if pem.is_none() || mozilla_roots {
+        roots.extend(mozilla());
+        for der in extra {
+            roots
+                .add(CertificateDer::from_slice(der))
+                .map_err(|e| StoreError(format!("bad extra root: {e}")))?;
+        }
+    }
+    let Some(pem) = pem else {
+        return Ok(roots);
+    };
+    let public = roots.len();
+    for c in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+        if roots.len() - public == TRUST_STORE_CERTS {
+            return Err(err(&format!("more than {TRUST_STORE_CERTS} certificates")));
+        }
+        roots.add(c.map_err(|e| err(&e))?).map_err(|e| err(&e))?;
+    }
+    if roots.len() == public && !(mozilla_roots && pem.trim().is_empty()) {
+        return Err(StoreError(format!("{what} holds no certificate")));
+    }
+    Ok(roots)
 }
 
 #[cfg(test)]

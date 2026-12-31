@@ -43,14 +43,15 @@ use futures_util::future::BoxFuture;
 use picket_download::client::resolver::{Dialer, Dialers};
 use picket_download::client::{HttpRoute, ProxyTrust};
 use picket_proxy::{
-    Credentials, Destination, HttpConnect, MtlsTunnel, ProxyTls, RouteSelector, RouteSkipReason, RouteStatus,
-    Socks5, StreamRoute, Tunnel,
+    Credentials, Destination, RouteSelector, RouteSkipReason, RouteStatus, Socks5, StreamRoute, Tunnel,
 };
 use tokio::time::Instant;
 
-use super::model::{ProxyAuth, ProxyDef, ProxyProtocol};
+use super::model::{ProxyDef, ProxyProtocol};
 use super::shared::{ProxyRef, Refs};
 use super::sources::Sources;
+use super::trust::Roots;
+use crate::edges::render::resolved_proxy;
 
 /// Proxy `proxy` as the HTTP route of a provider's requests, with its `credentials` read and its
 /// own certificate checked against `proxy_trust` (the public roots without one): core's route,
@@ -72,30 +73,16 @@ pub fn http_route(
         // Only the proxy's own certificate: destinations keep the provider's roots.
         .with_proxy_trust_store(proxy_trust),
         ProxyProtocol::MtlsTunnel => {
-            let (
-                Some(ProxyAuth::ClientCertificate {
-                    client_certificate, ..
-                }),
-                Some(Credentials::ClientKey(key)),
-            ) = (&proxy.authentication, credentials)
-            else {
-                anyhow::bail!("an mTLS relay needs its client certificate and key");
-            };
             // The relay's own certificate, checked against its trust store (the public roots
             // without one); destinations keep the provider's roots inside its tunnel.
-            let roots = picket_download::client::store_roots(
-                proxy_trust.as_ref().map(|t| t.pem.as_str()),
-                proxy_trust.as_ref().is_some_and(|t| t.mozilla_roots),
-                &[],
-                "the proxy's trust store",
-            )?;
-            Ok(HttpRoute::Relay(MtlsTunnel::new(
-                proxy.address,
-                proxy.tls_server_name.as_deref(),
-                roots,
-                client_certificate,
-                &key,
-            )?))
+            let trust = proxy_trust.map_or_else(Roots::default, |t| Roots {
+                pem: Some(t.pem),
+                mozilla_roots: t.mozilla_roots,
+            });
+            match StreamRoute::of(&resolved_proxy(proxy, trust), credentials)? {
+                StreamRoute::Mtls(relay) => Ok(HttpRoute::Relay(relay)),
+                StreamRoute::Socks5(_) | StreamRoute::Connect(_) => anyhow::bail!("not an mTLS relay"),
+            }
         }
     }
 }
@@ -361,48 +348,7 @@ impl ProxyDialer {
 
     /// Proxy `p` as a stream route with `credentials` (also `picket-provider-run`'s DNS route).
     pub fn stream_route(p: &ProxyRef, credentials: Option<Credentials>) -> Result<StreamRoute, String> {
-        let msg = |e: anyhow::Error| format!("{e:#}");
-        let roots = || {
-            picket_download::client::store_roots(
-                p.trust.pem.as_deref(),
-                p.trust.mozilla_roots,
-                &[],
-                "the proxy's trust store",
-            )
-            .map_err(msg)
-        };
-        let basic = credentials.clone().and_then(Credentials::basic);
-        Ok(match p.def.protocol {
-            ProxyProtocol::Socks5 => StreamRoute::Socks5(Socks5::new(p.def.address, basic).map_err(msg)?),
-            ProxyProtocol::Http => {
-                StreamRoute::Connect(HttpConnect::new(p.def.address, None, basic).map_err(msg)?)
-            }
-            ProxyProtocol::Https => {
-                let tls = ProxyTls::new(p.def.tls_server_name.as_deref(), roots()?).map_err(msg)?;
-                StreamRoute::Connect(HttpConnect::new(p.def.address, Some(tls), basic).map_err(msg)?)
-            }
-            ProxyProtocol::MtlsTunnel => {
-                let (
-                    Some(ProxyAuth::ClientCertificate {
-                        client_certificate, ..
-                    }),
-                    Some(Credentials::ClientKey(key)),
-                ) = (&p.def.authentication, credentials)
-                else {
-                    return Err("an mTLS relay needs its client certificate and key".into());
-                };
-                StreamRoute::Mtls(
-                    MtlsTunnel::new(
-                        p.def.address,
-                        p.def.tls_server_name.as_deref(),
-                        roots()?,
-                        client_certificate,
-                        &key,
-                    )
-                    .map_err(msg)?,
-                )
-            }
-        })
+        StreamRoute::of(&resolved_proxy(&p.def, p.trust.clone()), credentials).map_err(|e| format!("{e:#}"))
     }
 
     /// Opens a tunnel through proxy `id` to `destination` by `deadline`.

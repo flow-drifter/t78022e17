@@ -25,9 +25,7 @@ use std::time::Instant;
 use arc_swap::ArcSwap;
 use picket_api::edge_config::{Proxy, ProxyProtocol};
 use picket_api::session::condition_kind;
-use picket_proxy::{
-    Credentials, Destination, HttpConnect, MtlsTunnel, ProxyTls, Socks5, StreamRoute, Tunnel,
-};
+use picket_proxy::{Credentials, Destination, StreamRoute, Tunnel};
 
 /// A route's connector, built from its definition and resolved credentials.
 pub struct Connector {
@@ -295,43 +293,10 @@ fn credentials(proxy: &Proxy, secrets: &BTreeMap<String, String>) -> Result<Opti
 
 fn connector(p: &Proxy, credentials: Result<Option<Credentials>, String>) -> Connector {
     Connector {
-        route: credentials.clone().and_then(|c| stream_route(p, c)),
+        route: credentials
+            .clone()
+            .and_then(|c| StreamRoute::of(p, c).map_err(|e| crate::diag::cap_chain(&e))),
         credentials,
-    }
-}
-
-fn stream_route(p: &Proxy, credentials: Option<Credentials>) -> Result<StreamRoute, String> {
-    let cap = |e: anyhow::Error| crate::diag::cap_chain(&e);
-    let roots = || super::tls::roots(p.trust_store.as_deref(), p.mozilla_roots).map_err(cap);
-    let basic = credentials.clone().and_then(Credentials::basic);
-    match p.protocol {
-        ProxyProtocol::Socks5 => Socks5::new(p.address, basic)
-            .map(StreamRoute::Socks5)
-            .map_err(cap),
-        ProxyProtocol::Http => HttpConnect::new(p.address, None, basic)
-            .map(StreamRoute::Connect)
-            .map_err(cap),
-        ProxyProtocol::Https => {
-            let tls = ProxyTls::new(p.tls_server_name.as_deref(), roots()?).map_err(cap)?;
-            HttpConnect::new(p.address, Some(tls), basic)
-                .map(StreamRoute::Connect)
-                .map_err(cap)
-        }
-        ProxyProtocol::MtlsTunnel => {
-            let (Some(certificate), Some(Credentials::ClientKey(key))) = (&p.client_certificate, credentials)
-            else {
-                return Err("an mTLS relay needs its client certificate and key".into());
-            };
-            MtlsTunnel::new(
-                p.address,
-                p.tls_server_name.as_deref(),
-                roots()?,
-                certificate,
-                &key,
-            )
-            .map(StreamRoute::Mtls)
-            .map_err(cap)
-        }
     }
 }
 
