@@ -15,7 +15,7 @@ use std::time::Duration;
 use common::Core;
 use common::feeds::{check_provider, checks, create_feed, ui, wait_until};
 use picket_core::alerts::{Alert, AlertState, delayed};
-use picket_core::clock::ManualTime;
+use picket_core::clock::{ManualTime, far_away_schedule};
 use picket_provider_sdk::testkit::{Reply, Seen, TestServer};
 use reqwest::{Method, StatusCode};
 use serde_json::json;
@@ -499,7 +499,7 @@ async fn a_cron_feed_over_the_limit_is_checked_before_its_list_expires() {
     let r = ui(&c, Method::POST, "/feed-providers")
         .json(
             &json!({"id": "cron", "name": "Cron", "module": "http", "config": {"url": format!("https://{HOST}/c.txt")},
-                      "trigger": {"kind": "cron", "cron": "0 0 1 1 *"},
+                      "trigger": {"kind": "cron", "cron": far_away_schedule()},
                       "files": [{"match": "response", "feed": {"format": "adblock"}}]}),
         )
         .send()
@@ -909,7 +909,7 @@ async fn a_check_now_that_finds_no_route_is_retried_as_one() {
     let r = ui(&c, Method::POST, "/feed-providers")
         .json(
             &json!({"id": "cron", "name": "Cron", "module": "no_route", "config": {"url": format!("https://{HOST}/c.txt")},
-                      "trigger": {"kind": "cron", "cron": "0 0 1 1 *"},
+                      "trigger": {"kind": "cron", "cron": far_away_schedule()},
                       "files": [{"match": "response", "feed": {"format": "adblock"}}]}),
         )
         .send()

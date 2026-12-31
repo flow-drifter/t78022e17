@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use picket_core::clock::far_away_schedule;
 use picket_core::run::StartOptions;
 use picket_download::{
     ChangeTime, CheckError, CheckOutcome, ConfigDescription, Ctx, DownloadModule, FileCheck,
@@ -212,7 +213,7 @@ async fn install(c: &Core, identity: &'static str, build: &Arc<Build>) {
 fn def(id: &str, url: &str) -> Value {
     json!({
         "id": id, "name": id, "module": "sample", "enabled": true, "config": {"url": url},
-        "trigger": {"kind": "cron", "cron": "0 0 1 1 *"}
+        "trigger": {"kind": "cron", "cron": far_away_schedule()}
     })
 }
 

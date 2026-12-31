@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use common::feeds::{check_now, create_feed, ui, update_feed, url, wait_until};
 use common::{Core, client};
 use jiff::Timestamp;
+use picket_core::clock::far_away_schedule;
 use picket_provider_sdk::testkit::{Reply, ReplyBody, Seen, TestServer};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -1556,7 +1557,7 @@ async fn an_entry_dropped_at_a_date_ahead_still_expires() {
     create_feed(
         &c,
         json!({"id": "agg", "name": "Agg", "provider": "http", "provider_config": {"url": format!("https://{HOST}/a.txt")}, "format": "plain",
-               "schedule": {"kind": "cron", "cron": "0 3 1 1 *", "jitter": "0s"},
+               "schedule": {"kind": "cron", "cron": far_away_schedule(), "jitter": "0s"},
                "modes": {"dns": {"mode": "aggregate", "expire_after": "1h"}, "ip": {"mode": "drop"}}}),
     )
     .await;

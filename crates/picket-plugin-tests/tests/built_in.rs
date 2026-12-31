@@ -307,7 +307,7 @@ async fn the_plugin_stays_where_the_built_in_module_cant_go_on() {
     // Settings that the built-in module takes clear the way.
     let edit = |config: Value| {
         json!({"id": "list", "name": "The list", "module": "http", "enabled": true, "config": config,
-            "trigger": {"kind": "cron", "cron": "0 0 1 1 *"}, "files": [{"match": "response", "feed": {"format": "plain"}}]})
+            "trigger": {"kind": "cron", "cron": picket_core::clock::far_away_schedule()}, "files": [{"match": "response", "feed": {"format": "plain"}}]})
     };
     let (status, body) = c
         .send(

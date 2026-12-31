@@ -127,7 +127,7 @@ async fn test_now_tests_the_committed_config() {
         picket_lookup::SelfTest {
             name: "malware.testcategory.example".into(),
             expect: picket_lookup::Expect::Block,
-            cron: "0 0 1 1 *".into(),
+            cron: picket_core::clock::far_away_schedule(),
         },
         |_cfg, _name, _n| {
             Box::pin(async {

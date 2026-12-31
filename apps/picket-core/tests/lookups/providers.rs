@@ -3,6 +3,8 @@
 
 use super::*;
 
+use picket_core::clock::far_away_schedule;
+
 /// Self-tests (providers.md §4; build-and-test.md §5 "Lookup self-tests"): a wrong verdict is
 /// tested again; a second wrong verdict raises `lookup_self_test_failed` with the answer's detail
 /// and the flush action; an error while it is raised keeps it raised; the next pass resolves it.
@@ -16,7 +18,7 @@ async fn self_tests_raise_on_two_wrong_verdicts_and_resolve() {
         SelfTest {
             name: "malware.testcategory.example".into(),
             expect: Expect::Block,
-            cron: "0 0 1 1 *".into(),
+            cron: far_away_schedule(),
         },
         move |_cfg, _name, _n| {
             let m = m2.load(Ordering::SeqCst);
@@ -104,7 +106,7 @@ async fn self_test_errors_show_their_reason_and_alert_when_confirmed() {
         SelfTest {
             name: "malware.testcategory.example".into(),
             expect: Expect::Block,
-            cron: "0 0 1 1 *".into(),
+            cron: far_away_schedule(),
         },
         move |_cfg, _name, _n| {
             // 0: the expected Block; 1: the call fails; 2: a wrong verdict (Clean).
@@ -762,7 +764,7 @@ async fn removing_a_failed_self_test_resolves_its_alert() {
         SelfTest {
             name: "malware.testcategory.example".into(),
             expect: Expect::Block,
-            cron: "0 0 1 1 *".into(),
+            cron: far_away_schedule(),
         },
         |_cfg, _name, _n| {
             Box::pin(async {
@@ -813,7 +815,7 @@ async fn a_settings_only_save_runs_the_self_test() {
         SelfTest {
             name: "malware.testcategory.example".into(),
             expect: Expect::Block,
-            cron: "0 0 1 1 *".into(),
+            cron: far_away_schedule(),
         },
         |_cfg, _name, _n| {
             Box::pin(async move {
@@ -1150,7 +1152,7 @@ async fn lookup_provider_down_refreshes_retry_time_and_per_sender_status_in_plac
 }
 
 /// A provider saved while its self-test runs is tested again with the new settings: the end of the
-/// first test doesn't replace the second save's request (the next scheduled test is on 1 January).
+/// first test doesn't replace the second save's request (the next scheduled test is months away).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_save_during_a_self_test_is_tested_too() {
     let release = Arc::new(tokio::sync::Notify::new());
@@ -1160,7 +1162,7 @@ async fn a_save_during_a_self_test_is_tested_too() {
         SelfTest {
             name: "malware.testcategory.example".into(),
             expect: Expect::Block,
-            cron: "0 0 1 1 *".into(),
+            cron: far_away_schedule(),
         },
         move |_cfg, _name, n| {
             let gate = gate.clone();
@@ -1208,7 +1210,7 @@ async fn a_save_during_a_self_test_is_tested_too() {
 }
 
 /// A save whose test the provider refused (nothing to judge) is tested again 5 min later, not at
-/// the next scheduled time (1 January).
+/// the next scheduled time (months away).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_saves_refused_self_test_runs_again() {
     let time = picket_core::clock::ManualTime::starting_at("2026-06-05T06:07:08Z".parse().unwrap());
@@ -1217,7 +1219,7 @@ async fn a_saves_refused_self_test_runs_again() {
         SelfTest {
             name: "malware.testcategory.example".into(),
             expect: Expect::Block,
-            cron: "0 0 1 1 *".into(),
+            cron: far_away_schedule(),
         },
         |_cfg, _name, n| {
             Box::pin(async move {

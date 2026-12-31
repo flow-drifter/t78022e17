@@ -10,6 +10,7 @@ use crate::common;
 
 use common::Core;
 use common::feeds::{check_provider, ui, wait_until};
+use picket_core::clock::far_away_schedule;
 use picket_download::store::{Expect, Schedule, StoreError};
 use picket_download::{CheckError, Ctx, DownloadModule, FileCheck, Normalized, ProviderCheck, Req};
 use picket_provider_sdk::testkit::{Reply, TestServer};
@@ -207,7 +208,7 @@ fn def(id: &str, url: &str, enabled: bool) -> Value {
     json!({
         "id": id, "name": id, "module": "renewing", "enabled": enabled,
         "config": {"url": url, "refresh_token": "${secret:seed}"},
-        "trigger": {"kind": "cron", "cron": "0 0 1 1 *"}
+        "trigger": {"kind": "cron", "cron": far_away_schedule()}
     })
 }
 

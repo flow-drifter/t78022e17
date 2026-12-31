@@ -8,6 +8,7 @@ use crate::common;
 
 use common::Core;
 use common::feeds::{check_provider, config_seen, open_entry_keys, ui, wait_until};
+use picket_core::clock::far_away_schedule;
 use picket_download::{
     CheckError, CheckOutcome, Ctx, DownloadModule, FileCheck, Listing, Normalized, ProviderCheck, Req,
 };
@@ -260,7 +261,7 @@ async fn start_with(source: &Arc<Mutex<Source>>, config: Value, files: Value) ->
     let r = ui(&c, Method::POST, "/feed-providers")
         .json(&json!({
             "id": "src", "name": "src", "module": "folder", "config": config, "files": files,
-            "trigger": {"kind": "cron", "cron": "0 0 1 1 *"}
+            "trigger": {"kind": "cron", "cron": far_away_schedule()}
         }))
         .send()
         .await
