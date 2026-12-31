@@ -1,5 +1,5 @@
-//! HaGeZi's lists moved from GitHub to the author's mirror on GitLab. The data of each earlier release,
-//! with providers of its own turned into ones of that repository, goes through the upgrade
+//! HaGeZi's lists moved from GitHub to the author's mirror on GitLab. The data of each release before
+//! that, with providers of its own turned into ones of that repository, goes through the upgrade
 //! (`db/upgrades/core_119.rs`).
 // until-floor: 1.0.4
 
@@ -315,7 +315,13 @@ async fn moved(r: &Release) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hagezis_providers_read_the_mirror_after_the_upgrade() {
-    for r in earlier() {
-        moved(&r).await;
+    // A later release has moved them already.
+    let before: Vec<Release> = earlier()
+        .into_iter()
+        .filter(|r| r.about["schema"]["core"] == 119)
+        .collect();
+    assert!(!before.is_empty());
+    for r in &before {
+        moved(r).await;
     }
 }
