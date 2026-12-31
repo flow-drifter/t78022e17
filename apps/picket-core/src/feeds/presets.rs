@@ -1,6 +1,6 @@
 //! Bundled feed presets, shipped in `data/feed-presets.json` and compiled in:
-//! each a feed provider with its feeds (HaGeZi TIF and Ultimate, an `http` provider each; OISD big
-//! and the AdGuard DNS filter, `github` providers; the alphaMountain community
+//! each a feed provider with its feeds (HaGeZi TIF and Ultimate as two feeds of one `gitlab`
+//! provider; OISD big and the AdGuard DNS filter, `github` providers; the alphaMountain community
 //! threat 1000 list with `dns: aggregate`; FireHOL level 1; Emerging Threats Open, an
 //! `emerging_threats` provider over the ET Open Suricata ruleset shared by the blocklist, IDS
 //! alert, and IDS-only presets), each provider's `files` selecting just its own feeds,
@@ -35,9 +35,6 @@
 //! `409 Conflict` before anything changes: ids never change, so the admin keeps theirs or
 //! deletes it first. The decision and the provider's update are one config transaction, so a
 //! concurrent edit of the provider's source can't slip between them.
-//!
-//! A `retired` preset is no longer offered or installed. It stays in the file because providers
-//! installed from it name it and inherit its source: without it they couldn't be saved.
 
 use std::sync::OnceLock;
 
@@ -56,10 +53,6 @@ const PRESETS_JSON: &str = include_str!("../../data/feed-presets.json");
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Preset {
     pub id: String,
-    /// No longer offered, only known to the providers that name it (module docs).
-    #[serde(default, skip_serializing)]
-    #[schemars(skip)]
-    pub retired: bool,
     pub title: String,
     pub description: String,
     /// The feed provider it creates (editable), whose `files` select its feeds.
@@ -76,8 +69,8 @@ pub struct Preset {
     pub bundle: Option<String>,
 }
 
-/// Every preset, the retired ones included.
-fn all() -> &'static [Preset] {
+/// Every preset.
+pub fn all() -> &'static [Preset] {
     static P: OnceLock<Vec<Preset>> = OnceLock::new();
     P.get_or_init(|| match serde_json::from_str(PRESETS_JSON) {
         Ok(v) => v,
@@ -88,14 +81,8 @@ fn all() -> &'static [Preset] {
     })
 }
 
-/// A preset by its id, a retired one included.
 pub fn get(id: &str) -> Option<&'static Preset> {
     all().iter().find(|p| p.id == id)
-}
-
-/// The presets to install.
-pub fn offered() -> impl Iterator<Item = &'static Preset> {
-    all().iter().filter(|p| !p.retired)
 }
 
 /// A preset with whether it is installed (its provider or manual feed exists).
@@ -477,7 +464,7 @@ fn source_label(reg: &picket_download::Registry, p: &FeedProviderDef) -> String 
         .unwrap_or_else(|| "an unknown source".into());
     match (p.module.as_str(), p.config.get("branch").and_then(Value::as_str)) {
         (_, Some(b)) => format!("{loc} (branch {b})"),
-        ("github", None) => format!("{loc} (default branch)"),
+        ("github" | "gitlab", None) => format!("{loc} (default branch)"),
         _ => loc,
     }
 }
@@ -750,9 +737,7 @@ fn provider_step(
 
 /// Installs (or restores) a preset.
 pub async fn install(state: &SharedState, id: &str, actor: Actor) -> CoreResult<Installed> {
-    let p = offered()
-        .find(|p| p.id == id)
-        .ok_or_else(|| CoreError::NotFound(format!("no feed preset {id:?}")))?;
+    let p = get(id).ok_or_else(|| CoreError::NotFound(format!("no feed preset {id:?}")))?;
     let mut out = Installed::default();
     let model = state.config.model().await?;
     if let Some(pv) = &p.provider {
@@ -1057,11 +1042,11 @@ mod tests {
         let p = get("hagezi").unwrap();
         let mut m = crate::config::Model::default();
         assert!(!installed(p, &m));
-        let mut cur = provider("github", serde_json::json!({"owner": "someone", "repo": "lists"}));
+        let mut cur = provider("gitlab", serde_json::json!({"project": "someone/lists"}));
         cur.id = "hagezi".into();
         m.feed_providers.insert("hagezi".into(), cur.clone());
-        assert!(!installed(p, &m), "same id and module, another repository");
-        cur.config = serde_json::json!({"owner": "hagezi", "repo": "dns-blocklists"});
+        assert!(!installed(p, &m), "same id and module, another project");
+        cur.config = serde_json::json!({"project": "HaGeZi/mirror", "folder": "dns-blocklists"});
         m.feed_providers.insert("hagezi".into(), cur);
         assert!(installed(p, &m));
     }
@@ -1347,9 +1332,7 @@ mod tests {
     #[test]
     fn presets_parse_and_validate() {
         let p = all();
-        assert_eq!(p.len(), 12);
-        let retired: Vec<&str> = p.iter().filter(|x| x.retired).map(|x| x.id.as_str()).collect();
-        assert_eq!(retired, ["hagezi"]);
+        assert_eq!(p.len(), 10);
         let mut providers_by_preset: std::collections::BTreeMap<String, FeedProviderDef> = Default::default();
         let reg = crate::modules::download::builtin();
         let mut cats: Vec<(String, String)> = Vec::new();
@@ -1431,7 +1414,6 @@ mod tests {
         }
         for (k, cat) in [
             ("hagezi:adblock/tif.txt", "security"),
-            ("hagezi-tif:response", "security"),
             ("alphamountain-threat-1000:community-threat-1000", "security"),
             ("firehol-level1:response", "security"),
             ("emerging-threats-open:rules/emerging-malware.rules", "security"),
@@ -1476,7 +1458,6 @@ mod tests {
             ("private-ipv6", "security"),
             ("adguard-dns-filter:Filters/filter.txt", "privacy"),
             ("hagezi:adblock/ultimate.txt", "mixed"),
-            ("hagezi-ultimate:response", "mixed"),
             ("oisd-big:abp_big.txt", "mixed"),
         ] {
             assert!(cats.contains(&(k.to_string(), cat.to_string())), "{k} {cat}");

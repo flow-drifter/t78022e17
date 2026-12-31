@@ -115,6 +115,9 @@ describe("a provider's glob", () => {
     const providers = request<{ items: { id: string; module: string; config: Record<string, unknown> }[] }>("GET", "/feed-providers").body.items;
     expect([...new Set(providers.map((p) => p.module))].sort()).toEqual(modules);
 
+    expect(providers.find((p) => p.id === "hagezi")).toMatchObject({
+      module: "gitlab", preset: { id: "hagezi" }, config: { project: "hagezi/mirror", folder: "dns-blocklists" },
+    });
     expect(providers.find((p) => p.id === "emerging-threats")?.config.suricata_version).toBe("8.0.7");
 
     type Listing = { items: { file: string; selected: boolean }[] };

@@ -27,6 +27,8 @@ type SourceField =
   | "url"
   | "owner"
   | "repo"
+  | "project"
+  | "folder"
   | "branch"
   | "token"
   | "archive"
@@ -51,6 +53,8 @@ const AUTH_SCHEME_OPTIONS = [
   { value: "Basic", label: "Basic" },
   { value: "Token", label: "Token" },
 ] as const;
+
+const GITLAB_SERVER = "https://gitlab.com";
 
 const CREDENTIAL_CONFIG_KEYS = new Set(["token", "headers"]);
 const SECRET_REF_FRAGMENT = /\$\{secret:[^}]*\}/;
@@ -114,8 +118,9 @@ function headerMap(rows: Header[]) {
   );
 }
 
-function configValue(key: string, raw: string) {
+function configValue(moduleId: string | undefined, key: string, raw: string) {
   const value = raw.trim();
+  if (moduleId === "gitlab" && key === "base_url") return value || GITLAB_SERVER;
   if (key === "min_risk_score") {
     const score = Number(value || "7");
     if (!Number.isFinite(score) || score < 0 || score > 10) {
@@ -158,6 +163,7 @@ const REQUIRED_SOURCE_FIELDS: Record<string, readonly { key: SourceField; messag
     { key: "owner", message: "Enter a repository owner." },
     { key: "repo", message: "Enter a repository name." },
   ],
+  gitlab: [{ key: "project", message: "Enter a project path." }],
 };
 
 export function validateProviderSourceDraft(
@@ -219,7 +225,7 @@ export function applySource(stored: FeedProviderDef, draft: SourceDraft): FeedPr
 
   const changes = { ...asRecord(stored.config) };
   for (const key of resetConfig ?? []) Reflect.deleteProperty(changes, key);
-  for (const [key, raw] of Object.entries(config ?? {})) changes[key] = configValue(key, raw);
+  for (const [key, raw] of Object.entries(config ?? {})) changes[key] = configValue(stored.module, key, raw);
   applyMispEdits(changes, misp);
   if (headers) changes.headers = merge3(headers.base, headerMap(headers.rows), asRecord(changes.headers));
   next.config = changes;
@@ -484,6 +490,10 @@ function MispFiltersSection({
   );
 }
 
+function DestinationWarning() {
+  return <Note severity="warning">Check the destination before saving. The new URL will receive the selected credentials.</Note>;
+}
+
 function CustomHeaderRow({
   row,
   index,
@@ -610,7 +620,7 @@ function ProviderHeadersSection({
   return (
     <>
       {draft.config?.url !== undefined && headers.some((h) => h.value && !literal(h.name)) && (
-        <Note severity="warning">Check the destination before saving. The new URL will receive the selected credentials.</Note>
+        <DestinationWarning />
       )}
       {headersInfo.wrap && headersInfo.overridden && (
         <div className="field-source">
@@ -870,7 +880,31 @@ export function ProviderSource({
     onChange(next);
   }
 
-  const token = field("token");
+  function renderTokenField(label: string, hint?: string) {
+    const token = field("token");
+    return wrapMaybeInherited(
+      "token",
+      label,
+      inheritance,
+      draft,
+      resetConfigKey,
+      <>
+        <CredentialSelect
+          label="Credential secret"
+          raw={token.value}
+          rememberedScheme=""
+          optional
+          secrets={secrets.data}
+          secretsConfirmed={secretsConfirmed}
+          onChangeValue={(value) => token.onChange(value)}
+          onOpenNested={onOpenNested}
+        />
+        {hint && <p className="hint">{hint}</p>}
+      </>,
+      "div",
+    );
+  }
+
   const archive = field("archive", "auto");
 
   return (
@@ -881,23 +915,19 @@ export function ProviderSource({
           {renderTextField("owner", "Repository owner", "org-name")}
           {renderTextField("repo", "Repository name", "lists")}
           {renderTextField("branch", "Branch (optional)", "main")}
-          {wrapMaybeInherited(
-            "token",
-            "GitHub token secret (optional)",
-            inheritance,
-            draft,
-            resetConfigKey,
-            <CredentialSelect
-              label="Credential secret"
-              raw={token.value}
-              rememberedScheme=""
-              optional
-              secrets={secrets.data}
-              secretsConfirmed={secretsConfirmed}
-              onChangeValue={(value) => token.onChange(value)}
-              onOpenNested={onOpenNested}
-            />,
-            "div",
+          {renderTokenField("GitHub token secret (optional)")}
+        </>
+      )}
+      {module === "gitlab" && (
+        <>
+          {draft.config?.base_url !== undefined && field("token").value && <DestinationWarning />}
+          {renderTextField("base_url", "GitLab server", GITLAB_SERVER, GITLAB_SERVER)}
+          {renderTextField("project", "Project path", "group/project")}
+          {renderTextField("branch", "Branch (optional)", "main")}
+          {renderTextField("folder", "Folder (optional)", "lists")}
+          {renderTokenField(
+            "GitLab token secret (optional)",
+            "A token needs the scopes read_api and read_repository. Without one, gitlab.com allows only a few requests an hour.",
           )}
         </>
       )}

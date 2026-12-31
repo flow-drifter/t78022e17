@@ -681,7 +681,7 @@ function changedSourceFields(source: SourceDraft, next: SourceDraft): Set<string
 
 /** Before Core has said which modules it has, the built-in ones. */
 function moduleOptions(modules: readonly Pick<ModuleInfo, "id" | "waiting">[] | undefined) {
-  const ids = modules?.length ? modules.filter((m) => !m.waiting).map((m) => m.id) : ["http", "github", "emerging_threats", "alphamountain_threat_1000", "misp"];
+  const ids = modules?.length ? modules.filter((m) => !m.waiting).map((m) => m.id) : ["http", "github", "gitlab", "emerging_threats", "alphamountain_threat_1000", "misp"];
   return ids.map((id) => ({ value: id, label: escapeControl(id) }));
 }
 
@@ -906,7 +906,7 @@ function CreateProviderPanel({
               placeholder="My feed source"
             />
           </Field>
-          <Field label="Module" help="Where the files come from: a web address, a GitHub repository, a MISP server or one of the built-in sources.">
+          <Field label="Module" help="Where the files come from: a web address, a GitHub or GitLab repository, a MISP server or one of the built-in sources.">
             <Choice
               label="Module"
               value={moduleId}

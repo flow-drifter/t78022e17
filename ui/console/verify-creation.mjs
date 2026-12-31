@@ -111,6 +111,22 @@ try {
   await page.waitForURL(/#zones\//);
   console.log("Nested creation, inline errors, cancellation and draft restoration passed");
 
+  await open("new/providers");
+  await field("Name").fill("Group lists");
+  await choose("Source", "GitLab");
+  assert.equal(await field("GitLab server").inputValue(), "https://gitlab.com");
+  await field("Project path").fill("lists");
+  await button("Create feed provider").click();
+  assert.match(await panel.getByRole("alert").innerText(), /group\/project/);
+  await field("Project path").fill("group/sub/lists");
+  await field("Folder").fill("dns");
+  await button("Create feed provider").click();
+  await page.waitForURL(/#providers\//);
+  await panel.getByRole("tab", { name: "Settings", exact: true }).click();
+  assert.equal(await field("Project path").inputValue(), "group/sub/lists");
+  assert.equal(await field("Folder").inputValue(), "dns");
+  console.log("GitLab source passed");
+
   await open("providers/hagezi/files");
   await field("Select examples/community.rules").check();
   await field("Select examples/domains.txt").check();

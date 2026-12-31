@@ -246,8 +246,8 @@ function applyPresetUpdate(page: Area, own: Values, next: Values, value?: string
 }
 
 function applySourceUpdate(next: Values, value?: string | string[]) {
-  if (value === "GitHub") next.pattern = ["*.txt"];
-  for (const field of ["preset", "url", "repo", "branch"]) Reflect.deleteProperty(next, field);
+  if (value === "GitHub" || value === "GitLab") next.pattern = ["*.txt"];
+  for (const field of ["preset", "url", "repo", "server", "project", "branch", "folder"]) Reflect.deleteProperty(next, field);
 }
 
 function applyTransportUpdate(next: Values, own: Values, baseline: Values, value?: string | string[]) {
@@ -359,7 +359,7 @@ function validateCatalogFieldValue(params: {
   if (isMissingRequiredValue(field, value)) throw new FieldError(field.label, "Enter a value for " + field.label + ".");
   validateFieldFormat(field, value, data);
   if (typeof value === "string" && Object.hasOwn(own, field.key)) {
-    if (field.key === "branch" && !value.trim()) delete values.branch;
+    if ((field.key === "branch" || field.key === "server") && !value.trim()) Reflect.deleteProperty(values, field.key);
     else values[field.key] = value.trim();
   }
 }
@@ -398,6 +398,16 @@ function validateAlphaMountain(draft: Values) {
   }
 }
 
+function validateGitLab(draft: Values) {
+  const server = String(draft.server ?? "").trim();
+  if (server) {
+    validateHttpsUrl("GitLab server", server, "Enter an HTTPS server URL without credentials, query or fragment.", true);
+  }
+  if (!/^[^/\s]+(?:\/[^/\s]+)+$/.test(String(draft.project).trim())) {
+    throw new FieldError("Project path", "Enter the project with its groups, such as group/project.");
+  }
+}
+
 function validateProviderSave(values: Values, draft: Values) {
   validateHeader(values);
   if (draft.source === "HTTP") {
@@ -419,6 +429,10 @@ function validateProviderSave(values: Values, draft: Values) {
       "Enter an HTTPS MISP server URL without credentials, query or fragment.",
       true,
     );
+    return;
+  }
+  if (draft.source === "GitLab") {
+    validateGitLab(draft);
     return;
   }
   if (!/^[^/\s]+\/[^/\s]+$/.test(String(draft.repo))) {

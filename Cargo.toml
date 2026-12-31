@@ -7,10 +7,12 @@ members = [
     "crates/picket-bundle",
     "crates/picket-provider-sdk",
     "crates/picket-download",
+    "crates/picket-git",
     "crates/picket-lookup",
     "providers/download/alphamountain_threat_1000",
     "providers/download/emerging_threats",
     "providers/download/github",
+    "providers/download/gitlab",
     "providers/download/http",
     "providers/download/misp",
     "providers/lookup/dns",
@@ -88,6 +90,8 @@ picket-download = { path = "crates/picket-download" }
 picket-download-alphamountain = { path = "providers/download/alphamountain_threat_1000" }
 picket-download-emerging-threats = { path = "providers/download/emerging_threats" }
 picket-download-github = { path = "providers/download/github" }
+picket-download-gitlab = { path = "providers/download/gitlab" }
+picket-git = { path = "crates/picket-git" }
 picket-download-http = { path = "providers/download/http" }
 picket-download-misp = { path = "providers/download/misp" }
 picket-lookup-dns = { path = "providers/lookup/dns" }

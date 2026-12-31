@@ -25,6 +25,8 @@ pub mod bundles;
 pub mod edge;
 pub mod feeds;
 pub mod github;
+#[path = "../../../../providers/download/gitlab/src/tests/fake.rs"]
+pub mod gitlab;
 pub mod logs;
 pub mod prom;
 pub mod proxy;

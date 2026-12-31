@@ -901,6 +901,63 @@
     },
     {
       "config_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "A `gitlab` feed provider's settings.",
+        "properties": {
+          "base_url": {
+            "default": "https://gitlab.com",
+            "description": "The GitLab server's `https://` address.",
+            "type": "string"
+          },
+          "branch": {
+            "description": "The branch to follow; left out: the project's default branch. Tags are never followed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "folder": {
+            "description": "The folder whose files the provider has; `files` are paths in it. Left out: the whole repository.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
+            "description": "The project's path with its groups, such as `group/project`.",
+            "type": "string"
+          },
+          "token": {
+            "description": "A GitLab access token with the scopes `read_api` and `read_repository`, as `${secret:name}`;\nsent to this server only.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "project"
+        ],
+        "title": "Config",
+        "type": "object"
+      },
+      "default_feed": {
+        "format": "adblock"
+      },
+      "fixed_file": null,
+      "formats": [
+        "adblock",
+        "hosts",
+        "plain",
+        "suricata",
+        "misp-warninglist"
+      ],
+      "id": "gitlab",
+      "lists_files": true
+    },
+    {
+      "config_schema": {
         "$defs": {
           "Format": {
             "enum": [
@@ -1399,51 +1456,37 @@
   "/feed-presets": [
     {
       "bundle": "block-common",
-      "description": "Threat domains (malware, phishing, scam) in adblock syntax, from the author's mirror on GitLab.",
-      "id": "hagezi-tif",
+      "description": "Two feeds of one GitLab provider: threat domains (malware, phishing, scam), and ads, tracking, telemetry, phishing and malware (adblock syntax).",
+      "id": "hagezi",
       "installed": false,
       "provider": {
         "config": {
-          "url": "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/tif.txt"
+          "folder": "dns-blocklists",
+          "project": "hagezi/mirror"
         },
         "files": [
           {
             "feed": {
               "category": "security",
-              "format": "adblock"
+              "format": "adblock",
+              "name": "HaGeZi Threat Intelligence Feeds"
             },
-            "match": "response"
-          }
-        ],
-        "id": "hagezi-tif",
-        "module": "http",
-        "name": "HaGeZi Threat Intelligence Feeds"
-      },
-      "title": "HaGeZi Threat Intelligence Feeds"
-    },
-    {
-      "bundle": "block-common",
-      "description": "Ads, tracking, telemetry, phishing and malware in adblock syntax, from the author's mirror on GitLab.",
-      "id": "hagezi-ultimate",
-      "installed": false,
-      "provider": {
-        "config": {
-          "url": "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/ultimate.txt"
-        },
-        "files": [
+            "match": "adblock/tif.txt"
+          },
           {
             "feed": {
               "category": "mixed",
-              "format": "adblock"
+              "format": "adblock",
+              "name": "HaGeZi Multi ULTIMATE"
             },
-            "match": "response"
+            "match": "adblock/ultimate.txt"
           }
         ],
-        "id": "hagezi-ultimate",
-        "module": "http",
-        "name": "HaGeZi Multi ULTIMATE"
+        "id": "hagezi",
+        "module": "gitlab",
+        "name": "HaGeZi DNS blocklists"
       },
-      "title": "HaGeZi Multi ULTIMATE"
+      "title": "HaGeZi Threat Intelligence Feeds and Multi ULTIMATE"
     },
     {
       "bundle": "block-common",

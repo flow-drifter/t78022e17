@@ -37,11 +37,11 @@ fn without_version_alerts(mut answers: Value) -> Value {
     answers
 }
 
-struct Release {
+pub(super) struct Release {
     dir: PathBuf,
-    version: String,
-    about: Value,
-    answers: Value,
+    pub(super) version: String,
+    pub(super) about: Value,
+    pub(super) answers: Value,
 }
 
 fn root() -> PathBuf {
@@ -54,7 +54,7 @@ fn json(path: &Path) -> Value {
 }
 
 /// The releases this one has to upgrade from: from the floor up to the one before it.
-fn earlier() -> Vec<Release> {
+pub(super) fn earlier() -> Vec<Release> {
     let policy = json(&root().join("packaging/upgrade.json"));
     let mut listed: Vec<String> = serde_json::from_value(policy["releases"].clone()).unwrap();
     let floor = listed.iter().position(|v| *v == policy["upgrade_floor"]).unwrap();
@@ -133,7 +133,7 @@ fn plain_http(dir: &Path) {
     db.execute(row, []).unwrap();
 }
 
-fn init_outcome(dir: &Path) -> InitOutcome {
+pub(super) fn init_outcome(dir: &Path) -> InitOutcome {
     InitOutcome {
         marker: picket_core::instance::require_marker(dir).unwrap(),
         password: String::new(),
@@ -144,7 +144,7 @@ fn init_outcome(dir: &Path) -> InitOutcome {
 }
 
 /// At the time of the recording: retention would delete the logs otherwise, sooner or later.
-fn options(r: &Release) -> StartOptions {
+pub(super) fn options(r: &Release) -> StartOptions {
     let at = r.about["recorded_at"].as_str().unwrap().parse().unwrap();
     StartOptions {
         release_dir: "/nonexistent/picket-core/edge".into(),
@@ -153,20 +153,26 @@ fn options(r: &Release) -> StartOptions {
     }
 }
 
+/// The data directory the release left behind.
+pub(super) async fn unpacked(r: &Release) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let unpacked = tokio::process::Command::new("tar")
+        .args(["--strip-components=1", "--no-same-owner", "-xzf"])
+        .arg(r.dir.join("core.tar.gz"))
+        .arg("-C")
+        .arg(dir.path())
+        .status()
+        .await
+        .unwrap();
+    assert!(unpacked.success());
+    plain_http(dir.path());
+    dir
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn data_of_every_supported_release_is_upgraded() {
     for r in earlier() {
-        let dir = tempfile::tempdir().unwrap();
-        let unpacked = tokio::process::Command::new("tar")
-            .args(["--strip-components=1", "--no-same-owner", "-xzf"])
-            .arg(r.dir.join("core.tar.gz"))
-            .arg("-C")
-            .arg(dir.path())
-            .status()
-            .await
-            .unwrap();
-        assert!(unpacked.success());
-        plain_http(dir.path());
+        let dir = unpacked(&r).await;
         let marker = init_outcome(dir.path());
         assert_eq!(marker.marker.confirmed_release, r.version);
         let c = common::start_core_in(dir, marker, options(&r)).await;

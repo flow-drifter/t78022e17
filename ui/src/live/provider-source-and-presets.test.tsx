@@ -373,6 +373,14 @@ describe("HTTP auth schemes, MISP filters, gateway-only proxies, and required fi
     expect(within(dialog).getByText("Select an SQS queue.")).toBeInTheDocument();
     expect(api.calls.filter((c) => c.method === "POST" && c.path === "/feed-providers")).toHaveLength(0);
 
+    // Switch to GitLab -> requires a project; its server is gitlab.com unless another is entered.
+    await chooseComboboxOption("Module", "gitlab");
+    expect(within(dialog).queryByText("Enter a repository owner.")).toBeNull();
+    expect(within(dialog).getByLabelText("GitLab server")).toHaveValue("https://gitlab.com");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create provider" }));
+    expect(await within(dialog).findByText("Enter a project path.")).toBeInTheDocument();
+    expect(api.calls.filter((c) => c.method === "POST" && c.path === "/feed-providers")).toHaveLength(0);
+
     // Switch back to HTTP with valid URL and learned schedule -> corrected submission succeeds.
     fireEvent.click(within(dialog).getByRole("combobox", { name: "Module" }));
     const httpOpt = await screen.findByRole("option", { name: "http" });
@@ -587,6 +595,56 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
     expect(await screen.findByLabelText<HTMLInputElement>("Repository owner")).toHaveValue("hagezi");
     expect(screen.getByLabelText<HTMLInputElement>("Repository name")).toHaveValue("dns-blocklists");
     expect(screen.queryByText(/Using preset/)).toBeNull();
+  });
+
+  it("creates a GitLab provider from the project and folder alone, and resets its inherited fields one by one", async () => {
+    const created: FeedProviderDef[] = [];
+    mockApi([
+      { path: "/feed-providers", method: "GET", body: () => ({ items: created }) },
+      { path: "/feed-providers", method: "POST", body: (c: Call) => { created.push(c.body as FeedProviderDef); return c.body; } },
+      { path: "/download-modules", body: [{ id: "gitlab", lists_files: true }, { id: "http", lists_files: false }] },
+    ]);
+    const { unmount } = renderLive("/new/feed-providers");
+    const dialog = await screen.findByRole("dialog", { name: "New feed provider" });
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Lists" } });
+    await chooseComboboxOption("Module", "gitlab");
+    fireEvent.change(within(dialog).getByLabelText("Project path"), { target: { value: " group/sub/lists " } });
+    fireEvent.change(within(dialog).getByLabelText("Folder (optional)"), { target: { value: "dns" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create provider" }));
+    await waitFor(() => expect(created).toHaveLength(1));
+    expect(created[0]).toMatchObject({ name: "Lists", module: "gitlab" });
+    expect(created[0]?.config).toEqual({ project: "group/sub/lists", folder: "dns" });
+    unmount();
+
+    const inherited = { base_url: "https://gitlab.com", project: "hagezi/mirror", folder: "dns-blocklists" };
+    const mock = mockPresetProvider({
+      stored: {
+        id: "hagezi", name: "HaGeZi", module: "gitlab", enabled: true, preset: { id: "hagezi" },
+        config: { base_url: "https://gitlab.example", folder: "other" },
+      },
+      inheritedConfig: inherited,
+      provenance: (storedCfg) => ({
+        "config.base_url": Object.hasOwn(storedCfg, "base_url")
+          ? { source: "override", inherited: inherited.base_url, inherited_from: "default" }
+          : { source: "default" },
+        "config.project": { source: "preset" },
+        "config.folder": Object.hasOwn(storedCfg, "folder")
+          ? { source: "override", inherited: inherited.folder, inherited_from: "preset" }
+          : { source: "preset" },
+      }),
+    });
+    renderLive("/feed-providers/hagezi/settings");
+    expect(await screen.findByRole("group", { name: "Project path · Preset" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Reset Folder (optional) to preset" }));
+    expect(screen.getByLabelText("Folder (optional)")).toHaveValue("dns-blocklists");
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Provider saved")).toBeInTheDocument();
+    expect(mock.stored().config).toEqual({ base_url: "https://gitlab.example" });
+
+    fireEvent.click(within(screen.getByRole("group", { name: "GitLab server · Overridden" })).getByRole("button", { name: /Reset/ }));
+    expect(screen.getByLabelText("GitLab server")).toHaveValue("https://gitlab.com");
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(mock.stored().config).toEqual({}));
   });
 
   it("labels Core defaults distinctly from preset fields, masks secret tooltips, and detaches without pinning defaults", async () => {

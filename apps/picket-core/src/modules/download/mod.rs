@@ -4,6 +4,7 @@ pub use picket_download::*;
 pub use picket_download_alphamountain as alphamountain_threat_1000;
 pub use picket_download_emerging_threats as emerging_threats;
 pub use picket_download_github as github;
+pub use picket_download_gitlab as gitlab;
 pub use picket_download_http as http;
 pub use picket_download_misp as misp;
 
@@ -11,6 +12,7 @@ pub const MODULE_IDS: &[&str] = &[
     "alphamountain_threat_1000",
     "emerging_threats",
     "github",
+    "gitlab",
     "http",
     "misp",
 ];
@@ -20,6 +22,7 @@ pub fn all_modules() -> Vec<std::sync::Arc<dyn DownloadModule>> {
         std::sync::Arc::new(alphamountain_threat_1000::Module),
         std::sync::Arc::new(emerging_threats::Module),
         std::sync::Arc::new(github::Module),
+        std::sync::Arc::new(gitlab::Module),
         std::sync::Arc::new(http::Module),
         std::sync::Arc::new(misp::Module),
     ]
@@ -61,6 +64,7 @@ mod tests {
                 "alphamountain_threat_1000",
                 "emerging_threats",
                 "github",
+                "gitlab",
                 "http",
                 "misp"
             ]
@@ -73,6 +77,7 @@ mod tests {
         }
         assert!(r.get("emerging_threats").unwrap().lists_files());
         assert!(r.get("github").unwrap().lists_files());
+        assert!(r.get("gitlab").unwrap().lists_files());
         assert!(!r.get("http").unwrap().lists_files());
         assert!(!r.get("alphamountain_threat_1000").unwrap().lists_files());
         assert!(r.get("misp").unwrap().lists_files());

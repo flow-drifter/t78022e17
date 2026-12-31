@@ -63,7 +63,7 @@ rationale (`Cargo.lock` net change: `438 -> 401` packages).
 | `argon2` | `picket-core` (shipped) | **Keep** | Memory-hard Argon2id password hashing for operator login credentials. |
 | `blake3` | `core`, `edge`, `api`, `bundle`, `release`, `edge-update`, `download` (shipped) | **Keep** | Fast cryptographic content hashing for bundles, blobs, and release artifacts. |
 | `sha2` | `core`, `api`, `provider-sdk`, `workload` (shipped), `rules` (dev) | **Keep** | SHA-256 digests for package manifests, TLS fingerprints, and external API checksums. |
-| `sha1` | `providers/download/github` (shipped), `picket-core` (dev) | **Keep / monitor** | Required only for Git blob SHA-1 object ID verification in the GitHub download provider and WebSocket RFC 6455 test handshake. |
+| `sha1` | `crates/picket-git` (shipped), `picket-core` (dev) | **Keep / monitor** | Required only for Git blob SHA-1 object ID verification in the GitHub download provider and WebSocket RFC 6455 test handshake. |
 | `minisign-verify` | `picket-core`, `picket-release` (shipped), `picket-edge-update` (dev) | **Keep** | Zero-dependency Ed25519/minisign release signature verifier (`[low-stars]` accepted). |
 | `minisign` | `core`, `edge`, `edge-update`, `release`, `fuzz/update` (dev & fuzz only) | **Keep** | Test-only minisign keygen and signing for release/updater test fixtures; never shipped. |
 | `rand` | `core`, `edge`, `api`, `lookup`, `rules`, `workload` (shipped & dev) | **Keep / monitor** | CSPRNG and test RNG (`0.10` direct; `0.9` remains transitive via `argon2` until `argon2` updates). |

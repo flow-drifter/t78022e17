@@ -1,11 +1,13 @@
 //! What download modules read from sources: git pkt-line `ls-refs` answers, the GitHub trees,
-//! commits and contents APIs, alphaMountain's CSV, Emerging Threats Open version/MD5 sidecars,
+//! commits and contents APIs, the GitLab tree and commits APIs, alphaMountain's CSV, Emerging Threats Open version/MD5 sidecars,
 //! HTTP header values (`Content-Range`, `Last-Modified`, `Retry-After`) and list date lines. Never
 //! panic; a tree's entries are repository paths.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use picket_core::modules::download::{alphamountain_threat_1000::csv, dates, emerging_threats, github, http};
+use picket_core::modules::download::{
+    alphamountain_threat_1000::csv, dates, emerging_threats, github, gitlab, http,
+};
 
 fuzz_target!(|data: &[u8]| {
     let _ = github::pktline::parse(data);
@@ -23,6 +25,14 @@ fuzz_target!(|data: &[u8]| {
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             );
         }
+    }
+    let _ = gitlab::parse_commits(data);
+    for (path, blob) in gitlab::parse_tree(data).unwrap_or_default() {
+        assert!(github::check_path(&path).is_ok(), "{path:?}");
+        assert!(
+            blob.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
     }
     let mut kept = 0u64;
     if let Ok(stats) = csv::convert(data, 7.0, |h| {

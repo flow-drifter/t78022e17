@@ -1,6 +1,6 @@
 // The demo's stand-in for what the Lists pages read and write beyond bundles: six
-// feed providers covering all bundled download modules (GitHub, HTTP, Emerging Threats Open,
-// alphaMountain, and MISP) with their checks and file listing, new feeds waiting for a review,
+// feed providers covering all bundled download modules (GitLab, GitHub, HTTP, Emerging
+// Threats Open, alphaMountain, and MISP) with their checks and file listing, new feeds waiting for a review,
 // a held update with its history, and the changes to a feed (saved, turned off or deleted),
 // answered the way core answers them.
 import { feedIntentView, feedView, providerIntentView } from "../src/test/feed-core";
@@ -81,8 +81,8 @@ function listsOf(s: DemoState): Lists {
   const mine = s.feeds.filter((f) => f.provider === "hagezi");
   l = {
     providers: [
-      { ...template, id: "hagezi", name: "HaGeZi", enabled: true, files: [{ match: "adblock/*.txt", feed: { format: "adblock" } }], exclude: ["adblock/legacy-*.txt", "adblock/doh.txt", "adblock/gambling.txt"] },
-      { ...template, id: "oisd-big", name: "OISD big", module: "http", enabled: true, config: { url: "https://big.oisd.nl/" }, files: [{ match: "response", feed: { format: "adblock" } }], exclude: [], trigger: { kind: "cron", cron: "17 */6 * * *", min_interval: "2m" } } as FeedProviderDef,
+      { ...template, id: "hagezi", name: "HaGeZi", module: "gitlab", preset: { id: "hagezi" }, enabled: true, config: { base_url: "https://gitlab.com", project: "hagezi/mirror", folder: "dns-blocklists" }, files: [{ match: "adblock/*.txt", feed: { format: "adblock" } }], exclude: ["adblock/legacy-*.txt", "adblock/doh.txt", "adblock/gambling.txt"] },
+      { ...template, id: "oisd-big", name: "OISD big", module: "github", preset: { id: "oisd-big" }, enabled: true, config: { owner: "sjhgvr", repo: "oisd", branch: "main" }, files: [{ match: "abp_big.txt", feed: { format: "adblock" } }], exclude: [], trigger: { kind: "cron", cron: "17 */6 * * *", min_interval: "2m" } } as FeedProviderDef,
       { ...template, id: "partner-threats", name: "Partner threat list", module: "http", enabled: true, config: { url: "https://lists.partner.example/threats.txt" }, files: [{ match: "response", feed: { category: "security", format: "adblock" } }], exclude: [], trigger: { kind: "sqs", queue: "lists", match: [{ path: "$.list", is: '== "threats"' }], min_interval: "2m", backstop: "1h" } } as FeedProviderDef,
       {
         ...template,
@@ -162,6 +162,7 @@ function listsOf(s: DemoState): Lists {
       ],
       "emerging-threats": ET_OPEN_LISTING,
       "misp-events": MISP_LISTING,
+      "oisd-big": ["abp_big.txt"],
     },
     intents: {},
   };
@@ -278,7 +279,7 @@ const SOURCE_VERSION = "1";
 function checks(now: number) {
   return Array.from({ length: 120 }, (_, i) => {
     const failed = i === 7 || i === 8;
-    return { id: 500 - i, t: iso(now - 22 * MIN - i * 35 * MIN), cause: i === 3 ? "check_now" : "trigger", ok: !failed, duration_ms: failed ? 30_000 : 380 + ((i * 37) % 240), error: failed ? "github: 503 Service Unavailable" : null };
+    return { id: 500 - i, t: iso(now - 22 * MIN - i * 35 * MIN), cause: i === 3 ? "check_now" : "trigger", ok: !failed, duration_ms: failed ? 30_000 : 380 + ((i * 37) % 240), error: failed ? "gitlab: 503 Service Unavailable" : null };
   });
 }
 

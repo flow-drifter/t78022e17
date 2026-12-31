@@ -603,6 +603,8 @@ describe("concurrent feed and feed provider settings conflict protection (#1303)
     expect(findProviderConflicts(base, rekeyed, moved)).toEqual(both);
     const github = (config: object) => ({ id: "p", name: "P", module: "github", config: { owner: "o", repo: "lists", ...config } });
     expect(findProviderConflicts(github({}), github({ repo: "other" }), github({ token: "${secret:t}" }))).toEqual(["config.repo", "config.token"]);
+    const gitlab = (config: object) => ({ id: "p", name: "P", module: "gitlab", config: { project: "g/lists", ...config } });
+    expect(findProviderConflicts(gitlab({}), gitlab({ project: "g/other" }), gitlab({ token: "${secret:t}" }))).toEqual(["config.project", "config.token"]);
     // A header that holds no secret goes to a new address without harm.
     expect(findProviderConflicts(base, moved, provider(headers({ Accept: "text/csv" })))).toEqual([]);
     expect(findProviderConflicts(base, moved, provider({}, { name: "Q" }))).toEqual([]);
