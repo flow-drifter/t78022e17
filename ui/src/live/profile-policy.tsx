@@ -1,5 +1,4 @@
 import { useMemo, type ReactNode } from "react";
-import { useLookupModules } from "@/api/queries/lookups";
 import type {
   BundleDef,
   EdgeView,
@@ -30,6 +29,7 @@ import {
   type ProfileValues,
 } from "@/features/profiles/model";
 import { deepEqual } from "@/lib/merge";
+import { hasOwnLookupForm } from "@/lib/plugins";
 import {
   BLOCK_RESPONSE,
   CATEGORY,
@@ -687,8 +687,10 @@ export function ProfileLookupProvidersField({
     () => new Map((lookupScopesCtx?.data?.items ?? []).map((item) => [item.provider, item])),
     [lookupScopesCtx?.data],
   );
-  const { data: modules, isPending: modulesPending } = useLookupModules();
-  const isPlugin = (id: string) => modules?.some((m) => m.plugin && m.id === byId.get(id)?.module) ?? false;
+  const isPlugin = (id: string) => {
+    const provider = byId.get(id);
+    return provider !== undefined && !hasOwnLookupForm(provider.module);
+  };
   const savedByProvider = useMemo(
     () => new Map((savedAttachments ?? []).map((a) => [a.provider, a])),
     [savedAttachments],
@@ -696,13 +698,12 @@ export function ProfileLookupProvidersField({
   // A saved provider that is gone stays listed, so that it can be removed.
   const providerOptions = useMemo(
     () => [
-      // The timing that a new one gets depends on its module.
-      ...providers.filter((p) => !modulesPending || values.lookup_providers.some((a) => a.provider === p.id)).flatMap((p) => (p.id ? [{ value: p.id, label: escapeControl(p.name || p.id), search: `${p.name} ${p.id}` }] : [])),
+      ...providers.flatMap((p) => (p.id ? [{ value: p.id, label: escapeControl(p.name || p.id), search: `${p.name} ${p.id}` }] : [])),
       ...values.lookup_providers
         .filter((a) => !byId.has(a.provider))
         .map((a) => ({ value: a.provider, label: escapeControl(a.provider) + (providersConfirmed ? " (unavailable)" : "") })),
     ],
-    [providers, values.lookup_providers, byId, providersConfirmed, modulesPending],
+    [providers, values.lookup_providers, byId, providersConfirmed],
   );
 
   const hasBeforeAnswer = values.lookup_providers.some((a) => a.timing === "before_answer");
