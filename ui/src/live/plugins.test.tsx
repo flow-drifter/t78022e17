@@ -417,7 +417,7 @@ describe("a plugin in the place of a built-in module", () => {
     expect(dialog).toHaveTextContent("It is checked again with:Mode: fast → not set");
     fireEvent.click(submit);
     await waitFor(() => expect(window.location.pathname).toBe("/plugins"));
-    expect(made("DELETE", "/plugins/github")[0]?.body).toEqual({ password: "the password", providers: ["threats"] });
+    expect(made("DELETE", "/plugins/github")[0]?.body).toEqual({ password: "the password", providers: [], secrets_to: { threats: "lists.example" } });
   });
 
   it("doesn't go it while the built-in module refuses a provider", async () => {
@@ -468,7 +468,7 @@ describe("removing a plugin", () => {
     fireEvent.change(within(dialog).getByLabelText("Your password"), { target: { value: "the password" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Remove example_list?" })).toBeNull());
-    expect(made("DELETE", "/plugins/example_list")[0]?.body).toEqual({ password: "the password", providers: ["a", "b", "c"] });
+    expect(made("DELETE", "/plugins/example_list")[0]?.body).toEqual({ password: "the password", providers: ["a", "b", "c"], secrets_to: {} });
     // Its providers wait for it, so its page stays.
     expect(window.location.pathname).toBe("/plugins/example_list/settings");
   });

@@ -390,7 +390,11 @@ async fn a_move_of_secrets_needs_somebody() {
         (StatusCode::CONFLICT, &json!("configuration_changed")),
         "nobody was told"
     );
-    let told = json!({"password": c.password, "providers": ["list"]});
+    // Knowing of another host isn't knowing of this one.
+    let other = json!({"password": c.password, "secrets_to": {"list": "third.example"}});
+    let (status, _) = c.send(Method::DELETE, "/plugins/http", other).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let told = json!({"password": c.password, "secrets_to": {"list": "lists.example"}});
     let (status, body) = c.send(Method::DELETE, "/plugins/http", told).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     assert!(
@@ -448,6 +452,10 @@ async fn a_preset_can_be_installed_with_the_plugin() {
     let mut presets = presets.as_array().unwrap().iter();
     let installed = presets.find(|p| p["id"] == "firehol-level1").unwrap();
     assert_eq!(installed["installed"], true, "{installed}");
+    let feeds = c.state.feeds.provider_feeds("firehol");
+    let bundle = c.get("/bundles/block-common").await;
+    let mut members = bundle["feeds"].as_array().unwrap().iter();
+    assert!(members.any(|m| m["feed"] == feeds[0].id), "{bundle}");
 }
 
 /// More providers than answers that a plugin keeps for a moment.

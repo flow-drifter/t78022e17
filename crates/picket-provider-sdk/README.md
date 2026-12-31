@@ -252,8 +252,9 @@ repair it before the next release. Its providers stay. Two things matter for suc
 
 - **Version.** Give it a higher version than the Picket release that it is for. It then keeps its place when Picket is updated,
   until Picket's version is as high. One with a lower version runs only until the next update.
-- **State.** It gets what the built-in module stored of each provider and file. A module that can't read a state has to
-  take it for none and check in full, never fail.
+- **State.** With a higher version than what ran before, it gets what the built-in module stored of each provider and file.
+  With any other version, or where its defaults change a provider's settings, it begins without a state. A module that
+  can't read a state has to take it for none and check in full, never fail.
 
 Built-in lookup modules can't be replaced.
 

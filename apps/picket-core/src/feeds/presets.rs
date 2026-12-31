@@ -167,7 +167,7 @@ impl PendingState {
 /// identity ([`same_source`]).
 fn source_key(reg: &picket_download::Registry, p: &FeedProviderDef) -> String {
     let key = reg
-        .get(&p.module)
+        .built_in(&p.module)
         .map(|m| m.epoch_key(&p.config))
         .unwrap_or_default();
     format!("{}\n{key}", p.module)

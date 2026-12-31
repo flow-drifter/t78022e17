@@ -38,7 +38,8 @@ pub struct PluginView {
     pub waiting: Option<String>,
     /// Core's release, if Picket has a module of this name itself: removing the plugin goes back to that.
     pub built_in: Option<String>,
-    /// The built-in module runs, because the plugin's file couldn't be read when Core started.
+    /// The built-in module runs: the plugin's file couldn't be read when Core started, or it didn't get its place
+    /// back since. The alert `built_in_module` says why.
     pub set_aside: bool,
     /// Its program was removed. It is listed while a provider names the module.
     pub removed: bool,
@@ -355,10 +356,14 @@ async fn cancel(
 #[serde(deny_unknown_fields)]
 pub struct Removal {
     pub password: String,
-    /// The ids of the providers that the person was told of. Another one stops the removal. They wait from then
-    /// on; if the module is built in too, they are those whose secrets go to another host.
+    /// The ids of the providers that the person was told of: they wait from then on. Another one that uses
+    /// the plugin stops the removal. Not needed if the module is built in too.
     #[serde(default)]
     pub providers: Vec<String>,
+    /// If the module is built in too: the providers whose secrets go to another host then, by id, and that
+    /// host, as the person was told. Any other move stops the removal.
+    #[serde(default)]
+    pub secrets_to: super::switch::Told,
 }
 
 impl std::fmt::Debug for Removal {
@@ -380,7 +385,10 @@ async fn remove(
     if let Err(refused) = confirm(&s, &who, &peer, &body.password).await {
         return Ok(refused);
     }
-    to_its_end(async move { super::remove(&s, &module, &body.providers, &actor(peer)).await }).await?;
+    to_its_end(
+        async move { super::remove(&s, &module, &body.providers, &body.secrets_to, &actor(peer)).await },
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -475,7 +483,7 @@ pub fn routes() -> Routes {
             .body::<Removal>()
             .no_content()
             .err("403", WRONG)
-            .err("409", "`in_use`: a provider that `providers` doesn't name uses it. Nothing changed. `built_in_refuses`: the built-in module refuses the settings of a provider, and why. `configuration_changed`: the secrets of a provider that `providers` doesn't name would go to another host. Nothing changed.")
+            .err("409", "`in_use`: a provider that `providers` doesn't name uses it. Nothing changed. `built_in_refuses`: the built-in module refuses the settings of a provider, and why. `configuration_changed`: the secrets of a provider would go to another host than `secrets_to` says. Nothing changed.")
             .err("429", LIMIT),
             remove,
         )

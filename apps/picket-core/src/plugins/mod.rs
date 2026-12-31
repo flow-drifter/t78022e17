@@ -23,7 +23,7 @@ use crate::modules::built_in::Decision;
 use crate::modules::programs::{Programs, check_program};
 use crate::state::SharedState;
 use crate::web::session::{Check, Key, Limits};
-use switch::{Changed, Moved, Named, Said, Upload};
+use switch::{Changed, Moved, Named, Said, Told, Upload};
 
 /// How long a permit counts, from the password to the installation.
 pub const PERMIT: Duration = Duration::from_secs(15 * 60);
@@ -220,7 +220,7 @@ async fn look_at(state: &SharedState, file: StagedFile, file_name: String) -> Co
         described,
         file_name,
         size: file.size(),
-        told: vec![],
+        told: Told::new(),
     };
     let id = module.clone();
     let row = state
@@ -235,8 +235,7 @@ async fn look_at(state: &SharedState, file: StagedFile, file_name: String) -> Co
     if let Some(said) = plan.refused.first() {
         return Err(switch::refused(said));
     }
-    let sending = plan.moved.iter().filter(|m| !m.secrets.is_empty());
-    upload.told = sending.map(|m| m.provider.id.clone()).collect();
+    upload.told = switch::telling(&plan.moved);
     let version = &upload.described.version;
     let downloads = &state.config.modules.downloads;
     let same = matches!(downloads.runnable(&module), Some(Ok(_)))
@@ -320,11 +319,12 @@ pub async fn remove(
     state: &SharedState,
     module: &str,
     expected: &[String],
+    told: &Told,
     actor: &Actor,
 ) -> CoreResult<Vec<Named>> {
     let _one = state.plugins.changing.lock().await;
     let old = state.config.modules.downloads.plugin(module);
-    let waiting = switch::remove(state, module, expected, actor).await?;
+    let waiting = switch::remove(state, module, expected, told, actor).await?;
     if let Some(old) = old {
         state.plugins.programs.retire(old.identity());
     }

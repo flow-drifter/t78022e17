@@ -212,9 +212,9 @@ export function LivePluginInspector({
   const [removed, setRemoved] = useState(false);
   const plugin = query.data?.items.find((p) => p.module === module);
 
-  async function remove(password: string, providers: string[]) {
+  async function remove(password: string, providers: string[], secretsTo: Record<string, string> = {}) {
     try {
-      await removal.mutateAsync({ password, providers });
+      await removal.mutateAsync({ password, providers, secrets_to: secretsTo });
     } catch (e) {
       throw new Error(uploads.describe(e), { cause: e });
     }

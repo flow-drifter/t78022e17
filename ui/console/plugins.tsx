@@ -518,7 +518,7 @@ function GoBackToBuiltIn({
   user,
   lookBack,
   remove,
-}: Readonly<{ module: string; user: string; lookBack: () => Promise<PluginGoBack>; remove: (password: string, told: string[]) => Promise<void> }>) {
+}: Readonly<{ module: string; user: string; lookBack: () => Promise<PluginGoBack>; remove: (password: string, secretsTo: Record<string, string>) => Promise<void> }>) {
   const [password, setPassword] = useState("");
   const [effect, setEffect] = useState<PluginGoBack | Error>();
   const asked = useRef(0);
@@ -548,7 +548,7 @@ function GoBackToBuiltIn({
         submitDisabled={!password || !look || refused !== undefined}
         onOpenChange={opened}
         // Those of which the note below tells.
-        apply={() => remove(password, (look?.moved ?? []).filter((p) => p.secrets.length > 0).map((p) => p.id))}
+        apply={() => remove(password, Object.fromEntries((look?.moved ?? []).filter((p) => p.secrets.length > 0).map((p) => [p.id, p.to])))}
       >
         <p>
           Picket&rsquo;s own {escapeControl(module)}{look && <>, version {escapeControl(look.version)},</>} takes the place of this plugin. The
@@ -580,7 +580,7 @@ function BuiltInNote({ plugin }: Readonly<{ plugin: PluginView }>) {
   if (!plugin.built_in) return null;
   return plugin.set_aside ? (
     <Note severity="warning" title="The built-in version runs">
-      <p>The plugin&rsquo;s file couldn&rsquo;t be read when Picket started. The plugin runs again after a start that can read it.</p>
+      <p>The plugin&rsquo;s file couldn&rsquo;t be read when Picket started, or the plugin can&rsquo;t take its place back. The alert about it says why.</p>
     </Note>
   ) : (
     <Note>It runs in the place of Picket&rsquo;s own version, {escapeControl(plugin.built_in)}.</Note>
@@ -609,7 +609,7 @@ export function PluginPanels({
   go: Go;
   /** The form of an upload that replaces this plugin. */
   renderUpload: (close: () => void) => ReactNode;
-  remove: (password: string, providers: string[]) => Promise<void>;
+  remove: (password: string, providers: string[], secretsTo?: Record<string, string>) => Promise<void>;
   /** What going back to the built-in module does, for a plugin with the name of one. */
   lookBack: () => Promise<PluginGoBack>;
 }>) {
@@ -680,7 +680,7 @@ export function PluginPanels({
                 />
               </Section>
               {plugin.built_in ? (
-                <GoBackToBuiltIn module={module} user={user} lookBack={lookBack} remove={remove} />
+                <GoBackToBuiltIn module={module} user={user} lookBack={lookBack} remove={(password, secretsTo) => remove(password, [], secretsTo)} />
               ) : (
                 !plugin.removed && <RemovePlugin module={module} providers={providers} user={user} remove={remove} />
               )}
