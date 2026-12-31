@@ -722,6 +722,12 @@ async fn a_provider_that_keeps_its_settings_can_be_saved() {
             refuses[1],
             json!({"strict": true, "part": "old"}),
         ),
+        (
+            json!({}),
+            json!({"part": "new", "more": 1}),
+            refuses[1],
+            json!({"strict": true, "part": null}),
+        ),
     ]
     .into_iter()
     .enumerate()
