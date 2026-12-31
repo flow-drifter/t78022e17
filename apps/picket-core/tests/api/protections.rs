@@ -1948,7 +1948,6 @@ fn the_openapi_command_prints_the_document_without_an_instance() {
 const PUTS_WITHOUT_A_BASE: &[&str] = &[
     "/account/preferences",
     "/forward-zones/{id}",
-    "/lookup-providers/{id}",
     "/plugin-uploads/{id}",
     "/proxies/{id}",
     "/sqs-queues/{id}",
