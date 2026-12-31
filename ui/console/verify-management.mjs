@@ -1172,12 +1172,12 @@ try {
   assert.equal(await field("Run at (UTC)").count(), 0);
   await btn("Cancel");
   await close();
-  await row("HaGeZi");
+  await row("Emerging Threats Open");
   await edit();
   const preset = field("Preset");
-  const branch = panel.locator(".inherited-field").filter({ hasText: "Repository default" }).first();
+  const version = panel.locator(".inherited-field").filter({ hasText: "Suricata version" }).first();
   assert.ok(
-    await branch.evaluate(
+    await version.evaluate(
       (el) =>
         Math.abs(
           el.querySelector(".field-source").getBoundingClientRect().right -
@@ -1193,7 +1193,7 @@ try {
     assert.equal(sourceBox.width, presetBox.width);
     assert.ok(sourceBox.y + sourceBox.height < presetBox.y);
     const value = preset.locator(".choice-value");
-    assert.match(await value.getAttribute("title"), /ULTIMATE/);
+    assert.match(await value.getAttribute("title"), /blocklist & IDS/);
     assert.ok(
       await value.evaluate((label) => {
         const trigger = label.closest(".choice");
@@ -1206,37 +1206,37 @@ try {
     );
     await preset.click();
     await page
-      .getByRole("option", { name: /ULTIMATE/ })
+      .getByRole("option", { name: /blocklist & IDS/ })
       .first()
       .waitFor();
     assert.ok(await at(".choices").evaluate((menu) => menu.scrollWidth <= menu.clientWidth + 1));
     await page.keyboard.press("Escape");
     await at(".choices").waitFor({ state: "hidden" });
   }
-  assert.equal(await field("Repository").inputValue(), "hagezi/dns-blocklists");
-  assert.match(await panel.innerText(), /Preset · HaGeZi/);
-  await fill("Branch", "review");
+  assert.equal(await field("Suricata version").inputValue(), "8.0.7");
+  assert.match(await panel.innerText(), /Preset · Emerging Threats Open/);
+  await fill("Suricata version", "7.0.3");
   await save();
   await close();
-  await row("HaGeZi");
+  await row("Emerging Threats Open");
   await edit();
   await followLink("Duplicate feed provider");
-  assert.equal(await field("Name").inputValue(), "HaGeZi copy");
-  assert.match(await field("Preset").innerText(), /HaGeZi/);
+  assert.equal(await field("Name").inputValue(), "Emerging Threats Open copy");
+  assert.match(await field("Preset").innerText(), /Emerging Threats Open/);
   await btn("1 override");
-  assert.equal(await field("Branch").inputValue(), "review");
-  await btn("Reset Branch to default");
+  assert.equal(await field("Suricata version").inputValue(), "7.0.3");
+  await btn("Reset Suricata version to default");
   assert.doesNotMatch(await panel.innerText(), /No overrides/);
-  assert.ok(await field("Branch").isVisible());
-  assert.equal(await field("Branch").inputValue(), "");
+  assert.ok(await field("Suricata version").isVisible());
+  assert.equal(await field("Suricata version").inputValue(), "8.0.7");
   await btn("Cancel");
   await btn("1 override");
   assert.equal(await panel.getByRole("button", { name: /Duplicate|Delete/ }).count(), 0);
-  assert.equal(await field("Branch").inputValue(), "review");
-  assert.equal(await field("Repository").count(), 0);
-  await btn("Reset Branch to default");
+  assert.equal(await field("Suricata version").inputValue(), "7.0.3");
+  assert.equal(await field("Mirror base URL").count(), 0);
+  await btn("Reset Suricata version to default");
   await btn("0 overrides");
-  assert.equal(await field("Branch").inputValue(), "");
+  assert.equal(await field("Suricata version").inputValue(), "8.0.7");
   await save();
   await nav("Upstreams");
   await row("Quad9 DoT");

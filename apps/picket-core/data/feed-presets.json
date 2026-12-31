@@ -1,6 +1,7 @@
 [
   {
     "id": "hagezi",
+    "retired": true,
     "title": "HaGeZi Threat Intelligence Feeds and Multi ULTIMATE",
     "description": "Two feeds of one GitHub provider: threat domains (malware, phishing, scam), and ads, tracking, telemetry, phishing and malware (adblock syntax).",
     "bundle": "block-common",
@@ -13,6 +14,32 @@
         {"match": "adblock/tif.txt", "feed": {"format": "adblock", "category": "security", "name": "HaGeZi Threat Intelligence Feeds"}},
         {"match": "adblock/ultimate.txt", "feed": {"format": "adblock", "category": "mixed", "name": "HaGeZi Multi ULTIMATE"}}
       ]
+    }
+  },
+  {
+    "id": "hagezi-tif",
+    "title": "HaGeZi Threat Intelligence Feeds",
+    "description": "Threat domains (malware, phishing, scam) in adblock syntax, from the author's mirror on GitLab.",
+    "bundle": "block-common",
+    "provider": {
+      "id": "hagezi-tif",
+      "name": "HaGeZi Threat Intelligence Feeds",
+      "module": "http",
+      "config": {"url": "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/tif.txt"},
+      "files": [{"match": "response", "feed": {"format": "adblock", "category": "security"}}]
+    }
+  },
+  {
+    "id": "hagezi-ultimate",
+    "title": "HaGeZi Multi ULTIMATE",
+    "description": "Ads, tracking, telemetry, phishing and malware in adblock syntax, from the author's mirror on GitLab.",
+    "bundle": "block-common",
+    "provider": {
+      "id": "hagezi-ultimate",
+      "name": "HaGeZi Multi ULTIMATE",
+      "module": "http",
+      "config": {"url": "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/ultimate.txt"},
+      "files": [{"match": "response", "feed": {"format": "adblock", "category": "mixed"}}]
     }
   },
   {

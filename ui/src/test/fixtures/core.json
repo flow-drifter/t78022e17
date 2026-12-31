@@ -1399,37 +1399,51 @@
   "/feed-presets": [
     {
       "bundle": "block-common",
-      "description": "Two feeds of one GitHub provider: threat domains (malware, phishing, scam), and ads, tracking, telemetry, phishing and malware (adblock syntax).",
-      "id": "hagezi",
-      "installed": true,
+      "description": "Threat domains (malware, phishing, scam) in adblock syntax, from the author's mirror on GitLab.",
+      "id": "hagezi-tif",
+      "installed": false,
       "provider": {
         "config": {
-          "owner": "hagezi",
-          "repo": "dns-blocklists"
+          "url": "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/tif.txt"
         },
         "files": [
           {
             "feed": {
               "category": "security",
-              "format": "adblock",
-              "name": "HaGeZi Threat Intelligence Feeds"
+              "format": "adblock"
             },
-            "match": "adblock/tif.txt"
-          },
+            "match": "response"
+          }
+        ],
+        "id": "hagezi-tif",
+        "module": "http",
+        "name": "HaGeZi Threat Intelligence Feeds"
+      },
+      "title": "HaGeZi Threat Intelligence Feeds"
+    },
+    {
+      "bundle": "block-common",
+      "description": "Ads, tracking, telemetry, phishing and malware in adblock syntax, from the author's mirror on GitLab.",
+      "id": "hagezi-ultimate",
+      "installed": false,
+      "provider": {
+        "config": {
+          "url": "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/ultimate.txt"
+        },
+        "files": [
           {
             "feed": {
               "category": "mixed",
-              "format": "adblock",
-              "name": "HaGeZi Multi ULTIMATE"
+              "format": "adblock"
             },
-            "match": "adblock/ultimate.txt"
+            "match": "response"
           }
         ],
-        "id": "hagezi",
-        "module": "github",
-        "name": "HaGeZi DNS blocklists"
+        "id": "hagezi-ultimate",
+        "module": "http",
+        "name": "HaGeZi Multi ULTIMATE"
       },
-      "title": "HaGeZi Threat Intelligence Feeds and Multi ULTIMATE"
+      "title": "HaGeZi Multi ULTIMATE"
     },
     {
       "bundle": "block-common",
