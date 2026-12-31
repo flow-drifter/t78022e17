@@ -502,6 +502,7 @@ pub fn condition(m: &SqsMatch) -> Result<Condition, String> {
 #[derive(Clone, Debug)]
 struct Subscriber {
     provider: String,
+    module: String,
     trigger: Trigger,
     creation_gen: Option<i64>,
     trigger_gen: i64,
@@ -559,6 +560,7 @@ fn subscribers(state: &SharedState, queue: &str) -> Vec<Subscriber> {
                     };
                     (q == queue).then(|| Subscriber {
                         provider: id.clone(),
+                        module: d.module.clone(),
                         trigger: d.trigger.clone(),
                         creation_gen: p.generations.route.creation_gen,
                         trigger_gen: p.generations.trigger,
@@ -1099,6 +1101,7 @@ async fn record_nudges(
         DeleteDone,
         DeleteFailed(String),
     }
+    let registry = state.config.modules.downloads.clone();
     let step = match ev {
         Event::Start => Step::Start,
         Event::ReceiveOk => Step::Receive(vec![], vec![]),
@@ -1138,7 +1141,11 @@ async fn record_nudges(
                 Step::Receive(messages, subscribers) => {
                     st.last_receive_at = Some(ts.clone());
                     st.receive_failing_since = None;
-                    if !messages.is_empty() && !subscribers_current(&tx, q, &subscribers)? {
+                    // Another build of a plugin may want the bodies that this poll didn't keep.
+                    let as_polled = subscribers
+                        .iter()
+                        .all(|s| s.receives_messages == registry.receives_sqs_messages(&s.module));
+                    if !messages.is_empty() && !(as_polled && subscribers_current(&tx, q, &subscribers)?) {
                         return Ok(Err(Recorded::Stale));
                     }
                     nudged = record_messages(&tx, q, &mut st, &mut recent, messages, &subscribers, &ts, &nudged_at)?;
@@ -1932,6 +1939,7 @@ mod tests {
             })
             .collect();
         Subscriber {
+            module: "http".into(),
             provider: "p".into(),
             trigger: Trigger::default(),
             creation_gen: None,

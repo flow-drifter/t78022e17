@@ -75,6 +75,7 @@ impl DownloadModule for Example {
                 adds: false,
             }),
             files,
+            ..Default::default()
         })
     }
 }

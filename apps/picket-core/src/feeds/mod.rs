@@ -98,6 +98,7 @@ pub mod transfer;
 pub mod types;
 pub mod upkeep;
 pub mod uses;
+mod waiting;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -243,6 +244,8 @@ pub enum Triggered {
     /// `min_interval` (or a rate-limit pause of the provider's scope) puts the check at this time.
     Scheduled(Timestamp),
     Disabled,
+    /// The provider's module can't run ([`Registry::waiting`]), for this reason.
+    Waiting(String),
     Unknown,
 }
 
@@ -706,7 +709,7 @@ pub const FILE_VIEWS: usize = 32;
 /// The feeds runtime, one per running core.
 pub struct Feeds {
     clock: Arc<crate::clock::Clock>,
-    registry: Registry,
+    registry: Arc<Registry>,
     http_opts: HttpOptions,
     transport: Option<Arc<dyn crate::modules::DownloadTransport>>,
     http: Mutex<Option<(Option<ResolverGroup>, Http)>>,
@@ -753,7 +756,7 @@ impl Default for Feeds {
     fn default() -> Self {
         Self::with_registry(
             HttpOptions::default(),
-            crate::modules::download::builtin().clone(),
+            Arc::new(crate::modules::download::builtin().clone()),
         )
     }
 }
@@ -766,13 +769,13 @@ const START_SPREAD_S: i64 = 60;
 impl Feeds {
     /// A runtime whose HTTP client uses `http_opts` (tests add a root and host overrides) and
     /// whose modules are the selected catalogue's.
-    pub fn with_registry(http_opts: HttpOptions, registry: Registry) -> Self {
+    pub fn with_registry(http_opts: HttpOptions, registry: Arc<Registry>) -> Self {
         Self::with_transport(http_opts, registry, None)
     }
 
     pub fn with_transport(
         http_opts: HttpOptions,
-        registry: Registry,
+        registry: Arc<Registry>,
         transport: Option<Arc<dyn crate::modules::DownloadTransport>>,
     ) -> Self {
         Self::with_clock(http_opts, registry, transport, Arc::default())
@@ -780,7 +783,7 @@ impl Feeds {
 
     pub(crate) fn with_clock(
         http_opts: HttpOptions,
-        registry: Registry,
+        registry: Arc<Registry>,
         transport: Option<Arc<dyn crate::modules::DownloadTransport>>,
         clock: Arc<crate::clock::Clock>,
     ) -> Self {
@@ -817,6 +820,13 @@ impl Feeds {
         self.with(|inner| {
             let mut counts = Counts::default();
             for p in inner.providers.values() {
+                // One that waits for its plugin isn't work that is late.
+                if p.def
+                    .as_ref()
+                    .is_some_and(|d| self.registry.waiting(&d.module).is_some())
+                {
+                    continue;
+                }
                 if p.checking {
                     counts.in_flight += 1;
                     if p.queued.is_none() {
@@ -1043,6 +1053,12 @@ impl Feeds {
         self.with(|i| {
             let p = i.providers.get(provider)?;
             let due = p.due?;
+            if p.def
+                .as_ref()
+                .is_some_and(|d| self.registry.waiting(&d.module).is_some())
+            {
+                return None;
+            }
             // A running pause of its scope holds it (as the loop does).
             let pause = p
                 .def
@@ -2473,7 +2489,8 @@ impl Feeds {
                         next = Some(next.map_or(r.at, |n| n.min(r.at)));
                     }
                 }
-                if !def.enabled || p.checking {
+                // What made it due stays, for when its plugin is back.
+                if !def.enabled || p.checking || self.registry.waiting(&def.module).is_some() {
                     continue;
                 }
                 let Some(mut d) = p.due else { continue };
@@ -2682,6 +2699,17 @@ impl Feeds {
                 return;
             }
         };
+        // Each module's share of the light lane, inside the feed checks' share. Plugins come and go.
+        for id in self.registry.ids() {
+            if let Some(m) = self.registry.get(&id) {
+                let lane = &state.scheduler.light;
+                lane.set_limit(&format!("feed:{id}"), m.max_concurrent());
+            }
+            if let Some(plugin) = self.registry.plugin(&id) {
+                let providers = model.feed_providers.values().filter(|p| p.module == id);
+                plugin.stored_now(providers.map(|p| &p.config));
+            }
+        }
         if let Ok(mut pool) = self.provider_pools.lock() {
             pool.retain(|id, _| model.feed_providers.get(id).is_some_and(|p| p.enabled));
         }
@@ -3027,6 +3055,7 @@ impl Feeds {
         }
         select::announce(state).await;
         select::resolve_reviewed(state).await;
+        waiting::update(state, &model).await;
         self.claims.wake.notify_one();
         // A task skipped while its provider's definition was loading runs now.
         self.upkeep.wake.notify_one();
@@ -3472,6 +3501,9 @@ fn start_decision(
         if !def.enabled {
             return Err(Triggered::Disabled);
         }
+        if let Some(why) = reg.waiting(&def.module) {
+            return Err(Triggered::Waiting(why));
+        }
         reg.pause_scope(&def.module, &def.config)
     };
     let pause = i.pauses.get(&scope).copied().filter(|u| *u > now);
@@ -3700,17 +3732,6 @@ fn restore_provider(i: &mut Inner, n: usize, id: String, st: &store::ProviderSta
 /// starts the loop, the config watcher, the SQS polls and the timers. Fails when it can't read
 /// the feed definitions, or core stops before it has.
 pub async fn start(state: &SharedState) -> anyhow::Result<()> {
-    // Each module's share of the light lane, inside the feed checks' share (core.md §3:
-    // per-provider limits; README §2 capped shares).
-    let reg = state.feeds.registry();
-    for id in reg.ids() {
-        if let Some(m) = reg.get(id) {
-            state
-                .scheduler
-                .light
-                .set_limit(&format!("feed:{id}"), m.max_concurrent());
-        }
-    }
     state.scheduler.light.set_limit(
         crate::modules::download::FEED_SHARE_KEY,
         crate::modules::download::FEED_SHARE,

@@ -856,7 +856,7 @@ impl picket_download::DownloadModule for NoRoute {
     fn location(&self, cfg: &serde_json::Value) -> String {
         self.http.location(cfg)
     }
-    fn fixed_file(&self) -> Option<&'static str> {
+    fn fixed_file(&self) -> Option<&str> {
         self.http.fixed_file()
     }
     fn normalize_config(&self, cfg: &serde_json::Value) -> Result<picket_download::Normalized, String> {

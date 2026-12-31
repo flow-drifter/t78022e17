@@ -143,6 +143,23 @@ pub struct ProviderState {
     pub missing: MissingAt,
 }
 
+impl ProviderState {
+    /// The state a selection edit goes on with: a walk that couldn't finish waits [`WALK_RETRY`] before
+    /// its head is walked again, and the edit ends that wait, unless the whole listing kept is for that
+    /// very head (then the edit applies to it, and nothing is out of date).
+    fn after_edit(&self) -> Option<Value> {
+        let failed = self.walk_failed.as_ref()?;
+        if self.listed_head.as_deref() == Some(failed.head.as_str()) {
+            return None;
+        }
+        let edited = Self {
+            walk_failed: None,
+            ..self.clone()
+        };
+        serde_json::to_value(edited).ok()
+    }
+}
+
 /// The files asked about that a complete tree or a finished walk at `head` doesn't hold.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MissingAt {
@@ -1183,19 +1200,6 @@ impl DownloadModule for Module {
         true
     }
 
-    /// A walk that couldn't finish waits [`WALK_RETRY`] before its head is walked again; a
-    /// selection edit ends that wait unless the whole listing kept is for that very head (then
-    /// the edit applies to it, and nothing is out of date).
-    fn state_for_selection_edit(&self, state: &Value) -> Option<Value> {
-        let mut s: ProviderState = serde_json::from_value(state.clone()).ok()?;
-        let failed = s.walk_failed.as_ref()?;
-        if s.listed_head.as_deref() == Some(failed.head.as_str()) {
-            return None;
-        }
-        s.walk_failed = None;
-        serde_json::to_value(&s).ok()
-    }
-
     fn epoch_key(&self, cfg: &Value) -> String {
         // Another branch is another set of files (feeds.md §3 "points elsewhere"). The default
         // branch (none set) is its own key: an explicit `HEAD` is read as a branch of that name.
@@ -1313,12 +1317,13 @@ impl DownloadModule for Module {
                     }
                     return Ok(ProviderCheck {
                         state: serde_json::to_value(&new_state).unwrap_or(Value::Null),
+                        state_after_edit: new_state.after_edit(),
                         files: feeds
                             .iter()
                             .zip(results)
                             .map(|(f, r)| (f.file.clone(), r.unwrap_or_else(|| Err(failed("no result")))))
                             .collect(),
-                        listing: None,
+                        ..Default::default()
                     });
                 }
                 Ok(r) => {
@@ -1341,12 +1346,14 @@ impl DownloadModule for Module {
         }
         Ok(ProviderCheck {
             state: serde_json::to_value(&new_state).unwrap_or(Value::Null),
+            state_after_edit: new_state.after_edit(),
             files: feeds
                 .iter()
                 .zip(results)
                 .map(|(f, r)| (f.file.clone(), r.unwrap_or_else(|| Err(failed("no result")))))
                 .collect(),
             listing,
+            ..Default::default()
         })
     }
 

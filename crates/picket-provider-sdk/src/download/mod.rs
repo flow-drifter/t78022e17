@@ -8,6 +8,7 @@ pub mod archive;
 mod changed;
 pub mod ctx;
 pub mod dates;
+pub mod describe;
 pub mod glob;
 pub mod http;
 pub mod sqs;
@@ -24,6 +25,7 @@ pub use ctx::{
     BlobFile, CooldownGate, Ctx, MAX_SOURCE_BYTES, NewFiles, Scratch, SourceFile, StageWriter, StagedFile,
     SyncStageWriter, WaitSlot,
 };
+pub use describe::{ConfigDescription, ModuleDescription};
 pub use http::{HttpClient, HttpError, OnRedirect, Req, Resp};
 pub use sqs::{SqsAttribute, SqsAttributeValue, SqsBodyError, SqsDelivery, SqsMessage};
 
@@ -107,8 +109,9 @@ impl Listing {
     }
 }
 
-/// What one check of a provider found (providers.md §2).
-#[derive(Debug)]
+/// What one check of a provider found. A module sets what it has and leaves the rest to
+/// `..Default::default()`.
+#[derive(Debug, Default)]
 pub struct ProviderCheck {
     /// The provider's own state, e.g. `github`'s listed head.
     pub state: Value,
@@ -117,6 +120,13 @@ pub struct ProviderCheck {
     pub files: Vec<(String, Result<CheckOutcome, CheckError>)>,
     /// The files the provider offers, when this check listed them.
     pub listing: Option<Listing>,
+    /// The source is one file now: the host forgets an earlier listing of several, unless this check
+    /// brings a new one. Leave it off when the check could not tell.
+    pub forget_listing: bool,
+    /// The state to go on with once somebody edits the provider's `files` or `exclude`, when it isn't
+    /// [`Self::state`]: without the wait before a listing that couldn't finish is tried again, say. The
+    /// host then checks at once. Only a module that lists files has such a wait.
+    pub state_after_edit: Option<Value>,
 }
 
 /// When a change happened (feed-scheduling.md §3). Stored as `feed_changes` columns, never as
@@ -281,10 +291,14 @@ pub struct Normalized {
     pub notice: Option<String>,
 }
 
-/// A download module (providers.md §2).
+/// A download module.
+///
+/// The methods that aren't `async` only look at the module and at the configuration they are given:
+/// no network, files, clock or waiting. The host may ask them once and keep the answers
+/// ([`ModuleDescription`], [`ConfigDescription`]).
 #[async_trait::async_trait]
 pub trait DownloadModule: Send + Sync {
-    fn id(&self) -> &'static str;
+    fn id(&self) -> &str;
     /// Schema of a feed provider's `config`.
     fn config_schema(&self) -> schemars::Schema;
     /// The URL prefix all files of a provider with this config are under, so the UI can warn
@@ -307,16 +321,9 @@ pub trait DownloadModule: Send + Sync {
     fn can_list(&self, _cfg: &Value) -> bool {
         self.lists_files()
     }
-    /// Whether to retain the Files tab catalogue after this check, including when no new
-    /// listing was returned. Keep it when the representation could not be confirmed. A module returning to
-    /// a single representation can offer its one file for selection and clear an
-    /// earlier multi-file listing in the same successful check.
-    fn retain_listing(&self, _provider_state: &Value) -> bool {
-        true
-    }
     /// The reserved single-file identity, when applicable to this configuration.
-    fn fixed_file_for(&self, _cfg: &Value) -> Option<&'static str> {
-        self.fixed_file()
+    fn fixed_file_for(&self, _cfg: &Value) -> Option<String> {
+        self.fixed_file().map(str::to_owned)
     }
     fn default_files_for(&self, _cfg: &Value) -> Vec<(String, Value)> {
         self.default_files()
@@ -371,17 +378,10 @@ pub trait DownloadModule: Send + Sync {
     fn epoch_key(&self, cfg: &Value) -> String {
         self.location(cfg)
     }
-    /// A `files` or `exclude` edit while the provider keeps a whole listing (feeds.md §3: the
-    /// edit applies at once): the provider's state with any wait before listing again removed,
-    /// when that listing may be out of date (a newer listing that couldn't finish waits for its
-    /// retry); `None` when nothing waits. Only a module that lists files has such a wait.
-    fn state_for_selection_edit(&self, _state: &Value) -> Option<Value> {
-        None
-    }
     /// The one file every provider of this module has, when it has exactly one with a fixed
     /// name (`http`'s `response`, `alphamountain_threat_1000`'s `community-threat-1000`): the
     /// feed reading it takes the provider's id, and by default its name (feeds.md §1).
-    fn fixed_file(&self) -> Option<&'static str> {
+    fn fixed_file(&self) -> Option<&str> {
         None
     }
     /// The `files` entries a provider with an empty `files` selects: `(match, feed template)`.
@@ -390,7 +390,7 @@ pub trait DownloadModule: Send + Sync {
     }
     /// The formats a feed of this module may read its file as (providers.md §3): any by
     /// default; `alphamountain_threat_1000` writes a `plain` file. Validation refuses others.
-    fn formats(&self) -> &'static [FeedFormat] {
+    fn formats(&self) -> &[FeedFormat] {
         &FeedFormat::ALL
     }
     /// The feed settings a file of this module takes when it is added without any (Add as

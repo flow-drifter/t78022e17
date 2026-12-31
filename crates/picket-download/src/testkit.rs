@@ -184,7 +184,7 @@ impl DownloadModule for SqsPayloadTestModule {
         Ok(ProviderCheck {
             state: json!({"v": ver}),
             files,
-            listing: None,
+            ..Default::default()
         })
     }
 }

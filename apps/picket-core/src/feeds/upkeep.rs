@@ -72,6 +72,10 @@ pub async fn turn(state: &SharedState) -> Result<Duration> {
         else {
             continue;
         };
+        // Its tasks stay due until the plugin is back.
+        if state.feeds.registry().waiting(&module).is_some() {
+            continue;
+        }
         // A job of this task is queued or under way.
         let Ok(claim) = state
             .feeds
@@ -111,6 +115,12 @@ async fn run(state: SharedState, provider: String, task: String, slot: LightSlot
     else {
         return;
     };
+    let module = match state.feeds.registry().runnable(&pdef.module) {
+        Some(Ok(m)) => Ok(m),
+        // Its plugin went meanwhile: the task stays due.
+        Some(Err(_)) => return,
+        None => Err(format!("{:?} is not a download module", pdef.module)),
+    };
     let now = state.clock.now();
     let (p, t) = (provider.clone(), task.clone());
     let leased = state
@@ -146,13 +156,9 @@ async fn run(state: SharedState, provider: String, task: String, slot: LightSlot
         },
     );
     let outcome = async {
-        let module = state
-            .feeds
-            .registry()
-            .get(&pdef.module)
-            .ok_or_else(|| format!("{:?} is not a download module", pdef.module))?;
+        let module = module?;
         let (ctx, cfg, redactor) =
-            super::check::prepare(&state, &pdef, None, gens.route, store.clone(), false)
+            super::check::prepare(&state, &pdef, None, gens.route, store.clone(), None)
                 .await
                 .map_err(|e| format!("{e:#}"))?;
         let ctx = super::check::with_slot(ctx, slot, module.as_ref());

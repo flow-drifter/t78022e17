@@ -931,6 +931,9 @@ impl HeavyLane {
     }
 }
 
+/// How many jobs of one key may run at once, and their slots.
+type KeySlots = (usize, Arc<Semaphore>);
+
 /// The light lane: at most 8 jobs at once, plus per-key limits (per provider).
 #[derive(Clone)]
 pub struct LightLane {
@@ -941,7 +944,7 @@ pub struct LightLane {
     global: Arc<Semaphore>,
     /// The places of slow downloads ([`LightSlot::downloading`]).
     downloads: Arc<Semaphore>,
-    keyed: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+    keyed: Arc<Mutex<HashMap<String, KeySlots>>>,
     snapshot: Arc<Mutex<JobsSnapshot>>,
     cap: usize,
     /// Told each job's duration once it ends: its kind ([`job_kind`] of its first key, else
@@ -1003,10 +1006,14 @@ impl LightLane {
     }
 
     /// Sets the concurrency limit for `key` (e.g. a provider's `max_inflight` share). Takes
-    /// effect for jobs that start waiting after the call.
+    /// effect for jobs that start waiting after the call. The limit that `key` has already changes
+    /// nothing, so its running jobs still count.
     pub fn set_limit(&self, key: &str, limit: usize) {
-        if let Ok(mut m) = self.keyed.lock() {
-            m.insert(key.to_string(), Arc::new(Semaphore::new(limit.max(1))));
+        let limit = limit.max(1);
+        if let Ok(mut m) = self.keyed.lock()
+            && m.get(key).is_none_or(|(now, _)| *now != limit)
+        {
+            m.insert(key.to_string(), (limit, Arc::new(Semaphore::new(limit))));
         }
     }
 
@@ -1014,7 +1021,11 @@ impl LightLane {
         let mut m = self.keyed.lock().ok()?;
         Some(
             m.entry(key.to_string())
-                .or_insert_with(|| Arc::new(Semaphore::new(Self::DEFAULT_KEY_LIMIT)))
+                .or_insert_with(|| {
+                    let limit = Self::DEFAULT_KEY_LIMIT;
+                    (limit, Arc::new(Semaphore::new(limit)))
+                })
+                .1
                 .clone(),
         )
     }
@@ -2162,6 +2173,8 @@ mod tests {
         let max_prov = Arc::new(AtomicUsize::new(0));
         let mut hs = Vec::new();
         for _ in 0..10 {
+            // Said again with each reload of the configuration: the jobs under way still count.
+            lane.set_limit("prov", 2);
             let r = running.clone();
             let m = max_prov.clone();
             hs.push(

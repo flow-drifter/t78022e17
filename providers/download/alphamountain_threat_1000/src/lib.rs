@@ -254,7 +254,7 @@ impl DownloadModule for Module {
         Ok(ProviderCheck {
             state: Value::Object(Default::default()),
             files,
-            listing: None,
+            ..Default::default()
         })
     }
 }

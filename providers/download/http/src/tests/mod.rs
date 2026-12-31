@@ -916,7 +916,7 @@ async fn an_auto_source_returning_to_one_file_replaces_the_old_archive_listing()
     for singleton in [gzip(b"new data"), b"new data".to_vec()] {
         *wire.lock().unwrap() = original.clone();
         let tar = Module.check(&ctx, &cfg, None, &feeds, &[]).await.unwrap();
-        assert!(Module.retain_listing(&tar.state));
+        assert!(!tar.forget_listing);
         assert_eq!(tar.listing.unwrap().files, ["old"]);
         *wire.lock().unwrap() = singleton;
         let fixed = Module
@@ -924,7 +924,7 @@ async fn an_auto_source_returning_to_one_file_replaces_the_old_archive_listing()
             .await
             .unwrap();
         assert_eq!(fixed.listing.unwrap().files, [FILE]);
-        assert!(!Module.retain_listing(&fixed.state));
+        assert!(fixed.forget_listing);
         let again = Module
             .check(&ctx, &cfg, Some(&fixed.state), &feeds, &[])
             .await

@@ -1,6 +1,7 @@
-//! Provider catalogues selected when starting a core.
+//! Provider catalogues selected when starting a core, with the plugins core knows ([`plugins`]).
 pub mod download;
 pub mod lookup;
+pub mod plugins;
 
 use std::sync::{Arc, OnceLock};
 
@@ -8,6 +9,16 @@ use std::sync::{Arc, OnceLock};
 pub struct Catalogues {
     pub downloads: Arc<picket_download::Registry>,
     pub lookups: Arc<picket_lookup::Registry>,
+}
+
+impl Catalogues {
+    /// These modules as they are now, for work that has to end with the ones it began with.
+    pub fn as_of_now(&self) -> Self {
+        Self {
+            downloads: Arc::new(self.downloads.as_ref().clone()),
+            lookups: self.lookups.clone(),
+        }
+    }
 }
 
 impl PartialEq for Catalogues {

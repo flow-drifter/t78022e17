@@ -40,6 +40,8 @@ const ELSEWHERE: &[&str] = &[
     "alert_evidence_full",
     // tests/feeds/sqs
     "sqs_queue_down",
+    // tests/feeds/plugins.rs: a plugin's, which ends with the last provider that waits.
+    "plugin_missing",
     // tests/compiler/warnings.rs
     "allow_override",
     "safety_finding",

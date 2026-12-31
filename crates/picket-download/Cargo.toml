@@ -25,7 +25,7 @@ rustls-pki-types.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["net", "io-util"] }
+tokio = { workspace = true, features = ["net", "io-util", "time"] }
 tower = { workspace = true, features = ["filter"] }
 url.workspace = true
 # the mTLS relay transport (#327): hyper's pooled client over the relay's TLS session
@@ -63,4 +63,4 @@ picket-api = { workspace = true, features = ["testkit"] }
 base64.workspace = true
 bytes.workspace = true
 rcgen.workspace = true
-tokio = { workspace = true, features = ["macros"] }
+tokio = { workspace = true, features = ["macros", "test-util"] }

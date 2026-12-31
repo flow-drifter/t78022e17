@@ -1121,6 +1121,19 @@ pub const KINDS: &[KindDef] = &[
         NotRaised,
     ),
     k(
+        "plugin_missing",
+        O,
+        H,
+        "Plugin can't run",
+        "Feed providers wait for a plugin that isn't there or doesn't work. Their feeds keep their last version.",
+        Now("Raised at once, as one alert for each plugin."),
+        Condition(
+            None,
+            "Resolved when the plugin runs again, or when no enabled feed provider uses it.",
+        ),
+        NotRaised,
+    ),
+    k(
         "feed_down",
         O,
         H,

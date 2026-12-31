@@ -325,7 +325,7 @@ pub fn refresh_feeds_effective(
         };
         if provider_of(old) == provider_of(p) {
             if old != p {
-                write_feed_provider(tx, p)?;
+                write_feed_provider(tx, modules, p)?;
             }
             continue;
         }
@@ -925,15 +925,24 @@ pub fn write_feed(tx: &Transaction<'_>, f: &FeedDef) -> Result<()> {
     Ok(())
 }
 
-pub fn write_feed_provider(tx: &Transaction<'_>, p: &FeedProviderDef) -> Result<()> {
+pub fn write_feed_provider(
+    tx: &Transaction<'_>,
+    modules: &crate::modules::Catalogues,
+    p: &FeedProviderDef,
+) -> Result<()> {
+    let (plugin_identity, plugin_answer) = crate::modules::plugins::row_of(modules, p)?;
     tx.execute(
         "INSERT INTO feed_providers(id, name, enabled, system, module, config_json, trigger_json, files_json, exclude_json, proxy_id,
-            trust_store_id, preset_json, intent_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            trust_store_id, preset_json, intent_json, plugin_identity, plugin_answer_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, enabled = excluded.enabled, module = excluded.module,
             config_json = excluded.config_json, trigger_json = excluded.trigger_json, files_json = excluded.files_json,
             exclude_json = excluded.exclude_json, proxy_id = excluded.proxy_id, trust_store_id = excluded.trust_store_id,
-            preset_json = excluded.preset_json, intent_json = excluded.intent_json",
+            preset_json = excluded.preset_json, intent_json = excluded.intent_json,
+            plugin_identity = CASE WHEN module = excluded.module AND config_json = excluded.config_json
+                THEN plugin_identity ELSE excluded.plugin_identity END,
+            plugin_answer_json = CASE WHEN module = excluded.module AND config_json = excluded.config_json
+                THEN plugin_answer_json ELSE excluded.plugin_answer_json END",
         params![
             p.id,
             p.name,
@@ -947,7 +956,9 @@ pub fn write_feed_provider(tx: &Transaction<'_>, p: &FeedProviderDef) -> Result<
             p.proxy,
             p.trust_store,
             p.preset.as_ref().map(to_json).transpose()?,
-            to_json(&super::feed_live::stored_of_provider(p))?
+            to_json(&super::feed_live::stored_of_provider(p))?,
+            plugin_identity,
+            plugin_answer,
         ],
     )?;
     tx.execute(

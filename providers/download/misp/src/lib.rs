@@ -457,6 +457,7 @@ impl DownloadModule for Module {
             state: Value::Object(Default::default()),
             files,
             listing: Some(listing),
+            ..Default::default()
         })
     }
 }

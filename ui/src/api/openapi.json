@@ -15318,10 +15318,22 @@
           "lists_files": {
             "description": "`files` may hold globs: `check()` lists the provider's files.",
             "type": "boolean"
+          },
+          "plugin": {
+            "description": "True for a plugin: a module that isn't part of core but a program of its own.",
+            "type": "boolean"
+          },
+          "waiting": {
+            "description": "Why the plugin can't run now. No provider can be added with it, and those that use it wait.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
           "id",
+          "plugin",
           "lists_files",
           "default_feed",
           "formats",
@@ -18906,6 +18918,13 @@
           "trigger": {
             "description": "`dynamic`, `cron` or `sqs`.",
             "type": "string"
+          },
+          "waiting": {
+            "description": "Why the provider waits for its module, a plugin that isn't there or doesn't work: it isn't\nchecked, its feeds keep their last version, and its `config` can't be changed.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -27909,6 +27928,7 @@
                 "proxy_unreachable",
                 "release_invalid",
                 "feed_provider_down",
+                "plugin_missing",
                 "feed_down",
                 "feed_files_failing",
                 "feed_stale",

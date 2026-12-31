@@ -979,7 +979,7 @@ impl picket_download::DownloadModule for Rotating {
                     (f.file.clone(), Ok(unchanged))
                 })
                 .collect(),
-            listing: None,
+            ..Default::default()
         })
     }
     async fn maintain(&self, ctx: &picket_download::Ctx, cfg: &Value, task: &str) -> anyhow::Result<()> {
@@ -1117,7 +1117,7 @@ impl picket_download::DownloadModule for Unroutable {
         Ok(picket_download::ProviderCheck {
             state: json!({}),
             files: files.collect(),
-            listing: None,
+            ..Default::default()
         })
     }
 }
@@ -1356,6 +1356,7 @@ impl picket_download::DownloadModule for Folder {
                 whole: true,
                 adds: false,
             }),
+            ..Default::default()
         })
     }
 }

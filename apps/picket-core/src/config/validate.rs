@@ -2734,7 +2734,7 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
                 format!(
                     "{:?} is not a download module ({})",
                     p.module,
-                    reg.ids().collect::<Vec<_>>().join(", ")
+                    reg.ids().join(", ")
                 ),
             );
         }
@@ -2774,7 +2774,12 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
             && p.config.is_object()
             && let Err(msg) = md.normalize_config(&p.config)
         {
-            o.err(e, id, Some("config"), "bad_config", msg);
+            if reg.waiting(&p.module).is_some() {
+                // What was stored of its plugin is damaged. The provider waits, and core goes on.
+                o.warn(e, id, Some("config"), "module_waiting", msg);
+            } else {
+                o.err(e, id, Some("config"), "bad_config", msg);
+            }
         }
         // Triggers: SQS `min_interval` allows 0s–7d for modules that opt into
         // `DownloadModule::receives_sqs_messages()`; all other `min_interval` and SQS `backstop`
@@ -2931,8 +2936,8 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
                         .into(),
                 );
             } else if !lists
-                && let Some(file) = fixed
-                && file != f.pattern
+                && let Some(file) = &fixed
+                && *file != f.pattern
             {
                 o.err(
                     e,
@@ -3012,7 +3017,7 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
         // feed may have it.
         if let Some(md) = &module
             && let Some(file) = md.fixed_file_for(&p.config)
-            && crate::feeds::select::selects(p, md.as_ref(), file).is_some()
+            && crate::feeds::select::selects(p, md.as_ref(), &file).is_some()
         {
             let mut own = m
                 .feeds
@@ -3021,7 +3026,7 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
                 .peekable();
             let has_feeds = own.peek().is_some();
             // Its other feeds are an archive's files, from before an edit left it one fixed file.
-            let has_file = own.any(|f| f.file.as_deref() == Some(file));
+            let has_file = own.any(|f| f.file.as_ref() == Some(&file));
             if !has_file && RESERVED_IDS.contains(&("feed", id.as_str())) {
                 o.err(
                     e,

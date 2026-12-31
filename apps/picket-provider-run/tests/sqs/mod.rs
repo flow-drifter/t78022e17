@@ -579,7 +579,7 @@ impl picket_download::DownloadModule for MaintainedList {
         Ok(picket_download::ProviderCheck {
             state: json!({}),
             files,
-            listing: None,
+            ..Default::default()
         })
     }
     async fn maintain(&self, ctx: &picket_download::Ctx, cfg: &Value, task: &str) -> anyhow::Result<()> {
@@ -1339,6 +1339,7 @@ impl picket_download::DownloadModule for FindsMore {
                 whole: true,
                 adds: false,
             }),
+            ..Default::default()
         })
     }
 }

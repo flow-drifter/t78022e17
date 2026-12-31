@@ -70,6 +70,14 @@ A module whose listing comes with the contents, such as an archive, also returns
 `ctx.new_files()` asks for (`archive::extract_staged` and `archive::build_outcomes` do), so that a
 feed the host adds for one doesn't download it again.
 
+End a `ProviderCheck` with `..Default::default()`. Two fields are for a module that lists files:
+`forget_listing` when the source turned out to be one file now, and `state_after_edit`, the state to go
+on with once somebody edits the provider's `files`, if a wait in `state` should end then.
+
+The methods that aren't `async` only look at the module and the configuration they are given: no network,
+files, clock or waiting. Core may ask them once and keep the answers (`ModuleDescription`,
+`ConfigDescription`).
+
 Some sources offer only the files that changed lately, and drop each after a while. For those,
 `ProviderCheck::of_changed` makes the check, and every file that isn't offered is unchanged:
 

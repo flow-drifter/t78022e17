@@ -16,7 +16,7 @@
 //!   `files` now select; existing feeds remain until deleted explicitly.
 
 use anyhow::Result;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Transaction, params};
 use serde_json::Value;
 
 use super::{Cascade, Decode, Handler, Selected, SetOff, object, unresolved};
@@ -54,6 +54,15 @@ impl Handler for FeedProvider {
         // Only a save that sets the address here or changes the preset approves a move of
         // its credentials to another host (#70, `feed_live::kept_source`).
         if let Some(old) = m.feed_providers.get(id) {
+            // Settings that this save leaves alone stay as the plugin accepted them, whether or not it
+            // is there.
+            let same = |a: &FeedProviderDef, b: &FeedProviderDef| {
+                let own = |p| feed_live::stored_of_provider(p).get("config").cloned();
+                a.module == b.module && a.preset == b.preset && own(a) == own(b)
+            };
+            if m.modules.downloads.plugin(&p.module).is_some() && same(old, &p) {
+                p.config = old.config.clone();
+            }
             p = feed_live::kept_source(&m.modules, old, p);
         }
         // The module's stored form of the config; a config it refuses is reported by
@@ -95,7 +104,7 @@ impl Handler for FeedProvider {
     }
 
     fn write(tx: &Transaction<'_>, m: &Model, id: &str) -> Result<()> {
-        write_feed_provider(tx, &m.feed_providers[id])
+        write_feed_provider(tx, &m.modules, &m.feed_providers[id])
     }
 
     /// Writes the provider and what its edit changes (feeds.md §3 "Editing a feed provider"):
@@ -106,7 +115,7 @@ impl Handler for FeedProvider {
     /// whole listing to apply it to (one limited to the patterns, or none), resets the
     /// provider's state, so it lists again; with one, any wait before listing again ends unless
     /// that listing is current
-    /// ([`crate::modules::download::DownloadModule::state_for_selection_edit`]).
+    /// ([`crate::modules::download::ProviderCheck::state_after_edit`]).
     fn persist(
         tx: &Transaction<'_>,
         now: jiff::Timestamp,
@@ -116,7 +125,7 @@ impl Handler for FeedProvider {
         set_off: &mut Vec<SetOff>,
     ) -> Result<()> {
         let p = &after.feed_providers[id];
-        write_feed_provider(tx, p)?;
+        write_feed_provider(tx, &after.modules, p)?;
         let old = before.feed_providers.get(id);
         let reg = &after.modules.downloads;
         let key = |d: &FeedProviderDef| {
@@ -149,9 +158,8 @@ impl Handler for FeedProvider {
             // listing and adds no feeds (`feeds::store::provider_list_current`).
             new_list_gen(tx, id, set_off)?;
         }
-        let module = reg.get(&p.module).filter(|m| m.can_list(&p.config));
-        if selection_changed && let Some(m) = module {
-            persist_selection_edit(tx, id, m.as_ref())?;
+        if selection_changed && reg.get(&p.module).is_some_and(|m| m.can_list(&p.config)) {
+            persist_selection_edit(tx, id)?;
         }
         // A disabled provider runs no maintenance: its pending tasks go (a source or route change
         // took them above).
@@ -258,7 +266,8 @@ fn invalidate_provider_source(
     // The check of the old source no longer holds the new one back: a restart before the next
     // check starts the provider as a live edit does (no last check, so no `min_interval` wait).
     tx.execute(
-        "UPDATE feed_provider_state SET state_json = NULL, next_check_at = NULL, due_cause = ?2, last_check_at = NULL
+        "UPDATE feed_provider_state SET state_json = NULL, state_after_edit_json = NULL, next_check_at = NULL,
+            due_cause = ?2, last_check_at = NULL
          WHERE provider_id = ?1",
         params![id, if created { "first" } else { "edit" }],
     )?;
@@ -358,41 +367,27 @@ fn persist_source_change(
     Ok(())
 }
 
-fn persist_selection_edit(
-    tx: &Transaction<'_>,
-    id: &str,
-    m: &dyn crate::modules::download::DownloadModule,
-) -> Result<()> {
+fn persist_selection_edit(tx: &Transaction<'_>, id: &str) -> Result<()> {
     if crate::feeds::select::stored_listing(tx, id)?.is_none_or(|l| !l.whole) {
         // Without a whole listing to apply the new patterns to (one limited to the old
         // ones, or none: a walk that couldn't finish, whose retry delay lives in the
         // state), list again at once.
         tx.execute(
-            "UPDATE feed_provider_state SET state_json = NULL, next_check_at = NULL, due_cause = 'edit' WHERE provider_id = ?1",
+            "UPDATE feed_provider_state SET state_json = NULL, state_after_edit_json = NULL, next_check_at = NULL,
+                due_cause = 'edit' WHERE provider_id = ?1",
             [id],
         )?;
         return Ok(());
     }
     // A whole listing is kept, but a newer one that couldn't finish may be waiting
     // for its retry (an older head's listing beside a failed walk at the current
-    // head): the module ends that wait, and the provider lists again at once, so
-    // the edit isn't applied to an obsolete listing alone.
-    let state: Option<String> = tx
-        .query_row(
-            "SELECT state_json FROM feed_provider_state WHERE provider_id = ?1",
-            [id],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
-    let cleared = state
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|s| m.state_for_selection_edit(&s));
-    if let Some(new) = cleared {
-        tx.execute(
-            "UPDATE feed_provider_state SET state_json = ?2, next_check_at = NULL, due_cause = 'edit' WHERE provider_id = ?1",
-            params![id, serde_json::to_string(&new)?],
-        )?;
-    }
+    // head): the last check said which state ends that wait, and the provider lists again at once,
+    // so the edit isn't applied to an obsolete listing alone.
+    tx.execute(
+        "UPDATE feed_provider_state SET state_json = state_after_edit_json, state_after_edit_json = NULL,
+            next_check_at = NULL, due_cause = 'edit'
+         WHERE provider_id = ?1 AND state_after_edit_json IS NOT NULL",
+        [id],
+    )?;
     Ok(())
 }

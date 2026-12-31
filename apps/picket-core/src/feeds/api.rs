@@ -1456,6 +1456,10 @@ async fn install_preset(
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ModuleInfo {
     pub id: String,
+    /// True for a plugin: a module that isn't part of core but a program of its own.
+    pub plugin: bool,
+    /// Why the plugin can't run now. No provider can be added with it, and those that use it wait.
+    pub waiting: Option<String>,
     /// `files` may hold globs: `check()` lists the provider's files.
     pub lists_files: bool,
     /// Each provider's one file, for a module whose providers have exactly one (`http`'s
@@ -1477,9 +1481,12 @@ async fn download_modules(State(s): State<SharedState>) -> Json<Vec<ModuleInfo>>
     let r = s.feeds.registry();
     Json(
         r.ids()
-            .filter_map(|id| r.get(id))
+            .into_iter()
+            .filter_map(|id| r.get(&id))
             .map(|m| ModuleInfo {
                 id: m.id().to_string(),
+                plugin: r.plugin(m.id()).is_some(),
+                waiting: r.waiting(m.id()),
                 lists_files: m.lists_files(),
                 fixed_file: m.fixed_file().map(str::to_string),
                 default_feed: m.default_feed(),
@@ -2132,6 +2139,9 @@ pub struct ProviderStatus {
     pub enabled: bool,
     /// `dynamic`, `cron` or `sqs`.
     pub trigger: String,
+    /// Why the provider waits for its module, a plugin that isn't there or doesn't work: it isn't
+    /// checked, its feeds keep their last version, and its `config` can't be changed.
+    pub waiting: Option<String>,
     /// A check is in progress.
     pub checking: bool,
     pub next_check: Option<String>,
@@ -2215,6 +2225,7 @@ async fn provider_status_of(s: &SharedState, p: &FeedProviderDef) -> ApiResult<P
         module: p.module.clone(),
         enabled: p.enabled,
         trigger: p.trigger.kind().into(),
+        waiting: s.feeds.registry().waiting(&p.module),
         checking: s.feeds.is_checking(&id),
         next_check: p
             .enabled
@@ -2416,6 +2427,9 @@ async fn check_now(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) -
                 "conflict",
                 "the feed provider is disabled",
             ));
+        }
+        Triggered::Waiting(why) => {
+            return Err(ApiError::new(StatusCode::CONFLICT, "module_waiting", why));
         }
         Triggered::Unknown => return Err(ApiError::not_found(format!("no feed provider {id:?}"))),
     };

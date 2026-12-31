@@ -93,6 +93,7 @@ impl DownloadModule for Folder {
                     whole: true,
                     adds: false,
                 }),
+                ..Default::default()
             });
         }
         let list = ctx.send(get("list".into())).await?;
