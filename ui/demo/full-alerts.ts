@@ -263,7 +263,7 @@ export function alertExamples(now: number): Record<string, AlertExample> {
       target: { config }, part: null, stage: "firewall", reason: "removing the firewall rules first: iptables-restore: Resource temporarily unavailable (os error 11)", dns_ends: null,
     }, "config:" + config),
     recovery_unavailable: on(office, "warning", `Edge ${office.name}: a failed activation can't be undone (manifest ${manifest.slice(0, 16)})`, {
-      target: manifest, claimed_target: null, reason: "The previous files are gone.", tries: 3, boot: BOOTS[EDGE_HOME],
+      target: manifest, claimed_target: null, reason: "The previous files are gone.", tries: 3, boot: BOOTS[EDGE_OFFICE],
     }),
     edge_firmware_unsupported: on(office, "warning", `Edge ${office.name}: UniFi OS ${firmware} is not supported`, { firmware, problem: `below the minimum ${minimum("UCGF")} for UCGF` }),
     edge_crash_loop: on(office, "critical", `Edge ${office.name} keeps restarting`, { starts: 6, boots_in_10_min: 6 }),

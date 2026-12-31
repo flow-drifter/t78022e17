@@ -889,15 +889,16 @@ function applyFeedStatusOverrides(
   f: FeedDef,
   status: FeedStatus,
   rejected: boolean,
-  failedCheck: ProviderCheckView | undefined,
-  checkRows: ProviderCheckView[] | undefined,
+  checks: ProviderCheckView[] | undefined,
   rejectedChecks: CheckView[],
   source: ImportedRule[],
 ) {
-  if (failedCheck) {
-    status.failures = PARTNER_FAILURES;
-    status.last_check = failedCheck.t;
-    status.last_ok = checkRows?.find((row) => row.ok)?.t;
+  if (checks?.[0]) {
+    const good = checks.findIndex((row) => row.ok);
+    status.failures = good < 0 ? checks.length : good;
+    status.failing_since = checks[status.failures - 1]?.t ?? null;
+    status.last_check = checks[0].t;
+    status.last_ok = checks[good]?.t;
   }
   // A rejected parse and a failed download leave the last accepted records in service.
   if (rejected && status.latest_run) {
@@ -1389,7 +1390,8 @@ export function session(dataSet: DataSet = "basic") {
   };
   /** Core adds `-2`, `-3` … to an id that another feed has. */
   const freeId = (wanted: string, taken: readonly { id?: string }[], n = 1): string => {
-    const id = n === 1 ? wanted : `${wanted}-${n}`;
+    const suffix = `-${n}`;
+    const id = n === 1 ? wanted : trimTrailingHyphens(wanted.slice(0, 64 - suffix.length)) + suffix;
     return taken.some((r) => r.id === id) ? freeId(wanted, taken, n + 1) : id;
   };
   function addProviderFiles(
@@ -1478,7 +1480,7 @@ export function session(dataSet: DataSet = "basic") {
     const check = f.provider && f.id === PARTNER_THREATS ? providerChecks(f.provider, at) : undefined;
     const failedCheck = check?.last?.ok === false ? check.last : undefined;
     const source: ImportedRule[] = investigation.rules.filter((r) => r.feed === f.id);
-    applyFeedStatusOverrides(f, feedStatus, f.id === "hagezi-adblock-fake" && !state.deleted.has(f.id), failedCheck, check?.rows, rejectedChecks, source);
+    applyFeedStatusOverrides(f, feedStatus, f.id === "hagezi-adblock-fake" && !state.deleted.has(f.id), check?.rows, rejectedChecks, source);
     const modes: FeedModes | undefined = f.modes;
     const idsMode = f.format === "suricata" ? modes?.suricata?.mode ?? "replace" : undefined;
     const special = f.format === "suricata" || f.format === "misp-warninglist";

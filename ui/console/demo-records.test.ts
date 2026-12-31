@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { session } from "./model";
 import { isSlug } from "../src/lib/ids";
-import { EDGE_HOME, providerFeedId } from "../demo/ids";
+import { EDGE_HOME, PARTNER_THREATS, providerFeedId } from "../demo/ids";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 /** Records that Core has from the start (config/system.rs), or from a preset of its own. */
@@ -119,6 +119,26 @@ describe("the demo as it is changed", () => {
     demo.updateFiles("alphamountain", [feed.file!], "add", new Map());
     const again = demo.read().feeds.find((f) => f.provider === "alphamountain")!;
     expect([again.id, again.status.totals.dns]).toEqual(["alphamountain", 1_000]);
+  });
+
+  it("reports a feed as good again with its provider", () => {
+    const demo = session();
+    const partner = () => demo.read().feeds.find((f) => f.id === PARTNER_THREATS)!.status;
+    expect(partner().failures).toBeGreaterThan(1);
+    demo.checkProvider(PARTNER_THREATS);
+    vi.useFakeTimers({ now: Date.parse(demo.read().queries[0]!.ts) + 60 * 60_000 });
+    expect(partner()).toMatchObject({ failures: 0, failing_since: null, last_ok: partner().last_check });
+  });
+
+  it("keeps the id of a second record with a long name within the limit", () => {
+    const demo = session();
+    const [first, second] = ["", "b"].map((end) => {
+      const id = demo.entryId("queues", "a".repeat(64) + end, {}, "drawn");
+      demo.saveEntry("queues", { id, name: "a".repeat(64) + end, values: {} }, true);
+      return id;
+    });
+    expect([first!.length, second!.length]).toEqual([64, 64]);
+    expect(second).not.toBe(first);
   });
 
   it("has checks that agree with the alerts about a feed", () => {

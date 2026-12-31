@@ -70,6 +70,8 @@ export interface Rule {
   name: string;
   does: "block" | "allow" | "rewrite";
   cname?: string;
+  /** The code a rewrite answers with instead of records. */
+  rcode?: number;
   recordKind?: "ip" | "regex" | "source" | "browser" | "substring";
   mispType?: string;
 }
@@ -448,7 +450,7 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
     // What Core puts into its own feeds (config/system.rs).
     { feed: "manual-allow", text: "|ipv4only.arpa^", line: 4, name: "ipv4only.arpa", does: "allow" },
     ...["local", "lan", "arpa", "home.arpa"].map((name, i): Rule => ({ feed: "lookup-exclude", text: `||${name}^`, line: i + 1, name, does: "block" })),
-    ...["use-application-dns.net", "mask.icloud.com", "mask-h2.icloud.com"].map((name, i): Rule => ({ feed: "canaries", text: `||${name}^$dnsrewrite=NXDOMAIN;;`, line: i + 1, name, does: "rewrite" })),
+    ...["use-application-dns.net", "mask.icloud.com", "mask-h2.icloud.com"].map((name, i): Rule => ({ feed: "canaries", text: `||${name}^$dnsrewrite=NXDOMAIN;;`, line: i + 1, name, does: "rewrite", rcode: 3 })),
   ];
 
   // One profile asks a lookup provider, so a lookup's scope has something to show: the provider
@@ -798,6 +800,8 @@ function evidence(inv: Investigate, s: DemoState, a: Alert, q: URLSearchParams) 
 /** Whether a rule covers a name: an Adblock `||name^` and a signature also cover the names below it, a bare name only if its feed says so. */
 function covers(s: DemoState, rule: Rule, name: string) {
   const f = s.feeds.find((x) => x.id === rule.feed);
+  // One pipe starts at the name itself, two take the names below it too.
+  if (/^(@@)?\|[^|]/.test(rule.text)) return stripDotLower(name) === stripDotLower(rule.name);
   const exact = /^[^|@]/.test(rule.text) && (f?.format === "adblock" || f?.format === "plain" || f?.format === "hosts");
   return exact && f.format_options?.domains_as !== "subdomains" ? stripDotLower(name) === stripDotLower(rule.name) : under(name, rule.name);
 }
@@ -805,7 +809,8 @@ function covers(s: DemoState, rule: Rule, name: string) {
 /** What a block bundle answers when the rule decides. */
 function blockOutcome(r: Rule): unknown {
   if (r.does === "allow") return "exception";
-  return r.does === "rewrite" ? { rewrite: { cname: r.cname } } : "block";
+  if (r.does !== "rewrite") return "block";
+  return { rewrite: r.rcode === undefined ? { cname: r.cname } : { rcode: r.rcode } };
 }
 
 /** The kind of rule that decides. */
