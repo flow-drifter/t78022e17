@@ -223,9 +223,10 @@ describe("a lookup provider of a plugin", () => {
     await waitFor(() => expect(sent("PUT")[0]?.config).toEqual({ limits: { minimum: 96 } }));
   });
 
-  it("doesn't bring back a name, trust store or preset that only the list still has", async () => {
-    const stale = { ...PROVIDER, name: "Old name", trust_store: "old-store", preset: { id: "old", params: {} } };
-    const sent = setUp({ routes: [{ path: "/lookup-providers", method: "GET", body: { items: [stale], next_cursor: null } }] });
+  it("doesn't bring back a name, module, trust store or preset that only the list still has", async () => {
+    const stale = { ...PROVIDER, name: "Old name", module: "old_plugin", trust_store: "old-store", preset: { id: "old", params: {} } };
+    const modules = [...BUILT_IN, plugin(), { ...plugin(), id: "old_plugin" }];
+    const sent = setUp({ modules, routes: [{ path: "/lookup-providers", method: "GET", body: { items: [stale], next_cursor: null } }] });
     renderLive("/lookup-providers/rep/settings");
     await screen.findByLabelText("Server");
     type("Server", "https://b.example");
