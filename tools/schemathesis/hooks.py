@@ -30,6 +30,7 @@ succeeded: set[str] = set()
 
 EDGES = "/edges"
 BINDINGS = "/unifi/bindings"
+UPLOADS = "/plugin-uploads"
 
 # Where to find the ids of objects that Core creates itself.
 LISTS = {
@@ -100,6 +101,9 @@ def to_delete(kind: str) -> str:
 def existing_id(kind: str, path: str, method: str) -> str | int | None:
     if kind in LISTS:
         return one_of(listed(*LISTS[kind]))
+    if kind == "plugin-uploads":
+        # Core has one upload at a time, the newest.
+        return api.call("POST", UPLOADS, BODIES[UPLOADS]({}))["id"]
     if method == "DELETE" and path == f"/{kind}/{{id}}":
         return to_delete(kind)
     if kind in ("edges", "diagnostics"):
@@ -204,6 +208,7 @@ BODIES = {
     "/feeds/{id}/runs/{run}/accept": accept_run,
     "/lookup-providers/{id}/flush": lambda _: {},
     "/lookup-providers/{id}/test": lambda _: {},
+    UPLOADS: lambda _: {"size": rng.randrange(1, 1 << 20)},
     "/preview": preview,
     "/profiles/{id}/trials": lambda _: {"feed": f"feed{rng.randint(2, 5)}"},
     "/profiles/{id}/trials/{bundle}/promote": lambda _: {"into": one_of(["bundle1", "bundle2", "bundle3"])},
