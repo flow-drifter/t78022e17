@@ -45,7 +45,7 @@ const pressed = (name: string | RegExp): Control => ({
 });
 /** One decision of a chart. Without a choice all of them are pressed. */
 const decision = (name: string): Control => {
-  const button = (label: string) => screen.getByRole("button", { name: new RegExp(`^${label} ?\\d+$`) });
+  const button = (label: string) => screen.getByRole("button", { name: (name) => name.startsWith(label) && /^ ?\d+$/.test(name.slice(label.length)) });
   return {
     use: async () => {
       await waitFor(() => button(name));

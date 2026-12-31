@@ -446,6 +446,6 @@ describe("the way from a provider or an alert to the plugin", () => {
       { path: "/feed-providers", body: named },
     ]);
     renderLive("/alerts/7");
-    expect(await screen.findByRole("link", { name: new RegExp(`Reputation.*${meta}`) })).toHaveAttribute("href", href);
+    expect(await screen.findByRole("link", { name: `Reputation${meta}` })).toHaveAttribute("href", href);
   });
 });
