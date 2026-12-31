@@ -72,9 +72,19 @@ impl Staging {
         Ctx::new(srv.client(), "test", self.path(), 1 << 20, Default::default())
     }
 
-    /// The files in it now (a test checks that nothing was left behind).
+    /// The files in it now, also in folders (a test checks that nothing was left behind). A check's
+    /// scratch folder stays until its context is dropped.
     pub fn files(&self) -> usize {
-        std::fs::read_dir(&self.0).map_or(0, Iterator::count)
+        fn count(dir: &Path) -> usize {
+            let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+            entries
+                .map(|e| match e.file_type() {
+                    Ok(t) if t.is_dir() => count(&e.path()),
+                    _ => 1,
+                })
+                .sum()
+        }
+        count(&self.0)
     }
 }
 

@@ -155,7 +155,7 @@ async fn run(state: SharedState, provider: String, task: String, slot: LightSlot
             super::check::prepare(&state, &pdef, None, gens.route, store.clone(), false)
                 .await
                 .map_err(|e| format!("{e:#}"))?;
-        let ctx = ctx.with_slot(slot);
+        let ctx = super::check::with_slot(ctx, slot, module.as_ref());
         match tokio::time::timeout(DEADLINE, module.maintain(&ctx, &cfg, &task)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(store.redactor().redact(&redactor.redact(&format!("{e:#}")))),

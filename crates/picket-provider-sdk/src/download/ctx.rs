@@ -1,7 +1,8 @@
 //! What a download module gets for one check of a feed provider, or one of its maintenance
 //! tasks: the host's HTTP client (with the provider's proxy, trust store and resolver applied),
 //! the staging directory with [`Ctx::stage_file`] (streamed, BLAKE3-hashed, bounded by the
-//! decoded size cap), cancellation, the check's time, the provider's own secrets and tasks
+//! decoded size cap), a scratch folder ([`Ctx::scratch`]) for source files under the module's own
+//! limit ([`Ctx::download`]), cancellation, the check's time, the provider's own secrets and tasks
 //! ([`Ctx::store`]), and [`Ctx::listing_incomplete`], through which a module reports a listing
 //! walk it couldn't finish.
 //!
@@ -10,11 +11,16 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
+use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use sha2::Digest;
 use tokio::io::AsyncWriteExt;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::http::{self, HttpClient, HttpError, Req, Resp};
@@ -34,11 +40,27 @@ pub struct BlobFile {
     pub saved_at: Timestamp,
 }
 
-/// Releases scheduler admission while a check waits for shared work and reacquires it afterwards.
+/// The host's slots that a check runs in. Parts of a check can be away at once, also one within
+/// another; the check has its slots again when the last of them is done.
 #[async_trait::async_trait]
 pub trait WaitSlot: Send + Sync {
-    async fn released(&self, wait: futures_util::future::BoxFuture<'_, ()>);
+    /// Runs `wait` (for shared work) without the check's slots, then takes them again.
+    async fn released(&self, wait: BoxFuture<'_, ()>);
+    /// Runs `download`, which may take long: the host can give the check's slots to others
+    /// meanwhile, and takes them again after it.
+    async fn downloading(&self, download: BoxFuture<'_, ()>);
 }
+
+/// Whether the host's disk has room for that many bytes more. The error says how much is missing.
+pub type Room = Arc<dyn Fn(u64) -> std::io::Result<()> + Send + Sync>;
+
+/// The largest source file a module can ask for ([`Ctx::download`]).
+pub const MAX_SOURCE_BYTES: u64 = 4 << 30;
+/// A writer asks for room again after this many bytes.
+const ROOM_STEP: u64 = 16 << 20;
+/// The room to ask for before writing on when the end isn't in sight: other checks write too until
+/// the next time one asks.
+pub const ROOM_AHEAD: u64 = 256 << 20;
 
 /// One check's context.
 pub struct Ctx {
@@ -51,7 +73,8 @@ pub struct Ctx {
     clock: Arc<dyn Clock>,
     /// The provider's previous successful check, if any (interval change times).
     pub last_ok: Option<Timestamp>,
-    /// The download size cap in bytes, counted decoded (`feeds.max_download_mib`).
+    /// The most bytes of one list, counted decoded (`feeds.max_download_mib`). A source file has the
+    /// limit that the module gives ([`Ctx::download`]).
     pub max_download: u64,
     pub cancel: CancellationToken,
     staging: PathBuf,
@@ -71,6 +94,11 @@ pub struct Ctx {
     sqs: Option<SqsDelivery>,
     /// The files without a feed the host takes from this check ([`Ctx::with_new_files`]).
     new_files: Option<NewFiles>,
+    room: Option<Room>,
+    scratch: tokio::sync::OnceCell<Scratch>,
+    /// The module has the scratch folder's path ([`Ctx::scratch`]).
+    scratch_given: AtomicBool,
+    uncounted: Uncounted,
 }
 
 /// The files no feed reads yet that the host takes from a check that has their contents anyway.
@@ -126,7 +154,28 @@ impl Ctx {
             store: Arc::new(NoStore),
             sqs: None,
             new_files: None,
+            room: None,
+            scratch: tokio::sync::OnceCell::new(),
+            scratch_given: AtomicBool::new(false),
+            uncounted: Uncounted::default(),
         }
+    }
+
+    /// Asks `room` before files grow in `staging/`, so that a check ends before the disk is full.
+    pub fn with_room(mut self, room: Room) -> Self {
+        self.room = Some(room);
+        self
+    }
+
+    /// Whether the module can have files that no writer of the context asked for room for.
+    pub fn scratch_given(&self) -> bool {
+        self.scratch_given.load(Ordering::Relaxed)
+    }
+
+    /// How long the check has downloaded, or waited for its slots after that: for a host whose
+    /// deadline leaves this time out.
+    pub fn uncounted(&self) -> Duration {
+        self.uncounted.total()
     }
 
     /// The host adds feeds for files the check lists, and takes these files' contents from it.
@@ -279,20 +328,41 @@ impl Ctx {
 
     /// Waits for `fut` (another check's request in flight, such as `github`'s shared `ls-refs`)
     /// without holding the check's light-lane slots, then takes them again.
-    pub async fn waiting<T: Send>(&self, fut: impl std::future::Future<Output = T> + Send) -> T {
-        match &self.slot {
-            Some(s) => {
-                let mut future = std::pin::pin!(fut);
-                let mut result = None;
-                s.released(Box::pin(async {
-                    result = Some(future.as_mut().await);
-                }))
-                .await;
-                match result {
-                    Some(value) => value,
-                    None => future.await,
-                }
-            }
+    ///
+    /// If the check does several things at once, it goes on without slots until the last of its waits
+    /// and slow downloads is done.
+    pub async fn waiting<T: Send>(&self, fut: impl Future<Output = T> + Send) -> T {
+        let Some(slot) = &self.slot else {
+            return fut.await;
+        };
+        let mut fut = std::pin::pin!(fut);
+        let mut result = None;
+        slot.released(Box::pin(async {
+            let value = fut.as_mut().await;
+            // From here on it waits for its slots.
+            result = Some((value, self.uncounted.start()));
+        }))
+        .await;
+        match result {
+            Some((value, _)) => value,
+            None => fut.await,
+        }
+    }
+
+    /// Runs the transfer of a file, for which the host may give the check's slots to others.
+    async fn downloading<T: Send>(&self, fut: impl Future<Output = T> + Send) -> T {
+        let _uncounted = self.uncounted.start();
+        let Some(slot) = &self.slot else {
+            return fut.await;
+        };
+        let mut fut = std::pin::pin!(fut);
+        let mut result = None;
+        slot.downloading(Box::pin(async {
+            result = Some(fut.as_mut().await);
+        }))
+        .await;
+        match result {
+            Some(value) => value,
             None => fut.await,
         }
     }
@@ -311,34 +381,335 @@ impl Ctx {
         self
     }
 
-    /// A new staged file in `staging/`, written as the body streams (providers.md §2).
-    pub async fn stage_file(&self) -> Result<StageWriter, HttpError> {
-        StageWriter::create(&self.staging, &self.provider_id, self.max_download).await
+    /// Where the check's lists are staged.
+    pub(super) fn place(&self) -> Place {
+        Place {
+            dir: self.staging.clone(),
+            id: self.provider_id.clone(),
+            max: self.max_download,
+            space: Space {
+                room: self.room.clone(),
+                cancel: Some(self.cancel.clone()),
+                ..Space::default()
+            },
+        }
     }
 
-    /// Streams a response body into a new staged file; `text/html` and a body past the cap are
+    /// A new staged list in `staging/`, written as the body streams (providers.md §2).
+    pub async fn stage_file(&self) -> Result<StageWriter, HttpError> {
+        StageWriter::create(self.place(), |max| OverDownloadLimit(max).into()).await
+    }
+
+    /// Streams a list into a new staged file; `text/html` and a body past the cap are
     /// failed checks (providers.md §2).
+    ///
+    /// The check may give its slots to others while a slow file downloads
+    /// ([`DownloadModule::max_concurrent`](super::DownloadModule::max_concurrent)), and its deadline
+    /// leaves the download's time out. The same goes for [`Ctx::download`].
     pub async fn stage(&self, resp: Resp) -> Result<StagedFile, HttpError> {
+        let mut w = self.stage_file().await?;
+        self.receive(resp, &mut w, |_, _| Ok(())).await?;
+        w.finish().await
+    }
+
+    /// The check's own folder, for a source file and what the module makes of it (an unpacked
+    /// database with its side files, say). It is removed with all that is in it once the check has
+    /// ended and no clone of the [`Scratch`] is left: work on a blocking thread keeps one.
+    ///
+    /// The host looks at the free space of the disk first and then now and again, and ends the check when it
+    /// runs short.
+    pub async fn scratch(&self) -> Result<Scratch, HttpError> {
+        if let Some(room) = &self.room {
+            ask(room.clone(), ROOM_AHEAD).await?;
+        }
+        self.scratch_given.store(true, Ordering::Relaxed);
+        self.scratch_dir().await.cloned()
+    }
+
+    async fn scratch_dir(&self) -> Result<&Scratch, HttpError> {
+        self.scratch
+            .get_or_try_init(|| async {
+                let dir = self
+                    .staging
+                    .join(format!("scratch-{}", new_name(&self.provider_id)));
+                tokio::task::spawn_blocking(move || Scratch::create(dir))
+                    .await
+                    .map_err(std::io::Error::other)
+                    .and_then(|r| r)
+                    .map_err(|e| HttpError::Staging("create the folder for", e))
+            })
+            .await
+    }
+
+    /// Downloads a source file, which the module makes its lists from, into the check's scratch folder.
+    /// `max` is its limit in bytes ([`MAX_SOURCE_BYTES`] at most), whatever
+    /// `feeds.max_download_mib` is. [`HttpError::TooLarge`] if it is larger, before the download when the
+    /// server gives the size.
+    pub async fn download(&self, resp: Resp, max: u64) -> Result<SourceFile, HttpError> {
+        self.download_checked(resp, max, |_, _| Ok(())).await
+    }
+
+    /// [`Ctx::download`], calling `check` with each chunk and the bytes so far before it is written; an
+    /// error from `check` ends the download there.
+    pub async fn download_checked(
+        &self,
+        resp: Resp,
+        max: u64,
+        check: impl FnMut(&[u8], u64) -> Result<(), HttpError> + Send,
+    ) -> Result<SourceFile, HttpError> {
+        let scratch = self.scratch_dir().await?.clone();
+        let place = Place {
+            dir: scratch.path().to_owned(),
+            max: max.min(MAX_SOURCE_BYTES),
+            ..self.place()
+        };
+        let mut w = StageWriter::create(place, HttpError::TooLarge).await?;
+        self.receive(resp, &mut w, check).await?;
+        // Nothing outlasts the check, so it needn't be on the disk.
+        let file = w.close(false).await?;
+        Ok(SourceFile {
+            file,
+            _scratch: scratch,
+        })
+    }
+
+    /// Streams the decoded body into `w`, chunk by chunk.
+    async fn receive(
+        &self,
+        mut resp: Resp,
+        w: &mut StageWriter,
+        mut check: impl FnMut(&[u8], u64) -> Result<(), HttpError> + Send,
+    ) -> Result<(), HttpError> {
         if resp.is_html() {
             return Err(HttpError::Refused(
                 "the server answered with text/html (a captive portal or an error page)".into(),
             ));
         }
-        let mut w = self.stage_file().await?;
-        resp.stream_into(&mut w, &self.cancel).await?;
-        w.finish().await
+        if let Some(size) = resp.content_length() {
+            w.expect(size)?;
+        }
+        self.downloading(async {
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => return Err(HttpError::Cancelled),
+                    n = resp.body.next() => n,
+                };
+                let Some(chunk) = next.transpose()? else {
+                    return Ok(());
+                };
+                check(&chunk, w.size().saturating_add(chunk.len() as u64))?;
+                w.write(&chunk).await?;
+            }
+        })
+        .await
     }
 
     /// A new staged file in `dir`, outside a check (a manual feed's request body spooled before
     /// the save takes the feed's lock).
     pub async fn stage_in(dir: &Path, feed: &str, max: u64) -> Result<StageWriter, HttpError> {
-        StageWriter::create(dir, feed, max).await
+        StageWriter::create(Place::outside(dir, feed, max), |max| {
+            OverDownloadLimit(max).into()
+        })
+        .await
     }
 
-    /// A new staged file written from blocking code (a module converting a download inside
-    /// `spawn_blocking`), with the same hashing and cap as [`Ctx::stage_file`].
+    /// A new staged list written from blocking code (a module converting a download inside
+    /// `spawn_blocking`), with the same hashing and cap as [`Ctx::stage_file`]. Writing fails once the
+    /// check has ended.
     pub fn stage_sync(&self) -> std::io::Result<SyncStageWriter> {
-        SyncStageWriter::create(&self.staging, &self.provider_id, self.max_download)
+        SyncStageWriter::create(self.place())
+    }
+}
+
+/// The time in which a check downloads or waits for its slots. What overlaps counts once.
+#[derive(Debug, Default)]
+struct Uncounted(std::sync::Mutex<UncountedTime>);
+
+#[derive(Debug, Default)]
+struct UncountedTime {
+    total: Duration,
+    running: usize,
+    since: Option<Instant>,
+}
+
+impl Uncounted {
+    fn time(&self) -> std::sync::MutexGuard<'_, UncountedTime> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Leaves the time out until the guard is dropped.
+    fn start(&self) -> UncountedPart<'_> {
+        let mut t = self.time();
+        t.running += 1;
+        t.since.get_or_insert_with(Instant::now);
+        UncountedPart(self)
+    }
+
+    fn total(&self) -> Duration {
+        let t = self.time();
+        t.total + t.since.map_or(Duration::ZERO, |s| s.elapsed())
+    }
+}
+
+struct UncountedPart<'a>(&'a Uncounted);
+
+impl Drop for UncountedPart<'_> {
+    fn drop(&mut self) {
+        let mut t = self.0.time();
+        t.running -= 1;
+        if t.running == 0
+            && let Some(since) = t.since.take()
+        {
+            t.total += since.elapsed();
+        }
+    }
+}
+
+/// What a writer checks as its file grows.
+#[derive(Clone, Default)]
+struct Space {
+    room: Option<Room>,
+    /// The check's cancellation, for writers on a blocking thread, which outlive the check otherwise.
+    cancel: Option<CancellationToken>,
+    /// The size the file will have, if that is known.
+    expected: Option<u64>,
+    /// The size up to which there was room.
+    checked: u64,
+}
+
+impl std::fmt::Debug for Space {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Space").finish_non_exhaustive()
+    }
+}
+
+impl Space {
+    /// What outlasts the check: the room.
+    fn kept(&self) -> Self {
+        Self {
+            room: self.room.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// What to ask before the file grows to `size` by `added` bytes, if it is time to: at first for all
+    /// of a file whose size is known, then as far ahead as its end is. One without a known size is small
+    /// until it is larger than a step.
+    fn due(&mut self, size: u64, added: u64) -> Option<(Room, u64)> {
+        let room = self.room.as_ref().filter(|_| size > self.checked)?;
+        let left = self
+            .expected
+            .and_then(|e| e.checked_sub(size - added))
+            .filter(|left| *left >= added);
+        let more = match left {
+            Some(left) if self.checked == 0 => left,
+            Some(left) => left.min(ROOM_AHEAD),
+            None if size <= ROOM_STEP => ROOM_STEP,
+            None => ROOM_AHEAD,
+        };
+        self.checked = size.next_multiple_of(ROOM_STEP);
+        Some((room.clone(), more))
+    }
+}
+
+/// Where a staged file goes, and its limits.
+#[derive(Clone)]
+pub(super) struct Place {
+    dir: PathBuf,
+    id: String,
+    max: u64,
+    space: Space,
+}
+
+impl Place {
+    /// For a file outside a check.
+    pub(super) fn outside(dir: &Path, id: &str, max: u64) -> Self {
+        Self {
+            dir: dir.to_owned(),
+            id: id.to_owned(),
+            max,
+            space: Space::default(),
+        }
+    }
+
+    /// A new file's path.
+    fn path(&self) -> PathBuf {
+        self.dir.join(format!("feed-{}.part", new_name(&self.id)))
+    }
+}
+
+/// A check's scratch folder ([`Ctx::scratch`]).
+#[derive(Clone, Debug)]
+pub struct Scratch(Arc<ScratchDir>);
+
+impl Scratch {
+    fn create(dir: PathBuf) -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        Ok(Self(Arc::new(ScratchDir(dir))))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0.0
+    }
+}
+
+#[derive(Debug)]
+struct ScratchDir(PathBuf);
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A downloaded source file in the check's scratch folder ([`Ctx::download`]). Dropping it removes it.
+/// The host takes no such file as a list: a module writes its lists with [`Ctx::stage_file`] or
+/// [`Ctx::stage_sync`].
+#[derive(Debug)]
+pub struct SourceFile {
+    file: StagedFile,
+    _scratch: Scratch,
+}
+
+impl SourceFile {
+    pub fn path(&self) -> &Path {
+        self.file.path()
+    }
+
+    pub fn size(&self) -> u64 {
+        self.file.size()
+    }
+
+    pub fn sha256(&self) -> &str {
+        self.file.sha256()
+    }
+
+    pub fn blake3(&self) -> &str {
+        self.file.blake3()
+    }
+
+    /// The file as a list, when it turned out to be one. It has a list's limit then
+    /// ([`Ctx::max_download`]).
+    pub async fn into_list(self, ctx: &Ctx) -> Result<StagedFile, HttpError> {
+        if self.size() > ctx.max_download {
+            return Err(OverDownloadLimit(ctx.max_download).into());
+        }
+        let to = ctx.place().path();
+        // The closure owns the file until it has its new place, so it goes if the check ends meanwhile.
+        tokio::task::spawn_blocking(move || {
+            let mut file = self.file;
+            std::fs::File::open(file.path())?.sync_all()?;
+            std::fs::rename(file.path(), &to)?;
+            file.inner = Inner::Temp(TempFile { path: to });
+            Ok(file)
+        })
+        .await
+        .map_err(std::io::Error::other)
+        .and_then(|r| r)
+        .map_err(|e| HttpError::Staging("move", e))
     }
 }
 
@@ -350,15 +721,14 @@ pub struct StageWriter {
     sha256: sha2::Sha256,
     size: u64,
     max: u64,
+    /// The error past `max`.
+    over: fn(u64) -> HttpError,
+    space: Space,
 }
 
 impl StageWriter {
-    async fn create(dir: &Path, feed: &str, max: u64) -> Result<Self, HttpError> {
-        let path = dir.join(format!(
-            "feed-{}-{}.part",
-            safe_name(feed),
-            hex::encode(rand::random::<[u8; 8]>())
-        ));
+    async fn create(place: Place, over: fn(u64) -> HttpError) -> Result<Self, HttpError> {
+        let path = place.path();
         // The blocking task owns the cleanup guard as soon as creation succeeds,
         // even if the caller drops this future while the open is in flight.
         let (file, mut temp) = tokio::task::spawn_blocking(move || {
@@ -377,15 +747,29 @@ impl StageWriter {
             blake3: blake3::Hasher::new(),
             sha256: sha2::Sha256::new(),
             size: 0,
-            max,
+            max: place.max,
+            over,
+            space: place.space,
         })
+    }
+
+    /// The file will have `size` bytes: refused before any of it is there when that is over the cap.
+    fn expect(&mut self, size: u64) -> Result<(), HttpError> {
+        if size > self.max {
+            return Err((self.over)(self.max));
+        }
+        self.space.expected = Some(size);
+        Ok(())
     }
 
     /// Appends bytes; past the cap the write fails and the file is removed when dropped.
     pub async fn write(&mut self, chunk: &[u8]) -> Result<(), HttpError> {
         self.size = self.size.saturating_add(chunk.len() as u64);
         if self.size > self.max {
-            return Err(OverDownloadLimit(self.max).into());
+            return Err((self.over)(self.max));
+        }
+        if let Some((room, more)) = self.space.due(self.size, chunk.len() as u64) {
+            ask(room, more).await?;
         }
         self.blake3.update(chunk);
         self.sha256.update(chunk);
@@ -404,18 +788,25 @@ impl StageWriter {
     }
 
     /// Flushes and syncs the file and returns it (durable before core adopts it as a blob).
-    pub async fn finish(mut self) -> Result<StagedFile, HttpError> {
+    pub async fn finish(self) -> Result<StagedFile, HttpError> {
+        self.close(true).await
+    }
+
+    async fn close(mut self, sync: bool) -> Result<StagedFile, HttpError> {
         let mut f = self
             .file
             .take()
             .ok_or_else(|| HttpError::Transport("the staged file is closed".into()))?;
         f.flush().await.map_err(|e| HttpError::Staging("write", e))?;
-        f.sync_all().await.map_err(|e| HttpError::Staging("sync", e))?;
+        if sync {
+            f.sync_all().await.map_err(|e| HttpError::Staging("sync", e))?;
+        }
         drop(f);
         let path = std::mem::take(&mut self.path);
         Ok(StagedFile {
             inner: Inner::Temp(TempFile { path }),
             gz: None,
+            room: self.space.kept(),
             blake3: self.blake3.finalize().to_hex().to_string(),
             sha256: hex::encode(std::mem::take(&mut self.sha256).finalize()),
             size: self.size,
@@ -432,6 +823,15 @@ impl Drop for StageWriter {
     }
 }
 
+/// Asks for room off the async threads.
+async fn ask(room: Room, more: u64) -> Result<(), HttpError> {
+    tokio::task::spawn_blocking(move || room(more))
+        .await
+        .map_err(std::io::Error::other)
+        .and_then(|r| r)
+        .map_err(|e| HttpError::Staging("write", e))
+}
+
 /// [`StageWriter`] for blocking code.
 pub struct SyncStageWriter {
     path: PathBuf,
@@ -440,15 +840,12 @@ pub struct SyncStageWriter {
     sha256: sha2::Sha256,
     size: u64,
     max: u64,
+    space: Space,
 }
 
 impl SyncStageWriter {
-    fn create(dir: &Path, feed: &str, max: u64) -> std::io::Result<Self> {
-        let path = dir.join(format!(
-            "feed-{}-{}.part",
-            safe_name(feed),
-            hex::encode(rand::random::<[u8; 8]>())
-        ));
+    pub(super) fn create(place: Place) -> std::io::Result<Self> {
+        let path = place.path();
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -460,11 +857,12 @@ impl SyncStageWriter {
             blake3: blake3::Hasher::new(),
             sha256: sha2::Sha256::new(),
             size: 0,
-            max,
+            max: place.max,
+            space: place.space,
         })
     }
 
-    /// Appends bytes; past the cap the write fails.
+    /// Appends bytes; past the cap the write fails, and after the end of the check it is for.
     pub fn write(&mut self, chunk: &[u8]) -> std::io::Result<()> {
         use std::io::Write;
         self.size = self.size.saturating_add(chunk.len() as u64);
@@ -473,6 +871,17 @@ impl SyncStageWriter {
                 std::io::ErrorKind::FileTooLarge,
                 OverDownloadLimit(self.max),
             ));
+        }
+        if self
+            .space
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(std::io::Error::other(HttpError::Cancelled));
+        }
+        if let Some((room, more)) = self.space.due(self.size, chunk.len() as u64) {
+            room(more)?;
         }
         self.blake3.update(chunk);
         self.sha256.update(chunk);
@@ -495,6 +904,7 @@ impl SyncStageWriter {
         Ok(StagedFile {
             inner: Inner::Temp(TempFile { path }),
             gz: None,
+            room: self.space.kept(),
             blake3: self.blake3.finalize().to_hex().to_string(),
             sha256: hex::encode(std::mem::take(&mut self.sha256).finalize()),
             size: self.size,
@@ -514,7 +924,12 @@ impl Drop for SyncStageWriter {
 
 /// A staged file in `dir` written from blocking code, outside a check (manual saves, imports).
 pub fn stage_sync_in(dir: &Path, feed: &str, max: u64) -> std::io::Result<SyncStageWriter> {
-    SyncStageWriter::create(dir, feed, max)
+    SyncStageWriter::create(Place::outside(dir, feed, max))
+}
+
+/// A new file name for `feed`.
+fn new_name(feed: &str) -> String {
+    format!("{}-{}", safe_name(feed), hex::encode(rand::random::<[u8; 8]>()))
 }
 
 /// A feed id as a file-name part: `[A-Za-z0-9_-]`, at most 64 characters.
@@ -552,6 +967,8 @@ pub struct StagedFile {
     inner: Inner,
     /// The gzip form of a staged file, once [`StagedFile::compress`] made it.
     gz: Option<TempFile>,
+    /// Asked for the gzip form.
+    room: Space,
     blake3: String,
     sha256: String,
     size: u64,
@@ -568,6 +985,7 @@ impl Clone for StagedFile {
         Self {
             inner,
             gz: None,
+            room: Space::default(),
             blake3: self.blake3.clone(),
             sha256: self.sha256.clone(),
             size: self.size,
@@ -588,6 +1006,7 @@ impl StagedFile {
         Self {
             inner: Inner::Blob(b.path),
             gz: None,
+            room: Space::default(),
             blake3: b.blake3,
             sha256: String::new(),
             size: b.size,
@@ -643,7 +1062,12 @@ impl StagedFile {
             return Ok(());
         };
         let path = gz_name(&t.path);
-        gzip_file(&t.path, &path)?;
+        let room = Space {
+            // It is hardly larger than the file, and mostly much smaller.
+            expected: Some(self.size),
+            ..self.room.clone()
+        };
+        gzip_file(&t.path, &path, room)?;
         self.gz = Some(TempFile { path });
         Ok(())
     }
@@ -681,8 +1105,9 @@ impl StagedFile {
     }
 }
 
-/// Writes the gzip form of the file at `src` to the new file `dst`, synced.
-fn gzip_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+/// Writes the gzip form of the file at `src` to the new file `dst`, synced, while there is room.
+fn gzip_file(src: &Path, dst: &Path, mut space: Space) -> std::io::Result<()> {
+    use std::io::{Read, Write};
     use std::os::unix::fs::OpenOptionsExt;
     let mut input = std::fs::File::open(src)?;
     let out = std::io::BufWriter::with_capacity(
@@ -694,8 +1119,26 @@ fn gzip_file(src: &Path, dst: &Path) -> std::io::Result<()> {
             .open(dst)?,
     );
     let mut enc = flate2::write::GzEncoder::new(out, flate2::Compression::default());
-    let done = std::io::copy(&mut input, &mut enc)
-        .and_then(|_| enc.finish())
+    let mut buf = vec![0; 64 * 1024];
+    let mut read = 0;
+    // As far ahead as the rest of the file, never all of it: its gzip form takes less.
+    space.checked = 1;
+    let copied = loop {
+        let n = match input.read(&mut buf) {
+            Ok(0) => break Ok(()),
+            Ok(n) => n,
+            Err(e) => break Err(e),
+        };
+        read += n as u64;
+        let asked = space
+            .due(read, n as u64)
+            .map_or(Ok(()), |(room, more)| room(more));
+        if let Err(e) = asked.and_then(|()| enc.write_all(&buf[..n])) {
+            break Err(e);
+        }
+    };
+    let done = copied
+        .and_then(|()| enc.finish())
         .and_then(|out| out.into_inner().map_err(std::io::IntoInnerError::into_error))
         .and_then(|f| f.sync_all());
     if done.is_err() {
@@ -779,10 +1222,158 @@ mod tests {
         assert!(matches!(stalled, Err(HttpError::Cancelled)), "{stalled:?}");
     }
 
+    /// A list and a source file have limits of their own, and a file that the server says is over its
+    /// limit isn't read.
+    #[cfg(feature = "testkit")]
+    #[tokio::test]
+    async fn a_source_file_has_the_limit_its_module_gives() {
+        use crate::testkit::{Reply, ReplyBody, Staging, TestServer};
+
+        let unread = CancellationToken::new();
+        let never = unread.clone();
+        let srv = TestServer::start(&["lists.example"], move |s| {
+            let mut reply = Reply::ok(vec![b'a'; 3000]);
+            if matches!(s.path.as_str(), "/announced" | "/huge") {
+                // Its body never comes.
+                let size = if s.path == "/huge" {
+                    MAX_SOURCE_BYTES + 1
+                } else {
+                    3000
+                };
+                reply = reply.header("content-length", &size.to_string());
+                reply.body = ReplyBody::Gated {
+                    chunk: Bytes::new(),
+                    release: never.clone(),
+                };
+            } else if s.path == "/unannounced" {
+                reply = reply.gzip();
+            }
+            reply
+        })
+        .await;
+        let staging = Staging::new();
+        let mut ctx = staging.ctx(&srv);
+        ctx.max_download = 2999;
+        let get = async |path: &str| {
+            let url = format!("https://lists.example/{path}").parse().unwrap();
+            ctx.send(Req::get(url)).await.unwrap()
+        };
+        for path in ["announced", "unannounced"] {
+            let e = ctx.stage(get(path).await).await.unwrap_err();
+            assert!(
+                matches!(e, HttpError::OverDownloadLimit(OverDownloadLimit(2999))),
+                "{e}"
+            );
+            let e = ctx.download(get(path).await, 2999).await.unwrap_err();
+            assert!(matches!(e, HttpError::TooLarge(2999)), "{e}");
+            assert!(!e.to_string().contains("max_download_mib"), "{e}");
+        }
+        // No module can go past the largest source file.
+        let e = ctx.download(get("huge").await, u64::MAX).await.unwrap_err();
+        assert!(matches!(e, HttpError::TooLarge(MAX_SOURCE_BYTES)), "{e}");
+        let source = ctx.download(get("whole").await, 3000).await.unwrap();
+        assert_eq!(source.size(), 3000);
+        assert!(!ctx.scratch_given(), "the module has nothing of its own there");
+        let e = source.into_list(&ctx).await.unwrap_err();
+        assert!(matches!(e, HttpError::OverDownloadLimit(_)), "{e}");
+
+        let ctx = Ctx {
+            max_download: 3000,
+            ..staging.ctx(&srv)
+        };
+        let source = ctx.download(get("whole").await, 3000).await.unwrap();
+        let list = source.into_list(&ctx).await.unwrap();
+        assert_eq!(list.path().parent(), Some(staging.path()));
+        drop(ctx);
+        assert_eq!(
+            std::fs::read(list.path()).unwrap().len(),
+            3000,
+            "the list outlasts the check"
+        );
+    }
+
+    /// The scratch folder goes with all that is in it once the check has ended and no work of it on a
+    /// blocking thread is left. Such work can't write a list any more after the end.
+    #[tokio::test]
+    async fn the_scratch_folder_goes_with_the_check() {
+        struct NoHttp;
+        #[async_trait::async_trait]
+        impl HttpClient for NoHttp {
+            async fn send(&self, _: Req) -> Result<Resp, HttpError> {
+                Err(HttpError::Cancelled)
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let left = || std::fs::read_dir(d.path()).unwrap().count();
+        let cancel = CancellationToken::new();
+        let ctx = Ctx::new(Arc::new(NoHttp), "p", d.path(), 1 << 20, cancel.clone());
+        assert_eq!(left(), 0);
+        let scratch = ctx.scratch().await.unwrap();
+        assert!(ctx.scratch_given());
+        assert_eq!(scratch.path(), ctx.scratch().await.unwrap().path());
+        std::fs::create_dir(scratch.path().join("unpacked")).unwrap();
+        for name in ["a.db", "a.db-wal", "unpacked/b"] {
+            std::fs::write(scratch.path().join(name), "x").unwrap();
+        }
+        let mut list = ctx.stage_sync().unwrap();
+        list.write(b"a").unwrap();
+        cancel.cancel();
+        drop(ctx);
+        let e = list.write(b"b").unwrap_err();
+        assert_eq!(e.to_string(), "cancelled");
+        drop(list);
+        assert!(scratch.path().join("a.db-wal").exists(), "still in use");
+        drop(scratch);
+        assert_eq!(left(), 0);
+    }
+
+    /// What a writer asks room for: the size of a small file, and well ahead of a large one.
+    #[tokio::test]
+    async fn writers_ask_for_room_as_their_files_grow() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let d = tempfile::tempdir().unwrap();
+        let place = || {
+            let asked = asked.clone();
+            let mut place = Place::outside(d.path(), "f", u64::MAX);
+            place.space.room = Some(Arc::new(move |more| {
+                asked.lock().unwrap().push(more);
+                if asked.lock().unwrap().len() == 4 {
+                    return Err(std::io::ErrorKind::StorageFull.into());
+                }
+                Ok(())
+            }));
+            place
+        };
+        let taken = || std::mem::take(&mut *asked.lock().unwrap());
+        let mib = vec![0u8; 1 << 20];
+        let mut w = SyncStageWriter::create(place()).unwrap();
+        let written = (0..64).take_while(|_| w.write(&mib).is_ok()).count();
+        assert_eq!(written, 48);
+        assert_eq!(taken(), [ROOM_STEP, ROOM_AHEAD, ROOM_AHEAD, ROOM_AHEAD]);
+
+        let mut w = StageWriter::create(place(), HttpError::TooLarge).await.unwrap();
+        w.expect(2 << 20).unwrap();
+        w.write(&mib).await.unwrap();
+        w.write(&mib).await.unwrap();
+        let mut small = w.finish().await.unwrap();
+        assert_eq!(taken(), [2 << 20]);
+        let mut w = StageWriter::create(place(), HttpError::TooLarge).await.unwrap();
+        w.expect(40 << 20).unwrap();
+        for _ in 0..40 {
+            w.write(&mib).await.unwrap();
+        }
+        // All of it at first, then what is left of it.
+        assert_eq!(taken(), [40 << 20, 24 << 20, 8 << 20]);
+
+        // The compressed copy asks too.
+        small.compress().unwrap();
+        assert_eq!(taken(), [2 << 20]);
+    }
+
     #[tokio::test]
     async fn staged_file_hashes_caps_and_cleans_up() {
         let d = tempfile::tempdir().unwrap();
-        let mut w = StageWriter::create(d.path(), "f", 10).await.unwrap();
+        let mut w = Ctx::stage_in(d.path(), "f", 10).await.unwrap();
         w.write(b"hello").await.unwrap();
         let f = w.finish().await.unwrap();
         assert_eq!(f.blake3(), blake3::hash(b"hello").to_hex().as_str());
@@ -793,7 +1384,7 @@ mod tests {
         drop(f);
         assert!(!p.exists(), "a dropped staged file is removed");
 
-        let mut w = StageWriter::create(d.path(), "f", 4).await.unwrap();
+        let mut w = Ctx::stage_in(d.path(), "f", 4).await.unwrap();
         assert!(matches!(
             w.write(b"hello").await,
             Err(HttpError::OverDownloadLimit(OverDownloadLimit(4)))
@@ -805,7 +1396,7 @@ mod tests {
             "nothing left behind"
         );
 
-        let mut w = StageWriter::create(d.path(), "../x/y", 10).await.unwrap();
+        let mut w = Ctx::stage_in(d.path(), "../x/y", 10).await.unwrap();
         w.write(b"a").await.unwrap();
         let mut f = w.finish().await.unwrap();
         assert!(f.path().starts_with(d.path()), "the feed id can't move the file");

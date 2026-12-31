@@ -12,8 +12,8 @@
 //!
 //! **Deadlines** on every exchange (README §2 Bounded): connecting, waiting for the response
 //! head, the gap between two body chunks, and the whole body. Bodies are bounded by the caller:
-//! [`Ctx::bytes_limited`] for small API answers, [`Ctx::stage`] for downloads (the decoded
-//! size cap, `feeds.max_download_mib`).
+//! [`Ctx::bytes_limited`] for small API answers, [`Ctx::stage`] for lists (the decoded
+//! size cap, `feeds.max_download_mib`), [`Ctx::download`] for source files.
 //!
 //! Errors never carry a URL (`reqwest::Error::without_url`): a URL may hold a resolved secret.
 //!
@@ -21,6 +21,7 @@
 //! same redirects, deadlines, limits and route guard.
 //!
 //! [`Ctx::bytes_limited`]: super::Ctx::bytes_limited
+//! [`Ctx::download`]: super::Ctx::download
 //! [`Ctx::stage`]: super::Ctx::stage
 
 use std::net::SocketAddr;
@@ -148,7 +149,8 @@ pub struct HttpOptions {
     pub response_timeout: Duration,
     /// The longest gap between two body chunks.
     pub idle_timeout: Duration,
-    /// The longest a whole download body may take.
+    /// The longest a whole download body may take. An answer kept in memory has less
+    /// ([`Resp::bytes_limited`]).
     pub body_deadline: Duration,
     pub max_redirects: usize,
     /// Extra trusted roots (DER), beside the Mozilla roots (tests).
@@ -225,11 +227,11 @@ impl Default for HttpOptions {
         Self {
             connect_timeout: Duration::from_secs(10),
             response_timeout: Duration::from_secs(30),
-            // What a list download needs (README §2 Bounded; core.md §3: a check holds a
-            // light-lane slot while it runs): 30 s without a byte, 5 min for a whole body (the
-            // 256 MiB cap needs ≈ 0.9 MB/s; a 40 MB list ≈ 0.14 MB/s).
+            // 30 s without a byte, and an hour for a whole body: the 256 MiB of the largest list by
+            // default need about 75 kB/s, the 4 GiB of the largest source file about 1.2 MB/s. A check
+            // gives its slots to others while a file downloads slowly.
             idle_timeout: Duration::from_secs(30),
-            body_deadline: Duration::from_secs(5 * 60),
+            body_deadline: Duration::from_secs(60 * 60),
             max_redirects: 5,
             extra_roots: vec![],
             trust_store: None,
@@ -2006,6 +2008,50 @@ mod tests {
             .unwrap();
         let e = resp.bytes_limited(1 << 20).await.unwrap_err();
         assert!(matches!(e, HttpError::Timeout(_)), "{e:?}");
+    }
+
+    /// A download may take an hour, as long as something arrives every 30 seconds. An answer kept in
+    /// memory has five minutes.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_has_an_hour_and_an_answer_in_memory_five_minutes() {
+        let opts = HttpOptions::default();
+        // `chunks` of one byte, `apart` seconds apart: how the body ends, and when.
+        let read = async |chunks: u32, apart: u64, answer: bool| {
+            let stream = futures_util::stream::unfold(chunks, move |left| async move {
+                let left = left.checked_sub(1)?;
+                tokio::time::sleep(Duration::from_secs(apart)).await; // flaky-ok: a paused clock
+                Some((Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"a")), left))
+            });
+            let resp = http::Response::new(reqwest::Body::wrap_stream(stream));
+            let mut body = body_of(resp.into(), opts.idle_timeout, opts.body_deadline);
+            let began = tokio::time::Instant::now();
+            let r = if answer {
+                let resp = Resp {
+                    status: http::StatusCode::OK,
+                    headers: Default::default(),
+                    url: "https://lists.example/a".parse().unwrap(),
+                    redirects: 0,
+                    body,
+                };
+                resp.bytes_limited(1 << 10).await.map(|b| b.len())
+            } else {
+                let mut size = 0;
+                loop {
+                    match body.next().await {
+                        Some(Ok(chunk)) => size += chunk.len(),
+                        Some(Err(e)) => break Err(e),
+                        None => break Ok(size),
+                    }
+                }
+            };
+            let timed_out = matches!(r, Err(HttpError::Timeout("reading the body")));
+            (r.ok(), timed_out, began.elapsed().as_secs())
+        };
+        assert_eq!(read(177, 20, false).await, (Some(177), false, 59 * 60));
+        assert_eq!(read(200, 20, false).await, (None, true, 60 * 60));
+        assert_eq!(read(2, 31, false).await, (None, true, 30));
+        assert_eq!(read(14, 20, true).await, (Some(14), false, 280));
+        assert_eq!(read(20, 20, true).await, (None, true, 5 * 60));
     }
 
     #[test]

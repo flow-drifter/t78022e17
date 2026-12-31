@@ -60,7 +60,7 @@ pub struct RunConfig {
     /// Trust stores, as in core's configuration.
     #[serde(default)]
     pub trust_stores: Vec<TrustStoreDef>,
-    /// The download size cap in MiB, counted decoded (core's `feeds.max_download_mib`).
+    /// The most MiB of one list, counted decoded (core's `feeds.max_download_mib`).
     #[serde(default = "default_max_download_mib")]
     pub max_download_mib: u32,
     /// Optional SQS trigger for `collect`.

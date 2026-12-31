@@ -643,6 +643,23 @@ mod tests {
         }
     }
 
+    /// What a check left when core was killed: a staged file, and a scratch folder with files in it.
+    #[test]
+    fn a_start_removes_the_files_of_checks_that_a_stop_cut_short() {
+        let d = tempfile::tempdir().unwrap();
+        let staging = d.path().join("staging");
+        fs::create_dir_all(staging.join("scratch-p-1/unpacked")).unwrap();
+        for file in [
+            "feed-p-1.part",
+            "scratch-p-1/a.db-wal",
+            "scratch-p-1/unpacked/a.db",
+        ] {
+            fs::write(staging.join(file), "x").unwrap();
+        }
+        clean_at_start(d.path()).unwrap();
+        assert_eq!(fs::read_dir(staging).unwrap().count(), 0);
+    }
+
     #[test]
     fn the_floor_compares_only_the_release_a_build_belongs_to() {
         for v in [

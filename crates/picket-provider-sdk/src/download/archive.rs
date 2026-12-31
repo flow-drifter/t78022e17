@@ -10,7 +10,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::ctx::{Ctx, NewFiles, StagedFile, stage_sync_in};
+use super::ctx::{Ctx, NewFiles, Place, SourceFile, StagedFile, SyncStageWriter};
+use super::http::{HttpError, Resp};
 use super::{ChangeTime, CheckError, CheckOutcome, FileCheck, LastRun, OverDownloadLimit};
 
 /// The catalogue file name used when a standalone gzip stream decompresses to a single file.
@@ -54,15 +55,15 @@ impl Default for Limits {
 impl Limits {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            (1..=512 << 20).contains(&self.compressed_bytes),
+            (1..=1 << 30).contains(&self.compressed_bytes),
             "archive compressed_bytes outside bounds"
         );
         ensure!(
-            (1..=1024 << 20).contains(&self.expanded_bytes),
+            (1..=4 << 30).contains(&self.expanded_bytes),
             "archive expanded_bytes outside bounds"
         );
         ensure!(
-            (1..=256 << 20).contains(&self.member_bytes),
+            (1..=1 << 30).contains(&self.member_bytes),
             "archive member_bytes outside bounds"
         );
         ensure!(
@@ -264,6 +265,9 @@ fn checksum(block: &[u8]) -> bool {
 fn zero_block(bytes: &[u8]) -> bool {
     bytes.get(..512).is_some_and(|b| b.iter().all(|v| *v == 0))
 }
+
+/// The bytes that [`detect`] looks at.
+pub const DETECT_BYTES: usize = 512;
 
 /// The format of a stream from its first bytes. Tar needs a first header with a valid checksum:
 /// `ustar` alone or a zero block is not evidence of tar.
@@ -969,8 +973,8 @@ struct Wanted {
 }
 
 /// Stages one member.
-fn stage_member(staging: &std::path::Path, id: &str, cap: u64, reader: &mut dyn Read) -> Result<StagedFile> {
-    let mut out = stage_sync_in(staging, id, cap)?;
+fn stage_member(place: &Place, reader: &mut dyn Read) -> Result<StagedFile> {
+    let mut out = SyncStageWriter::create(place.clone())?;
     let mut buf = [0; 32768];
     loop {
         let n = reader.read(&mut buf)?;
@@ -982,31 +986,26 @@ fn stage_member(staging: &std::path::Path, id: &str, cap: u64, reader: &mut dyn 
 }
 
 fn extract_sync(
-    source: StagedFile,
+    source: &std::path::Path,
     format: Format,
     limits: &Limits,
     wanted: &Wanted,
-    id: &str,
-    cap: u64,
+    place: &Place,
     check: impl Fn() -> io::Result<()>,
 ) -> anyhow::Result<ExtractedArchive> {
-    let staging = source
-        .path()
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("missing staging directory"))?;
     let mut staged = BTreeMap::new();
     let mut names = Vec::new();
-    let file = BufReader::new(std::fs::File::open(source.path())?);
+    let file = BufReader::new(std::fs::File::open(source)?);
     let mut room = wanted.new.as_ref().map_or(0, |new| new.most);
     let multi = read_kinds(file, format, limits, &check, |name, kind, reader| {
         names.push(name.to_owned());
         if wanted.needed.contains(name) {
-            staged.insert(name.to_owned(), stage_member(staging, id, cap, reader)?);
+            staged.insert(name.to_owned(), stage_member(place, reader)?);
         } else if room > 0
             && kind == Format::None
             && wanted.new.as_ref().is_some_and(|new| (new.wanted)(name))
         {
-            match stage_member(staging, id, cap, reader) {
+            match stage_member(place, reader) {
                 Ok(file) => {
                     staged.insert(name.to_owned(), file);
                     room -= 1;
@@ -1022,12 +1021,32 @@ fn extract_sync(
     Ok(ExtractedArchive { staged, names, multi })
 }
 
+/// Downloads an archive for [`extract_staged`], calling `chunk` with each piece of it. Its limit is
+/// `compressed_bytes`.
+pub async fn download(
+    ctx: &Ctx,
+    resp: Resp,
+    limits: &Limits,
+    mut chunk: impl FnMut(&[u8]) + Send,
+) -> Result<SourceFile, CheckError> {
+    let each = |bytes: &[u8], _| {
+        chunk(bytes);
+        Ok(())
+    };
+    match ctx.download_checked(resp, limits.compressed_bytes, each).await {
+        Err(HttpError::TooLarge(limit)) => {
+            Err(HttpError::Refused(compressed_too_large(limit).to_string()).into())
+        }
+        other => Ok(other?),
+    }
+}
+
 /// Extracts `source` on a blocking thread with deadline and cancellation enforcement, staging
 /// every member named in `needed`, and the new files the host takes ([`Ctx::with_new_files`]) but for
 /// those that are archives themselves or over the download limit. Failure or cancellation drops all provisional staged files.
 pub async fn extract_staged(
     ctx: &Ctx,
-    source: StagedFile,
+    source: SourceFile,
     format: Format,
     limits: &Limits,
     needed: BTreeSet<String>,
@@ -1037,15 +1056,14 @@ pub async fn extract_staged(
         needed,
         new: ctx.new_files().cloned(),
     };
-    let id = ctx.provider_id.clone();
-    let cap = ctx.max_download;
+    let place = ctx.place();
     let cancel = ctx.cancel.child_token();
     let _guard = cancel.clone().drop_guard();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(u64::from(limits.seconds));
     let seconds = limits.seconds;
     let extracted = tokio::task::spawn_blocking(move || -> anyhow::Result<ExtractedArchive> {
         let check = || checkpoint(&cancel, deadline, seconds);
-        extract_sync(source, format, &limits, &wanted, &id, cap, check)
+        extract_sync(source.path(), format, &limits, &wanted, &place, check)
     })
     .await
     .map_err(anyhow::Error::from)??;
@@ -1112,8 +1130,27 @@ pub fn build_outcomes(
 
 #[cfg(test)]
 mod tests {
+    use super::super::ctx::stage_sync_in;
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn the_highest_limits() {
+        type Set = fn(&mut Limits, u64);
+        let sizes: [(u64, Set); 3] = [
+            (1 << 30, |l, n| l.compressed_bytes = n),
+            (4 << 30, |l, n| l.expanded_bytes = n),
+            (1 << 30, |l, n| l.member_bytes = n),
+        ];
+        for (highest, set) in sizes {
+            let valid = |bytes| {
+                let mut limits = Limits::default();
+                set(&mut limits, bytes);
+                limits.validate().is_ok()
+            };
+            assert!(valid(highest) && !valid(highest + 1) && !valid(0), "{highest}");
+        }
+    }
 
     /// What names a member in a config must be the path the archive's members are kept under.
     #[test]
@@ -1168,12 +1205,11 @@ mod tests {
             new: None,
         };
         let result = extract_sync(
-            source.finish().unwrap(),
+            source.finish().unwrap().path(),
             Format::Tar,
             &Limits::default(),
             &wanted,
-            "member",
-            cap,
+            &Place::outside(dir.path(), "member", cap),
             || {
                 if std::fs::read_dir(dir.path())?.count() == 3 {
                     cancel.cancel();
@@ -1210,7 +1246,9 @@ mod tests {
         };
         let limits = Limits::default();
         let source = source.finish().unwrap();
-        let out = extract_sync(source, Format::Tar, &limits, &wanted, "member", 4095, || Ok(())).unwrap();
+        let place = Place::outside(dir.path(), "member", 4095);
+        let out = extract_sync(source.path(), Format::Tar, &limits, &wanted, &place, || Ok(())).unwrap();
+        drop(source);
         assert_eq!(out.names.len(), 7);
         let staged: Vec<_> = out.staged.keys().map(String::as_str).collect();
         assert_eq!(staged, ["asked", "new/one", "new/two"]);
@@ -1228,7 +1266,8 @@ mod tests {
                 new: None,
             };
             let source = source.finish().unwrap();
-            let e = extract_sync(source, Format::Tar, limits, &wanted, "member", cap, || Ok(())).unwrap_err();
+            let place = Place::outside(dir.path(), "member", cap);
+            let e = extract_sync(source.path(), Format::Tar, limits, &wanted, &place, || Ok(())).unwrap_err();
             CheckError::from(e.context("cannot read the archive"))
         };
         let e = run(&Limits::default(), 4095);
