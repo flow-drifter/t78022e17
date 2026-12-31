@@ -3,6 +3,7 @@
 // config/validate.rs); and the options a format reads with (config/model.rs
 // `FormatOptions::effective`).
 import type { FeedDef, ModuleInfo, ParseSummary } from "@/api/types";
+import { escapeControl } from "./text";
 
 export type FeedFormat = NonNullable<FeedDef["format"]>;
 
@@ -32,7 +33,7 @@ export function formatsNote(module: Partial<Module> | undefined): string | null 
   if (!module?.id || !module.formats || module.formats.length === 0) return null;
   const formats = moduleFormats(module);
   if (FEED_FORMATS.every((f) => formats.includes(f))) return null;
-  return `${module.name ?? module.id} writes ${formats.join(" or ")} files, so its feeds read them as ${formats.length === 1 ? "that" : "one of those"}.`;
+  return `${escapeControl(module.name ?? module.id)} writes ${formats.join(" or ")} files, so its feeds read them as ${formats.length === 1 ? "that" : "one of those"}.`;
 }
 
 type Reads = Pick<FeedDef, "format" | "format_options">;

@@ -33,6 +33,8 @@ describe("feed formats", () => {
     expect(formatsNote(module("alphamountain_threat_1000"))).toBe("alphamountain_threat_1000 writes plain files, so its feeds read them as that.");
     expect(formatsNote(module("emerging_threats"))).toBe("emerging_threats writes plain or suricata files, so its feeds read them as one of those.");
     expect(formatsNote({ id: "x", formats: ["hosts", "plain"] })).toBe("x writes hosts or plain files, so its feeds read them as one of those.");
+    // A plugin names itself.
+    expect(formatsNote({ id: "x", name: "Lists\u202e", formats: ["plain"] })).toBe("Lists\\u{202e} writes plain files, so its feeds read them as that.");
     expect(formatsNote(module("github"))).toBeNull();
     expect(formatsNote(module("http"))).toBeNull();
     expect(formatsNote(undefined)).toBeNull();
