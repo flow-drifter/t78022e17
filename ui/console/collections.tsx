@@ -697,7 +697,7 @@ function pluginsTable(data: Data): Table {
         cells: [
           nameCell(p.name, <icons.plugins />),
           cell(p.version),
-          cell(status, <><PluginState waiting={p.waiting} />{p.waiting && <small className="under plugin-reason">{whyWaiting(p.waiting, p.module)}</small>}</>),
+          cell(status, <><PluginState plugin={p} />{p.waiting && <small className="under plugin-reason">{whyWaiting(p.waiting, p.module)}</small>}</>),
           cell(providers),
           timeCell(p.uploaded_at, relativeTime(p.uploaded_at, undefined, { inline: true })),
         ],

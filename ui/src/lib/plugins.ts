@@ -1,5 +1,7 @@
 // How uploads of plugins are switched on: where Picket is started, and nowhere else.
+import type { ModuleInfo } from "../api/types";
 import { formatBytes } from "./format";
+import { onlySettings } from "./plugin-config";
 import { escapeControl } from "./text";
 
 const OPTION = "PICKET_ALLOW_PLUGIN_UPLOADS=1";
@@ -15,6 +17,15 @@ export const ALLOW_UPLOADS_CONTAINER = `-e ${OPTION}`;
 
 /** A module as lists and choices name it. */
 export const moduleLabel = (module: string, plugin: boolean | undefined) => (plugin ? `${module} · plugin` : module);
+
+/** Whether a module's settings form comes from its description. A plugin in the place of a built-in module has that one's. */
+export const describesItself = (module: { plugin: boolean; built_in: boolean }) => module.plugin && !module.built_in;
+
+/** The schema of the settings that the console makes a form for: all of a plugin's, or those that it has beside the built-in module's. */
+export function formSchema(module: ModuleInfo | undefined): unknown {
+  if (!module?.plugin) return undefined;
+  return describesItself(module) ? module.config_schema : onlySettings(module.config_schema, module.extra_settings);
+}
 
 export const tooLargeText = (max: number) => `This file is too large. A plugin has at most ${formatBytes(max)}.`;
 

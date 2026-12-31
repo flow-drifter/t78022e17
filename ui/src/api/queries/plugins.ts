@@ -56,6 +56,9 @@ export const installPlugin = (id: string) =>
 export const dropPluginUpload = (id: string) =>
   unwrap(client.DELETE("/api/ui/v1/plugin-uploads/{id}", { params: { path: { id } } }));
 
+export const lookPluginGoBack = (module: string) =>
+  unwrap(client.GET("/api/ui/v1/plugins/{module}/built-in", { params: { path: { module } } }));
+
 export function useRemovePlugin(module: string) {
   const qc = useQueryClient();
   return useMutation({

@@ -15,7 +15,7 @@ const plugin = (more: Partial<PluginView> = {}): PluginView => ({
   file_name: "example_list-1.4.0",
   size: 9_437_184,
   uploaded_at: "2026-12-30T10:00:00Z",
-  waiting: null, removed: false,
+  waiting: null, removed: false, built_in: null, set_aside: false,
   providers: [{ id: "threats", name: "Example threats" }],
   last_error: null,
   ...more,
@@ -27,6 +27,7 @@ const summary = (more: Partial<PluginSummary> = {}): PluginSummary => ({
   file_name: FILE.name,
   size: FILE.size,
   replaces: "1.4.0",
+  built_in: null,
   already_installed: false,
   older: false,
   providers: [],
@@ -385,6 +386,65 @@ describe("uploading a plugin", () => {
     await (await begun(uploads)).answer();
     expect(await within(panel).findByText("This is another plugin")).toBeInTheDocument();
     expect(panel).toHaveTextContent("It doesn’t replace example_list, which stays as it is.");
+  });
+});
+
+describe("a plugin in the place of a built-in module", () => {
+  const github = (more: Partial<PluginView> = {}) => plugin({ module: "github", version: "9.0.0", built_in: "1.0.4", ...more });
+  const back = { version: "1.0.4", providers: [{ id: "threats", name: "Example threats" }], changed: [], moved: [], refused: [] };
+
+  async function openWay(look: object) {
+    const { made } = setUp({
+      items: [github()],
+      routes: [
+        { path: "/plugins/github/built-in", body: { ...back, ...look } },
+        { method: "DELETE", path: "/plugins/github", status: 204 },
+      ],
+    });
+    renderLive("/plugins/github/settings");
+    fireEvent.click(await screen.findByRole("button", { name: "Go back to the built-in version" }));
+    const dialog = await screen.findByRole("dialog", { name: "Go back to the built-in version?" });
+    fireEvent.change(within(dialog).getByLabelText("Your password"), { target: { value: "the password" } });
+    await waitFor(() => expect(dialog).toHaveTextContent("Picket’s own github, version 1.0.4, takes the place of this plugin."));
+    return { made, dialog, submit: within(dialog).getByRole("button", { name: "Go back" }) };
+  }
+
+  it("says what the way back changes, and goes it", async () => {
+    const moved = [{ id: "threats", name: "Example threats", from: "new.example", to: "lists.example", secrets: ["list-key"] }];
+    const changed = [{ id: "threats", name: "Example threats", settings: [{ key: "mode", old: "fast", new: null }] }];
+    const { made, dialog, submit } = await openWay({ moved, changed });
+    expect(within(dialog).getByText("Secrets would go to another host")).toBeInTheDocument();
+    expect(dialog).toHaveTextContent("It is checked again with:Mode: fast → not set");
+    fireEvent.click(submit);
+    await waitFor(() => expect(window.location.pathname).toBe("/plugins"));
+    expect(made("DELETE", "/plugins/github")[0]?.body).toEqual({ password: "the password", providers: ["threats"] });
+  });
+
+  it("doesn't go it while the built-in module refuses a provider", async () => {
+    const { dialog, submit } = await openWay({ refused: [{ id: "threats", name: "Example threats", reason: "unknown field `mode`" }] });
+    expect(dialog).toHaveTextContent("Example threats: unknown field `mode`. Change its settings first.");
+    expect(submit).toBeDisabled();
+  });
+
+  it("says which one runs", async () => {
+    setUp({ items: [github({ set_aside: true })] });
+    const { unmount } = renderLive("/plugins/github");
+    expect(await screen.findByText("The built-in version runs")).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: /github/ })).toHaveTextContent("Built-in version runs");
+    unmount();
+    setUp({ items: [github()] });
+    renderLive("/plugins/github");
+    expect(await screen.findByText(/It runs in the place of Picket’s own version, 1\.0\.4\./)).toBeInTheDocument();
+  });
+
+  it("is named in the summary of an upload", async () => {
+    const { uploads } = setUp({ routes: [{ method: "PUT", path: "/plugin-uploads/up1", body: summary({ module: "github", replaces: null, built_in: "1.0.4", older: true, version: "1.0.3" }) }] });
+    renderLive("/new/plugins");
+    const panel = await uploadPanel();
+    await sendFile(panel);
+    await (await begun(uploads)).answer();
+    expect(await within(panel).findByText("Version 1.0.3 would replace version 1.0.4.")).toBeInTheDocument();
+    expect(panel).toHaveTextContent("ReplacesPicket's own version, 1.0.4, which is newer");
   });
 });
 

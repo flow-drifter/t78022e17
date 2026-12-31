@@ -54,7 +54,7 @@ import { at, keysOf, put } from "@/features/lists/inherit";
 import { FEED_FORMATS, formatOptionKeys, moduleFormats } from "@/lib/feed-formats";
 import { parseTime, timeOrder } from "@/lib/format";
 import { untouchedSwitches } from "@/lib/plugin-config";
-import { moduleLabel, whyWaiting } from "@/lib/plugins";
+import { formSchema, moduleLabel, whyWaiting } from "@/lib/plugins";
 import { generateEntityId } from "@/lib/ids";
 import { BARE_IPS, CHECK_TRIGGER, DOMAINS_AS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -841,7 +841,7 @@ function CreateProviderPanel({
   const { suspended, unverified } = interrupted;
 
   const queues = queuesQuery.data ?? [];
-  const plugin = modulesQuery.data?.find((m) => m.id === moduleId && m.plugin);
+  const schema = formSchema(modulesQuery.data?.find((m) => m.id === moduleId));
 
   function clearFieldErrors(predicate: (key: string) => boolean) {
     setFieldErrors((prev) => {
@@ -853,13 +853,13 @@ function CreateProviderPanel({
   async function handleCreate() {
     if (preset.chosen) return preset.install(preset.chosen);
     const trimmedName = name.trim();
-    const errs = newProviderErrors(trimmedName, moduleId, source, triggerDraft, proxiesQuery.isSuccess ? proxiesQuery.data : undefined, plugin?.config_schema);
+    const errs = newProviderErrors(trimmedName, moduleId, source, triggerDraft, proxiesQuery.isSuccess ? proxiesQuery.data : undefined, schema);
     if (Object.keys(errs).length > 0) {
       setFieldErrors(errs);
       throw new Error(Object.values(errs)[0] ?? "Fix the highlighted settings.");
     }
     const trigger = buildProviderTrigger(undefined, triggerDraft);
-    const config = plugin ? { config: untouchedSwitches(plugin.config_schema, source.plugin ?? {}) } : {};
+    const config = schema ? { config: untouchedSwitches(schema, source.plugin ?? {}) } : {};
     const sameWorkspace = workspaceCheck();
     interrupted.forgetSave();
 

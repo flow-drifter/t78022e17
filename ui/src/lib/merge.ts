@@ -65,3 +65,8 @@ export function merge3Together<T extends object>(base: T, mine: T, theirs: T, to
 export function omitKey<T>(obj: Readonly<Record<string, T>>, key: string): Record<string, T> {
   return Object.fromEntries(Object.entries(obj).filter(([k]) => k !== key));
 }
+
+/** The entries of `obj` with one of `keys`. */
+export function pickKeys<T>(obj: Readonly<Record<string, T>>, keys: readonly string[]): Record<string, T> {
+  return Object.fromEntries(Object.entries(obj).filter(([key]) => keys.includes(key)));
+}

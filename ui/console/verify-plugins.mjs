@@ -124,6 +124,19 @@ try {
   await upload(page, "new_lists-3.1.0");
   await button(page, "Install").click();
   await row(page, "new_lists").filter({ hasText: "Running" }).waitFor();
+
+  // A plugin in the place of a built-in module, and the way back.
+  await page.getByRole("link", { name: "Upload plugin" }).click();
+  await upload(page, "github-9.0.0");
+  await panelOf(page).getByText("Picket's own version, ").waitFor();
+  await button(page, "Install").click();
+  await panelOf(page).getByText("It runs in the place of Picket’s own version").waitFor();
+  await panelOf(page).getByRole("tab", { name: "Settings" }).click();
+  await button(page, "Go back to the built-in version").click();
+  const back = page.getByRole("dialog", { name: "Go back to the built-in version?" });
+  await back.getByLabel("Your password").fill("example");
+  await back.getByRole("button", { name: "Go back", exact: true }).click();
+  await row(page, "github").waitFor({ state: "detached" });
   await page.close();
 
   // On phones everything fits, and a touch is enough.

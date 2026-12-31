@@ -3,13 +3,14 @@ import { useSecrets } from "@/api/queries/core";
 import { useEntities } from "@/api/queries/entities";
 import { useDownloadModules } from "@/api/queries/lists";
 import type { FeedProviderDef, ProxyDef, ResolvedView, SecretView } from "@/api/types";
-import { deepEqual, merge3 } from "@/lib/merge";
+import { deepEqual, merge3, pickKeys } from "@/lib/merge";
+import { describesItself, formSchema } from "@/lib/plugins";
 import { applyPluginEdits, pluginConfigErrors, type PluginEdits } from "@/lib/plugin-config";
 import { LITERAL_HEADERS, schemedReference, schemedSecretOf } from "@/lib/secret-refs";
 import { ARCHIVE_FORMATS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { PluginSettings, WaitingSettings } from "../../console/plugin-form";
-import { Choice, HeaderLink, InheritedField, MultiChoice, Note, Toggle, type Dependency } from "../../console/primitives";
+import { PluginSettings, WaitingInPlace, WaitingSettings } from "../../console/plugin-form";
+import { Choice, HeaderLink, InheritedField, MultiChoice, Note, Toggle, type Dependency, Section } from "../../console/primitives";
 import type { LinkProps } from "../../console/routes";
 import { FIELD_HELP } from "./field-help";
 import { Field } from "./field";
@@ -790,12 +791,14 @@ function PluginSource({
   secretsConfirmed,
   inheritance,
   fieldErrors,
+  removable,
   onChange,
   onOpenNested,
 }: Readonly<{
   saved: Record<string, unknown>;
   draft: SourceDraft;
   schema: unknown;
+  removable?: boolean;
   secrets: readonly SecretView[] | undefined;
   secretsConfirmed: boolean;
   inheritance: SourceInheritance | undefined;
@@ -808,6 +811,7 @@ function PluginSource({
   return (
     <PluginSettings
       schema={schema}
+      removable={removable}
       config={saved}
       stored={inheritance?.storedConfig}
       inherited={inheritance?.inheritedConfig ?? {}}
@@ -860,10 +864,15 @@ export function ProviderSource({
   const { module, config } = provider;
   const saved = asRecord(config);
   const secrets = useSecrets();
-  const pluginModule = useDownloadModules().data?.find((m) => m.id === module && m.plugin);
+  const info = useDownloadModules().data?.find((m) => m.id === module);
+  const pluginModule = info && describesItself(info) ? info : undefined;
+  // A plugin in the place of a built-in module has that one's fields, and below them those that only it has.
+  const extra = info?.plugin && info.built_in ? info.extra_settings : [];
+  const openPlugin = pluginLink && <HeaderLink label="Open plugin" link={pluginLink} />;
   const proxies = useEntities("proxies");
   const stores = useEntities("trust-stores");
   const secretsConfirmed = secrets.isSuccess;
+  const pluginSource = { draft, secrets: secrets.data, secretsConfirmed, fieldErrors, onChange, onOpenNested };
   const proxy = draft.proxy ?? provider.proxy ?? "";
   const trust = draft.trust_store ?? provider.trust_store ?? "";
 
@@ -956,26 +965,10 @@ export function ProviderSource({
 
   return (
     <>
-      {waiting && (
-        <WaitingSettings
-          config={saved}
-          waiting={waiting}
-          action={pluginLink && <HeaderLink label="Open plugin" link={pluginLink} />}
-        />
-      )}
+      {waiting && info?.built_in && <WaitingInPlace waiting={waiting} action={openPlugin} />}
+      {waiting && !info?.built_in && <WaitingSettings config={saved} waiting={waiting} action={openPlugin} />}
       {!waiting && pluginModule && (
-        <PluginSource
-          key={module}
-          saved={saved}
-          draft={draft}
-          schema={pluginModule.config_schema}
-          secrets={secrets.data}
-          secretsConfirmed={secretsConfirmed}
-          inheritance={inheritance}
-          fieldErrors={fieldErrors}
-          onChange={onChange}
-          onOpenNested={onOpenNested}
-        />
+        <PluginSource key={module} {...pluginSource} saved={saved} schema={pluginModule.config_schema} inheritance={inheritance} />
       )}
       {module === "github" && (
         <>
@@ -1048,6 +1041,19 @@ export function ProviderSource({
             onOpenNested={onOpenNested}
           />
         </>
+      )}
+      {extra.length > 0 && (
+        <Section title="Only with the plugin">
+          <p>Picket&rsquo;s own version doesn&rsquo;t know these settings. While one of them is set, you can&rsquo;t go back to it.</p>
+          <PluginSource
+            key={module}
+            {...pluginSource}
+            saved={saved}
+            schema={formSchema(info)}
+            removable
+            inheritance={inheritance && { ...inheritance, storedConfig: pickKeys(inheritance.storedConfig, extra) }}
+          />
+        </Section>
       )}
       <ProviderRouteSection
         proxy={proxy}

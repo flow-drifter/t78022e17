@@ -1,7 +1,7 @@
 // The settings form of a plugin's module, from the JSON Schema that the plugin gives of its settings
 // (`download-modules`, `config_schema`). A form can only show what it knows: any other type is edited as JSON.
 import { humanize } from "./format";
-import { deepEqual, isPlainObject as isObject, omitKey } from "./merge";
+import { deepEqual, isPlainObject as isObject, omitKey, pickKeys } from "./merge";
 
 type Json = Record<string, unknown>;
 
@@ -132,6 +132,16 @@ const CAPITALS = new Set(["api", "csv", "dns", "http", "https", "id", "ip", "jso
 /** A setting's name as words: `api_url` reads "API URL". */
 export const nameAsLabel = (key: string) =>
   humanize(key).replace(/[A-Za-z]+/g, (word) => (CAPITALS.has(word.toLowerCase()) ? word.toUpperCase() : word)) || key;
+
+/** `schema` with the settings `keys` only. */
+export function onlySettings(schema: unknown, keys: readonly string[]): unknown {
+  if (!isObject(schema) || !isObject(schema.properties)) return {};
+  return {
+    ...schema,
+    properties: pickKeys(schema.properties, keys),
+    required: Array.isArray(schema.required) ? schema.required.filter((key) => keys.includes(String(key))) : [],
+  };
+}
 
 /** The settings that `schema` describes, in its order. */
 export function pluginFields(schema: unknown): PluginField[] {

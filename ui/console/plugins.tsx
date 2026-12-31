@@ -1,7 +1,7 @@
 // What both consoles show of plugins: the upload in its steps, a plugin's panel, and how to allow uploads.
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
-import { Puzzle, RefreshCw, Trash2 } from "lucide-react";
-import type { PluginSummary, PluginView } from "../src/api/types";
+import { Puzzle, RefreshCw, Trash2, Undo2 } from "lucide-react";
+import type { PluginGoBack, PluginSummary, PluginView } from "../src/api/types";
 import { formatBytes } from "../src/lib/format";
 import { nameAsLabel } from "../src/lib/plugin-config";
 import { ALLOW_UPLOADS_CONTAINER, ALLOW_UPLOADS_SERVICE, settingText, tooLargeText, whyWaiting } from "../src/lib/plugins";
@@ -40,8 +40,19 @@ export interface PluginUploads {
 
 const OFF = "Uploads are switched off. The page Plugins says how to switch them on.";
 
-export function PluginState({ waiting }: Readonly<{ waiting: string | null | undefined }>) {
-  return waiting ? <State tone="amber">Waiting</State> : <State tone="green">Running</State>;
+export function PluginState({ plugin }: Readonly<{ plugin: Pick<PluginView, "waiting" | "set_aside"> }>) {
+  if (plugin.set_aside) return <State tone="amber">Built-in version runs</State>;
+  return plugin.waiting ? <State tone="amber">Waiting</State> : <State tone="green">Running</State>;
+}
+
+/** For a provider that fails: how to go on without the plugin. */
+export function PluginInPlace({ module }: Readonly<{ module: string }>) {
+  return (
+    <p>
+      The plugin {escapeControl(module)} runs in the place of Picket&rsquo;s own version. If it is at fault, open it and go back to the
+      built-in version. Until then the feeds keep their last version.
+    </p>
+  );
 }
 
 /** Says how to switch uploads on, which can't be done in the console. */
@@ -90,10 +101,11 @@ function SendingProgress({ sent, total }: Readonly<{ sent: number; total: number
 const inWords = (names: readonly string[]) =>
   names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1) ?? ""}` : (names[0] ?? "");
 
-function versionChange({ replaces, version, older }: PluginSummary): string {
-  if (!replaces) return "None. This plugin is new.";
+function versionChange({ replaces, built_in: builtIn, version, older }: PluginSummary): string {
+  const newer = older ? ", which is newer" : "";
+  if (!replaces) return builtIn ? `Picket's own version, ${escapeControl(builtIn)}${newer}` : "None. This plugin is new.";
   if (replaces === version) return `Version ${escapeControl(replaces)}, another file`;
-  return `Version ${escapeControl(replaces)}${older ? ", which is newer" : ""}`;
+  return `Version ${escapeControl(replaces)}${newer}`;
 }
 
 const host = (name: string) => (name ? escapeControl(name) : "an unknown host");
@@ -119,10 +131,10 @@ function SecretsMove({ moved }: Readonly<{ moved: readonly Moved[] }>) {
   );
 }
 
-function NewSettings({ settings }: Readonly<Pick<Changed, "settings">>) {
+function NewSettings({ settings, back }: Readonly<Pick<Changed, "settings"> & { back: boolean }>) {
   return (
     <>
-      <p>The plugin&rsquo;s defaults changed. It is checked again at once, with:</p>
+      <p>{back ? "It is checked again with:" : <>The plugin&rsquo;s defaults changed. It is checked again at once, with:</>}</p>
       <ul className="plugin-settings">
         {settings.map(({ key, old, new: next }) => (
           <li key={key}>
@@ -134,15 +146,15 @@ function NewSettings({ settings }: Readonly<Pick<Changed, "settings">>) {
   );
 }
 
-/** What happens to the providers of the module, those that change first. */
-function ProviderEffects({ summary }: Readonly<{ summary: PluginSummary }>) {
+/** What happens to the providers of the module, those that change first. `kept` is missing on the way back to the built-in module. */
+function ProviderEffects({ summary }: Readonly<{ summary: Pick<PluginSummary, "providers" | "changed" | "moved"> & Partial<Pick<PluginSummary, "kept">> }>) {
   const { providers, changed, moved, kept } = summary;
   if (providers.length === 0) return <p>No provider uses it yet.</p>;
   const effects = providers.map((provider) => ({
     ...provider,
     change: provided(changed, provider.id),
     move: provided(moved, provider.id),
-    keeps: provided(kept, provider.id),
+    keeps: provided(kept ?? [], provider.id),
   }));
   const rank = ({ change, move, keeps }: (typeof effects)[number]) => [change, move, keeps, true].findIndex(Boolean);
   return (
@@ -155,7 +167,7 @@ function ProviderEffects({ summary }: Readonly<{ summary: PluginSummary }>) {
               Reads from {host(move.to)} instead of {host(move.from)}.
             </p>
           )}
-          {change && <NewSettings settings={change.settings} />}
+          {change && <NewSettings settings={change.settings} back={!kept} />}
           {keeps && <p>Keeps its settings. The plugin refuses its new defaults for it: {escapeControl(keeps.reason)}</p>}
           {!change && !move && !keeps && <p>Stays as it is.</p>}
         </li>
@@ -178,7 +190,7 @@ function SummaryView({ summary, replacing }: Readonly<{ summary: PluginSummary; 
       {summary.older && (
         <Note severity="warning" title="Older than the installed one">
           <p>
-            Version {escapeControl(summary.version)} would replace version {escapeControl(summary.replaces ?? "")}.
+            Version {escapeControl(summary.version)} would replace version {escapeControl(summary.replaces ?? summary.built_in ?? "")}.
           </p>
         </Note>
       )}
@@ -500,6 +512,81 @@ function RemovePlugin({
   );
 }
 
+/** Back to the module that Picket has itself. It says what that changes, and whether it can. */
+function GoBackToBuiltIn({
+  module,
+  user,
+  lookBack,
+  remove,
+}: Readonly<{ module: string; user: string; lookBack: () => Promise<PluginGoBack>; remove: (password: string, told: string[]) => Promise<void> }>) {
+  const [password, setPassword] = useState("");
+  const [effect, setEffect] = useState<PluginGoBack | Error>();
+  const asked = useRef(0);
+  const look = effect instanceof Error ? undefined : effect;
+  const refused = look?.refused[0];
+
+  function opened(open: boolean) {
+    setPassword("");
+    setEffect(undefined);
+    const now = ++asked.current;
+    if (!open) return;
+    const tell = (next: PluginGoBack | Error) => {
+      if (asked.current === now) setEffect(next);
+    };
+    lookBack().then(tell, (e: unknown) => tell(e instanceof Error ? e : new Error(String(e))));
+  }
+
+  return (
+    <div className="delete-row">
+      <Action
+        danger
+        deletesRecord
+        icon={<Undo2 />}
+        label="Go back to the built-in version"
+        title="Go back to the built-in version?"
+        submit="Go back"
+        submitDisabled={!password || !look || refused !== undefined}
+        onOpenChange={opened}
+        // Those of which the note below tells.
+        apply={() => remove(password, (look?.moved ?? []).filter((p) => p.secrets.length > 0).map((p) => p.id))}
+      >
+        <p>
+          Picket&rsquo;s own {escapeControl(module)}{look && <>, version {escapeControl(look.version)},</>} takes the place of this plugin. The
+          plugin is removed. The feeds and their lists stay, and the next check is a full one.
+        </p>
+        {!effect && <output>Checking the providers…</output>}
+        {effect instanceof Error && <Note severity="warning" title="Could not check the providers">{effect.message}</Note>}
+        {refused && (
+          <Note severity="warning" title="The built-in version refuses a provider">
+            <p>
+              {escapeControl(refused.name)}: {escapeControl(refused.reason)}. Change its settings first.
+            </p>
+          </Note>
+        )}
+        {look && !refused && (
+          <>
+            <SecretsMove moved={look.moved} />
+            {(look.changed.length > 0 || look.moved.length > 0) && <ProviderEffects summary={look} />}
+          </>
+        )}
+        <PasswordField user={user} value={password} onChange={setPassword} />
+      </Action>
+    </div>
+  );
+}
+
+/** Which of the two runs, for a plugin with the name of a built-in module. */
+function BuiltInNote({ plugin }: Readonly<{ plugin: PluginView }>) {
+  if (!plugin.built_in) return null;
+  return plugin.set_aside ? (
+    <Note severity="warning" title="The built-in version runs">
+      <p>The plugin&rsquo;s file couldn&rsquo;t be read when Picket started. The plugin runs again after a start that can read it.</p>
+    </Note>
+  ) : (
+    <Note>It runs in the place of Picket&rsquo;s own version, {escapeControl(plugin.built_in)}.</Note>
+  );
+}
+
 /** A plugin's panel. `log` shows its last lines. */
 export function PluginPanels({
   plugin,
@@ -511,6 +598,7 @@ export function PluginPanels({
   go,
   renderUpload,
   remove,
+  lookBack,
 }: Readonly<{
   plugin: PluginView;
   uploadsAllowed: boolean;
@@ -522,6 +610,8 @@ export function PluginPanels({
   /** The form of an upload that replaces this plugin. */
   renderUpload: (close: () => void) => ReactNode;
   remove: (password: string, providers: string[]) => Promise<void>;
+  /** What going back to the built-in module does, for a plugin with the name of one. */
+  lookBack: () => Promise<PluginGoBack>;
 }>) {
   const { module, version, waiting, providers, last_error: failed } = plugin;
   const name = escapeControl(module);
@@ -535,9 +625,10 @@ export function PluginPanels({
           content: (
             <>
               <Identity icon={<Puzzle size={22} />} title={name}>
-                <PluginState waiting={waiting} />
+                <PluginState plugin={plugin} />
                 <span> · Version {escapeControl(version)}</span>
               </Identity>
+              <BuiltInNote plugin={plugin} />
               {waiting && (
                 <Note severity="warning" title="This plugin can't run">
                   <p>{whyWaiting(waiting, module)}</p>
@@ -588,7 +679,11 @@ export function PluginPanels({
                   ]}
                 />
               </Section>
-              {!plugin.removed && <RemovePlugin module={module} providers={providers} user={user} remove={remove} />}
+              {plugin.built_in ? (
+                <GoBackToBuiltIn module={module} user={user} lookBack={lookBack} remove={remove} />
+              ) : (
+                !plugin.removed && <RemovePlugin module={module} providers={providers} user={user} remove={remove} />
+              )}
             </>
           ),
         },

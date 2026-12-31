@@ -15,7 +15,7 @@ import { FieldError } from "./setting-focus";
 import schema from "../src/api/openapi.json";
 import fixtures from "virtual:review-data";
 import { uniFi, mac, gatewayOf, ids as networkIds } from "../demo/unifi";
-import { creation, demoId, entry, initialCatalog, isPluginSource, specs, trustStore, type Area, type Entry } from "./catalog";
+import { creation, demoId, entry, initialCatalog, isPluginSource, providerModuleFor, specs, trustStore, type Area, type Entry } from "./catalog";
 import { names, parseDiagSourceId, queryTime, severityRank, windowTime, type DiagSourceRef } from "./routes";
 export {
   age,
@@ -1159,7 +1159,7 @@ export function session(dataSet: DataSet = "basic") {
     ({ id, t, ok, duration_ms }) => ({ id, t, ok, duration_ms, cause: "trigger" }),
   ));
   const plugins = demoPlugins(now, dataSet === "basic", (module) =>
-    catalog.providers.filter((p) => p.values.source === module).map(({ id, name }) => ({ id, name })));
+    catalog.providers.filter((p) => p.values.source === module || (!isPluginSource(p.values.source) && providerModuleFor(p.values.source) === module)).map(({ id, name }) => ({ id, name })));
   seedPluginProviders();
   const { samples, hagezi, emergingThreats, misp } = buildProviderListings(api);
   function listing(provider: Entry) {

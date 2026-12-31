@@ -8,6 +8,7 @@ import {
   dropPluginUpload,
   installPlugin,
   invalidatePlugins,
+  lookPluginGoBack,
   sendPluginFile,
   usePluginLog,
   usePlugins,
@@ -173,7 +174,7 @@ export function LivePluginsPage({
         >
           <td className="col-secondary">{escapeControl(p.version)}</td>
           <td>
-            <PluginState waiting={p.waiting} />
+            <PluginState plugin={p} />
             {p.waiting && <div className="under">{whyWaiting(p.waiting, p.module)}</div>}
           </td>
           <td className="col-secondary">{p.providers.map((used) => escapeControl(used.name)).join(", ") || "None"}</td>
@@ -217,8 +218,8 @@ export function LivePluginInspector({
     } catch (e) {
       throw new Error(uploads.describe(e), { cause: e });
     }
-    notify(`Removed ${module}`);
-    if (providers.length > 0) return;
+    notify(plugin?.built_in ? `Picket's own ${module} runs again` : `Removed ${module}`);
+    if (providers.length > 0 && !plugin?.built_in) return;
     setRemoved(true);
     go("plugins");
   }
@@ -230,12 +231,13 @@ export function LivePluginInspector({
           plugin={plugin}
           uploadsAllowed={query.data?.uploads_allowed ?? false}
           user={account?.user ?? "admin"}
-          log={<PluginLog module={module} />}
+          log={plugin.set_aside ? <PluginLogLines module={module} lines={[]} /> : <PluginLog module={module} />}
           tab={tab}
           setTab={setTab}
           go={go}
           renderUpload={(close) => <UploadForm maxSize={query.data?.max_size ?? 0} replacing={module} go={go} installed={close} close={close} />}
           remove={remove}
+          lookBack={() => lookPluginGoBack(module).catch((e: unknown) => Promise.reject(new Error(uploads.describe(e), { cause: e })))}
         />
       );
     }
