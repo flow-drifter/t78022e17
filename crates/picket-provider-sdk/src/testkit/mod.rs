@@ -2,7 +2,7 @@
 //!
 //! - [`TestServer`]: an in-process HTTPS server with scripted replies and request capture, and
 //!   [`TestServer::client`], a download HTTP client that reaches it under the real host names
-//!   and follows redirects as the host's client does.
+//!   and follows redirects, or returns them, as the host's client does.
 //! - [`cancel_while_reading`]: cancels a check in the middle of a body.
 //! - [`Staging`]: a staging directory for [`crate::download::Ctx`], removed when dropped, and
 //!   [`Staging::ctx`], a check's context on it.

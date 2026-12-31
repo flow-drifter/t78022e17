@@ -7,7 +7,8 @@
 //! **HTTPS only**, and redirects are followed here, not by `reqwest`: at most
 //! [`HttpOptions::max_redirects`] (5), each to an `https://` URL. Headers marked as credentials
 //! go only with the first request, to the host they are configured for, never across a redirect.
-//! A redirect that would send a request's body to another origin fails the request.
+//! A redirect that would send a request's body to another origin fails the request. A request with
+//! [`OnRedirect::Return`] is sent once, and its redirect is returned instead of followed.
 //!
 //! **Deadlines** on every exchange (README §2 Bounded): connecting, waiting for the response
 //! head, the gap between two body chunks, and the whole body. Bodies are bounded by the caller:
@@ -30,7 +31,7 @@ use futures_util::{StreamExt, future::BoxFuture};
 use url::Url;
 
 use picket_provider_sdk::download::http::{Body, HttpClient, redirect, refuse_user_info};
-pub use picket_provider_sdk::download::http::{Header, HttpError, Req, Resp};
+pub use picket_provider_sdk::download::http::{Header, HttpError, OnRedirect, Req, Resp};
 pub use picket_proxy::{
     Socks5,
     http::{HttpRoute, ProxyTrust, valid_tls_name},
@@ -548,8 +549,8 @@ impl Http {
     }
 
     /// Sends `req`, following at most `max_redirects` HTTPS redirects; credential headers go
-    /// only with the first request, and a body never to another origin. Returns once the response
-    /// head of the last hop arrived.
+    /// only with the first request, and a body never to another origin. A request with
+    /// [`OnRedirect::Return`] follows none. Returns once the response head of the last hop arrived.
     pub async fn send(&self, req: Req) -> Result<Resp, HttpError> {
         self.send_with_redirect_limit(req, self.opts.max_redirects).await
     }
@@ -604,7 +605,9 @@ impl Http {
         sent.map_err(from_send)
     }
 
-    /// Signed requests set a zero redirect limit so their headers and body stay at the signed origin.
+    /// Signed requests set a zero redirect limit so their headers and body stay at the signed
+    /// origin: a redirect fails them. The limit is for requests that follow redirects; one with
+    /// [`OnRedirect::Return`] gets the redirect back, whatever the limit.
     pub async fn send_with_redirect_limit(&self, req: Req, max_redirects: usize) -> Result<Resp, HttpError> {
         // README §2 Secrets: reqwest would send user info as Basic auth on every hop of a
         // same-host redirect. Modules refuse such URLs; the client does too.
@@ -640,15 +643,17 @@ impl Http {
                 .headers()
                 .get(http::header::LOCATION)
                 .and_then(|v| v.to_str().ok());
-            if let Some(next) = redirect(
-                &url,
-                &method,
-                body.as_ref(),
-                status,
-                location,
-                redirects,
-                max_redirects,
-            )? {
+            if req.on_redirect == OnRedirect::Follow
+                && let Some(next) = redirect(
+                    &url,
+                    &method,
+                    body.as_ref(),
+                    status,
+                    location,
+                    redirects,
+                    max_redirects,
+                )?
+            {
                 redirects += 1;
                 url = next.url;
                 method = next.method;
@@ -1746,6 +1751,216 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// With following off, a redirect comes back as the server sent it, whatever its `Location`, and
+    /// nothing goes to its target. The testkit's client does the same, so both are tested here.
+    #[tokio::test]
+    async fn a_redirect_is_returned_when_the_request_does_not_follow() {
+        use picket_provider_sdk::testkit::{Reply, ReplyBody, Seen, TestServer};
+        const ELSEWHERE: &str = "https://mirror.example/end?token=t-1";
+        const LOCATIONS: [Option<&str>; 7] = [
+            Some(ELSEWHERE),
+            Some("/end"),
+            None,
+            Some("https://[mirror"),
+            Some("/\u{e9}"),
+            Some("http://mirror.example/end"),
+            Some("mailto:lists@example.org"),
+        ];
+        // `/<status>?<index>` answers with that status and that one of the locations.
+        let srv = TestServer::start(&["lists.example", "mirror.example"], |s: &Seen| {
+            let Ok(status) = s.path[1..].parse() else {
+                return Reply::ok("listed");
+            };
+            let mut reply = Reply::status(status);
+            reply.body = ReplyBody::Bytes("moved".into());
+            for cookie in ["a=1", "b=2"] {
+                reply.headers.push(("set-cookie".into(), cookie.into()));
+            }
+            let index: usize = s.query.as_deref().unwrap().parse().unwrap();
+            if let Some(to) = LOCATIONS[index] {
+                reply.headers.push(("location".into(), to.into()));
+            }
+            reply
+        })
+        .await;
+        let host = Arc::new(Http::new(crate::testkit::http_options(&srv)).unwrap());
+        let clients: [(&str, Arc<dyn HttpClient>); 2] = [("host", host.clone()), ("testkit", srv.client())];
+        let url = |status: u16, index: usize| -> Url {
+            format!("https://lists.example/{status}?{index}").parse().unwrap()
+        };
+        for (client, http) in &clients {
+            for status in [301, 302, 303, 307, 308] {
+                for (index, location) in LOCATIONS.iter().enumerate() {
+                    let get = Req::get(url(status, index));
+                    let post = Req::post(url(status, index), bytes::Bytes::from_static(b"password=p"));
+                    for req in [get, post] {
+                        let case = format!("{client} {} {status} {location:?}", req.method);
+                        let sent = req.clone();
+                        srv.clear();
+                        let resp = http.send(req.on_redirect(OnRedirect::Return)).await.expect(&case);
+                        assert_eq!(resp.status.as_u16(), status, "{case}");
+                        assert_eq!((&resp.url, resp.redirects), (&sent.url, 0), "{case}");
+                        assert_eq!(
+                            resp.headers.get("location").map(|v| v.as_bytes()),
+                            location.map(str::as_bytes),
+                            "{case}"
+                        );
+                        let cookies: Vec<_> = resp.headers.get_all("set-cookie").iter().collect();
+                        assert_eq!(cookies, ["a=1", "b=2"], "{case}");
+                        assert_eq!(&resp.bytes_limited(100).await.unwrap()[..], b"moved", "{case}");
+                        let seen = srv.seen();
+                        assert_eq!(seen.len(), 1, "{case}: {seen:?}");
+                        assert_eq!(
+                            (seen[0].method.as_str(), &seen[0].body),
+                            (sent.method.as_str(), &sent.body.unwrap_or_default()),
+                            "{case}"
+                        );
+                    }
+                }
+            }
+            // Without the setting, the client still follows.
+            let resp = http.send(Req::get(url(302, 0))).await.unwrap();
+            assert_eq!((resp.url.as_str(), resp.redirects), (ELSEWHERE, 1), "{client}");
+            // Away from HTTPS, a request of its own is refused as ever.
+            let plain = Req::get(LOCATIONS[5].unwrap().parse().unwrap());
+            let e = http
+                .send(plain.on_redirect(OnRedirect::Return))
+                .await
+                .unwrap_err();
+            assert!(e.to_string().contains("HTTPS"), "{client}: {e}");
+            let user_info = Req::get("https://u:pw@lists.example/list".parse().unwrap());
+            let e = http
+                .send(user_info.on_redirect(OnRedirect::Return))
+                .await
+                .unwrap_err();
+            assert!(e.to_string().contains("user name or password"), "{client}: {e}");
+        }
+        // The request's own setting decides, not a limit of zero.
+        let req = Req::get(url(302, 0)).on_redirect(OnRedirect::Return);
+        let resp = host.send_with_redirect_limit(req, 0).await.unwrap();
+        assert_eq!((resp.status, resp.redirects), (StatusCode::FOUND, 0));
+    }
+
+    /// By default both clients follow five redirects and refuse the sixth.
+    #[tokio::test]
+    async fn five_redirects_are_followed_and_a_sixth_is_refused() {
+        use picket_provider_sdk::testkit::{Reply, Seen, TestServer};
+        // `/<n>` takes `n` redirects.
+        let srv = TestServer::start(&["lists.example"], |s: &Seen| {
+            match s.path[1..].parse::<usize>().unwrap() {
+                0 => Reply::ok("listed"),
+                n => Reply::status(302).header("location", &format!("/{}", n - 1)),
+            }
+        })
+        .await;
+        let host = Http::new(crate::testkit::http_options(&srv)).unwrap();
+        let clients: [(&str, Arc<dyn HttpClient>); 2] = [("host", Arc::new(host)), ("testkit", srv.client())];
+        for (client, http) in &clients {
+            let get = |n: usize| Req::get(format!("https://lists.example/{n}").parse().unwrap());
+            let resp = http.send(get(5)).await.unwrap();
+            assert_eq!((resp.status, resp.redirects), (StatusCode::OK, 5), "{client}");
+            srv.clear();
+            let e = http.send(get(6)).await.unwrap_err();
+            assert_eq!(e.to_string(), "more than 5 redirects", "{client}");
+            assert_eq!(srv.seen().len(), 6, "{client}: the last target gets no request");
+        }
+    }
+
+    /// Following redirects or not makes no difference to any other response.
+    #[tokio::test]
+    async fn other_responses_are_the_same_with_and_without_following() {
+        use picket_provider_sdk::testkit::{Reply, Seen, TestServer};
+        let srv = TestServer::start(&["lists.example"], |s: &Seen| {
+            let reply = match s.path.as_str() {
+                "/gz" => Reply::ok("listed").gzip(),
+                "/304" => Reply::status(304),
+                _ => Reply::status(404),
+            };
+            // Not a redirect, so not one to follow.
+            reply
+                .header("location", "/elsewhere")
+                .header("etag", "\"v1\"")
+                .header("date", "Thu, 01 Jan 2026 00:00:00 GMT")
+        })
+        .await;
+        let host = Http::new(crate::testkit::http_options(&srv)).unwrap();
+        let clients: [(&str, Arc<dyn HttpClient>); 2] = [("host", Arc::new(host)), ("testkit", srv.client())];
+        for (client, http) in &clients {
+            for (path, status, body) in [("gz", 200, "listed"), ("304", 304, ""), ("404", 404, "")] {
+                let mut answers = Vec::new();
+                for on_redirect in [OnRedirect::Follow, OnRedirect::Return] {
+                    let url: Url = format!("https://lists.example/{path}").parse().unwrap();
+                    let resp = http
+                        .send(Req::get(url.clone()).on_redirect(on_redirect))
+                        .await
+                        .unwrap();
+                    assert_eq!((resp.status.as_u16(), resp.redirects), (status, 0), "{client}");
+                    assert_eq!(resp.url, url, "{client}");
+                    let headers = resp.headers.clone();
+                    assert_eq!(resp.bytes_limited(100).await.unwrap(), body, "{client} {path}");
+                    answers.push(headers);
+                }
+                assert_eq!(answers[0], answers[1], "{client} {path}");
+            }
+        }
+        assert!(srv.seen().iter().all(|s| s.path != "/elsewhere"));
+    }
+
+    /// With following off, a request still goes through the proxy, which alone resolves its host, and
+    /// trusts the provider's trust store alone.
+    #[tokio::test]
+    async fn a_returned_redirect_comes_through_the_proxy_and_the_trust_store() {
+        use base64::Engine as _;
+        use picket_provider_sdk::testkit::{Reply, TestServer};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let srv = TestServer::start(&["lists.example"], |_| {
+            Reply::status(302).header("location", "https://mirror.example/end")
+        })
+        .await;
+        // An HTTP CONNECT proxy that forwards every tunnel to the server.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let tunnels = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (to, log) = (srv.addr, tunnels.clone());
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(tcp.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap();
+                log.lock().unwrap().push(head.lines().next().unwrap().to_owned());
+                tcp.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                let mut up = tokio::net::TcpStream::connect(to).await.unwrap();
+                tokio::spawn(async move { tokio::io::copy_bidirectional(&mut tcp, &mut up).await });
+            }
+        });
+        let pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            base64::engine::general_purpose::STANDARD.encode(&srv.root_der)
+        );
+        let send = async |trust_store: Option<String>| {
+            let http = Http::new(HttpOptions {
+                proxy: Some(HttpRoute::connect_proxy(proxy, false, None, None).unwrap()),
+                trust_store,
+                ..HttpOptions::default()
+            })
+            .unwrap();
+            let req = Req::get("https://lists.example/list".parse().unwrap());
+            http.send(req.on_redirect(OnRedirect::Return)).await
+        };
+        let resp = send(Some(pem)).await.unwrap();
+        assert_eq!((resp.status, resp.redirects), (StatusCode::FOUND, 0));
+        assert_eq!(resp.header("location"), Some("https://mirror.example/end"));
+        let tunnel = "CONNECT lists.example:443 HTTP/1.1";
+        assert_eq!(*tunnels.lock().unwrap(), [tunnel]);
+        assert_eq!(srv.seen().len(), 1);
+
+        let e = send(None).await.unwrap_err();
+        assert!(e.to_string().contains("certificate"), "{e}");
+        assert_eq!(srv.seen().len(), 1, "nothing goes to a server that isn't trusted");
     }
 
     /// Bodies are decoded as they stream (`Accept-Encoding: gzip, br`), under a generic agent,

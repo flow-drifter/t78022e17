@@ -259,7 +259,8 @@ async fn serve(
     }
     let mut b = hyper::Response::builder().status(reply.status);
     for (k, v) in &reply.headers {
-        b = b.header(k.as_str(), v.as_str());
+        // As bytes: a value may hold text that isn't ASCII, which a client can't read.
+        b = b.header(k.as_str(), v.as_bytes());
     }
     let body: BoxBody = match reply.body {
         ReplyBody::Bytes(bytes) => Full::new(bytes).boxed_unsync(),
