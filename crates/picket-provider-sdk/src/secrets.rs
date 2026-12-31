@@ -822,6 +822,23 @@ mod tests {
         Redactor::new(vec![("k".to_owned(), value.to_owned())])
     }
 
+    /// A log is read line by line: each line of a key is masked, but for those too short to be told from
+    /// other words.
+    #[test]
+    fn redacts_each_line_of_a_value() {
+        let red =
+            redactor("-----BEGIN KEY-----\r\nMIIBVAIBADAN\r\n12345678\r\n1234567\r\n-----END KEY-----\r\n");
+        for line in [
+            "-----BEGIN KEY-----",
+            "MIIBVAIBADAN",
+            "12345678",
+            "-----END KEY-----",
+        ] {
+            assert_eq!(red.redact(&format!("read {line} here")), "read ${secret:k} here");
+        }
+        assert_eq!(red.redact("read 1234567 here"), "read 1234567 here");
+    }
+
     /// README §2 Secrets: every encoding the code can produce is redacted: JSON escaping, Rust
     /// debug quoting (serde's and our config errors), the url crate's serialisation per
     /// component, form encoding and percent forms.

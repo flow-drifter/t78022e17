@@ -1318,6 +1318,33 @@ fn gzip_file(src: &Path, dst: &Path, mut space: Space) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    /// Waits that overlap are left out once, those after one another together.
+    #[tokio::test(start_paused = true)]
+    async fn overlapping_waits_are_left_out_once() {
+        let secs = std::time::Duration::from_secs;
+        let pass = async |s| tokio::time::advance(secs(s)).await;
+        let left_out = Uncounted::default();
+        pass(1).await;
+        assert_eq!(left_out.total(), secs(0));
+
+        let first = left_out.start();
+        pass(2).await;
+        let second = left_out.start();
+        pass(4).await;
+        drop(first);
+        assert_eq!(left_out.total(), secs(6), "the second one goes on");
+        pass(8).await;
+        drop(second);
+        pass(16).await;
+        assert_eq!(left_out.total(), secs(14), "nobody waits any more");
+
+        let third = left_out.start();
+        pass(32).await;
+        drop(third);
+        pass(64).await;
+        assert_eq!(left_out.total(), secs(46));
+    }
+
     /// A cooldown starts and ends on the host's clock, however far the system's is from it.
     #[cfg(feature = "testkit")]
     #[tokio::test]
