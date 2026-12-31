@@ -5,6 +5,7 @@
 //! provider's row has what the plugin said of the provider's configuration, and which build said it. So
 //! core starts, checks a backup and saves other objects without the program.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -21,6 +22,7 @@ use crate::config::feed_live;
 use crate::config::model::{FeedProviderDef, Model};
 use crate::config::validate::{Issue, Severity};
 use crate::error::{CoreError, CoreResult};
+use crate::state::SharedState;
 
 /// Which providers a plugin is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
@@ -30,6 +32,15 @@ pub enum Kind {
     Download,
     /// Lookup providers.
     Lookup,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Download => "download",
+            Self::Lookup => "lookup",
+        }
+    }
 }
 
 /// A plugin as `core.db` has it.
@@ -51,6 +62,8 @@ pub struct Row {
     pub uploaded_at: String,
     pub core_release: String,
     pub removed: bool,
+    /// Somebody switched it off: its program doesn't run, whatever version it has.
+    pub off: bool,
 }
 
 impl Row {
@@ -67,17 +80,14 @@ impl Row {
 pub fn rows(conn: &Connection) -> Result<Vec<Row>> {
     let mut st = conn.prepare(
         "SELECT module, identity, description_json, version, protocol, file_name, size, uploaded_at,
-            core_release, removed, kind FROM plugins ORDER BY module",
+            core_release, removed, kind, off FROM plugins ORDER BY module",
     )?;
     let rows = st.query_map([], |r| {
         let module: String = r.get(0)?;
         let description = serde_json::from_slice::<ModuleDescription>(&bytes(r, 2)?)
             .ok()
             .filter(|d| plugin::check_module(d).is_ok() && d.id == module);
-        let kind = match r.get_ref(10)?.as_str()? {
-            "lookup" => Kind::Lookup,
-            _ => Kind::Download,
-        };
+        let kind = kind_of(r, 10)?;
         Ok(Row {
             lookup: super::lookup_plugins::description(&module, &bytes(r, 2)?)
                 .filter(|_| kind == Kind::Lookup),
@@ -92,6 +102,7 @@ pub fn rows(conn: &Connection) -> Result<Vec<Row>> {
             uploaded_at: r.get(7)?,
             core_release: r.get(8)?,
             removed: r.get(9)?,
+            off: r.get(11)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -133,6 +144,7 @@ pub fn stored(
         let (answers, whole) = answers(conn, module, identity, formats)?;
         let program = find(&row, programs);
         let later = match &program {
+            _ if row.off => Later::SwitchedOn,
             Err(fault) if fault.may_pass => Later::Read,
             Ok(_) if row.description.is_some() && !whole => Later::Ask,
             _ => Later::Never,
@@ -172,6 +184,9 @@ fn find(row: &Row, programs: Option<&Programs>) -> Result<Arc<Installed>, Fault>
     if row.removed {
         return Err(Fault::lasting(removed(module)));
     }
+    if row.off {
+        return Err(Fault::lasting(switched_off(module)));
+    }
     let programs =
         programs.ok_or_else(|| Fault::lasting(format!("the plugin {module:?} doesn't run here")))?;
     match programs.find(module, &row.identity, row.protocol) {
@@ -189,6 +204,33 @@ fn find(row: &Row, programs: Option<&Programs>) -> Result<Arc<Installed>, Fault>
 /// Why the providers of a removed plugin wait.
 pub fn removed(module: &str) -> String {
     format!("the plugin {module:?} was removed")
+}
+
+/// Why the providers of a plugin wait that somebody switched off.
+pub fn switched_off(module: &str) -> String {
+    format!("the plugin {module:?} is switched off")
+}
+
+fn kind_of(r: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Kind> {
+    Ok(match r.get_ref(column)?.as_str()? {
+        "lookup" => Kind::Lookup,
+        _ => Kind::Download,
+    })
+}
+
+/// The modules whose plugin somebody switched off.
+pub fn are_off(conn: &Connection) -> rusqlite::Result<BTreeMap<String, Kind>> {
+    let mut st = conn.prepare("SELECT module, kind FROM plugins WHERE off AND NOT removed")?;
+    st.query_map([], |r| Ok((r.get(0)?, kind_of(r, 1)?)))?.collect()
+}
+
+pub async fn switched_off_now(state: &SharedState, kind: Kind) -> CoreResult<BTreeSet<String>> {
+    let off = state.db.read(|c| Ok::<_, CoreError>(are_off(c)?)).await?;
+    Ok(off
+        .into_iter()
+        .filter(|(_, k)| *k == kind)
+        .map(|(m, _)| m)
+        .collect())
 }
 
 /// A column's text as it is: SQLite keeps text that isn't UTF-8 too.

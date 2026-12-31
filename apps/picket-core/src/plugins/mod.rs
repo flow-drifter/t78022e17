@@ -8,6 +8,7 @@
 pub mod api;
 pub mod go_back;
 pub mod lookup;
+pub mod off;
 pub mod switch;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -48,6 +49,8 @@ pub struct Summary {
     pub built_in: Option<String>,
     /// This very file is installed and runs: there is nothing to do, and the permit is used up.
     pub already_installed: bool,
+    /// The plugin of this module is switched off, and this one stays off until somebody switches it on.
+    pub stays_off: bool,
     /// It has a lower version than the one that runs now.
     pub older: bool,
     /// The providers that use the module.
@@ -368,6 +371,7 @@ async fn look_at_lookup(
     if let Some(said) = plan.refused.first() {
         return Err(switch::refused(said));
     }
+    let stays_off = row.as_ref().is_some_and(|r| r.off);
     let waits = state.config.modules.lookups.waiting(&upload.module.id).is_some();
     let version = &upload.version;
     let summary = Summary {
@@ -377,6 +381,7 @@ async fn look_at_lookup(
         module: upload.module.id.clone(),
         name: upload.module.name.clone(),
         built_in: None,
+        stays_off,
         kind: Kind::Lookup,
         version: version.clone(),
         file_name: upload.file_name.clone(),
@@ -445,8 +450,9 @@ async fn look_at_download(
         told: Told::new(),
     };
     let downloads = &state.config.modules.downloads;
-    // Not one that the built-in module stands in for.
-    let row = row.filter(|_| downloads.plugin(&module).is_some());
+    let stays_off = row.as_ref().is_some_and(|r| r.off);
+    // Not one that the built-in module stands in for, unless somebody chose that.
+    let row = row.filter(|r| r.off || downloads.plugin(&module).is_some());
     let plan = switch::plan(state, &upload.identity, &upload.described, Arc::new(program)).await?;
     if let Some(said) = plan.refused.first() {
         return Err(switch::refused(said));
@@ -456,18 +462,22 @@ async fn look_at_download(
     let runs = matches!(downloads.runnable(&module), Some(Ok(_))) && downloads.plugin(&module).is_some();
     let summary = Summary {
         already_installed: installed(state, row.as_ref(), &upload.identity, !runs).await?,
-        older: switch::is_older(
-            version,
-            row.as_ref().map(|r| r.version.as_str()),
-            downloads,
-            &module,
-        ),
+        older: if stays_off {
+            let installed = row.as_ref().map(|r| r.version.as_str());
+            installed.is_some_and(|i| {
+                picket_version::compare_versions(version, i) == Some(std::cmp::Ordering::Less)
+            })
+        } else {
+            let installed = row.as_ref().map(|r| r.version.as_str());
+            switch::is_older(version, installed, downloads, &module)
+        },
         replaces: row.map(|r| r.version),
         built_in: downloads
             .has_built_in(&module)
             .then(|| picket_api::release_version().to_owned()),
         module,
         name: upload.described.module.name.clone(),
+        stays_off,
         kind: Kind::Download,
         version: version.clone(),
         file_name: upload.file_name.clone(),
@@ -503,17 +513,21 @@ pub async fn install(state: &SharedState, id: &str, session: &Key, actor: &Actor
         Uploaded::Download(_) => Kind::Download,
         Uploaded::Lookup(_) => Kind::Lookup,
     };
-    of_the_same_kind(row_of(state, module).await?.as_ref(), module, kind)?;
-    let old = running(state, module).map(|(old, _)| old);
+    let row = row_of(state, module).await?;
+    of_the_same_kind(row.as_ref(), module, kind)?;
+    // One that is switched off has its file too, also while the built-in module runs.
+    let off = row.filter(|r| r.off).map(|r| r.identity);
+    let old = running(state, module).map(|(old, _)| old).or(off);
     let (programs, id, new) = (state.plugins.programs.clone(), module.clone(), identity.clone());
     let installed = tokio::task::spawn_blocking(move || programs.adopt(file.path(), &id, &new))
         .await
         .map_err(anyhow::Error::from)??;
+    let by = switch::By::Upload(actor.clone());
     let done = match upload.as_ref() {
-        Uploaded::Download(u) => switch::install(state, u, installed.clone(), Some(actor))
+        Uploaded::Download(u) => switch::install(state, u, installed.clone(), &by)
             .await
             .map(|_| ()),
-        Uploaded::Lookup(u) => lookup::install(state, u, installed.clone(), actor).await,
+        Uploaded::Lookup(u) => lookup::install(state, u, installed.clone(), &by).await,
     };
     if let Err(e) = done {
         // It can fail after the commit too, and the same build can have been there before. If that isn't

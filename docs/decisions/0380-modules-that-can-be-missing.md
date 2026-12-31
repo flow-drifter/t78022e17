@@ -61,7 +61,8 @@ couldn't finish.
 Its feeds keep their last version. Nothing is checked, looked up or maintained for it. What asks for a check (the
 schedule, an SQS message, an edit) stays, so that it is done when the plugin is back. "Check now" answers `409
 module_waiting` with the reason. One alert per plugin (`plugin_missing`) names the providers. It follows who waits
-without being raised again, also over restarts, and ends when the plugin runs or no enabled provider uses it.
+without being raised again, also over restarts, and ends when the plugin runs or no enabled provider uses it. There is none
+for a plugin that somebody switched off ([0430](0430-plugins-in-the-place-of-built-in-modules.md)).
 
 The provider can be renamed, switched off, scheduled differently and deleted, and its files can be chosen. Its `config`
 can't change. When the plugin is back in the same build, nothing counts as a change of the source.

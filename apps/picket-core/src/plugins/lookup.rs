@@ -12,12 +12,12 @@ use picket_lookup::plugin::{ConfigDescription, ModuleDescription, Plugin, Runner
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
-use super::switch::{Changed, Named, Said, Setting, journal, refused, settings};
+use super::switch::{By, Changed, Named, Said, Setting, journal, refused, settings};
 use crate::config::model::{LookupProviderDef, Model};
 use crate::config::{Actor, EntityKind, live, validate};
 use crate::error::{CoreError, CoreResult};
 use crate::modules::lookup_plugins::{asked, row_of};
-use crate::modules::plugins::removed;
+use crate::modules::plugins::{removed, switched_off};
 use crate::state::SharedState;
 
 /// How often a plan is made anew because the configuration changed meanwhile.
@@ -207,14 +207,14 @@ pub async fn install(
     state: &SharedState,
     upload: &Upload,
     runner: Arc<dyn Runner>,
-    actor: &Actor,
+    by: &By,
 ) -> CoreResult<()> {
     for _ in 0..PLANS {
         let plan = plan(state, &upload.identity, &upload.module, runner.clone()).await?;
         if let Some(said) = plan.refused.first() {
             return Err(refused(said));
         }
-        if commit(state, plan, upload, actor).await? {
+        if commit(state, plan, upload, by).await? {
             followed(state).await;
             return Ok(());
         }
@@ -226,32 +226,55 @@ pub async fn install(
 }
 
 /// Waits until the lookup clients have the module as it is now. They follow the configuration by themselves.
-async fn followed(state: &SharedState) {
+pub(super) async fn followed(state: &SharedState) {
     if !state.lookups.reloaded(state, FOLLOWED).await {
         tracing::warn!("the lookup providers haven't taken over the plugin yet");
     }
 }
 
 /// Stores the plan and changes the registry; `false`, with nothing changed, if the configuration did since.
-async fn commit(state: &SharedState, plan: Plan, upload: &Upload, actor: &Actor) -> CoreResult<bool> {
+async fn commit(state: &SharedState, plan: Plan, upload: &Upload, by: &By) -> CoreResult<bool> {
     let now = state.clock.now();
-    let (upload, actor) = (upload.clone(), actor.clone());
+    let (upload, by) = (upload.clone(), by.clone());
     let old = state.config.modules.as_of_now();
     let registry = state.config.modules.lookups.clone();
-    let after_commit = plan.plugin.clone();
-    state
+    let (after_commit, switched) = (plan.plugin.clone(), upload.module.id.clone());
+    let done = state
         .config
         .change_settings(
             move |tx| {
                 if crate::config::store::revision(tx)? != plan.revision {
-                    return Ok(false);
+                    return Ok(None);
                 }
+                let module = &upload.module.id;
+                let had: Option<(String, bool)> = tx
+                    .query_row(
+                        "SELECT identity, off FROM plugins WHERE module = ?1",
+                        [module],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let off = had.as_ref().is_some_and(|(_, off)| *off);
+                let (actor, uploaded) = match by {
+                    By::Upload(actor) => (actor, true),
+                    By::On(actor) if had == Some((upload.identity.clone(), true)) => (actor, false),
+                    // A start gives no lookup plugin its place back: it never loses it.
+                    By::On(_) | By::Back => {
+                        return Err(CoreError::NotFound(format!("the plugin {module:?} has changed")));
+                    }
+                };
                 let before = crate::config::store::load_selected(tx, None, &old).map_err(CoreError::Other)?;
                 let mut after = before.clone();
                 after.modules = old.as_of_now();
                 let new = &after.modules.lookups;
                 new.set_plugin(plan.plugin.clone()).map_err(CoreError::Invalid)?;
-                let replaced = write_row(tx, &upload, now)?;
+                let stays_off = uploaded && off;
+                if uploaded {
+                    let replaced = write_row(tx, &upload, now)?;
+                    journal_upload(tx, now, &actor, &upload, replaced, stays_off)?;
+                } else {
+                    super::off::write_on(tx, now, &actor, module, &upload.version)?;
+                }
                 store(
                     tx,
                     now,
@@ -262,23 +285,39 @@ async fn commit(state: &SharedState, plan: Plan, upload: &Upload, actor: &Actor)
                     plan.edited,
                 )
                 .map_err(CoreError::Other)?;
-                let diff = json!({
-                    "op": if replaced.is_some() { "update" } else { "create" },
-                    "version": upload.version, "replaces": replaced, "file": upload.file_name,
-                    "blake3": upload.identity,
-                });
-                journal(tx, now, &actor, "plugin", &upload.module.id, diff)?;
                 crate::config::change::bump_revision(tx)?;
-                Ok(true)
+                Ok(Some(stays_off))
             },
             move |done| {
-                if !*done {
-                    return Ok(());
-                }
-                registry.set_plugin(after_commit).map_err(CoreError::Invalid)
+                let plugin = match done {
+                    None => return Ok(()),
+                    Some(false) => after_commit,
+                    Some(true) => {
+                        let why = switched_off(&switched);
+                        Arc::new(after_commit.without_program(why))
+                    }
+                };
+                registry.set_plugin(plugin).map_err(CoreError::Invalid)
             },
         )
-        .await
+        .await?;
+    Ok(done.is_some())
+}
+
+fn journal_upload(
+    tx: &Transaction<'_>,
+    now: jiff::Timestamp,
+    actor: &Actor,
+    upload: &Upload,
+    replaced: Option<String>,
+    off: bool,
+) -> CoreResult<()> {
+    let diff = json!({
+        "op": if replaced.is_some() { "update" } else { "create" },
+        "version": upload.version, "replaces": replaced, "file": upload.file_name,
+        "blake3": upload.identity, "off": off,
+    });
+    Ok(journal(tx, now, actor, "plugin", &upload.module.id, diff)?)
 }
 
 /// Returns the version that was there before.
@@ -293,7 +332,8 @@ fn write_row(tx: &Transaction<'_>, u: &Upload, now: jiff::Timestamp) -> CoreResu
     let description = serde_json::to_string(&u.module).map_err(anyhow::Error::from)?;
     tx.execute(
         "INSERT OR REPLACE INTO plugins(module, kind, identity, description_json, version, protocol, file_name,
-            size, uploaded_at, core_release) VALUES (?1, 'lookup', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            size, uploaded_at, core_release, off) VALUES (?1, 'lookup', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+            COALESCE((SELECT off FROM plugins WHERE module = ?1), 0))",
         params![
             u.module.id,
             u.identity,

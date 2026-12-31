@@ -39,11 +39,12 @@ pub fn stand_in(
     runner: Result<Arc<dyn Runner>, String>,
 ) -> Result<Plugin> {
     let (answers, whole) = answers(conn, module, identity)?;
-    let runner = if description.is_some() && whole {
-        runner
-    } else {
-        tracing::warn!(module, "what core stored of a plugin is damaged");
-        Err(super::plugins::damaged(module))
+    let runner = match runner {
+        Ok(_) if description.is_none() || !whole => {
+            tracing::warn!(module, "what core stored of a plugin is damaged");
+            Err(super::plugins::damaged(module))
+        }
+        runner => runner,
     };
     let described = description.unwrap_or_else(|| ModuleDescription {
         id: module.to_owned(),

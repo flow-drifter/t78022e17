@@ -83,6 +83,9 @@ you trust. Upload the file in the console under Plugins.
 Core's log and its journal of changes (`GET /api/ui/v1/config-changes`) say what was installed and removed. A backup doesn't
 hold the programs: after a restore, upload them again.
 
+A plugin can be switched off and on again without removing it. While it is off, its file and the settings of its providers stay.
+Picket's own module of that name runs instead, or the providers wait: lists keep their last version and go on blocking.
+
 A plugin can also take the place of a download module that Picket has itself, such as `github`, to repair it before the next
 release. An update of Picket to a version as high as the plugin's goes back to Picket's own module and says so.
 

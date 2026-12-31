@@ -446,6 +446,9 @@ async fn only_a_signed_in_console_uploads_and_removes() {
         (Method::POST, &*install, Some(json!({}))),
         (Method::DELETE, &*upload, Some(json!({}))),
         (Method::DELETE, "/plugins/example_list", Some(json!({}))),
+        (Method::POST, "/plugins/example_list/off", Some(json!({}))),
+        (Method::POST, "/plugins/example_list/on/look", Some(json!({}))),
+        (Method::POST, "/plugins/example_list/on", Some(json!({}))),
     ];
     let ended = session(&c.state);
     let (status, body) = answer(c.request_as(&ended, Method::DELETE, "/session")).await;

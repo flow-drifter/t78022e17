@@ -30,21 +30,39 @@ struct Waits {
 }
 
 async fn try_update(state: &SharedState) -> anyhow::Result<()> {
-    let (using, unsettled) = state
+    let (using, off, mut quiet, unsettled) = state
         .db
         .read(|c| {
             let mut st = c.prepare(
-                "SELECT module, id, name FROM feed_providers WHERE enabled
-                 UNION ALL SELECT module, id, name FROM lookup_providers",
+                "SELECT 'download', module, id, name FROM feed_providers WHERE enabled
+                 UNION ALL SELECT 'lookup', module, id, name FROM lookup_providers",
             )?;
-            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-            let using = rows.collect::<rusqlite::Result<Vec<(String, String, String)>>>()?;
-            Ok::<_, anyhow::Error>((using, unsettled(c)?))
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            let using = rows.collect::<rusqlite::Result<Vec<(String, String, String, String)>>>()?;
+            // Somebody chose that, so nobody has to be told.
+            let off = crate::modules::plugins::are_off(c)?;
+            let quiet = if off.is_empty() { vec![] } else { failing(c)? };
+            Ok::<_, anyhow::Error>((using, off, quiet, unsettled(c)?))
         })
         .await?;
     let modules = &state.config.modules;
     let mut waiting: BTreeMap<String, Waits> = BTreeMap::new();
-    for (module, id, name) in using {
+    // Nothing checks the providers of a plugin that is off, so nothing else would end what is said of their checks.
+    let waits_off = |kind: &str, module: &str| {
+        off.get(module).is_some_and(|k| k.name() == kind)
+            && (modules.downloads.waiting(module).is_some() || modules.lookups.waiting(module).is_some())
+    };
+    let silent: BTreeSet<(&str, &str)> = using
+        .iter()
+        .filter(|(kind, module, ..)| waits_off(kind, module))
+        .map(|(kind, _, id, _)| (kind.as_str(), id.as_str()))
+        .collect();
+    quiet.retain(|(_, kind, provider)| silent.contains(&(kind.as_str(), provider.as_str())));
+    for (kind, module, id, name) in &using {
+        if waits_off(kind, module) {
+            continue;
+        }
+        let (module, id, name) = (module.clone(), id, name);
         let (why, kind) = match (
             modules.downloads.waiting(&module),
             modules.lookups.waiting(&module),
@@ -67,7 +85,7 @@ async fn try_update(state: &SharedState) -> anyhow::Result<()> {
         });
         waits.providers.push(json!({"id": id, "name": name}));
     }
-    if waiting.is_empty() && unsettled.is_empty() {
+    if waiting.is_empty() && unsettled.is_empty() && quiet.is_empty() {
         return Ok(());
     }
     let alerts = state.alerts.clone();
@@ -76,6 +94,10 @@ async fn try_update(state: &SharedState) -> anyhow::Result<()> {
         .write(move |c| {
             let tx = c.transaction()?;
             let mut changes = Changes::default();
+            for (key, ..) in quiet {
+                let by = json!({"by": "the plugin is switched off"});
+                alerts.resolve_in(&tx, &key, Some(&by), &mut changes)?;
+            }
             for key in unsettled {
                 let module = key.split_once(':').map_or("", |(_, m)| m);
                 if !waiting.contains_key(module) {
@@ -127,6 +149,20 @@ async fn try_update(state: &SharedState) -> anyhow::Result<()> {
         .await?;
     state.alerts.announce(changes);
     Ok(())
+}
+
+/// The open alerts about failing checks, by key, and their providers.
+fn failing(c: &Connection) -> rusqlite::Result<Vec<(String, String, String)>> {
+    c.prepare(
+        "SELECT a.dedupe_key, iif(a.kind LIKE 'lookup%', 'lookup', 'download'),
+            COALESCE(f.provider_id, substr(a.dedupe_key, length(a.kind) + 2)) FROM alerts a
+         LEFT JOIN feeds f ON a.kind = 'feed_down' AND a.dedupe_key = 'feed_down:' || f.id
+         WHERE a.state = 'open' AND a.kind IN ('feed_provider_down', 'feed_files_failing',
+            'feed_provider_listing_incomplete', 'feed_down', 'lookup_provider_down',
+            'lookup_provider_auth_failed', 'lookup_self_test_failed')",
+    )?
+    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    .collect()
 }
 
 fn unsettled(c: &Connection) -> rusqlite::Result<BTreeSet<String>> {

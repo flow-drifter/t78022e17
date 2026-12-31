@@ -23,6 +23,13 @@ impl Core {
         body
     }
 
+    async fn switch_on(&self, module: &str) -> (StatusCode, Value) {
+        let path = format!("/plugins/{module}/on");
+        let (_, look) = self.send(Method::POST, &format!("{path}/look"), json!({})).await;
+        self.send(Method::POST, &path, json!({"build": look["build"]}))
+            .await
+    }
+
     async fn alert(&self, kind: &str) -> bool {
         let key = format!("{kind}:faulty_lookup");
         let alert = self.state.alerts.get_by_key(&key).await.unwrap();
@@ -386,4 +393,126 @@ async fn names_stay_in_cores_memory() {
     for line in lines.iter().chain(&["the refused upload wrote"]) {
         assert!(!text.contains(line), "{line}");
     }
+}
+
+/// So does one under way when the plugin is switched off. The next one waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lookup_goes_on_while_its_plugin_is_switched_off() {
+    let release = CancellationToken::new();
+    let gate = release.clone();
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let srv = TestServer::start(&["api.example"], move |_| {
+        // A new provider is tested at once by itself.
+        if asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            return Reply::ok("");
+        }
+        let mut reply = Reply::ok("");
+        reply.body = ReplyBody::Gated {
+            chunk: bytes::Bytes::new(),
+            release: gate.clone(),
+        };
+        reply
+    })
+    .await;
+    let c = Arc::new(start(options(&srv)).await);
+    c.upload("faulty_lookup", "1.0.0").await;
+    c.create("asked", json!({"test": "held.test"})).await;
+    until("its first test", async || {
+        let status = c.get("/lookup-providers/asked/status").await;
+        status["last_self_test"].to_string().contains("pass")
+    })
+    .await;
+    let before = srv.seen().len();
+    let under_way = {
+        let c = c.clone();
+        tokio::spawn(async move { c.test("asked").await })
+    };
+    until("the lookup's request", async || srv.seen().len() > before).await;
+    let named = json!({"providers": ["asked"]});
+    let (status, body) = c.send(Method::POST, "/plugins/faulty_lookup/off", named).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(!under_way.is_finished());
+    assert!(c.test("asked").await.to_string().contains("is switched off"));
+    release.cancel();
+    assert_eq!(under_way.await.unwrap()["result"], "pass");
+    assert_eq!(c.files(), (1, 0), "its file stays");
+}
+
+/// Off, a lookup plugin's process ends and its providers wait, without an alert, through a restart too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lookup_plugin_is_switched_off_and_on() {
+    let srv = server().await;
+    let c = start(options(&srv)).await;
+    c.upload("faulty_lookup", "1.0.0").await;
+    c.create("asked", json!({"test": "a.test"})).await;
+    assert_eq!(c.test("asked").await["result"], "pass");
+    let named = json!({"providers": ["asked"]});
+    let (status, body) = c.send(Method::POST, "/plugins/faulty_lookup/off", named).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    until("its process to end", async || {
+        c.plugin().await["process"].is_null()
+    })
+    .await;
+    let is_off = async |c: &Core| {
+        let plugin = c.plugin().await;
+        assert_eq!(
+            (&plugin["off"], &plugin["waiting"]),
+            (
+                &json!(true),
+                &json!("the plugin \"faulty_lookup\" is switched off")
+            )
+        );
+        assert!(c.test("asked").await.to_string().contains("is switched off"));
+        assert!(!c.alert("plugin_missing").await);
+        let modules = c.get("/lookup-modules").await;
+        let module = modules
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "faulty_lookup");
+        assert_eq!(module.unwrap()["off"], true);
+    };
+    is_off(&c).await;
+    let c = killed_and_started(c, options(&srv)).await;
+    is_off(&c).await;
+    assert_eq!(c.upload("faulty_lookup", "1.0.1").await["stays_off"], true);
+    is_off(&c).await;
+    let c = killed_and_started(c, options(&srv)).await;
+    is_off(&c).await;
+    let (status, body) = c.switch_on("faulty_lookup").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(c.test("asked").await["result"], "pass");
+    let c = killed_and_started(c, options(&srv)).await;
+    assert_eq!(c.test("asked").await["result"], "pass");
+    assert_eq!(c.plugin().await["version"], "1.0.1");
+}
+
+/// What another build changes for the providers isn't lost when it comes while the plugin is off.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_while_off_brings_its_defaults_for_lookups() {
+    let srv = server().await;
+    let c = start(options(&srv)).await;
+    c.upload("faulty_lookup", "1.0.0").await;
+    c.create("a", json!({"test": "a.test"})).await;
+    c.create("b", json!({"strict": true})).await;
+    let named = json!({"providers": ["a", "b"]});
+    let (status, body) = c.send(Method::POST, "/plugins/faulty_lookup/off", named).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let three = c.upload("faulty_lookup", "3.0.0").await;
+    assert_eq!(
+        (&three["changed"][0]["id"], &three["kept"][0]["id"]),
+        (&json!("a"), &json!("b"))
+    );
+    let (status, body) = c.switch_on("faulty_lookup").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let rows = c.lookup_rows().await;
+    let part = |n: usize| {
+        assert!(rows[n].2, "the build that is installed answered: {rows:?}");
+        serde_json::from_str::<Value>(&rows[n].1).unwrap()["part"].clone()
+    };
+    assert_eq!([part(0), part(1)], ["new", "old"]);
+    assert_eq!(c.test("a").await["result"], "pass");
+    // The value that it keeps is its own, so that its next save isn't refused for the new default.
+    let kept = c.get("/lookup-providers/b/resolved").await["stored"]["config"].clone();
+    assert_eq!(kept, json!({"strict": true, "part": "old"}));
 }
