@@ -6,7 +6,7 @@ import { deepEqual, merge3 } from "@/lib/merge";
 import { LITERAL_HEADERS, schemedReference, schemedSecretOf } from "@/lib/secret-refs";
 import { ARCHIVE_FORMATS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { Choice, InheritedField, MultiChoice, Note, Toggle, type Dependency } from "../../console/primitives";
+import { Choice, FactList, InheritedField, MultiChoice, Note, Toggle, type Dependency } from "../../console/primitives";
 import { FIELD_HELP } from "./field-help";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
@@ -767,8 +767,25 @@ function wrapMaybeInherited(
   );
 }
 
+function WaitingSource({ config, waiting }: Readonly<{ config: Record<string, unknown>; waiting: string }>) {
+  return (
+    <>
+      <Note title="Source settings can't be changed now">
+        <p>{escapeControl(waiting)}. It has to check every change of these settings.</p>
+      </Note>
+      <FactList
+        rows={Object.entries(config).map(([key, value]) => ({
+          label: escapeControl(key),
+          value: escapeControl(typeof value === "string" ? value : JSON.stringify(value)),
+        }))}
+      />
+    </>
+  );
+}
+
 export function ProviderSource({
   provider,
+  waiting,
   draft,
   onChange,
   inheritance,
@@ -776,6 +793,8 @@ export function ProviderSource({
   onOpenNested,
 }: Readonly<{
   provider: FeedProviderDef;
+  /** Why its plugin can't accept a change now: the settings are shown only. */
+  waiting?: string | null;
   draft: SourceDraft;
   onChange: (next: SourceDraft) => void;
   inheritance?: SourceInheritance;
@@ -856,6 +875,7 @@ export function ProviderSource({
 
   return (
     <>
+      {waiting && <WaitingSource config={saved} waiting={waiting} />}
       {module === "github" && (
         <>
           {renderTextField("owner", "Repository owner", "org-name")}

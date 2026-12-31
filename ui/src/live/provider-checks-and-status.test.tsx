@@ -37,6 +37,39 @@ describe("provider background checks, unread/incomplete status, SQS details, and
     vi.useRealTimers();
   });
 
+  it("says that a provider waits for its plugin and shows its settings without letting them change", async () => {
+    const waiting = 'the plugin "example_list" isn\'t there';
+    const provider = makeProvider({ module: "example_list", config: { url: "https://lists.example/a", part: "every" } });
+    const status = makeProviderStatus({ provider: "gh", name: "Threat Lists", module: "example_list", waiting });
+    mockApi([
+      { path: "/download-modules", body: [
+        { id: "http", lists_files: true, formats: ["adblock"], plugin: false, waiting: null },
+        { id: "example_list", lists_files: false, formats: ["plain"], plugin: true, waiting },
+      ] },
+      { path: "/feed-providers", body: { items: [provider] } },
+      { path: "/feed-provider-status", body: { items: [status] } },
+      { path: "/feed-providers/gh/status", body: status },
+      { path: "/feed-providers/gh/checks", body: { items: [], next_cursor: null } },
+      { path: "/feeds", body: { items: [] } },
+      { path: "/bundles", body: { items: [] } },
+    ]);
+    const view = renderLive("/feed-providers/gh/overview");
+    const row = await screen.findByRole("row", { name: /Threat Lists/ });
+    await waitFor(() => expect(row).toHaveTextContent("Waiting for plugin"));
+    const panel = await waitFor(inspectorPanel);
+    expect(await within(panel).findByText("Waiting for its plugin")).toBeVisible();
+    expect(within(panel).getByText(`${waiting}.`)).toBeVisible();
+    expect(within(panel).getByRole("button", { name: "Check now" })).toHaveAttribute("aria-disabled", "true");
+
+    fireEvent.click(within(panel).getByRole("tab", { name: "Settings" }));
+    expect(await screen.findByText("Source settings can't be changed now")).toBeVisible();
+    expect(screen.getByText("https://lists.example/a")).toBeVisible();
+    expect(screen.queryByRole("textbox", { name: "url" })).toBeNull();
+    // Its name can still change.
+    expect(screen.getByLabelText("Name")).toBeEnabled();
+    view.unmount();
+  });
+
   it("refreshes an observed first background check through completion without WS events and stops polling", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     vi.setSystemTime(new Date("2026-12-19T15:05:00Z"));

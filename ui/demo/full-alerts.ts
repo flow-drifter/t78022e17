@@ -142,6 +142,9 @@ export function alertExamples(now: number): Record<string, AlertExample> {
     feed_files_failing: ofProvider(`Feed provider ${provider.name}: 2 selected files can't be read`, {
       since: ago(9 * HOUR), last_error: "404 Not Found", files: ["adblock/example-one.txt", "adblock/example-two.txt"], count: 2,
     }),
+    plugin_missing: plain("example_list", "warning", "Plugin example_list can't run: 1 feed provider waits for it", {
+      module: "example_list", reason: 'the plugin "example_list" isn\'t there', count: 1, providers: [{ id: provider.id, name: provider.name }],
+    }),
     feed_provider_listing_incomplete: ofProvider(`Feed provider ${provider.name} can't list the files its files can select`, { reason: "The listing was truncated by the server." }),
     feed_limit_reached: ofProvider(`Feed provider ${provider.name}: 2 selected files got no feed, the configuration's feed limit (2048) is reached`, {
       provider: provider.id, limit: 2048, feeds: 2048, skipped: 2, files: ["adblock/example-four.txt", "adblock/example-three.txt"],

@@ -1791,6 +1791,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "plugin_missing",
+  "title": "Plugin can't run",
+  "description": "Feed providers wait for a plugin that isn't there or doesn't work. Their feeds keep their last version.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised at once, as one alert for each plugin."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved when the plugin runs again, or when no enabled feed provider uses it."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "feed_down",
   "title": "Feed failing",
   "description": "A feed's checks keep failing, or its file is over the download limit; its last good content stays in use.",

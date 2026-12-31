@@ -785,6 +785,7 @@ interface StructuredAlertDetails {
   protected_at?: string;
   uninterrupted_protection?: boolean;
   provider?: string;
+  providers?: { id: string; name: string }[];
   steps?: string | string[];
 }
 
@@ -2260,6 +2261,7 @@ function AlertRelatedItems({
       isCrosscheckPaused ||
       alert.feed ||
       alert.feed_provider ||
+      alert.kind === "plugin_missing" ||
       alert.kind === "safety_check_incomplete",
   );
   if (!hasRelated) return null;
@@ -2295,6 +2297,18 @@ function AlertRelatedItems({
       {alert.feed_provider && (
         <VerifiedEntityRow kind="feed-providers" id={alert.feed_provider} page="providers" meta="Feed provider" icon={<FolderGit2 size={16} />} go={go} />
       )}
+      {alert.kind === "plugin_missing" &&
+        asAlertDetails(alert.details).providers?.map((p) => (
+          <VerifiedEntityRow
+            key={p.id}
+            kind="feed-providers"
+            id={p.id}
+            page="providers"
+            meta="Feed provider"
+            icon={<FolderGit2 size={16} />}
+            go={go}
+          />
+        ))}
       {alert.kind === "feed_added" && alert.feed_provider && (
         <LinkRow
           go={go}
@@ -2391,6 +2405,7 @@ function GenericAlertSummary({
     const names = d.files.map(escapeControl).join(", ");
     rows.push({ label: "Files", value: more > 0 ? `${names} and ${fmt(more)} more` : names });
   }
+  if (alert.kind === "plugin_missing" && d.reason) rows.push({ label: "Reason", value: escapeControl(d.reason) });
 
   return (
     <>
