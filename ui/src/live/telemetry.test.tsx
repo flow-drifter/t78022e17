@@ -1663,7 +1663,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     // 2. Grouped causes (>6 groups), per-provider feed_added linking to Files tab, exact 25,000 total + partial warning.
     attentionState = "grouped_partial";
     const view2 = renderLive("/");
-    expect(await screen.findByRole("link", { name: /View all 25,000 alerts/i })).toHaveAttribute("href", "/alerts");
+    expect(await screen.findByRole("link", { name: /View all 25,000 alerts/i })).toHaveAttribute("href", "/alerts?state=open");
     expect(await screen.findByText("Partial alert grouping")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /New files found in Threat Feed \(4 files awaiting review\)/i })).toHaveAttribute(
       "href",

@@ -706,7 +706,7 @@ function NewEdgeInspector({ go, dismiss }: Readonly<{ go: Go; dismiss: () => voi
       const created = await register.mutateAsync(body);
       notify("Gateway registered");
       if (created.id) go("unifi", created.id);
-      else go("unifi");
+      else go.list();
     } catch (e) {
       const fb = mapWriteError(e);
       if (Object.keys(fb.fields).length > 0) setFieldErrors(fb.fields);
@@ -772,7 +772,7 @@ function NewEdgeInspector({ go, dismiss }: Readonly<{ go: Go; dismiss: () => voi
                       setExpiredNotice(null);
                       notify("Gateway approved");
                       if (id) go("unifi", id);
-                      else go("unifi");
+                      else go.list();
                     }}
                     onDismissed={() => {
                       setExpiredNotice(null);
@@ -3185,7 +3185,7 @@ function EdgeDeleteRow({
             }
             try {
               await deleteEdge.mutateAsync(edgeId);
-              go("unifi");
+              go.list();
               notify("Gateway deleted");
             } catch (e) {
               throw new Error(mapWriteError(e).message, { cause: e });

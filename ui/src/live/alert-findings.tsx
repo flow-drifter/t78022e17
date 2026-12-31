@@ -123,8 +123,8 @@ export function VerifiedEntityRow({
 /** The range that the logs need to reach back to the alert's first time. */
 export function alertLogRange(alert: Alert): LiveFilters | undefined {
   const age = (Date.now() - Date.parse(alert.first_seen)) / 1000;
-  if (!(age > WINDOW_SECONDS["24h"])) return undefined;
-  return { window: age > WINDOW_SECONDS["72h"] ? "all" : "72h" };
+  if (age > WINDOW_SECONDS["72h"]) return { window: "all" };
+  return age > WINDOW_SECONDS["24h"] ? { window: "72h" } : undefined;
 }
 
 export function AlertLogsLink({ go, alert, search }: Readonly<{ go: Go; alert: Alert; search: string }>) {

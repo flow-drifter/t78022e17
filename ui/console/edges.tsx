@@ -779,7 +779,7 @@ function EdgeActions({ edge, ctx }: Readonly<Props>) {
         submit="Delete gateway"
         apply={() => {
           ctx.demo.removeEdge(edge.id);
-          ctx.go("unifi");
+          ctx.go.list();
           ctx.changed("Gateway removed");
         }}
       >

@@ -53,6 +53,7 @@ import {
   MultiChoice,
 } from "../../console/primitives";
 import {
+  cleanLiveFilters,
   fmt,
   lowerLabel,
   pages,
@@ -63,6 +64,7 @@ import {
 } from "../../console/routes";
 import { CopyValue } from "../../console/copy";
 import { useListPage } from "../../console/table";
+import { readSort, writeSort } from "./sorting";
 import { relativeTime, timestamp } from "../../console/time";
 import { Field } from "./field";
 import { InspectorShell } from "./inspector-shell";
@@ -124,6 +126,7 @@ function bindingBase(bindings: readonly BindingView[]): BindingChanges["base"] {
   return Object.fromEntries(bindings.map((b) => [b.id, b.profile]));
 }
 
+const NETWORK_ORDER: NetworkSortState = { column: "network", desc: false };
 const NETWORK_COLUMNS: readonly { column: NetworkSortColumn; name: string; className?: string }[] = [
   { column: "network", name: "Network" },
   { column: "gateway", name: "Gateway" },
@@ -248,7 +251,7 @@ export function LiveNetworksPage({
   search: string;
   onSearchChange: (next: string) => void;
   filters?: LiveFilters;
-  onRouteChange?: (patch: { search?: string; filters?: LiveFilters }) => void;
+  onRouteChange: (patch: { search?: string; filters?: LiveFilters }) => void;
 }>) {
   const networksQuery = useUnifiNetworks(undefined, { refetchInterval: 30_000 });
   const bindingsQuery = useUnifiBindings(undefined, { refetchInterval: 30_000 });
@@ -257,30 +260,18 @@ export function LiveNetworksPage({
   const edgesQuery = useEdges();
   const profilesQuery = useEntities("profiles");
 
-  const [sort, setSort] = useState<NetworkSortState>({ column: "network", desc: false });
-  const [localStateFilter, setLocalStateFilter] = useState("");
-  const [localEdgeFilter, setLocalEdgeFilter] = useState("");
-  const [localProfileFilter, setLocalProfileFilter] = useState("");
+  const sortKey = filters?.sort;
+  const sort = useMemo<NetworkSortState>(() => readSort(sortKey, NETWORK_COLUMNS, NETWORK_ORDER), [sortKey]);
+  const stateFilter = filters?.state ?? "";
+  const edgeFilter = filters?.edge ?? "";
+  const profileFilter = filters?.profile ?? "";
 
-  const stateFilter = onRouteChange ? (filters?.state ?? "") : localStateFilter;
-  const edgeFilter = onRouteChange ? (filters?.edge ?? "") : localEdgeFilter;
-  const profileFilter = onRouteChange ? (filters?.profile ?? "") : localProfileFilter;
-
-  function setFilter(key: "state" | "edge" | "profile", value: string) {
-    if (onRouteChange) {
-      const next: LiveFilters = { ...filters };
-      if (value) next[key] = value;
-      else Reflect.deleteProperty(next, key);
-      onRouteChange({ filters: Object.keys(next).length > 0 ? next : undefined });
-      return;
-    }
-    if (key === "state") setLocalStateFilter(value);
-    else if (key === "edge") setLocalEdgeFilter(value);
-    else setLocalProfileFilter(value);
+  function setFilter(key: "state" | "edge" | "profile" | "sort", value: string) {
+    onRouteChange({ filters: cleanLiveFilters({ ...filters, [key]: value }) });
   }
 
   function toggleSort(column: NetworkSortColumn) {
-    setSort((prev) => ({ column, desc: prev.column === column ? !prev.desc : false }));
+    setFilter("sort", writeSort({ column, desc: sort.column === column && !sort.desc }, NETWORK_ORDER));
   }
 
   const networks = useMemo(() => networksQuery.data ?? [], [networksQuery.data]);

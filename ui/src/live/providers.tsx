@@ -84,6 +84,7 @@ import { useShellOverlay } from "../../console/overlay-context";
 import { fmt, queryTime, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { CursorPagination, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
+import { useView } from "../../console/view-state";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { Loading, LoadingCards, loadingPanels } from "./loading";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
@@ -2165,12 +2166,11 @@ function ProviderSkippedFilesSection({
   );
 }
 
-type ProviderFileStatusFilter = "all" | "feed" | "available" | "excluded" | "pending_review" | "skipped";
+const FILE_STATUS_FILTERS = ["all", "feed", "available", "excluded", "pending_review", "skipped"] as const;
+type ProviderFileStatusFilter = (typeof FILE_STATUS_FILTERS)[number];
 
 interface ProviderFilesState {
   sourceVersion: string | null;
-  search: string;
-  statusFilter: ProviderFileStatusFilter;
   cursorStack: string[];
   // Retain full ProviderFile records across pages and tab switches so selections validate and
   // submit cleanly.
@@ -2188,8 +2188,6 @@ interface ProviderFilesState {
 function initialProviderFilesState(sourceVersion: string | null = null, sourceNotice = ""): ProviderFilesState {
   return {
     sourceVersion,
-    search: "",
-    statusFilter: "all",
     cursorStack: [],
     selectedMap: new Map(),
     missingFiles: new Set(),
@@ -2319,8 +2317,6 @@ function ProviderFilesTab({
 
   const {
     sourceVersion,
-    search,
-    statusFilter,
     cursorStack,
     selectedMap,
     missingFiles,
@@ -2332,6 +2328,9 @@ function ProviderFilesTab({
     probeNotice,
     review,
   } = filesState;
+  const [search, setSearch] = useView("find");
+  const [chosenStatus, setStatusFilter] = useView("status");
+  const statusFilter = FILE_STATUS_FILTERS.find((f) => f === chosenStatus) ?? "all";
 
   const pendingReview = useMemo(() => discoveries?.pending ?? [], [discoveries?.pending]);
   const pendingByFeedId = useMemo(
@@ -2668,13 +2667,16 @@ function ProviderFilesTab({
         <ListSearch
           label="Search files"
           value={search}
-          onChange={(e) => patchFiles({ search: e.target.value, cursorStack: [] })}
+          onChange={(e) => {
+            setSearch(e.target.value);
+            patchFiles({ cursorStack: [] });
+          }}
         />
         <Choice
           small
           label="Filter file status"
           value={statusFilter}
-          onChange={(v) => patchFiles({ statusFilter: v as ProviderFileStatusFilter })}
+          onChange={(v) => setStatusFilter(v === "all" ? "" : v)}
           options={[
             { value: "all", label: "All" },
             { value: "feed", label: "Feeds" },
@@ -3418,7 +3420,7 @@ function ProviderSettingsTab({
       await deleteProvider.mutateAsync(provider.id);
       onClearDrafts();
       notify(`Deleted provider ${provider.name || provider.id}`);
-      go("providers");
+      go.list();
     } catch (e) {
       throw new Error(mapWriteError(e).message, { cause: e });
     }
@@ -3634,10 +3636,7 @@ export function LiveProviderInspector({
             queues={queuesQuery.data ?? []}
             go={go}
             onOpenFiles={() => setTab("Files")}
-            onOpenReview={() => {
-              setFilesState((prev) => ({ ...prev, statusFilter: "pending_review" }));
-              setTab("Files");
-            }}
+            onOpenReview={() => setTab("Files", { status: "pending_review" })}
           />
         ),
       },

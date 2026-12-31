@@ -24,7 +24,7 @@ function makeCtx(params: {
   go?: Go;
   onChanged?: (msg: string) => void;
 }): DetailProps {
-  const noopGo: Go = Object.assign(() => {}, { link: noopLink });
+  const noopGo: Go = Object.assign(() => {}, { link: noopLink, list: () => {} });
   const noopTab: SelectTab = Object.assign(() => {}, { link: noopLink });
   return {
     openTrial: () => {},
@@ -87,7 +87,7 @@ function NewFeedHarness({
     (page: string, id?: string) => {
       onGo?.(page, id);
     },
-    { link: noopLink },
+    { link: noopLink, list: () => {} },
   );
   const ctx = makeCtx({
     demo,

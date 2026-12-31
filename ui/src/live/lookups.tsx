@@ -1856,7 +1856,7 @@ export function LiveLookupInspector({
         }}
         onDelete={async () => {
           await deleteProvider.mutateAsync(providerId);
-          go("lookups");
+          go.list();
           notify("Lookup provider deleted");
         }}
       />

@@ -212,7 +212,7 @@ export function LivePluginInspector({
     notify(plugin?.built_in ? `Picket's own ${module} runs again` : `Removed ${escapeControl(name)}`);
     if (providers.length > 0 && !plugin?.built_in) return;
     setRemoved(true);
-    go("plugins");
+    go.list();
   }
 
   async function lookBack() {

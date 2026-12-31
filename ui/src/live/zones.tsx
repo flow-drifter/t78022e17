@@ -585,7 +585,7 @@ export function LiveForwardZoneInspector({
   async function handleDelete() {
     await deleteZone.mutateAsync(zoneId);
     notify("Forward zone deleted");
-    go("zones");
+    go.list();
   }
 
   function renderBody() {

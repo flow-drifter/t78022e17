@@ -13,7 +13,7 @@ import { DeviceDetails, type DetailProps } from "./inventory";
 import { preset, session, type Data, type Go, type SelectTab, type Session } from "./model";
 
 const noopGo: Go = Object.assign(() => {}, {
-  link: () => ({ href: "#", onClick: () => {} }),
+  link: () => ({ href: "#", onClick: () => {} }), list: () => {},
 });
 
 const noopLink = () => ({ href: "#", onClick: () => {} });

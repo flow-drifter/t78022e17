@@ -1,3 +1,4 @@
+import { useView, useViewList } from "./view-state";
 import { Popover } from "@base-ui/react/popover";
 import { escapeControl } from "../src/lib/text";
 import { required } from "../demo/required";
@@ -437,8 +438,8 @@ export function FeedRecords({ feed, ctx, children }: Readonly<{ feed: Feed; ctx:
   const [draft, setDraft] = useState<{ base: SourceRow[]; lines: SourceRow[]; inserted: number }>();
   const [editing, setEditing] = useState<number>();
   const [selected, setSelected] = useState<number[]>([]);
-  const [query, setQuery] = useState("");
-  const [types, setTypes] = useState<string[]>([]);
+  const [query, setQuery] = useView("find");
+  const [types, setTypes] = useViewList("kind");
   const [offset, setOffset] = useState(0);
   const top = useRef<HTMLDivElement>(null);
   const lines = draft?.lines ?? saved;

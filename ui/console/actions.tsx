@@ -203,7 +203,7 @@ export function DeleteResource({
           apply={() => {
             if (isArea(page)) ctx.demo.deleteEntry(page, item.id);
             else ctx.demo.remove(page, item.id);
-            ctx.go(page);
+            ctx.go.list();
             ctx.changed("Deleted " + item.name);
           }}
         >

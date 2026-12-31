@@ -52,6 +52,7 @@ import {
   type FactRow,
 } from "../../console/primitives";
 import { countLabel, fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { useView } from "../../console/view-state";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import {
   classifyLiveDnsGroups,
@@ -203,8 +204,8 @@ function UpstreamHealthSection({
   upstream: UpstreamDef;
   edges: EdgeView[];
 }>) {
-  const [sender, setSender] = useState("core");
-  const effectiveSender = sender === "core" || edges.some((e) => e.id === sender) ? sender : "core";
+  const [sender, setSender] = useView("source");
+  const effectiveSender = edges.some((e) => e.id === sender) ? sender : "core";
   const healthQuery = useUpstreamHealth(upstreamId, effectiveSender);
   const health = healthQuery.data;
 
@@ -215,7 +216,7 @@ function UpstreamHealthSection({
         label="Health source"
         value={effectiveSender}
         options={senderOptions(edges)}
-        onChange={setSender}
+        onChange={(next) => setSender(next === "core" ? "" : next)}
       />
       <FactList
         rows={[
@@ -1581,7 +1582,7 @@ export function LiveUpstreamInspector({
         onRetryReferences={() => void refsQuery.refetch()}
         onDelete={async () => {
           await deleteUpstream.mutateAsync(upstreamId);
-          go("upstreams");
+          go.list();
           notify("Upstream deleted");
         }}
       />
@@ -1693,8 +1694,8 @@ function GroupHealthSection({
   edges: EdgeView[];
   go: Go;
 }>) {
-  const [sender, setSender] = useState("core");
-  const effectiveSender = sender === "core" || edges.some((e) => e.id === sender) ? sender : "core";
+  const [sender, setSender] = useView("source");
+  const effectiveSender = edges.some((e) => e.id === sender) ? sender : "core";
   const healthQuery = useUpstreamGroupHealth(groupId, effectiveSender);
   const health = healthQuery.data;
   const failover = health?.strategy === "failover";
@@ -1706,7 +1707,7 @@ function GroupHealthSection({
         label="Health source"
         value={effectiveSender}
         options={senderOptions(edges)}
-        onChange={setSender}
+        onChange={(next) => setSender(next === "core" ? "" : next)}
       />
       {healthQuery.isPending && <Loading>Loading group health…</Loading>}
       {healthQuery.error && (
@@ -3133,7 +3134,7 @@ export function LiveUpstreamGroupInspector({
         disabledReason={group.system ? "System upstream groups cannot be deleted." : undefined}
         onDelete={async () => {
           await deleteGroup.mutateAsync(groupId);
-          go("groups");
+          go.list();
           notify("Upstream group deleted");
         }}
       />

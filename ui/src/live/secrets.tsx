@@ -788,7 +788,7 @@ export function LiveSecretInspector({
   async function handleDelete() {
     await deleteSecret.mutateAsync(secretName);
     notify("Secret deleted");
-    go("secrets");
+    go.list();
   }
 
   function retryUsageChecks() {

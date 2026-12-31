@@ -1,4 +1,4 @@
-import { useMemo, useState, type ComponentProps, type ReactNode } from "react";
+import { useMemo, type ComponentProps, type ReactNode } from "react";
 import { Monitor, Shield } from "lucide-react";
 import { retainedFromOf } from "@/api/errors";
 import { useAlertKinds, useAttention } from "@/api/queries/alerts";
@@ -24,6 +24,7 @@ import { ChartFilters, ChartTotal } from "../../console/chart-filters";
 import { ChangeChart, ChartBars, expiredChartPoints, type ChartPart, type ChartPoint } from "../../console/charts";
 import { DeviceArt } from "../../console/art";
 import { DECISIONS } from "../../console/decisions";
+import { useDecisions } from "../../console/view-state";
 import { combineClients } from "./client-model";
 import { ProfileLabel } from "./profile-label";
 import { normalizedMac } from "./unifi-identity";
@@ -113,7 +114,7 @@ function DnsActivityCard({
   onRangeChange: (next: TimeSpan) => void;
   go: Go;
 }>) {
-  const [selected, setSelected] = useState<string[]>([]);
+  const [selected, setSelected] = useDecisions();
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
   const queriesFilters = useMemo(() => scopedQueriesFilters(range, selected), [range, selected]);
   const metricsQuery = useMetricsRange(OVERVIEW_DNS_SERIES, rangeParams, "all", {
@@ -338,7 +339,7 @@ function NeedsAttentionCard({ go }: Readonly<{ go: Go }>) {
   else if (attentionQuery.error && !attention) action = <small>Status unavailable</small>;
   else if (totalOpen > 0) {
     action = (
-      <HeaderLink link={go.link("alerts")} label={alertLinkLabel} />
+      <HeaderLink link={go.link("alerts", undefined, undefined, undefined, undefined, { state: "open" })} label={alertLinkLabel} />
     );
   }
 

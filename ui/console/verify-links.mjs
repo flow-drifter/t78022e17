@@ -49,6 +49,71 @@ try {
     await tab.close();
     assert.equal(await at(".inspector").count(), 0);
   }
+  // What is chosen on a page stays in its address: a reload and Back show it again. A new filter gets a row here.
+  const pick = (label, option) => ({
+    use: async () => {
+      await page.getByRole("combobox", { name: label, exact: true }).click();
+      await page.getByRole("option", { name: option }).first().click();
+    },
+    shown: () => page.getByRole("combobox", { name: label, exact: true }).filter({ hasText: option }).waitFor(),
+  });
+  const type = (label, term) => ({
+    use: () => page.getByRole("searchbox", { name: label }).fill(term),
+    shown: () => page.waitForFunction((value) => [...document.querySelectorAll("input[type=search]")].some((input) => input.value === value), term),
+  });
+  const filter = (button, option) => ({
+    use: async () => {
+      await page.getByRole("button", { name: button }).click();
+      await at(".filter-panel").getByText(option, { exact: true }).click();
+      await page.keyboard.press("Escape");
+    },
+    shown: () => at(".clear-filter").filter({ hasText: option }).waitFor(),
+  });
+  const press = (within, name) => ({
+    use: () => at(within + " button").filter({ hasText: name }).click(),
+    // Without a choice a chart shows all its buttons pressed.
+    shown: async () => {
+      await at(within + ' button[aria-pressed="false"]').first().waitFor();
+      await at(within + ' button[aria-pressed="true"]').filter({ hasText: name }).waitFor();
+    },
+  });
+  for (const [route, control, expected] of [
+    ["diagnostics/core", pick("Log range", "Last hour"), "diagnostics/core?window=1h"],
+    ["diagnostics/core", type("Search logs", "feed"), "diagnostics/core?q=feed"],
+    ["diagnostics/core?q=feed", filter(/^Filter/, "Info"), "diagnostics/core?q=feed&severity=info"],
+    ["diagnostics/core?severity=info&window=72h", pick("Log source", "Home gateway"), "diagnostics/edges/e-home?window=72h&severity=info"],
+    ["feeds/manual-block/records", type("Search records", "vendor"), "feeds/manual-block/records?find=vendor"],
+    ["feeds/partner-threats/records", filter("Filter records", "Browser"), "feeds/partner-threats/records?kind=Browser"],
+    ["providers/hagezi/files", type("Search files", "light"), "providers/hagezi/files?find=light"],
+    ["providers/hagezi/files", filter("Filter files", "Ignored"), "providers/hagezi/files?status=Ignored"],
+    ["groups/cloudflare", pick("Health source", "Picket Core"), "groups/cloudflare?source=core"],
+    ["browser", pick("Profile", "Kids"), "browser?profile=kids"],
+    ["browser", press(".browser-controls", "Full"), "browser?list=all"],
+    ["overview", press(".decision-figures", "Blocked"), "overview?decision=block"],
+  ]) {
+    await show("settings");
+    await show(route);
+    await control.use();
+    const reached = () => page.waitForURL((url) => url.hash === "#" + String(expected));
+    await reached();
+    await control.shown();
+    await page.reload();
+    await control.shown();
+    await at('.navlink[href="#networks"]').click();
+    await page.waitForURL(/#networks$/);
+    await page.goBack();
+    await reached();
+    await control.shown();
+  }
+  // Typing keeps the page and its focus.
+  await show("diagnostics/core");
+  await page.getByRole("searchbox", { name: "Search logs" }).pressSequentially("run");
+  assert.equal(await page.getByRole("searchbox", { name: "Search logs" }).inputValue(), "run");
+  await page.getByRole("combobox", { name: "Log source" }).click();
+  await page.getByRole("option", { name: "Office" }).click();
+  await page.waitForURL((url) => url.hash === "#diagnostics/edges/e-office?q=run");
+  await show("nowhere/else");
+  await page.getByRole("heading", { name: "Page not found", level: 1 }).waitFor();
   // Verify management active indicator and pagination across reload, middle-click, selection and Back.
   await show("providers");
   assert.equal(await at(".manage-link").getAttribute("aria-current"), "location");

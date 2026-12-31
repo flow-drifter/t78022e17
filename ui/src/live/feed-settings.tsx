@@ -1739,7 +1739,7 @@ function FeedDeleteSection({
         parts.push("file excluded from provider");
       }
       notify(parts.join("; "));
-      go("feeds");
+      go.list();
     } catch (e) {
       throw new Error(mapWriteError(e).message, { cause: e });
     }

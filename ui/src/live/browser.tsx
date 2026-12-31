@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
 import { ChevronDown, Download, ListFilter, Puzzle } from "lucide-react";
 import { useSettings } from "@/api/queries/core";
 import { useEntities } from "@/api/queries/entities";
@@ -12,6 +12,7 @@ import { EdgeAddresses } from "../../console/edge-addresses";
 import { CopyValue } from "../../console/copy";
 import { Choice, Note } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
+import { useView } from "../../console/view-state";
 import {
   resolveExtensionDownloadUrl,
   resolveListDownloadUrl,
@@ -348,8 +349,9 @@ export function LiveBrowserPage({ go }: Readonly<{ go: Go }>) {
   const profilesQuery = useEntities("profiles");
   const listsQuery = useBrowserLists();
   const settingsQuery = useSettings();
-  const [selectedProfileId, setSelectedProfileId] = useState("");
-  const [variant, setVariant] = useState<BrowserListVariant>(BROWSER_LIST_VARIANTS[0]);
+  const [selectedProfileId, setSelectedProfileId] = useView("profile");
+  const [list, setList] = useView("list");
+  const variant = BROWSER_LIST_VARIANTS.find((v) => v.kind === list) ?? BROWSER_LIST_VARIANTS[0];
 
   const settings = settingsQuery.data?.settings;
   const dns = encryptedDns(settings);
@@ -419,7 +421,7 @@ export function LiveBrowserPage({ go }: Readonly<{ go: Go }>) {
               selectedId={selectedProfileId}
               onSelectProfile={setSelectedProfileId}
               variant={variant}
-              onSelectVariant={setVariant}
+              onSelectVariant={(v) => setList(v === BROWSER_LIST_VARIANTS[0] ? "" : v.kind)}
               identity={identity}
               dns={dns}
               dnsPending={settingsQuery.isPending && !hasSettings}

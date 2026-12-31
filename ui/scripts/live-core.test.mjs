@@ -5009,10 +5009,11 @@ test("publishes browser subscriptions, original Suricata rules, and safety alert
   assert.match(fullBody, /ads\.example\/ad\.js/, "Full browser list must retain DNS-covered browser rules");
 
   await page.reload();
+  // The address keeps the profile and the list.
   await page.getByRole("heading", { name: "Browser lists" }).waitFor();
-  await pickChoice(page, "Profile", "Pub Profile");
-  const reloadedPrunedUrl = await copyValueText(page, "Copy subscription URL");
-  assert.equal(reloadedPrunedUrl, prunedUrl);
+  assert.equal(await copyValueText(page, "Copy subscription URL"), fullUrl);
+  await page.getByRole("button", { name: "DNS-pruned" }).click();
+  assert.equal(await copyValueText(page, "Copy subscription URL"), prunedUrl);
 
   // 3. Suricata publication: the original signatures' .rules file.
   await page.goto(`${core.adminUrl}/ids/pub-block`);

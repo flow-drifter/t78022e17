@@ -83,6 +83,7 @@ import {
 import { fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { CursorPagination, Pagination } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
+import { useView } from "../../console/view-state";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { Loading, loadingFacts, loadingPanels } from "./loading";
 import { feedFormatLabel } from "./download-url";
@@ -1751,14 +1752,14 @@ function SuricataRecordsNotice({
   );
 }
 
-function feedRecordTypeOptions(isSuricata: boolean, canDisable: boolean) {
+function feedRecordTypeOptions(isSuricata: boolean, canDisable: boolean): { value: FeedRecordRuleType; label: string }[] {
   return [
     { value: "", label: isSuricata ? "All extracted rules" : "All types" },
     { value: "dns", label: RULE_TYPE.dns?.label ?? "DNS" },
     { value: "ip", label: RULE_TYPE.ip?.label ?? "IP" },
     { value: "browser", label: RULE_TYPE.browser?.label ?? "Browser" },
-    ...(isSuricata ? [{ value: "suricata", label: "Original Suricata signatures" }] : []),
-    ...(canDisable ? [{ value: "disabled", label: "Disabled" }] : []),
+    ...(isSuricata ? [{ value: "suricata" as const, label: "Original Suricata signatures" }] : []),
+    ...(canDisable ? [{ value: "disabled" as const, label: "Disabled" }] : []),
   ];
 }
 
@@ -1903,18 +1904,21 @@ function FeedRecordsTab({
   const [edit, setEdit] = useState<ManualEdit>({ kind: "file" });
   const editTrigger = useRef<HTMLButtonElement>(null);
   const [importHandle] = useState(() => Dialog.createHandle());
-  const [search, setSearch] = useState("");
-  const [pickedRuleType, setPickedRuleType] = useState<FeedRecordRuleType | null>(null);
+  const [search, setSearch] = useView("find");
+  const [pickedRuleType, setPickedRuleType] = useView("kind");
   const [cursorState, setCursorState] = useState<{ key: string; stack: string[] }>({ key: "", stack: [] });
 
   const isSuricata = feed.format === "suricata";
   const extractedCount = sum(status?.totals);
   const originalCount = status?.original_signatures ?? 0;
-  const ruleType = pickedRuleType ?? defaultFeedRecordRuleType(isSuricata, status, extractedCount, originalCount);
 
   const hasLines = !feed.provider && feed.format !== "misp-warninglist";
   // Suricata can synthesize several address rules from one signature.
   const canEditRule = hasLines && !isSuricata;
+  const ruleTypes = feedRecordTypeOptions(isSuricata, canEditRule);
+  // "All types" has a name in the address, as it isn't what every list starts with.
+  const picked = ruleTypes.find((option) => (option.value || "all") === pickedRuleType);
+  const ruleType = picked ? picked.value : defaultFeedRecordRuleType(isSuricata, status, extractedCount, originalCount);
 
   const trimmed = search.trim();
   const pageKey = `${feed.id}\0${ruleType}\0${trimmed}`;
@@ -1942,7 +1946,8 @@ function FeedRecordsTab({
   }
 
   function selectRuleType(next: FeedRecordRuleType) {
-    setPickedRuleType(next);
+    // What a Suricata list starts with can change with its next update, a choice can't.
+    setPickedRuleType(isSuricata ? next || "all" : next);
     setCursorState({ key: `${feed.id}\0${next}\0${trimmed}`, stack: [] });
   }
 
@@ -1962,7 +1967,7 @@ function FeedRecordsTab({
           label="Record type"
           value={ruleType}
           onChange={(v) => selectRuleType(v as FeedRecordRuleType)}
-          options={feedRecordTypeOptions(isSuricata, canEditRule)}
+          options={ruleTypes}
         />
         <div className="record-actions">
           {!feed.provider && (
@@ -2083,11 +2088,11 @@ export function LiveFeedInspector({
   const bundlesQuery = useEntities("bundles");
   const profilesQuery = useEntities("profiles");
   const statusQuery = useFeedStatus(feedId);
-  const [selectedRun, setSelectedRun] = useState<{ feedId: string; runId: number } | null>(null);
+  const [update, setUpdate] = useView("update");
   const [trackedSave, setTrackedSave] = useState<{ feedId: string; save: TrackedManualSave } | null>(null);
 
   const feed = feedsQuery.data?.find((f): f is FeedDef & { id: string } => f.id === feedId);
-  const selectedRunId = selectedRun?.feedId === feedId ? selectedRun.runId : null;
+  const selectedRunId = /^\d+$/.test(update) ? Number(update) : null;
   const activeTrackedSave = trackedSave?.feedId === feedId ? trackedSave.save : null;
 
   function renderContent() {
@@ -2126,10 +2131,7 @@ export function LiveFeedInspector({
             statusPending={statusQuery.isPending}
             onRetryStatus={() => void statusQuery.refetch()}
             go={go}
-            onInspectRun={(runId) => {
-              setSelectedRun({ feedId: feed.id, runId });
-              setTab("History");
-            }}
+            onInspectRun={(runId) => setTab("History", { update: String(runId) })}
           />
         ),
       },
@@ -2145,10 +2147,7 @@ export function LiveFeedInspector({
             trackedSave={activeTrackedSave}
             onSaved={(save) => setTrackedSave({ feedId: feed.id, save })}
             onClearSaved={() => setTrackedSave(null)}
-            onInspectRun={(runId) => {
-              setSelectedRun({ feedId: feed.id, runId });
-              setTab("History");
-            }}
+            onInspectRun={(runId) => setTab("History", { update: String(runId) })}
             go={go}
           />
         ),
@@ -2160,7 +2159,7 @@ export function LiveFeedInspector({
             key={feed.id}
             feedId={feed.id}
             selectedRunId={selectedRunId}
-            onSelectRun={(runId) => setSelectedRun(runId === null ? null : { feedId: feed.id, runId })}
+            onSelectRun={(runId) => setUpdate(runId === null ? "" : String(runId))}
           />
         ),
       },
