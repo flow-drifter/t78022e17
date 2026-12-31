@@ -96,8 +96,8 @@ pub enum Op {
 pub struct SaveOpts {
     /// Lookup providers: **Clear cached verdicts on save**; only `Some(true)` clears them.
     pub clear_cached_verdicts: Option<bool>,
-    /// Profiles, edges and bundles: the revision a read-modify-write was composed from
-    /// (`View.revision` for profiles and edges, `BundleDef.revision` for bundles). The save is
+    /// The revision a read-modify-write was composed from (`BundleDef.revision` for bundles, else
+    /// `View.revision`), for the kinds that have one ([`Handler::revision`]). The save is
     /// refused (`409 intent_changed`) unless the entity still has it, so nothing written between
     /// that read and this save is lost.
     pub base_revision: Option<[u8; 16]>,

@@ -32,7 +32,7 @@ export function useProfileResolved(id: string | undefined) {
 // its turn, applies its change and writes it back; a form save first checks that the entity is
 // still the one the form was edited from (`StaleEntity` otherwise). So no write starts from a
 // value read before an earlier write of this page landed. Kinds that carry a server revision
-// (profiles, edges, feeds, feed providers and bundles) also pass `base_revision` on save.
+// (profiles, edges, feeds, feed providers, lookup providers and bundles) also pass `base_revision` on save.
 const writeQueues = new Map<string, Promise<unknown>>();
 
 /** Runs `fn` after every earlier write queued under `key`. */
@@ -68,7 +68,7 @@ export { StaleEntity };
  * depends on it. A replace with `base` (the saved value the form was edited from) sends `body`
  * only while the entity still equals it; otherwise it throws `StaleEntity` and writes nothing.
  * `check` replaces that comparison where the form was edited from something else than the
- * entity's read (a lookup provider's stored intent, #12): it runs in the queue and throws
+ * entity's read (an upstream's stored intent): it runs in the queue and throws
  * `StaleEntity` itself. `compose` replaces both the comparison and `body`: it runs in the queue,
  * reads what it needs, throws `StaleEntity` itself, and answers the body to send. `over` is
  * "Save mine over it" (`overwriteEntity`): it puts the form's edits on what core has now (the stored
@@ -132,8 +132,8 @@ export async function composedWrite<T, R>(compose: () => Promise<Composed<T>>, p
 /**
  * The kinds whose read-modify-write starts from a dedicated read: live-default kinds read their
  * stored intent (decision record 0220) so a change to one field never turns an inherited value
- * into an override, and kinds with a server revision (profiles, feeds, feed providers, bundles)
- * carry that `revision` so the write is conditional (`base_revision`).
+ * into an override, and kinds with a server revision (profiles, feeds, feed providers, lookup
+ * providers, bundles) carry that `revision` so the write is conditional (`base_revision`).
  */
 const INTENT_READ: Partial<Record<EntityKind, (id: string) => Promise<{ stored: unknown; revision?: string | null }>>> = {
   feeds: (id) =>
@@ -150,7 +150,7 @@ const INTENT_READ: Partial<Record<EntityKind, (id: string) => Promise<{ stored: 
       }
       return { stored: v.stored, revision: v.revision };
     }),
-  "lookup-providers": (id) => unwrap(client.GET("/api/ui/v1/lookup-providers/{id}/resolved", { params: { path: { id } } })).then((v) => ({ stored: v.stored })),
+  "lookup-providers": (id) => unwrap(client.GET("/api/ui/v1/lookup-providers/{id}/resolved", { params: { path: { id } } })).then((v) => ({ stored: v.stored, revision: v.revision })),
   upstreams: (id) => unwrap(client.GET("/api/ui/v1/upstreams/{id}/resolved", { params: { path: { id } } })).then((v) => ({ stored: v.stored })),
   "upstream-groups": (id) => unwrap(client.GET("/api/ui/v1/upstream-groups/{id}/resolved", { params: { path: { id } } })).then((v) => ({ stored: v.stored })),
   // #71: a profile's identity, relationships and the behaviour it sets, with the revision a write
@@ -172,8 +172,8 @@ async function overwriteEntity<K extends EntityKind>(kind: K, id: string, over: 
     if (!intent) {
       return updateEntity(kind, id, over(await getEntity(kind, id)), flags);
     }
-    // Conditional on the read where core keeps a revision (profiles, edges and bundles): a write
-    // landing in between is read and the change made again on it, rather than written over.
+    // Conditional on the read where core keeps a revision: a write landing in between is read and
+    // the change made again on it, rather than written over.
     const compose = async (): Promise<Composed<EntityTypes[K]>> => {
       const now = await intent(id);
       return { body: over(now.stored as EntityTypes[K]), revision: now.revision };

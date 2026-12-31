@@ -12617,8 +12617,8 @@ export type View = {
         [key: string]: Provenance;
     };
     /**
-     * Profiles and edges (#71): the revision of what this view was read from, its stored intent
-     * and its definition together. A save sent with it (`base_revision`) is refused with
+     * The revision of what this view was read from, its stored intent and its definition together. Null for a
+     * draft, and for the kinds without one. A save sent with it (`base_revision`) is refused with
      * `409 intent_changed` if the entity changed since, so nothing written in between is lost.
      */
     revision?: string | null;
@@ -19123,6 +19123,13 @@ export type PutLookupProvidersData = {
          */
         accept_subdomains?: string;
         /**
+         * The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The
+         * save is refused with `409 intent_changed` unless the provider still has it, so nothing
+         * written since that read is lost. A flush or a self-test doesn't change it. Left out, the save
+         * is unconditional.
+         */
+        base_revision?: string;
+        /**
          * `true` moves the provider's cache generation on, clearing its cached verdicts on every
          * edge and core. Left out or `false`, the save keeps them, a change to the module config
          * included: only an explicit `true` clears.
@@ -19138,7 +19145,7 @@ export type PutLookupProvidersErrors = {
      */
     401: Error;
     /**
-     * `subdomains_review`: see `accept_subdomains`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `intent_changed`: base_revision no longer matches the lookup provider; read its resolved view again. `subdomains_review`: see `accept_subdomains`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**

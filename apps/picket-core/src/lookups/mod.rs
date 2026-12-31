@@ -49,8 +49,8 @@ use picket_lookup::{ClientOptions, LookupClient, ProviderSpec, Registry, Role};
 use tokio::sync::Notify;
 
 use crate::alerts::names;
-use crate::config::Model;
 use crate::config::model::LookupProviderDef;
+use crate::config::{Model, live};
 use crate::state::{AppState, SharedState};
 
 /// The compiled-in lookup modules (providers.md §1).
@@ -588,7 +588,7 @@ impl Lookups {
                 before
                     .lookup_providers
                     .get(*id)
-                    .is_none_or(|b| saved_view(b) != saved_view(p))
+                    .is_none_or(|b| live::saved(b) != live::saved(p))
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -668,17 +668,6 @@ impl Lookups {
         }
         self.loaded.send_replace(Some(generation));
         Ok(saved)
-    }
-}
-
-/// What a save of a provider changes (providers.md §4 Self-tests "when the provider is saved"):
-/// the definition without its generation (a flush isn't a save) and its last self-test (the
-/// test's own result).
-fn saved_view(p: &LookupProviderDef) -> LookupProviderDef {
-    LookupProviderDef {
-        cache_generation: String::new(),
-        last_self_test: None,
-        ..p.clone()
     }
 }
 

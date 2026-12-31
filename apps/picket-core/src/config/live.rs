@@ -238,8 +238,8 @@ pub struct View {
     /// Why the preset it names isn't applied (no such preset, parameters that don't build), if so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preset_problem: Option<String>,
-    /// Profiles and edges (#71): the revision of what this view was read from, its stored intent
-    /// and its definition together. A save sent with it (`base_revision`) is refused with
+    /// The revision of what this view was read from, its stored intent and its definition together. Null for a
+    /// draft, and for the kinds without one. A save sent with it (`base_revision`) is refused with
     /// `409 intent_changed` if the entity changed since, so nothing written in between is lost.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
@@ -334,6 +334,23 @@ pub fn stored_of(p: &LookupProviderDef) -> Value {
     }
     let (_, stored) = split(&serde_json::to_value(p).unwrap_or_else(|_| json!({})));
     stored
+}
+
+/// What a save of a provider changes: the definition without its generation (a flush isn't a save) and its last
+/// self-test (the test's own result).
+pub fn saved(p: &LookupProviderDef) -> LookupProviderDef {
+    LookupProviderDef {
+        cache_generation: String::new(),
+        last_self_test: None,
+        ..p.clone()
+    }
+}
+
+/// The revision of a provider's stored intent and definition, as one read gives them: what a save
+/// conditional on that read compares (`SaveOpts::base_revision`, `View.revision`).
+pub fn revision(p: &LookupProviderDef) -> [u8; 16] {
+    let definition = serde_json::to_value(saved(p)).unwrap_or_default();
+    layers::revision(&stored_of(&saved(p)), &definition)
 }
 
 /// The intent of a definition that has none (one from before #12, or from an export without
@@ -519,5 +536,32 @@ mod tests {
             "a materialised default stays set"
         );
         assert!(s.get("id").is_none() && s.get("cache_generation").is_none());
+    }
+
+    #[test]
+    fn a_self_test_and_a_flush_are_no_change_of_the_provider() {
+        let provider = LookupProviderDef {
+            id: "q9".into(),
+            stored: Some(json!({"config": {}})),
+            ..Default::default()
+        };
+        let by_core = LookupProviderDef {
+            cache_generation: "0123456789abcdef".into(),
+            last_self_test: Some(json!({"result": "pass"})),
+            ..provider.clone()
+        };
+        assert_eq!(revision(&by_core), revision(&provider));
+        // One without an intent is stored field by field.
+        let without = |p: &LookupProviderDef| LookupProviderDef {
+            stored: None,
+            ..p.clone()
+        };
+        assert_eq!(revision(&without(&by_core)), revision(&without(&provider)));
+        let pinned = LookupProviderDef {
+            stored: Some(json!({"config": {}, "category": "security"})),
+            ..provider.clone()
+        };
+        assert_eq!(pinned.category, provider.category);
+        assert_ne!(revision(&pinned), revision(&provider));
     }
 }

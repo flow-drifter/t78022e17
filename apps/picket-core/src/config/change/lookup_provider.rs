@@ -33,6 +33,10 @@ impl Handler for LookupProvider {
     const EDGE_MODULES: bool = true;
     const PRESETS: bool = true;
 
+    fn revision(m: &Model, id: &str) -> Option<[u8; 16]> {
+        m.lookup_providers.get(id).map(live::revision)
+    }
+
     fn decode(m: &Model, mut body: Value, _cx: &mut Decode) -> CoreResult<LookupProviderDef> {
         // Edges compare a query's type with these as text, so each is stored as they write it.
         if let Some(types) = body.pointer_mut("/scope/qtypes").and_then(Value::as_array_mut) {
