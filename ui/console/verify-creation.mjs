@@ -118,6 +118,8 @@ try {
   await field("Project path").fill("lists");
   await button("Create feed provider").click();
   assert.match(await panel.getByRole("alert").innerText(), /group\/project/);
+  // The refused field gets the focus a frame later: it would take over what is typed elsewhere.
+  await page.locator('[aria-label="Project path"]:focus').waitFor();
   await field("Project path").fill("group/sub/lists");
   await field("Folder").fill("dns");
   await button("Create feed provider").click();
