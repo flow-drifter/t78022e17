@@ -373,6 +373,41 @@ if resp.status != 200 { /* … */ }
 The body is as the server sent it when `resp.is_encoded()` says so: the client decodes only what it asked
 for. Look at the status first, as an error answer means the same with any body.
 
+### A lookup module as a plugin
+
+A lookup module can be a plugin too, with `lookup_main` in its `src/main.rs`:
+
+```rust,ignore
+fn main() -> std::process::ExitCode {
+    picket_provider_sdk::plugin::lookup_main(MyLookup::default(), env!("CARGO_PKG_VERSION"))
+}
+```
+
+`fixtures/provider-workspace/reference-lookup` is a complete example. Build, trust, settings, upload, memory limit and protocol are
+as [above](#a-module-as-a-plugin). To try the finished program: `picket-provider-run lookup --module ./my-plugin --config
+cfg.json bad.example`. The rest differs, because a
+lookup has to be quick:
+
+- **It is asked after the answer only.** The gateway doesn't run plugins, so a profile can't attach its providers
+  `before_answer`. It has no presets either.
+- **One process answers all lookups** of all lookup providers with the module, up to 64 at once. It starts with the first
+  one and ends after 10 minutes without any. While it waits it takes about 1 MB of
+  memory, besides what the module keeps. `ctx.state` and a `static` last as long as the process, so use them
+  only as a cache.
+- **Don't block a thread.** The module's lookups share 4 threads. Wait with `async` functions, and move long
+  computation or blocking calls to `tokio::task::spawn_blocking`. When a lookup runs out of time, the
+  plugin has 5 seconds to show that it still works. With all its threads blocked it can't, and Picket
+  ends it.
+- It may have 4,096 requests and DNS queries open at once, one for each name of 64 full batches. With more, Picket ends it.
+- **A crash fails all open lookups**, also those of other names. Picket starts the plugin again with the next lookup, after
+  a pause of 1 second that doubles with each further crash, up to 5 minutes. A panic in a lookup fails that one
+  alone, if `panic` is at its default.
+- **A lookup that fails has no answer.** It never counts as "not listed". A name whose lookups keep failing is given up after
+  the attempts that the provider allows. Names that couldn't be asked, because the plugin was missing or in its pause, wait.
+- **Three processes in a row that end without an answer** raise the alert that the provider is down.
+- What the module prints or logs can hold the names that people looked up. So it doesn't go to Picket's log, unless
+  that is set to `debug`.
+
 ## HTTP types
 
 `picket_provider_sdk::http` holds what both kinds of module share: `Request` (method, URL, headers,

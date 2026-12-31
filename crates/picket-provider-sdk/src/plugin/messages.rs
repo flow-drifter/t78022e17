@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Error, Read};
+use std::time::Duration;
 
 use ::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use bytes::Bytes;
@@ -28,10 +29,11 @@ use crate::download::{
     ProviderCheck, Req, Resp, SqsDelivery,
 };
 use crate::http;
+use crate::lookup::{self, Answer, DnsServer, HttpResponse, LookupError};
 use crate::time::{autosi, autosi_opt};
 
 /// Raised with each change of a message. A host runs only plugins with its own.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 /// The largest frame from a plugin: a listing of 100,000 files has about 7 MB.
 pub const MAX_TO_HOST: usize = 32 << 20;
 /// The largest frame to a plugin: 16 MiB of SQS messages, escaped as JSON.
@@ -54,6 +56,36 @@ pub enum ToPlugin {
         id: u64,
         answer: Value,
     },
+    /// For [`Job::Lookups`].
+    Lookups(Lookups),
+}
+
+/// What the host tells a plugin that serves lookups.
+#[derive(Serialize, Deserialize)]
+pub enum Lookups {
+    /// A lookup provider that the next calls are for, or its new configuration. The number stands for its
+    /// [`LookupCtx`](crate::lookup::LookupCtx).
+    Provider {
+        provider: u64,
+        name: String,
+        config: Value,
+        secrets: BTreeMap<String, String>,
+    },
+    /// Its context is gone, and what the module kept there.
+    Forget { provider: u64 },
+    /// [`ToHost::Found`]
+    Call {
+        call: u64,
+        provider: u64,
+        names: Vec<String>,
+        batch: bool,
+        /// Until the host gives the call up.
+        left: Option<Duration>,
+    },
+    /// The host has given the call up.
+    Cancel { call: u64 },
+    /// [`ToHost::Alive`]
+    Ping,
 }
 
 /// What a process is started for.
@@ -63,6 +95,10 @@ pub enum Job {
     DescribeModule,
     /// [`Outcome::Config`]
     DescribeConfig { config: Value },
+    /// [`Outcome::Settings`]
+    DescribeSettings { config: Value },
+    /// Lookups until the host ends the process ([`Lookups`]).
+    Lookups,
     /// [`Outcome::Check`]
     Check {
         ctx: Context,
@@ -115,6 +151,12 @@ pub enum ToHost {
         id: u64,
     },
     Done(Box<Outcome>),
+    /// The answers to a call, by name.
+    Found {
+        call: u64,
+        answers: Result<Vec<(String, Answer)>, LookupError>,
+    },
+    Alive,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -149,11 +191,26 @@ pub enum Question {
     Tasks,
     Schedule(String, Schedule),
     CancelTask(String),
+    /// `Result<LookupHead, HttpError>` for a lookup provider. The frames have the bodies.
+    LookupHttp {
+        provider: u64,
+        request: Request,
+        timeout: Duration,
+        max_body: usize,
+    },
+    /// `Result<(), DnsClientError>`. The frames have the query and its answer.
+    Dns {
+        provider: u64,
+        server: DnsServer,
+        timeout: Duration,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Outcome {
     Module(Described),
+    LookupModule(DescribedLookup),
+    Settings(Result<lookup::ConfigDescription, String>),
     Config(Result<ConfigDescription, String>),
     Check {
         check: Result<ProviderCheck, CheckError>,
@@ -172,6 +229,20 @@ pub struct Described {
     pub version: String,
 }
 
+/// The same of a lookup module.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DescribedLookup {
+    pub module: lookup::ModuleDescription,
+    pub version: String,
+}
+
+/// The head of a lookup's response.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LookupHead {
+    pub status: u16,
+    pub headers: Vec<HeaderText>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Now {
     #[serde(with = "autosi")]
@@ -184,7 +255,7 @@ pub struct Now {
 pub struct When(#[serde(with = "autosi_opt")] pub Option<Timestamp>);
 
 /// A header's name and value, each byte of which is one character: it needn't be UTF-8.
-type HeaderText = (String, String);
+pub type HeaderText = (String, String);
 
 /// A [`Req`] without its body.
 #[derive(Serialize, Deserialize)]
@@ -217,6 +288,16 @@ fn header((name, value): &HeaderText) -> Option<(HeaderName, HeaderValue)> {
     let value: Option<Vec<u8>> = value.chars().map(|c| u8::try_from(c).ok()).collect();
     let name = HeaderName::from_bytes(name.as_bytes()).ok()?;
     Some((name, HeaderValue::from_bytes(&value?).ok()?))
+}
+
+fn header_map(headers: &[HeaderText]) -> Option<HeaderMap> {
+    // One name can have several values.
+    let mut map = HeaderMap::new();
+    for h in headers {
+        let (name, value) = header(h)?;
+        map.append(name, value);
+    }
+    Some(map)
 }
 
 impl Request {
@@ -259,6 +340,24 @@ impl Request {
     }
 }
 
+impl LookupHead {
+    pub fn of(resp: &HttpResponse) -> Self {
+        Self {
+            status: resp.status.as_u16(),
+            headers: resp.headers.iter().map(|(n, v)| header_text(n, v)).collect(),
+        }
+    }
+
+    /// The response with `body`. `None` when it isn't one.
+    pub fn with_body(self, body: Bytes) -> Option<HttpResponse> {
+        let head = http::Head {
+            status: StatusCode::from_u16(self.status).ok()?,
+            headers: header_map(&self.headers)?,
+        };
+        Some(HttpResponse { head, body })
+    }
+}
+
 impl Head {
     pub fn of(resp: &Resp) -> Self {
         Self {
@@ -271,16 +370,10 @@ impl Head {
 
     /// The response with `body`. `None` when it isn't one.
     pub fn with_body(self, body: Body) -> Option<Resp> {
-        // One name can have several values.
-        let mut headers = HeaderMap::new();
-        for h in &self.headers {
-            let (name, value) = header(h)?;
-            headers.append(name, value);
-        }
         Some(Resp {
             head: http::Head {
                 status: StatusCode::from_u16(self.status).ok()?,
-                headers,
+                headers: header_map(&self.headers)?,
             },
             url: Url::parse(&self.url).ok()?,
             redirects: self.redirects,
@@ -347,6 +440,8 @@ mod tests {
         StagedFile,
     };
     use crate::http::HttpError as Fault;
+    use crate::lookup::{BatchSettings, DnsClientError, Expect as Expected, SelfTest, Verdict};
+    use crate::upstream::UpstreamProtocol;
 
     /// The messages of [`PROTOCOL`], as they are sent.
     const MESSAGES: &str = include_str!("messages.txt");
@@ -382,6 +477,10 @@ mod tests {
             Job::DescribeConfig {
                 config: config.clone(),
             },
+            Job::DescribeSettings {
+                config: config.clone(),
+            },
+            Job::Lookups,
             Job::Check {
                 ctx: context(),
                 config: config.clone(),
@@ -417,6 +516,58 @@ mod tests {
         ]
     }
 
+    fn lookups() -> Vec<Lookups> {
+        let call = |left| Lookups::Call {
+            call: 1,
+            provider: 2,
+            names: vec!["a.test".into()],
+            batch: false,
+            left,
+        };
+        vec![
+            Lookups::Provider {
+                provider: 2,
+                name: "p".into(),
+                config: json!({"url": "u"}),
+                secrets: [("key".to_owned(), "k".to_owned())].into(),
+            },
+            Lookups::Forget { provider: 2 },
+            call(Some(Duration::from_millis(1500))),
+            call(None),
+            Lookups::Cancel { call: 1 },
+            Lookups::Ping,
+        ]
+    }
+
+    /// The answers to a call.
+    fn found() -> Vec<Result<Vec<(String, Answer)>, LookupError>> {
+        let retry_after = Some(Duration::from_secs(7));
+        let answer = Answer {
+            verdict: Verdict::Block {
+                score: Some(0.5),
+                reason: "r".into(),
+            },
+            detail: Some(json!({"score": 9})),
+        };
+        let plain = |name: &str, verdict| {
+            let detail = None;
+            (name.to_owned(), Answer { verdict, detail })
+        };
+        vec![
+            Ok(vec![("a.test".into(), answer), plain("b.test", Verdict::Clean)]),
+            Ok(vec![plain("a.test", Verdict::Unknown)]),
+            Err(LookupError::Rejected { retry_after }),
+            Err(LookupError::Refused {
+                retry_after: None,
+                message: "m".into(),
+            }),
+            Err(LookupError::InvalidCredentials(anyhow::anyhow!("i"))),
+            Err(LookupError::RouteUnavailable("r".into())),
+            Err(LookupError::Failed(anyhow::anyhow!("inner").context("outer"))),
+            Err(LookupError::Other(anyhow::anyhow!("o"))),
+        ]
+    }
+
     fn questions() -> Vec<Question> {
         let request = Req::post("https://lists.example/a".parse().unwrap(), Bytes::from("b"))
             .credential("x-key", "k")
@@ -447,6 +598,26 @@ mod tests {
             Question::Tasks,
             Question::Schedule("t".into(), schedule),
             Question::CancelTask("t".into()),
+            Question::LookupHttp {
+                provider: 2,
+                request: Request::of(Req::get("https://api.example/".parse().unwrap())).0,
+                timeout: Duration::from_secs(2),
+                max_body: 5,
+            },
+            Question::Dns {
+                provider: 2,
+                server: DnsServer {
+                    transport: UpstreamProtocol::Dot,
+                    ip: "192.0.2.1".parse().unwrap(),
+                    port: 853,
+                    tls_host: Some("dns.example".into()),
+                    trust_store: None,
+                    mozilla_roots: true,
+                    path: None,
+                    proxy: None,
+                },
+                timeout: Duration::from_secs(2),
+            },
         ]
     }
 
@@ -502,6 +673,16 @@ mod tests {
             answer(StoreError::Invalid("i".into())),
             answer(StoreError::Gone),
             answer(StoreError::Unavailable("u".into())),
+            answer(LookupHead {
+                status: 200,
+                headers: vec![("x-a".into(), "b".into())],
+            }),
+            answer(Ok::<_, DnsClientError>(())),
+            answer(DnsClientError::Timeout),
+            answer(DnsClientError::Connect("c".into())),
+            answer(DnsClientError::Transport("t".into())),
+            answer(DnsClientError::TooLarge),
+            answer(DnsClientError::RouteUnavailable("r".into())),
         ]
     }
 
@@ -581,6 +762,25 @@ mod tests {
                 module,
                 version: "1.0.0".into(),
             }),
+            Outcome::LookupModule(DescribedLookup {
+                module: lookup::ModuleDescription {
+                    id: "m".into(),
+                    config_schema: json!({"type": "object"}),
+                },
+                version: "1.0.0".into(),
+            }),
+            Outcome::Settings(Ok(lookup::ConfigDescription {
+                batch: Some(BatchSettings {
+                    max_size: 2,
+                    max_wait_ms: 3,
+                }),
+                self_test: Some(SelfTest {
+                    name: "a.test".into(),
+                    expect: Expected::Block,
+                    cron: "0 * * * *".into(),
+                }),
+            })),
+            Outcome::Settings(Err("no".into())),
             Outcome::Config(Ok(config)),
             Outcome::Config(Err("no".into())),
             Outcome::Check {
@@ -605,6 +805,7 @@ mod tests {
             picket_plugin: PROTOCOL,
         });
         now.extend(jobs().into_iter().map(|j| line(ToPlugin::Job(Box::new(j)))));
+        now.extend(lookups().into_iter().map(|l| line(ToPlugin::Lookups(l))));
         let asked = |(id, question)| line(ToHost::Ask { id, question });
         now.extend((0..).zip(questions()).map(asked));
         now.extend(
@@ -613,6 +814,12 @@ mod tests {
                 .map(|(id, answer)| line(ToPlugin::Answer { id, answer })),
         );
         now.push_str(&line(ToHost::Over { id: 1 }));
+        now.push_str(&line(ToHost::Alive));
+        now.extend(
+            (0..)
+                .zip(found())
+                .map(|(call, answers)| line(ToHost::Found { call, answers })),
+        );
         now.extend(outcomes().into_iter().map(|o| line(ToHost::Done(Box::new(o)))));
         assert!(
             now == MESSAGES,
@@ -624,7 +831,8 @@ mod tests {
     #[test]
     fn what_is_sent_is_read() {
         for line in MESSAGES.lines().skip(1) {
-            let again = if line.starts_with("{\"Job\"") || line.starts_with("{\"Answer\"") {
+            let to_plugin = ["{\"Job\"", "{\"Answer\"", "{\"Lookups\""];
+            let again = if to_plugin.iter().any(|m| line.starts_with(m)) {
                 serde_json::to_string(&serde_json::from_str::<ToPlugin>(line).unwrap())
             } else {
                 serde_json::to_string(&serde_json::from_str::<ToHost>(line).unwrap())

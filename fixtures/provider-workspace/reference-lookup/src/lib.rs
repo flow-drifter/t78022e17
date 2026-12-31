@@ -18,6 +18,7 @@ struct Config {
     /// The API's `https://` URL with a path (`https://api.example/v1/`); the name is appended.
     url: String,
     /// The API key, as a `${secret:name}` reference.
+    #[schemars(extend("format" = "password"))]
     key: String,
 }
 

@@ -2,6 +2,7 @@
 //! them, and what a module gets for one lookup provider ([`LookupCtx`]).
 
 pub mod ctx;
+mod describe;
 pub mod name;
 
 use std::time::Duration;
@@ -14,6 +15,7 @@ pub use ctx::{
     Connections, DnsClientError, DnsServer, DnsServerClient, HttpClient, HttpError, HttpRequest,
     HttpResponse, LookupCtx, NoDnsClient, NoHttpClient,
 };
+pub use describe::{ConfigDescription, ModuleDescription};
 pub use name::{check_name, judged_name};
 
 /// An [`Answer::detail`] stays under this many bytes serialised; the `LookupClient` drops one
@@ -46,7 +48,7 @@ pub struct BatchSettings {
 /// (per-provider state lives in [`LookupCtx::state`]).
 #[async_trait::async_trait]
 pub trait LookupModule: Send + Sync {
-    fn id(&self) -> &'static str;
+    fn id(&self) -> &str;
     fn config_schema(&self) -> schemars::Schema;
     /// Checks a `config` before it is saved, and again as core starts. Its secrets are replaced by
     /// placeholders, so their values can't be checked here. The administrator sees the error. The
@@ -60,7 +62,8 @@ pub trait LookupModule: Send + Sync {
         cfg: &serde_json::Value,
         name: &str,
     ) -> Result<Answer, LookupError>;
-    /// Opt in for a configuration. Called when the provider settings are loaded.
+    /// Opt in for a configuration, with placeholders for its secrets. Called when the provider settings
+    /// are loaded.
     fn batch_settings(&self, _cfg: &serde_json::Value) -> Option<BatchSettings> {
         None
     }
@@ -76,7 +79,7 @@ pub trait LookupModule: Send + Sync {
         Err(LookupError::Other(anyhow::anyhow!("batch lookup unsupported")))
     }
     /// Optional: a name whose verdict is known, which core checks on a schedule to catch a
-    /// provider that answers but no longer filters.
+    /// provider that answers but no longer filters. `cfg` has placeholders for its secrets.
     fn self_test(&self, _cfg: &serde_json::Value) -> Option<SelfTest> {
         None
     }
@@ -88,13 +91,13 @@ pub trait LookupModule: Send + Sync {
 
 /// What a provider answered: the verdict, and what it said beyond it (under [`DETAIL_MAX`] bytes
 /// serialised; `http_json` returns `None`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Answer {
     pub verdict: Verdict,
     pub detail: Option<serde_json::Value>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Verdict {
     Block { score: Option<f32>, reason: String },
     Clean,
@@ -132,7 +135,7 @@ pub struct Preset {
 }
 
 /// Why a lookup produced no verdict.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, Serialize, Deserialize)]
 pub enum LookupError {
     /// The provider refused the call under its own rate limit or quota (e.g. HTTP 429). Not a
     /// failure.
@@ -148,19 +151,20 @@ pub enum LookupError {
     /// Credentials were rejected or missing (e.g. HTTP 401). Distinct from throttling and
     /// transport failures; preserves cached verdicts until credentials are fixed.
     #[error("invalid credentials: {0:#}")]
-    InvalidCredentials(anyhow::Error),
+    InvalidCredentials(#[serde(with = "crate::error_text")] anyhow::Error),
     /// This sender confirmed no route exists to the destination or proxy next hop. Skipped
-    /// without counting as a provider failure or tripping backoff.
+    /// without counting as a provider failure or tripping backoff. A host says it too of a plugin that
+    /// can't be asked now: no call was made either.
     #[error("route unavailable: {0}")]
     RouteUnavailable(String),
     /// A timeout, a transport error, a malformed answer or HTTP 5xx. Counts against the
     /// provider's health (the breaker).
     #[error("{0:#}")]
-    Failed(anyhow::Error),
+    Failed(#[serde(with = "crate::error_text")] anyhow::Error),
     /// Any other error (e.g. an unexpected HTTP status). Handled like `Failed`, but not counted
     /// against health.
     #[error("{0:#}")]
-    Other(anyhow::Error),
+    Other(#[serde(with = "crate::error_text")] anyhow::Error),
 }
 
 fn fmt_retry_after(d: &Option<Duration>) -> String {

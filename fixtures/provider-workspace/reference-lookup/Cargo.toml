@@ -8,7 +8,7 @@ publish = false
 anyhow.workspace = true
 async-trait.workspace = true
 http.workspace = true
-picket-provider-sdk.workspace = true
+picket-provider-sdk = { workspace = true, features = ["plugin"] }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
