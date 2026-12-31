@@ -673,3 +673,51 @@ async fn a_flush_during_an_update_stays() {
     let provider = c.get("/lookup-providers/a").await;
     assert_eq!(provider["config"]["part"], "new", "{provider}");
 }
+
+/// A provider that the new defaults aren't for keeps what it had, and can be saved. That can be no value at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_that_keeps_its_settings_can_be_saved() {
+    let srv = server().await;
+    let c = start(options(&srv)).await;
+    let strict = |config: &Value| config["strict"] == true && config["part"] == "new";
+    let refuses: [fn(&Value) -> bool; 2] = [strict, |config| {
+        // It takes no null where it has a default.
+        config["strict"] == true && config["part"] == "new" || config.get("more") == Some(&Value::Null)
+    }];
+    for (n, (before, now, refuses, kept)) in [
+        (
+            json!({"part": null}),
+            json!({"part": "new"}),
+            refuses[0],
+            json!({"strict": true, "part": null}),
+        ),
+        (
+            json!({}),
+            json!({"part": "new"}),
+            refuses[0],
+            json!({"strict": true, "part": null}),
+        ),
+        (
+            json!({"part": "old"}),
+            json!({"part": "new", "more": 1}),
+            refuses[1],
+            json!({"strict": true, "part": "old"}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        c.scripted(&format!("1.0.{n}"), before, takes_all()).await;
+        c.create("a", json!({"strict": true})).await;
+        let runner = Scripted { refuses, held: None };
+        c.scripted(&format!("2.0.{n}"), now, runner).await;
+        let stored = c.get("/lookup-providers/a/resolved").await["stored"]["config"].clone();
+        assert_eq!(stored, kept);
+        let mut renamed = provider("a", stored);
+        renamed["name"] = "Another name".into();
+        let (status, body) = c.send(Method::PUT, "/lookup-providers/a", renamed).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = c.send(Method::DELETE, "/lookup-providers/a", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+}
