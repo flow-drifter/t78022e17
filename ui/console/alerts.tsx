@@ -28,7 +28,7 @@ import {
   withUniqueKeys,
   type FactRow,
 } from "./shared";
-import { diagEdgeRouteId, queryTime } from "./routes";
+import { diagEdgeRouteId, queryTime, type Go } from "./routes";
 import { WINDOWS, WINDOW_SECONDS } from "../src/features/diagnostics/search";
 import type { DetailProps } from "./inventory";
 
@@ -161,10 +161,13 @@ function logWindow(at: string) {
 }
 
 /** Where the log lines about an alert are: its gateway's own log, or Core's searched for what it is about. */
-function alertLog(edge: Data["edges"][number] | undefined, alert: Data["alerts"][number]): [source: string, search: string] {
+function alertLog(edge: Data["edges"][number] | undefined, alert: Data["alerts"][number], go: Go) {
   // Core writes the line for late confirmations.
-  if (edge?.online && alert.kind !== "edge_fw_ack_late") return [diagEdgeRouteId(edge.id), ""];
-  return ["core", edge?.id || alert.feed_provider || alert.feed || ""];
+  const late = alert.kind === "edge_fw_ack_late";
+  const own = edge?.online && !late;
+  const search = own ? "" : edge?.id || alert.feed_provider || alert.feed || "";
+  const filters = { ...logWindow(alert.first_seen), ...(late ? { component: "gateways" } : {}) };
+  return go.link("diagnostics", own ? diagEdgeRouteId(edge.id) : "core", search, undefined, undefined, filters);
 }
 
 function isRedirectRepairKind(kind: string) {
@@ -206,7 +209,7 @@ function AlertHistory({ alert, ctx, evidence }: Readonly<AlertProps & { evidence
     if (restored) events.splice(-1, 0, { at: restored, change: "repair_verified" });
   }
   const { items, start, pager } = useListPage(events, "events", 6);
-  const logs = ctx.go.link("diagnostics", ...alertLog(edge, alert), undefined, undefined, logWindow(alert.first_seen));
+  const logs = alertLog(edge, alert, ctx.go);
   return (
     <Section title="History" action={<a className="text-link" {...logs}>View logs <ArrowUpRight size={14} /></a>}>
       <FactList rows={[
@@ -587,7 +590,7 @@ function AlertSpecificSections({
     case "edge_fw_ack_late":
       return (
         <Section title="Firewall delay" action={edge && (
-          <a className="text-link" {...go.link("diagnostics", ...alertLog(edge, a), undefined, undefined, logWindow(a.first_seen))}>View logs <ArrowUpRight size={14} /></a>
+          <a className="text-link" {...alertLog(edge, a, go)}>View logs <ArrowUpRight size={14} /></a>
         )}>
           <p>{d.observed} late confirmations in {(d.window_s ?? 300) / 60} minutes. DNS replied before the firewall confirmed access. Some devices may have had to retry.</p>
           <p>{firewallDelayMessage(open, a.resolved_by_hand)}</p>
