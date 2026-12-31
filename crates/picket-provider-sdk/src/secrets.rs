@@ -236,6 +236,25 @@ pub fn remember_values(values: &BTreeMap<String, String>) {
     );
 }
 
+/// The remembered pairs whose value is in a string of `config`: what a process needs that is to remove them
+/// from texts itself.
+#[cfg(feature = "plugin")]
+pub fn remembered_in(config: &Value) -> BTreeMap<String, String> {
+    fn holds(config: &Value, value: &str) -> bool {
+        match config {
+            Value::String(s) => s.contains(value),
+            Value::Array(a) => a.iter().any(|v| holds(v, value)),
+            Value::Object(o) => o.values().any(|v| holds(v, value)),
+            _ => false,
+        }
+    }
+    let remembered = REMEMBERED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let held = remembered.pairs.iter().filter(|(_, value)| holds(config, value));
+    held.cloned().collect()
+}
+
 /// Adds `used` to the process-wide remembered pairs.
 fn remember(used: &[(String, String)]) {
     REMEMBERED
@@ -399,6 +418,15 @@ fn encodings(value: &str) -> Vec<String> {
     ];
     forms.extend(serde_json::to_string(value).ok().and_then(quoted));
     forms.extend(quoted(format!("{value:?}")));
+    // A plugin's log is read line by line, and a key can have several.
+    if value.contains('\n') {
+        let lines = value.lines().map(str::trim);
+        forms.extend(
+            lines
+                .filter(|l| l.len() >= MIN_SUBSTRING_SECRET)
+                .map(str::to_owned),
+        );
+    }
     let lower = value.to_ascii_lowercase();
     forms.extend(lower.strip_suffix('.').map(str::to_owned));
     forms.push(lower);

@@ -151,10 +151,90 @@ several things at once, its slots come back when the last of its slow downloads 
 what has finished downloading goes on without slots. The same goes for a check that gives up a slow download
 itself, with a timeout of its own: leave that to the host, which ends one without data after 30 seconds.
 
-Each check runs as its own task. A panic unwinds that task, releasing its slots and temporary
+Each check of a linked module runs as its own task. A panic unwinds that task, releasing its slots and temporary
 files, and other providers and DNS carry on. This relies on cooperative code: yield during I/O,
 honour `ctx.cancel`, put deadlines on waits, bound work, and run CPU-bound or blocking work on
 a blocking thread that checks cancellation too.
+
+## A module as a plugin
+
+A download module can also be a program of its own, a plugin. Picket runs it beside Core, so you can write,
+change and add a module without building Core. The module's code is the same; only a `main` is added:
+
+```toml
+[dependencies]
+picket-provider-sdk = { path = "picket/crates/picket-provider-sdk", features = ["plugin"] }
+```
+
+```rust
+fn main() -> std::process::ExitCode {
+    picket_provider_sdk::plugin::main(my_module::MyList, env!("CARGO_PKG_VERSION"))
+}
+```
+
+`fixtures/provider-workspace/reference-download` is a complete example: a module with its tests, and the
+`main` in `src/main.rs`.
+
+**A plugin is trusted like a built-in module. There is no sandbox.** It runs as Core's user and can read and
+write what Core can, its database and its key for secrets included. It can also open connections by itself.
+Only requests through `ctx` use the provider's proxy, certificates and limits, so send all of them that way.
+Install only plugins whose author you trust.
+
+### Build
+
+Build on a system with the oldest glibc that the plugin has to run on. A program needs at least the version
+that it was built with, and doesn't start on an older one ("version `GLIBC_2.38' not found" in its log).
+Debian 12 has 2.36, Debian 13 (Picket's container) 2.41, Ubuntu 24.04 2.39. The image `rust:1-bookworm` is
+Debian 12 and builds for all of them:
+
+```sh
+docker run --rm -v "$PWD:/src" -w /src rust:1-bookworm cargo build --release --locked
+```
+
+This makes a program for the processor it runs on. For arm64, run it on an arm64 machine or with
+`--platform linux/arm64`, or build across:
+
+```sh
+rustup target add aarch64-unknown-linux-gnu
+sudo apt-get install gcc-aarch64-linux-gnu
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+    cargo build --release --locked --target aarch64-unknown-linux-gnu
+```
+
+Leave `panic` at its default or set it to `abort`; both end the plugin and fail the check. `strip = true` makes the
+file smaller.
+
+Picket and its plugins speak one version of a protocol, which changes with the SDK. Picket refuses a plugin
+with another one and says so. Build it again then with the SDK of that Picket release.
+
+### Test
+
+The module's own tests with the `testkit` (below) cover its logic. To run the finished plugin against the
+real provider, give its path to [`picket-provider-run`](../../apps/picket-provider-run/README.md) in place of a
+module's ID. The path needs a slash:
+
+```sh
+picket-provider-run check --module ./target/release/my-plugin --config cfg.json
+```
+
+### How it runs
+
+- Picket starts the program once for each check, history, maintenance task or description of a
+  configuration, and ends it afterwards. What must last goes into the returned state or the provider's
+  store; a `static` doesn't last.
+- The working directory and `TMPDIR` are the check's scratch folder. It is removed with all that is in it.
+- The program gets no environment variables or open files of Core.
+- It may use 512 MiB of private memory. Files mapped into memory don't count. When memory runs out, a plugin ends
+  first. Only if Core itself is near its memory limit (`MemoryMax=2G` in its service) at that moment can it be ended
+  too. systemd then starts it again with its data intact, and the check waits longer before each new try.
+- Each blocking thread takes 2 MiB of that, and there are at most 32 of them.
+- A panic, a crash, a hang (at the check's deadline) or too much memory fails that check, with the last lines
+  of the plugin's log in the error. The feed keeps its last version, and other providers carry on.
+- A cancelled check ends the program at once, with the processes it started. `ctx.cancel` never fires in a
+  plugin. A process that starts a session of its own (`setsid`) isn't ended.
+- What the module prints or logs with `tracing` goes to Picket's log, at most 100 lines per run, with the
+  values of secrets removed. A longer line is cut at 500 characters.
+- A cancelled or failed check has one result for all files, as the program is gone.
 
 ## Provider secrets and maintenance tasks
 

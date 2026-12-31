@@ -49,6 +49,14 @@ download = [
     "tokio/macros",
 ]
 modules = ["lookup", "download"]
+# A download module as a program of its own (`plugin`): its `main`, and the messages between it and
+# the host.
+plugin = [
+    "download",
+    "dep:rustix",
+    "dep:tracing-subscriber",
+    "tokio/rt-multi-thread",
+]
 # A scripted HTTPS server and a client for it, a manual clock, a temporary staging directory and
 # mock lookup clients, for a module's own tests.
 testkit = [
@@ -75,7 +83,7 @@ anyhow = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
-bytes = { workspace = true, optional = true }
+bytes = { workspace = true, features = ["serde"], optional = true }
 croner = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
@@ -92,6 +100,8 @@ thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
+rustix = { workspace = true, features = ["process", "stdio", "thread"], optional = true }
+tracing-subscriber = { workspace = true, optional = true }
 
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, features = ["server", "http2"], optional = true }

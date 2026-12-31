@@ -11,6 +11,10 @@ use serde_json::Value;
 struct Config {
     /// The list's `https://` URL.
     url: String,
+    /// The key that the list's server asks for, if any.
+    #[serde(default)]
+    #[schemars(extend("format" = "password"))]
+    key: Option<String>,
 }
 
 /// A provider with one file, `domains.txt`: what its URL answers.
@@ -53,7 +57,11 @@ impl DownloadModule for Example {
             let out = if f.file != "domains.txt" {
                 Err(CheckError::Missing)
             } else {
-                let resp = ctx.http.send(Req::get(url.clone())).await?;
+                let mut req = Req::get(url.clone());
+                if let Some(key) = &cfg.key {
+                    req = req.credential("x-api-key", key)?;
+                }
+                let resp = ctx.http.send(req).await?;
                 let version = etag_of(&resp);
                 if resp.status != 200 {
                     Err(bad_status(&resp))
@@ -94,7 +102,7 @@ mod tests {
                 .is_err()
         );
         let cfg = Example
-            .normalize_config(&serde_json::json!({"url": "https://lists.example/domains.txt"}))
+            .normalize_config(&serde_json::json!({"url": "https://lists.example/domains.txt", "key": "k"}))
             .unwrap()
             .config;
 
@@ -112,6 +120,7 @@ mod tests {
         let (last, text) = checked(result.files.remove(0).1);
         assert_eq!(text, "example.test\n");
         assert_eq!(srv.seen()[0].path, "/domains.txt");
+        assert_eq!(srv.seen()[0].header("x-api-key"), Some("k"));
 
         feeds[0].last = Some(last);
         let result = Example.check(&ctx, &cfg, None, &feeds, &[]).await.unwrap();

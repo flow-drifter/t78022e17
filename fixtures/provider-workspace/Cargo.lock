@@ -551,6 +551,9 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "bytes-utils"
@@ -2111,6 +2114,7 @@ version = "1.0.4"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bytes",
  "futures-util",
  "hickory-resolver",
  "http",
@@ -2120,6 +2124,7 @@ dependencies = [
  "picket-provider-sdk",
  "picket-proxy",
  "reqwest",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "schemars",
@@ -2127,7 +2132,9 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower",
+ "tracing",
  "url",
 ]
 
@@ -2430,6 +2437,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "schemars",
@@ -2441,6 +2449,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "tracing-subscriber",
  "url",
 ]
 

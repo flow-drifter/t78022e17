@@ -22,8 +22,8 @@ pub use crate::http::{Header, LITERAL_HEADERS};
 pub use crate::secrets::is_secret_ref;
 pub use crate::{parse_config, sanitize_for_message, schema_of};
 pub use ctx::{
-    BlobFile, CooldownGate, Ctx, MAX_SOURCE_BYTES, NewFiles, Scratch, SourceFile, StageWriter, StagedFile,
-    SyncStageWriter, WaitSlot,
+    BlobFile, CooldownGate, Ctx, LogEnd, MAX_SOURCE_BYTES, NewFiles, Scratch, SourceFile, StageWriter,
+    StagedFile, SyncStageWriter, WaitSlot,
 };
 pub use describe::{ConfigDescription, ModuleDescription};
 pub use http::{HttpClient, HttpError, OnRedirect, Req, Resp};
@@ -76,7 +76,7 @@ pub struct LastRun {
 
 /// One file a check asks about: an enabled feed's `file` and its last run (`None` on the
 /// file's first check).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FileCheck {
     pub file: String,
     pub last: Option<LastRun>,
@@ -90,7 +90,7 @@ pub struct Listing {
     pub files: Vec<String>,
     pub whole: bool,
     /// Only some of the files: the host adds them to the listing it has.
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adds: bool,
 }
 
@@ -111,7 +111,7 @@ impl Listing {
 
 /// What one check of a provider found. A module sets what it has and leaves the rest to
 /// `..Default::default()`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ProviderCheck {
     /// The provider's own state, e.g. `github`'s listed head.
     pub state: Value,
@@ -126,38 +126,52 @@ pub struct ProviderCheck {
     /// The state to go on with once somebody edits the provider's `files` or `exclude`, when it isn't
     /// [`Self::state`]: without the wait before a listing that couldn't finish is tried again, say. The
     /// host then checks at once. Only a module that lists files has such a wait.
+    #[serde(default, with = "maybe_null")]
     pub state_after_edit: Option<Value>,
 }
 
 /// When a change happened (feed-scheduling.md §3). Stored as `feed_changes` columns, never as
 /// JSON.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChangeTime {
     /// A known time: a git commit time, `Last-Modified`, a date line in the list header.
-    Exact(Timestamp),
+    Exact(#[serde(with = "crate::time::autosi")] Timestamp),
     /// Somewhere in `(lo, hi]`: the previous successful check and this one.
-    Interval { lo: Timestamp, hi: Timestamp },
+    Interval {
+        #[serde(with = "crate::time::autosi")]
+        lo: Timestamp,
+        #[serde(with = "crate::time::autosi")]
+        hi: Timestamp,
+    },
 }
 
+/// How a check found something out. (By this name serde doesn't try to borrow it.)
+pub type MethodName = &'static str;
+
 /// What a check found for one file.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub enum CheckOutcome {
     Unchanged {
         /// New file state to keep (a moved `github` head with the same blob).
+        #[serde(default, with = "maybe_null")]
         state: Option<Value>,
         /// Change times seen without a new file.
         observed: Vec<ChangeTime>,
         bytes: u64,
-        method: &'static str,
+        #[serde(deserialize_with = "method_name")]
+        method: MethodName,
     },
     Changed {
+        #[serde(with = "crate::time::autosi")]
         updated_at: Timestamp,
         version: String,
         state: Value,
         change_times: Vec<ChangeTime>,
+        #[serde(with = "ctx::handed_over")]
         file: StagedFile,
         bytes: u64,
-        method: &'static str,
+        #[serde(deserialize_with = "method_name")]
+        method: MethodName,
     },
 }
 
@@ -194,12 +208,43 @@ impl CheckOutcome {
     }
 }
 
+/// A state, if there is one, in a list of its own: a state can be `null` too, which isn't the same.
+pub(crate) mod maybe_null {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_json::Value;
+
+    pub(crate) fn serialize<S: Serializer>(state: &Option<Value>, s: S) -> Result<S::Ok, S::Error> {
+        state.as_ref().map(|state| [state]).serialize(s)
+    }
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+        Ok(Option::<[Value; 1]>::deserialize(d)?.map(|[state]| state))
+    }
+}
+
+/// A method's name from another process. A module has a few, which stay here for good; past a limit that
+/// no module reaches, any other is "other". Those that a host judges by are always known.
+fn method_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<MethodName, D::Error> {
+    static NAMES: std::sync::LazyLock<std::sync::Mutex<Vec<MethodName>>> =
+        std::sync::LazyLock::new(|| vec!["full", "probe", "download", "range"].into());
+    let name = String::deserialize(d)?;
+    let mut names = NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(known) = names.iter().find(|n| **n == name) {
+        return Ok(known);
+    }
+    if names.len() >= 256 || name.len() > 64 {
+        return Ok("other");
+    }
+    let name: &'static str = name.leak();
+    names.push(name);
+    Ok(name)
+}
+
 /// The largest value of the `feeds.max_download_mib` setting.
 pub const MAX_DOWNLOAD_MIB: u32 = 4096;
 
 /// A file over the download limit, given in bytes ([`Ctx::max_download`]). Its text names the
 /// setting to raise.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverDownloadLimit(pub u64);
 
 impl std::fmt::Display for OverDownloadLimit {
@@ -230,14 +275,17 @@ impl OverDownloadLimit {
 }
 
 /// Why a check (of the provider, or of one file) failed.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, Serialize, Deserialize)]
 pub enum CheckError {
     /// The server refused the request under its rate limit or asked for a cooldown (`github`'s
     /// rate-limit replies; `http`'s `429`/`503` with a valid `Retry-After`): no check in the
     /// provider's pause scope ([`DownloadModule::pause_scope`]) starts until `until`. The text
     /// carries `until` in the storage form (api.md §5), as a feed's own rate-limit error does.
     #[error("rate limited until {}", crate::time::format_micros(.until))]
-    RateLimited { until: Timestamp },
+    RateLimited {
+        #[serde(with = "crate::time::autosi")]
+        until: Timestamp,
+    },
     /// The provider no longer has this file.
     #[error("the provider no longer has this file")]
     Missing,
@@ -253,7 +301,19 @@ pub enum CheckError {
     #[error(transparent)]
     OverDownloadLimit(OverDownloadLimit),
     #[error("{0:#}")]
-    Failed(anyhow::Error),
+    Failed(#[serde(with = "error_text")] anyhow::Error),
+}
+
+/// An error as its whole text: what a host records of it.
+mod error_text {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(e: &anyhow::Error, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(&format_args!("{e:#}"))
+    }
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<anyhow::Error, D::Error> {
+        Ok(anyhow::Error::msg(String::deserialize(d)?))
+    }
 }
 
 impl From<anyhow::Error> for CheckError {
