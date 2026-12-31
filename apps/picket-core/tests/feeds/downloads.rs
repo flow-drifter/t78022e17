@@ -1,5 +1,6 @@
 //! Slow and large downloads: an edit of a provider ends the check that still downloads its old source, with
-//! its slots, files and scratch folder; a check ends before the disk is full.
+//! its slots, files and scratch folder; a source file has the limit its module gives; and a check ends before
+//! the disk is full.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -255,6 +256,44 @@ async fn only_an_edit_of_the_source_ends_a_check_and_a_cooldown_outlasts_it() {
         Ok::<_, anyhow::Error>(scope)
     };
     assert_eq!(c.state.db.write(scopes).await.unwrap(), url("slow"));
+}
+
+/// A source file over its module's limit fails with an error of its own, and raising the setting for lists
+/// starts only the checks that failed for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_raised_download_limit_leaves_a_large_source_file_alone() {
+    let time = ManualTime::new();
+    let (_srv, c) = setup(&time).await;
+    // 2 MB: over the setting, and fine as a source.
+    create_feed(&c, feed("fine", json!({"url": url("large"), "max": 2 << 20}))).await;
+    create_feed(&c, feed("source", json!({"url": url("large"), "max": 1000}))).await;
+    let mut list = feed("list", json!({"url": url("large")}));
+    list["provider"] = json!("http");
+    create_feed(&c, list).await;
+    for id in ["fine", "source", "list"] {
+        wait_until("the first check", || async {
+            checks(&c, id).await == 1 && !c.state.feeds.is_checking(id) && !c.state.feeds.is_busy(id)
+        })
+        .await;
+    }
+    assert_eq!(recorded(&c, "fine").await, (1, None));
+    let (_, error) = recorded(&c, "source").await;
+    assert_eq!(error.unwrap(), "the body is larger than 1000 bytes");
+    let (_, error) = recorded(&c, "list").await;
+    assert!(error.unwrap().contains("feeds.max_download_mib"));
+
+    for id in ["source", "list"] {
+        c.state.feeds.clear_last_check(id);
+    }
+    let r = ui(&c, Method::PUT, "/settings").json(&json!({"feeds": {"max_download_mib": 2}}));
+    let r = r.send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    wait_until("the list's next check", || async {
+        recorded(&c, "list").await == (2, None)
+    })
+    .await;
+    assert!(!c.state.feeds.is_checking("source"));
+    assert_eq!(recorded(&c, "source").await.0, 1);
 }
 
 /// A check ends before the disk is full, with an error that says so, and leaves nothing behind. A small file
