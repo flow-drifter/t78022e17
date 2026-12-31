@@ -377,6 +377,7 @@ describe("summarizeBackgroundQueues", () => {
       "disabled",
       "not_configured",
       "waiting_for_plugin",
+      "waiting_for_route",
     ] as const;
 
     const benignSummary = summarizeBackgroundQueues(

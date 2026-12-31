@@ -63,7 +63,9 @@ Each `LookupClient` reports an explicit runtime state (`LookupClientState`) alon
 - **Route unavailable**: when the sender has no route to the destination or configured proxy
   (`RouteUnavailable`), the attempt is skipped without incrementing provider errors, without
   tripping the breaker/pause/auth gates, and without writing a negative RAM-tier error entry. Core
-  and Edge subscribe to netlink route changes to resume promptly once routing recovers.
+  and Edge subscribe to netlink route changes to resume promptly once routing recovers. Core's queue
+  leaves the names of such a provider as they are, without a write, and tries one of them every 30 seconds
+  until a route or its configuration changes or a call gets through.
 - **RAM error cache metrics**: serving a cached error from the RAM tier does not increment
   `cache_hits`; `cache_hits` counts cached verdict hits only.
 

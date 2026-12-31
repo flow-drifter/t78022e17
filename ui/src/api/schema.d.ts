@@ -12595,7 +12595,7 @@ export type Waiting = {
     write_fault?: string | null;
 };
 
-export type WaitingReason = 'rate_limited' | 'provider_busy' | 'circuit_open' | 'invalid_credentials' | 'clock_unsynchronised' | 'scheduled' | 'retry_backoff' | 'lane_full' | 'disabled' | 'not_configured' | 'upstream_unreachable' | 'waiting_for_plugin';
+export type WaitingReason = 'rate_limited' | 'provider_busy' | 'circuit_open' | 'invalid_credentials' | 'clock_unsynchronised' | 'scheduled' | 'retry_backoff' | 'lane_full' | 'disabled' | 'not_configured' | 'upstream_unreachable' | 'waiting_for_plugin' | 'waiting_for_route';
 
 /**
  * A condition on its way to an alert.

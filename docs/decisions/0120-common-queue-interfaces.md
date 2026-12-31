@@ -98,7 +98,7 @@ feed retention hook reports segment and key-set scrubs, and rebuilds report thei
 
 The wire values in `queues::WaitingReason` are `rate_limited`, `circuit_open`,
 `provider_busy`, `edge_offline`, `clock_unsynchronised`, `scheduled`, `retry_backoff`, `lane_full`,
-`waiting_for_plugin`, `disabled` and `not_configured`. The UI maintains their labels in `terms.ts`.
+`waiting_for_plugin`, `waiting_for_route`, `disabled` and `not_configured`. The UI maintains their labels in `terms.ts`.
 Ready and running queues have no waiting reason. The metrics store owns
 `queue_dropped{queue,reason}` and its retention. Its reasons are `full`, `too_old`,
 `attempts`, `no_longer_applies`, `daily_limit` (a lookup re-check over the provider's

@@ -27261,6 +27261,11 @@
             "const": "waiting_for_plugin",
             "description": "The module of a lookup provider is a plugin that is missing, or pauses after a crash.",
             "type": "string"
+          },
+          {
+            "const": "waiting_for_route",
+            "description": "Core has no route to a lookup provider, or to the proxy it is reached through.",
+            "type": "string"
           }
         ]
       },

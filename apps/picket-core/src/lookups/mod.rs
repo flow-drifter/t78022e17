@@ -150,7 +150,64 @@ pub(crate) enum Held {
     /// Its module is a plugin that can't be asked. The provider itself is neither paused nor down.
     Plugin(Unasked),
     Client(picket_lookup::client::Refusal),
+    /// Core has no route to it. From `probe_at` on one name may try (`None` while one does).
+    Route {
+        probe_at: Option<tokio::time::Instant>,
+    },
 }
+
+/// What the last queued calls said of the route to each provider.
+#[derive(Default)]
+struct Routes {
+    of: HashMap<String, Route>,
+    /// How often core's routes or the configuration have changed ([`Lookups::forget_routes`]).
+    changes: u64,
+}
+
+/// The route to a provider, as its queued calls found it.
+enum Route {
+    /// A call got through then.
+    Found(tokio::time::Instant),
+    /// None had a route. The next name may try at `probe_at`, unless one does now.
+    Missing {
+        probe_at: tokio::time::Instant,
+        probing: bool,
+    },
+}
+
+/// One name of a provider without a route tries. The next may once this is dropped: at once if the name made
+/// no call, else [`ROUTE_PROBE`] after the call ([`Lookups::note_route`]).
+struct Probe {
+    state: SharedState,
+    provider: String,
+}
+
+impl Probe {
+    /// `None` when it isn't time yet, or another name tries.
+    fn start(state: &SharedState, provider: &str) -> Option<Self> {
+        match state.lookups.routes().of.get_mut(provider) {
+            Some(Route::Missing { probe_at, probing }) if !*probing && *probe_at <= state.clock.instant() => {
+                *probing = true;
+            }
+            _ => return None,
+        }
+        Some(Self {
+            state: state.clone(),
+            provider: provider.to_owned(),
+        })
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        if let Some(Route::Missing { probing, .. }) = self.state.lookups.routes().of.get_mut(&self.provider) {
+            *probing = false;
+        }
+    }
+}
+
+/// How often one name of a provider without a route is tried (`queue` module docs).
+pub const ROUTE_PROBE: Duration = Duration::from_secs(30);
 
 /// The lookups runtime (module docs).
 pub struct Lookups {
@@ -169,6 +226,7 @@ pub struct Lookups {
     /// Core's own verdict-store cache hits and misses per provider since start.
     core_cache: Mutex<HashMap<String, (u64, u64)>>,
     pub(crate) queue: queue::QueueState,
+    routes: Mutex<Routes>,
     timing_writer: std::sync::OnceLock<waterfall::Writer>,
     pub(crate) sets: verdict_sets::SetsState,
     pub(crate) selftests: selftest::SelfTests,
@@ -205,6 +263,7 @@ impl Lookups {
             edge_pauses: Mutex::new(HashMap::new()),
             core_cache: Mutex::new(HashMap::new()),
             queue: queue::QueueState::default(),
+            routes: Mutex::default(),
             timing_writer: Default::default(),
             sets: verdict_sets::SetsState::default(),
             selftests: selftest::SelfTests::default(),
@@ -330,7 +389,60 @@ impl Lookups {
         if let Some(unasked) = plugin.and_then(|p| p.unasked()) {
             return Some(Held::Plugin(unasked));
         }
-        self.client(provider)?.queue_refusal().map(Held::Client)
+        if let Some(refusal) = self.client(provider)?.queue_refusal() {
+            return Some(Held::Client(refusal));
+        }
+        match self.routes().of.get(provider)? {
+            Route::Missing { probe_at, probing } => Some(Held::Route {
+                probe_at: (!probing).then_some(*probe_at),
+            }),
+            Route::Found(_) => None,
+        }
+    }
+
+    /// Whether a queued lookup of `provider` may start now. A `probe` may without a known route.
+    fn may_start(&self, provider: &str, probe: bool) -> bool {
+        match self.queue_refusal(provider) {
+            None => true,
+            Some(Held::Route { .. }) => probe,
+            Some(_) => false,
+        }
+    }
+
+    fn routes(&self) -> std::sync::MutexGuard<'_, Routes> {
+        self.routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Core's routes or the configuration changed: what the calls so far said of a route no longer counts.
+    fn forget_routes(&self) {
+        let mut routes = self.routes();
+        routes.changes += 1;
+        routes.of.clear();
+    }
+
+    /// A call to `provider` that began at `seen` ([`Routes::changes`]) got through (`found`), or there was no
+    /// route. False when only this name has none: a call for another one got through just before.
+    fn note_route(&self, provider: &str, seen: u64, found: bool, now: tokio::time::Instant) -> bool {
+        // A plugin that has just ended couldn't ask either. That is no matter of routes.
+        if !found && matches!(self.queue_refusal(provider), Some(Held::Plugin(_))) {
+            return true;
+        }
+        let mut routes = self.routes();
+        if routes.changes != seen {
+            return true;
+        }
+        let route = match routes.of.get(provider) {
+            _ if found => Route::Found(now),
+            Some(Route::Found(at)) if now.saturating_duration_since(*at) < ROUTE_PROBE => return false,
+            _ => Route::Missing {
+                probe_at: now + ROUTE_PROBE,
+                probing: false,
+            },
+        };
+        routes.of.insert(provider.to_owned(), route);
+        true
     }
 
     /// Gate timestamps come from the current client, including the gates it retains on an in-place update.
@@ -548,6 +660,8 @@ impl Lookups {
             rt.retain(|id, _| model.lookup_providers.contains_key(id));
         }
         self.model.store(Arc::new(model));
+        // Another address, proxy or resolver can have a route.
+        self.forget_routes();
         // A provider's deletion empties queue rows without moving the depths.
         if let Err(e) = queue::refresh_depths(state).await {
             tracing::debug!(error = %format!("{e:#}"), "counting the lookup queue after a reload failed");
@@ -1037,7 +1151,7 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
     tokio::spawn(selftest::run(state.clone()));
     tokio::spawn(answered::run(state.clone()));
     tokio::spawn(sample(state.clone()));
-    // Wake waiting lookup queue items immediately when Core's routes change.
+    // The names of providers without a route are asked at once when core's routes change.
     {
         let st = state.clone();
         let mut route_changes = state.routes.subscribe();
@@ -1049,9 +1163,7 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
                         if r.is_err() {
                             return;
                         }
-                        if let Err(e) = queue::wake_route_blocked(&st).await {
-                            tracing::debug!(error = %format!("{e:#}"), "advancing route-blocked lookup items failed");
-                        }
+                        st.lookups.forget_routes();
                         st.lookups.queue.claims.wake.notify_one();
                     }
                 }
