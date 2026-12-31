@@ -1722,6 +1722,7 @@ function LookupRouteFields({
 /** The settings of a plugin's module, which the plugin describes. */
 function PluginLookupSection({
   draft,
+  config,
   inherited,
   isNew,
   module,
@@ -1732,6 +1733,8 @@ function PluginLookupSection({
   children,
 }: Readonly<{
   draft: LookupIntentDraft;
+  /** The settings in use. */
+  config: Record<string, unknown>;
   /** What the settings are without the provider's own. */
   inherited: Record<string, unknown>;
   isNew: boolean;
@@ -1747,7 +1750,6 @@ function PluginLookupSection({
   const secrets = useSecrets();
   const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
   const stored = asRecord(draft.stored.config);
-  const config = { ...inherited, ...stored };
   if (!module) {
     return (
       <Section title="Plugin settings">
@@ -2479,6 +2481,7 @@ export function LookupFormFields({
   onPatchDraft,
   onTrustStoreChange,
   onClearCachedChange,
+  config,
   inherited = {},
   pluginLink,
 }: Readonly<{
@@ -2513,6 +2516,8 @@ export function LookupFormFields({
   onPatchDraft: (patch: Partial<LookupIntentDraft>) => void;
   onTrustStoreChange: (trustStore: string | null) => void;
   onClearCachedChange: (clear: boolean) => void;
+  /** The settings of the module in use, as Core merged them when they were read. A new provider has the inherited ones. */
+  config?: Record<string, unknown>;
   /** What the settings of the module are without the provider's own. */
   inherited?: Record<string, unknown>;
   /** Leads to the page of the provider's plugin. */
@@ -2624,6 +2629,7 @@ export function LookupFormFields({
       {!hasOwnLookupForm(draft.module) && (
         <PluginLookupSection
           draft={draft}
+          config={config ?? inherited}
           inherited={inherited}
           isNew={isNew}
           module={modules.find((m) => m.id === draft.module)}

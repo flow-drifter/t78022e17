@@ -1,6 +1,7 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { LookupProviderDef } from "@/api/types";
+import { overlay } from "@/test/layers";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { chooseComboboxOption, emptyProfileSupportRoutes, makeTestProfile, makeTestResolved } from "./profile-test-helpers";
 import { buildFinderResults } from "./finder-index";
@@ -122,6 +123,26 @@ describe("a lookup provider of a plugin", () => {
     expect(screen.getByLabelText("Lowest score")).toHaveValue(80);
     save();
     await waitFor(() => expect(sent("PUT")[0]?.config).toEqual({ server: "https://a.example" }));
+  });
+
+  it("shows an object as Core merges it, and removes no entry that it inherits", async () => {
+    const properties = {
+      limits: { type: "object", properties: {}, title: "Limits" },
+      fields: { type: "object", additionalProperties: { type: "string" }, title: "Fields" },
+    };
+    const defaults = { limits: { minimum: 80, strict: true }, fields: { lang: "en" } };
+    const provider = { ...PROVIDER, config: { limits: { minimum: 90 }, fields: { mine: "1" } } };
+    const body = { stored: provider, effective: overlay({ config: defaults }, provider), inherited: { config: defaults }, provenance: {}, chain: [], revision: "r1" };
+    const sent = setUp({ provider, modules: [{ ...plugin(), config_schema: { type: "object", properties } }], routes: [{ path: "/lookup-providers/rep/resolved", body }] });
+    renderLive("/lookup-providers/rep/settings");
+    expect(JSON.parse((await screen.findByLabelText<HTMLTextAreaElement>("Limits")).value)).toEqual({ minimum: 90, strict: true });
+    expect(screen.getByLabelText("Fields 1 name")).toHaveValue("lang");
+    expect(screen.getByLabelText("Fields 1 name")).toHaveAttribute("readonly");
+    expect(screen.queryByRole("button", { name: "Remove Fields 1" })).toBeNull();
+    type("Fields 1 value", "de");
+    fireEvent.click(screen.getByRole("button", { name: "Remove Fields 2" }));
+    save();
+    await waitFor(() => expect(sent("PUT")[0]?.config).toEqual({ limits: { minimum: 90 }, fields: { lang: "de" } }));
   });
 
   it("shows what the plugin refuses at the setting it is about", async () => {

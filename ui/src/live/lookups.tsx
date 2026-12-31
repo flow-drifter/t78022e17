@@ -1069,6 +1069,7 @@ function LookupSettingsForm({
         onPatchDraft={(patch) => mutateDraft((cur) => ({ ...cur, ...patch }))}
         onTrustStoreChange={(trustStore) => mutateDraft((cur) => ({ ...cur, trustStore }))}
         onClearCachedChange={(clearCachedOnSave) => mutateDraft((cur) => ({ ...cur, clearCachedOnSave }))}
+        config={asRecord(asRecord(resolved.effective).config)}
         inherited={inheritedConfig(activeView)}
         pluginLink={pluginLink}
       />
