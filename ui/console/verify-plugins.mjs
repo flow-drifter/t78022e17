@@ -1,0 +1,167 @@
+// Uploads, replaces and removes a plugin, and adds a provider with it.
+import assert from "node:assert/strict";
+import { chromium, firefox } from "playwright-core";
+
+const browser = await (process.argv.includes("--firefox") ? firefox : chromium).launch();
+const base = new URL("../../target/console/Picket.html", import.meta.url).href;
+const program = (name, size = 2_000_000) => ({ name, mimeType: "application/octet-stream", buffer: Buffer.alloc(size, 1) });
+
+try {
+  const errors = [];
+  async function start(route, options = {}) {
+    const page = await browser.newPage({ viewport: { width: 1366, height: 850 }, ...options });
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("request", (r) => !/^(file|data|blob):/.test(r.url()) && errors.push("request " + r.url()));
+    page.setDefaultTimeout(8000);
+    await page.goto(base + "#" + route);
+    await page.locator("main").waitFor({ state: "attached" });
+    return page;
+  }
+  const panelOf = (page) => page.locator(".inspector").last();
+  const button = (page, name) => panelOf(page).getByRole("button", { name, exact: true });
+  async function choose(page, label, option) {
+    await panelOf(page).getByRole("combobox", { name: label, exact: true }).click();
+    await page.getByRole("option", { name: option, exact: true }).click();
+  }
+  async function upload(page, name, password = "example") {
+    await panelOf(page).getByLabel("Plugin file").setInputFiles(program(name));
+    await panelOf(page).getByLabel("Your password").fill(password);
+    await button(page, "Upload").click();
+  }
+  const row = (page, name) => page.locator(".grid tbody tr").filter({ hasText: name });
+  const inside = async (page) => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+
+  // The list and the panel of one that waits.
+  const page = await start("plugins");
+  assert.match(await row(page, "example_list").innerText(), /1\.4\.0[^]*Running[^]*Example threats/);
+  assert.match(await row(page, "office_lists").innerText(), /Waiting[^]*The plugin's file isn't there/);
+  await row(page, "office_lists").locator("a").first().click();
+  assert.match(await panelOf(page).innerText(), /This plugin can't run[^]*its providers wait/i);
+  await panelOf(page).getByRole("link", { name: "Office list" }).click();
+  await panelOf(page).getByText("Waiting for its plugin").waitFor();
+  assert.equal(await button(page, "Check now").getAttribute("aria-disabled"), "true");
+  await panelOf(page).getByRole("tab", { name: "Settings" }).click();
+  assert.equal(await panelOf(page).getByLabel("List URL", { exact: true }).count(), 0);
+  await panelOf(page).getByRole("link", { name: "Open plugin" }).click();
+  assert.match(page.url(), /#plugins\/office_lists/);
+
+  // Its replacement: a wrong password, an unusable file, then one that brings it back.
+  await button(page, "Replace").click();
+  await upload(page, "office_lists-1.0.0", "wrong");
+  await panelOf(page).getByRole("alert").filter({ hasText: "the password is wrong" }).waitFor();
+  await panelOf(page).locator('input[type="password"]:focus').waitFor();
+  await upload(page, "office_lists-broken-1.0.0");
+  await panelOf(page).getByRole("progressbar").waitFor();
+  await panelOf(page).getByRole("alert").filter({ hasText: "another processor" }).waitFor();
+  await upload(page, "office_lists-0.9.1");
+  await panelOf(page).getByText("Older than the installed one").waitFor();
+  assert.equal(await panelOf(page).getByRole("group", { name: "Check before you install" }).evaluate((el) => el === document.activeElement), true);
+  await button(page, "Cancel").click();
+  await panelOf(page).getByText("This plugin can't run").waitFor();
+  // Closing the form gives the focus back to what opened it.
+  await page.locator("button:focus", { hasText: "Replace" }).waitFor();
+  await button(page, "Replace").click();
+  await upload(page, "office_lists-1.0.0");
+  await panelOf(page).getByText("Max age days: 30 → 14").waitFor();
+  assert.equal(await panelOf(page).getByText("Secrets would go to another host").count(), 0);
+  await button(page, "Install").click();
+  await row(page, "office_lists").filter({ hasText: "1.0.0" }).filter({ hasText: "Running" }).waitFor();
+  assert.equal(await panelOf(page).getByText("This plugin can't run").count(), 0);
+
+  // A new plugin, with the keyboard, and the way to the alert that it raised.
+  await page.getByRole("link", { name: "Upload plugin" }).focus();
+  await page.keyboard.press("Enter");
+  await upload(page, "example_list-1.4.0");
+  await panelOf(page).getByText("This very file is installed and runs").waitFor();
+  await page.keyboard.press("Tab");
+  await button(page, "Done").click();
+  await page.getByRole("link", { name: "Upload plugin" }).click();
+  await upload(page, "example_list-2.0.0");
+  await panelOf(page).getByText("That host would get the secret partner-key.").waitFor();
+  await button(page, "Cancel").click();
+  await page.getByRole("link", { name: "Upload plugin" }).click();
+  await upload(page, "new-lists-3.1.0");
+  await panelOf(page).getByText("None. This plugin is new.").waitFor();
+  await button(page, "Install").press("Enter");
+  await page.waitForURL(/#plugins\/new_lists/);
+
+  // A provider with it: the form comes from the plugin's own description.
+  await page.locator('.manage-nav a[href="#providers"]').click();
+  await page.getByRole("link", { name: "New feed provider" }).click();
+  await panelOf(page).getByLabel("Name", { exact: true }).first().fill("New threats");
+  await choose(page, "Source", "new_lists · plugin");
+  await button(page, "Create feed provider").click();
+  await panelOf(page).getByRole("alert").filter({ hasText: "Enter a value for List URL." }).waitFor();
+  await panelOf(page).getByLabel("List URL", { exact: true }).fill("https://lists.example/new");
+  await panelOf(page).getByLabel("Tags", { exact: true }).fill("malware\nphishing");
+  await choose(page, "Access key", "Partner key");
+  await choose(page, "Region", "europe");
+  await button(page, "Create feed provider").click();
+  await page.waitForURL(/#providers\/(?!new)/);
+  await panelOf(page).getByRole("tab", { name: "Settings" }).click();
+  assert.equal(await panelOf(page).getByLabel("Tags", { exact: true }).inputValue(), "malware\nphishing");
+  const region = panelOf(page).getByRole("group", { name: "Region · Overridden" });
+  await region.getByRole("button", { name: "Reset Region to default" }).click();
+  await button(page, "Apply Changes").click();
+  await panelOf(page).getByRole("group", { name: "Region · Plugin default" }).waitFor();
+  await button(page, "Apply Changes").waitFor({ state: "detached" });
+
+  // The removal names who will wait. The plugin comes back with the same provider.
+  await page.locator('.manage-nav a[href="#plugins"]').click();
+  await row(page, "new_lists").locator("a").first().click();
+  await panelOf(page).getByRole("tab", { name: "Settings" }).click();
+  await button(page, "Remove plugin").click();
+  const dialog = page.getByRole("dialog", { name: "Remove new_lists?" });
+  assert.match(await dialog.innerText(), /This provider will wait[^]*New threats/);
+  assert.equal(await dialog.getByRole("button", { name: "Remove", exact: true }).isDisabled(), true);
+  await dialog.getByLabel("Your password").fill("example");
+  await dialog.getByRole("button", { name: "Remove", exact: true }).click();
+  await row(page, "new_lists").filter({ hasText: "was removed" }).waitFor();
+  await page.locator('.navlink[href="#alerts"]').click();
+  await row(page, "Plugin new_lists can't run").locator("a").first().click();
+  await panelOf(page).getByRole("link", { name: /^new_lists/ }).click();
+  await button(page, "Replace").click();
+  await upload(page, "new_lists-3.1.0");
+  await button(page, "Install").click();
+  await row(page, "new_lists").filter({ hasText: "Running" }).waitFor();
+  await page.close();
+
+  // On phones everything fits, and a touch is enough.
+  for (const width of [320, 390]) {
+    const phone = await start("plugins", { viewport: { width, height: 740 }, ...(process.argv.includes("--firefox") ? {} : { isMobile: true }), hasTouch: true });
+    await inside(phone);
+    for (const route of ["plugins/office_lists", "plugins/example_list/settings", "new/plugins", "providers/example-threats/settings"]) {
+      await phone.goto(base + "#" + route);
+      await panelOf(phone).waitFor();
+      await inside(phone);
+      const wide = await panelOf(phone).evaluate((panel) => {
+        const right = panel.getBoundingClientRect().right;
+        return [...panel.querySelectorAll("button, input, textarea, p, dd, pre")].filter((el) => el.getBoundingClientRect().right > right + 1).map((el) => el.outerHTML.slice(0, 90));
+      });
+      assert.deepEqual(wide, [], `${route} at ${width}px`);
+    }
+    await phone.close();
+  }
+
+  // Where uploads are off, the page says how to switch them on, and the rest still works.
+  const context = await browser.newContext({ viewport: { width: 1366, height: 850 } });
+  await context.addInitScript(() => localStorage.setItem("picket.demo.data-set", "full"));
+  const off = await context.newPage();
+  off.setDefaultTimeout(8000);
+  off.on("pageerror", (e) => errors.push(e.message));
+  await off.goto(base + "#plugins/example_list");
+  await off.getByText("Uploads are switched off", { exact: true }).waitFor();
+  assert.match(await off.locator(".command-block code").innerText(), /Environment=PICKET_ALLOW_PLUGIN_UPLOADS=1/);
+  await off.getByRole("button", { name: "Docker" }).click();
+  assert.equal(await off.locator(".command-block code").innerText(), "-e PICKET_ALLOW_PLUGIN_UPLOADS=1");
+  assert.equal(await off.getByRole("link", { name: "Upload plugin" }).count(), 0);
+  assert.equal(await button(off, "Replace").getAttribute("aria-disabled"), "true");
+  assert.match(await panelOf(off).getByRole("log").innerText(), /started, version 1\.4\.0/);
+  await panelOf(off).getByRole("tab", { name: "Settings" }).click();
+  assert.equal(await button(off, "Remove plugin").isEnabled(), true);
+  await context.close();
+
+  assert.deepEqual(errors, []);
+} finally {
+  await browser.close();
+}

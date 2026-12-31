@@ -10,6 +10,7 @@ import {
   List,
   Monitor,
   Network,
+  Puzzle,
   Radar,
   RotateCcw,
   Router,
@@ -2234,6 +2235,9 @@ function SecurityAlertSection({
   );
 }
 
+/** The plugin that a `plugin_missing` or `plugin_uploaded` alert is about. */
+const pluginOf = (alert: Alert) => recordedIdOf(alert, "plugin_missing", "module") ?? recordedIdOf(alert, "plugin_uploaded", "module");
+
 function AlertRelatedItems({
   alert,
   edges,
@@ -2261,7 +2265,7 @@ function AlertRelatedItems({
       isCrosscheckPaused ||
       alert.feed ||
       alert.feed_provider ||
-      alert.kind === "plugin_missing" ||
+      pluginOf(alert) ||
       alert.kind === "safety_check_incomplete",
   );
   if (!hasRelated) return null;
@@ -2296,6 +2300,9 @@ function AlertRelatedItems({
       )}
       {alert.feed_provider && (
         <VerifiedEntityRow kind="feed-providers" id={alert.feed_provider} page="providers" meta="Feed provider" icon={<FolderGit2 size={16} />} go={go} />
+      )}
+      {pluginOf(alert) && (
+        <LinkRow go={go} page="plugins" id={pluginOf(alert)} label={escapeControl(pluginOf(alert) ?? "")} meta="Plugin" icon={<Puzzle size={16} />} />
       )}
       {alert.kind === "plugin_missing" &&
         asAlertDetails(alert.details).providers?.map((p) => (
@@ -2340,6 +2347,15 @@ function reportedFailures(alert: Alert): string[] {
   const report = asRecord(asRecord(alert.details).detail);
   const failures = Array.isArray(report.failures) && report.failures.length > 0 ? report.failures : [report.summary];
   return [...new Set(wholeFailures(failures.filter((f): f is string => typeof f === "string" && f.length > 0)))];
+}
+
+/** Why a plugin can't run, or which file somebody uploaded. */
+function pluginRows(alert: Alert): FactRow[] {
+  if (!pluginOf(alert)) return [];
+  return [["reason", "Reason"], ["version", "Version"], ["file", "File"]].flatMap(([field = "", label = ""]) => {
+    const value = strField(asRecord(alert.details), field);
+    return value ? [{ label, value: escapeControl(value) }] : [];
+  });
 }
 
 /** How many names an `edge_names_skipped` alert is about, and since when. */
@@ -2405,7 +2421,7 @@ function GenericAlertSummary({
     const names = d.files.map(escapeControl).join(", ");
     rows.push({ label: "Files", value: more > 0 ? `${names} and ${fmt(more)} more` : names });
   }
-  if (alert.kind === "plugin_missing" && d.reason) rows.push({ label: "Reason", value: escapeControl(d.reason) });
+  rows.push(...pluginRows(alert));
 
   return (
     <>

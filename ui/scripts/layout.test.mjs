@@ -47,10 +47,23 @@ const ALL_PAGES = [
   ["settings", "Settings"],
   ["admin", "Administration"],
   ["backup", "Backup and recovery"],
+  ["plugins", "Plugins"],
   ["proxies", "Proxies"],
   ["secrets", "Secrets"],
   ["queues", "SQS queues", "sqs-queues"],
 ];
+
+const LIVE_PLUGIN = {
+  module: "office_lists",
+  kind: "download",
+  version: "0.9.2",
+  file_name: "office_lists-0.9.2",
+  size: 7_340_032,
+  uploaded_at: "2026-12-01T10:00:00Z",
+  waiting: `the plugin "office_lists" can't run: its file is missing (version 0.9.2, office_lists-0.9.2)`,
+  providers: [{ id: "gh-lists", name: "GitHub lists" }],
+  last_error: null,
+};
 
 let liveServer;
 let demoServer;
@@ -1484,6 +1497,12 @@ async function installLiveCoreStub(
     if (apiPath === "/feed-presets" || apiPath === "/feed-formats" || apiPath === "/download-modules" || apiPath === "/browser-lists" || apiPath === "/safety-findings") {
       return json(200, []);
     }
+    if (apiPath === "/plugins") {
+      return json(200, { uploads_allowed: false, max_size: 209_715_200, items: [LIVE_PLUGIN] });
+    }
+    if (apiPath === "/plugins/office_lists/log") {
+      return json(200, { lines: ["INFO office_lists: checking https://office.example/a-path-that-is-long-enough-to-wrap-in-the-panel"] });
+    }
     if (apiPath === "/browser-extension") {
       return json(200, { items: [] });
     }
@@ -1741,7 +1760,7 @@ test("live ui/dist excludes demo markers, preserves external assets and licences
   assert.deepEqual(errors.filter((e) => !/status of 401 \(Unauthorized\)/.test(e)), []);
 });
 
-test("live ui/dist checks 26 routes, unavailable pages, prototype safety, stubbed API traffic and desktop bounds", async (t) => {
+test("live ui/dist checks 27 routes, unavailable pages, prototype safety, stubbed API traffic and desktop bounds", async (t) => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   t.after(() => page.close());
   page.setDefaultTimeout(10_000);
@@ -2063,6 +2082,7 @@ async function verifyPopulatedLivePhoneViewport(page, width, live) {
     ["/upstreams", "Upstreams", "Cloudflare DoT", null, false],
     ["/upstream-groups", "Upstream groups", "Cloudflare", null, false],
     ["/proxies", "Proxies", "Lab Proxy", null, false],
+    ["/plugins", "Plugins", "office_lists", "Waiting", false],
     ["/lookup-providers", "Lookup providers", "DNSBL Check", null, false],
     ["/diagnostics/core", "Diagnostics", "live admin endpoint ready", null, true],
   ]) {

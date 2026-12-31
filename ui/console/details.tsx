@@ -13,6 +13,7 @@ import { enforceTrial, stopTrial } from "../src/features/profiles/model";
 import { hasDraft } from "./drafts";
 import { acceptsFeed } from "./feed-files";
 import { encryptedDns } from "../src/features/network/edge-dns";
+import { PluginDetails } from "./plugin-details";
 import { Action, PanelAction, ActionHint, Manage, HeldActions, heldFacts, QuickActions } from "./actions";
 import { AlertInspector } from "./alerts";
 import { StandaloneGateway } from "./edges";
@@ -930,6 +931,8 @@ export function Details({ page, id, ctx }: Readonly<{ page: List; id: string; ct
       return <BundleDetails b={required(data.bundles.find((b) => b.id === id), "selected record")} ctx={ctx} />;
     case "queries":
       return <Record l={required(data.queries.find((l) => l.id === id), "selected record")} ctx={ctx} />;
+    case "plugins":
+      return <PluginDetails plugin={required(data.plugins.find((p) => p.id === id), "selected record")} ctx={ctx} />;
     case "alerts":
       return <AlertInspector alert={required(data.alerts.find((a) => a.id === id), "selected record")} ctx={ctx} />;
   }

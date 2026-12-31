@@ -67,6 +67,8 @@ export const qk = {
   /** Under `feeds`: any feed's run can add or remove the rule that cancels. */
   allowCancelled: (params: object) => ["feeds", "allow-cancelled", params] as const,
   downloadModules: ["modules", "download"] as const,
+  plugins: ["plugins"] as const,
+  pluginLog: (module: string) => ["plugins", module, "log"] as const,
   lookupModules: ["modules", "lookup"] as const,
   upstreamPresets: ["upstream-presets"] as const,
   upstreamGroupPresets: ["upstream-group-presets"] as const,

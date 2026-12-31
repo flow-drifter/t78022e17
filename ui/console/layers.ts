@@ -2,7 +2,7 @@
 // Only keys in the draft are explicit. An explicit value may equal its baseline.
 import { ownedOf, viewOf } from "../src/test/net-model";
 import type { ResolvedView } from "../src/api/types";
-import { lookupModules, protocols, providerModuleFor, yes, type Area, type Values, type Entry, type DnsRule } from "./catalog";
+import { lookupModules, protocols, isPluginSource, providerModuleFor, yes, type Area, type Values, type Entry, type DnsRule } from "./catalog";
 import fixtures from "virtual:review-data";
 
 type Preset = { id: string; title: string; provider?: { module: string } };
@@ -141,7 +141,7 @@ function applyProviderLayer(
     fields(view, { minRiskScore: "config.min_risk_score", feedUrl: "config.url" });
   } else if (mod === "misp") {
     fields(view, { mispUrl: "config.url", toIdsOnly: "config.to_ids_only", publishedOnly: "config.published_only" });
-  } else {
+  } else if (!isPluginSource(v.source)) {
     fields(view, { url: "config.url" });
   }
   fields(view, { trigger: "trigger.kind" });

@@ -299,10 +299,10 @@ try {
   assert.deepEqual(await headerPositions(), compactPositions);
   assert.ok(await at('a[href="#alerts"] b').isVisible());
   assert.equal(await at(".attention-list .attention").count(), 4);
-  await followLink("View all 23 alerts");
+  await followLink("View all 24 alerts");
   assert.match(await at(".segments [aria-pressed=true]").innerText(), /Open/);
-  assert.equal(await at(".grid tbody tr").count(), 23);
-  assert.match(await at(".list-foot").innerText(), /Showing all 23 matching alerts/);
+  assert.equal(await at(".grid tbody tr").count(), 24);
+  assert.match(await at(".list-foot").innerText(), /Showing all 24 matching alerts/);
   assert.equal(await byLabel("Next page").count(), 0);
   const severities = await at(".grid tbody td:nth-child(5)").allTextContents();
   const priority = ["Critical", "Warning", "Info"];
@@ -317,7 +317,7 @@ try {
   const security = await types();
   assert.ok(security.length && security.every((type) => type === "Security"));
   await option("Operational").click();
-  assert.equal((await types()).length, 23);
+  assert.equal((await types()).length, 24);
   await option("Security").click();
   await at(".filter-panel .segments button").filter({ hasText: "Severity" }).click();
   await option("Warning").click();
@@ -330,7 +330,7 @@ try {
   await page.keyboard.press("Escape");
   await at(".segments button").filter({ hasText: "All" }).click();
   const allAlerts = await at(".grid tbody tr").count();
-  assert.equal(allAlerts, 28);
+  assert.equal(allAlerts, 29);
   await row("Safety check against");
   assert.match(await panel(), /No results were recorded/);
   assert.ok((await at(".inspector .linkrow").count()) >= 1);
@@ -962,7 +962,7 @@ try {
   await at(".segments button").filter({ hasText: "All" }).click();
   assert.equal(await at(".grid tbody tr").count(), allAlerts - 1);
   await nav("overview");
-  assert.match(await at(".attention-list").innerText(), /View all 17 alerts/);
+  assert.match(await at(".attention-list").innerText(), /View all 18 alerts/);
   console.log("Alert actions, history and dashboard counts passed.");
   assert.equal(await at('a[href="#edges"]').count(), 0);
   await nav("unifi");

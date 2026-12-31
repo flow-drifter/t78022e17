@@ -197,6 +197,10 @@ export type FeedRunItem = S["FeedRunItem"];
 /** `GET lookup-providers/{id}/resolved`, `POST lookup-modules/{module}/resolve`. */
 export type ResolvedView = S["View"];
 
+// A plugin, and what an uploaded one would change (`PUT plugins/uploads/{id}`).
+export type PluginView = S["PluginView"];
+export type PluginSummary = S["Summary"];
+
 /** A page of a cursor-paginated list (api.md §7). */
 export interface Page<T> {
   items: T[];

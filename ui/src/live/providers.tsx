@@ -53,6 +53,8 @@ import type {
 import { at, keysOf, put } from "@/features/lists/inherit";
 import { FEED_FORMATS, formatOptionKeys, moduleFormats } from "@/lib/feed-formats";
 import { parseTime, timeOrder } from "@/lib/format";
+import { untouchedSwitches } from "@/lib/plugin-config";
+import { moduleLabel, whyWaiting } from "@/lib/plugins";
 import { generateEntityId } from "@/lib/ids";
 import { BARE_IPS, CHECK_TRIGGER, DOMAINS_AS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -674,15 +676,21 @@ function changedSourceFields(source: SourceDraft, next: SourceDraft): Set<string
     }
   }
   if (source.misp?.types !== next.misp?.types) changedKeys.add("config.types");
+  const [plugin, nextPlugin] = [source.plugin ?? {}, next.plugin ?? {}];
+  for (const key of new Set([...Object.keys(plugin), ...Object.keys(nextPlugin)])) {
+    // A plugin can refuse the settings as a whole too.
+    if (plugin[key] !== nextPlugin[key]) changedKeys.add(`config.${key}`).add("config");
+  }
   if (source.proxy !== next.proxy) changedKeys.add("proxy");
   if (source.trust_store !== next.trust_store) changedKeys.add("trust_store");
   return changedKeys;
 }
 
 /** Before Core has said which modules it has, the built-in ones. */
-function moduleOptions(modules: readonly Pick<ModuleInfo, "id" | "waiting">[] | undefined) {
-  const ids = modules?.length ? modules.filter((m) => !m.waiting).map((m) => m.id) : ["http", "github", "gitlab", "emerging_threats", "alphamountain_threat_1000", "misp"];
-  return ids.map((id) => ({ value: id, label: escapeControl(id) }));
+function moduleOptions(modules: readonly Pick<ModuleInfo, "id" | "plugin" | "waiting">[] | undefined) {
+  const builtIn = ["http", "github", "gitlab", "emerging_threats", "alphamountain_threat_1000", "misp"].map((id) => ({ id, plugin: false }));
+  const usable = modules?.length ? modules.filter((m) => !m.waiting) : builtIn;
+  return usable.map(({ id, plugin }) => ({ value: id, label: escapeControl(moduleLabel(id, plugin)) }));
 }
 
 /** What became of a new provider whose form was open when the session ended. */
@@ -727,9 +735,11 @@ function newProviderErrors(
   source: SourceDraft,
   trigger: TriggerDraft,
   proxies: ReturnType<typeof useEntities<"proxies">>["data"],
+  schema: unknown,
 ): Record<string, string> {
   return {
     ...validateProviderSourceDraft(module, { module }, source, {
+      schema,
       requireFields: true,
       proxies,
       proxiesConfirmed: proxies !== undefined,
@@ -831,6 +841,7 @@ function CreateProviderPanel({
   const { suspended, unverified } = interrupted;
 
   const queues = queuesQuery.data ?? [];
+  const plugin = modulesQuery.data?.find((m) => m.id === moduleId && m.plugin);
 
   function clearFieldErrors(predicate: (key: string) => boolean) {
     setFieldErrors((prev) => {
@@ -842,18 +853,19 @@ function CreateProviderPanel({
   async function handleCreate() {
     if (preset.chosen) return preset.install(preset.chosen);
     const trimmedName = name.trim();
-    const errs = newProviderErrors(trimmedName, moduleId, source, triggerDraft, proxiesQuery.isSuccess ? proxiesQuery.data : undefined);
+    const errs = newProviderErrors(trimmedName, moduleId, source, triggerDraft, proxiesQuery.isSuccess ? proxiesQuery.data : undefined, plugin?.config_schema);
     if (Object.keys(errs).length > 0) {
       setFieldErrors(errs);
       throw new Error(Object.values(errs)[0] ?? "Fix the highlighted settings.");
     }
     const trigger = buildProviderTrigger(undefined, triggerDraft);
+    const config = plugin ? { config: untouchedSwitches(plugin.config_schema, source.plugin ?? {}) } : {};
     const sameWorkspace = workspaceCheck();
     interrupted.forgetSave();
 
     try {
       await saveProvider.mutateAsync({
-        body: applySource({ id: generatedId, name: trimmedName, module: moduleId, enabled: true, trigger }, source),
+        body: applySource({ id: generatedId, name: trimmedName, module: moduleId, enabled: true, trigger, ...config }, source),
       });
       if (!sameWorkspace()) return;
       notify(`Created provider ${trimmedName}`);
@@ -906,7 +918,7 @@ function CreateProviderPanel({
               placeholder="My feed source"
             />
           </Field>
-          <Field label="Module" help="Where the files come from: a web address, a GitHub or GitLab repository, a MISP server or one of the built-in sources.">
+          <Field label="Module" help="Where the files come from: a web address, a GitHub or GitLab repository, a MISP server, one of the built-in sources, or a plugin that somebody uploaded.">
             <Choice
               label="Module"
               value={moduleId}
@@ -926,7 +938,7 @@ function CreateProviderPanel({
             onChange={(next) => {
               const changed = changedSourceFields(source, next);
               setSource(next);
-              clearFieldErrors((k) => changed.has(k));
+              clearFieldErrors((k) => [...changed].some((key) => k === key || (key !== "config" && k.startsWith(key + "."))));
             }}
           />
           <ProviderTriggerEditor
@@ -988,6 +1000,7 @@ export function LiveProvidersPage({
 }>) {
   const providersQuery = useEntities("feed-providers");
   const statusesQuery = useProviderStatuses();
+  const plugins = new Set(useDownloadModules().data?.filter((m) => m.plugin).map((m) => m.id));
   const { notify, datasetReplaced } = useLiveSession();
   const [presetOutcome, setPresetOutcome] = useState<PresetInstallOutcome | null>(null);
   const [localStateFilter, setLocalStateFilter] = useState<ProviderStateFilter>("all");
@@ -1119,7 +1132,7 @@ export function LiveProvidersPage({
             icon={FolderGit2}
             name={escapeControl(p.name || id)}
           >
-            <td className="col-secondary">{escapeControl(p.module ?? "—")}</td>
+            <td className="col-secondary">{escapeControl(moduleLabel(p.module ?? "—", plugins.has(p.module ?? "")))}</td>
             <td>
               <State tone={badge.tone}>{badge.label}</State>
             </td>
@@ -1373,12 +1386,17 @@ function ProviderOverviewTab({
   const reopenedCount = pendingReview.filter((p) => p.reopened).length;
   const missingStatusText = statusPlaceholder(readState);
   const uncheckable = whyUncheckable(provider, status);
+  const isPlugin = useDownloadModules().data?.some((m) => m.id === provider.module && m.plugin);
+  const pluginLink = go.link("plugins", provider.module ?? "");
 
   return (
     <>
       <Identity icon={<FolderGit2 size={22} />} title={escapeControl(provider.name || provider.id)}>
         <State tone={badge.tone}>{badge.label}</State>
-        <span> · {escapeControl(provider.module ?? "—")}</span>
+        <span>
+          {" "}
+          · {isPlugin ? <a className="text-link" {...pluginLink}>{escapeControl(moduleLabel(provider.module ?? "", true))}</a> : escapeControl(provider.module ?? "—")}
+        </span>
       </Identity>
 
       {statusQuery.isError && (
@@ -1392,8 +1410,8 @@ function ProviderOverviewTab({
       )}
 
       {status?.waiting && (
-        <Note severity="warning" title="Waiting for its plugin">
-          <p>{escapeControl(status.waiting)}.</p>
+        <Note severity="warning" title="Waiting for its plugin" action={<HeaderLink label="Open plugin" link={pluginLink} />}>
+          <p>{whyWaiting(status.waiting)}</p>
           <p>The feeds keep their last version. They are updated again when the plugin is back.</p>
         </Note>
       )}
@@ -3097,6 +3115,7 @@ function ProviderSettingsForm({
   provider,
   listsFiles,
   waiting,
+  go,
   resolved,
   settingsState,
   onSettingsStateChange,
@@ -3107,6 +3126,7 @@ function ProviderSettingsForm({
   listsFiles: boolean | undefined;
   /** Why the provider waits for its plugin, which has to accept a change of its source. */
   waiting: string | null | undefined;
+  go: Go;
   resolved: ResolvedView;
   settingsState: ProviderSettingsState;
   onSettingsStateChange: Dispatch<SetStateAction<ProviderSettingsState>>;
@@ -3320,7 +3340,8 @@ function ProviderSettingsForm({
           <Toggle label="Enabled" value={enabled} onChange={(v) => updateDraft((d) => ({ ...d, enabled: v }))} />
           <ProviderSource
             provider={activeProvider}
-            waiting={waiting ?? null}
+            waiting={waiting}
+            pluginLink={go.link("plugins", activeProvider.module ?? "")}
             draft={draft.source ?? {}}
             fieldErrors={serverErrors}
             onOpenNested={setNestedReq}
@@ -3411,6 +3432,7 @@ function ProviderSettingsTab({
           provider={provider}
           listsFiles={status?.lists_files}
           waiting={status?.waiting}
+          go={go}
           resolved={resolvedQuery.data}
           settingsState={settingsState}
           onSettingsStateChange={onSettingsStateChange}

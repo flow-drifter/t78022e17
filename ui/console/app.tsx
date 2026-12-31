@@ -5,6 +5,8 @@ import { RecordTitle } from "./title";
 import type { Dependency } from "./shared";
 import type { DetailProps } from "./inventory";
 import { NewEdge } from "./edges";
+import { DemoPluginUpload } from "./plugin-details";
+import { UploadsOff } from "./plugins";
 import { NewProfile, FeedSettings, NewBundle } from "./actions";
 import {
   useCallback,
@@ -176,6 +178,7 @@ const FINDER_INVENTORY_PAGES = [
   "feeds",
   "bundles",
   "alerts",
+  "plugins",
   ...(Object.keys(catalogPages) as Area[]),
 ] as const;
 
@@ -642,6 +645,28 @@ function WorkspacePageContent({
   setIds: (ids: string[]) => void;
 }>) {
   const { data, demo, go } = ctx;
+  // Only the pages with a list show it.
+  const list = (
+    <Collection
+      key={searchRun}
+      rowLink={(rowId) => link(pathOf(rowRoute(rowId), period, zoom), () => selectRow(rowId))}
+      page={page as List}
+      data={data}
+      range={range}
+      following={following}
+      pause={() => setFollow(false)}
+      onZoom={setZoom}
+      zoomed={!!zoom}
+      id={id}
+      select={(rowId) => (rowId ? selectRow(rowId) : navigate({ page, search, filters, listPage: route.listPage }))}
+      search={search}
+      filters={filters}
+      listPage={route.listPage}
+      setListPage={(nextPage) => navigate({ ...route, listPage: nextPage && nextPage > 1 ? nextPage : undefined }, true)}
+      updateScope={(nextSearch, nextFilters) => navigate({ ...route, search: nextSearch, filters: nextFilters, listPage: undefined }, true)}
+      order={setIds}
+    />
+  );
   switch (page) {
     case "settings":
       return <SystemSettings key={reset} ctx={ctx} section={id} />;
@@ -661,28 +686,19 @@ function WorkspacePageContent({
       return <SystemStatus demo={demo} data={data} range={range} onRangeChange={advancePeriod} go={go} />;
     case "overview":
       return <Overview data={data} range={range} go={go} />;
-    default:
+    case "plugins":
       return (
-        <Collection
-          key={searchRun}
-          rowLink={(rowId) => link(pathOf(rowRoute(rowId), period, zoom), () => selectRow(rowId))}
-          page={page}
-          data={data}
-          range={range}
-          following={following}
-          pause={() => setFollow(false)}
-          onZoom={setZoom}
-          zoomed={!!zoom}
-          id={id}
-          select={(rowId) => (rowId ? selectRow(rowId) : navigate({ page, search, filters, listPage: route.listPage }))}
-          search={search}
-          filters={filters}
-          listPage={route.listPage}
-          setListPage={(nextPage) => navigate({ ...route, listPage: nextPage && nextPage > 1 ? nextPage : undefined }, true)}
-          updateScope={(nextSearch, nextFilters) => navigate({ ...route, search: nextSearch, filters: nextFilters, listPage: undefined }, true)}
-          order={setIds}
-        />
+        <>
+          {!data.uploadsAllowed && (
+            <div className="log-gap">
+              <UploadsOff />
+            </div>
+          )}
+          {list}
+        </>
       );
+    default:
+      return list;
   }
 }
 
@@ -737,7 +753,7 @@ function PageHeading({
       {hasTable(page) && page !== "queries" && <span className="counter">{data[page].length}</span>}
       {createTitle && (
         <a className="action secondary" aria-label={createTitle} title={createTitle} {...createLink}>
-          <Plus /> <span>New<span className="kind"> {kind}</span></span>
+          <Plus /> <span>{page === "plugins" ? "Upload" : "New"}<span className="kind"> {kind}</span></span>
         </a>
       )}
       {page === "queries" && (
@@ -763,6 +779,11 @@ function PageHeading({
   );
 }
 
+function createTitleOf(page: Page, kind: string | undefined, data: Data) {
+  if (page === "plugins") return data.uploadsAllowed ? "Upload plugin" : "";
+  return kind ? "New " + kind : "";
+}
+
 function resolveRouteView(route: Route, data: Data) {
   const { page, id, create } = route;
   const tab = route.tab || "Overview";
@@ -775,7 +796,7 @@ function resolveRouteView(route: Route, data: Data) {
     create && route.from && canDuplicate(page)
       ? data[page].find((p) => p.id === route.from && !("owner" in p && p.owner))
       : undefined;
-  const createTitle = kind ? "New " + kind : "";
+  const createTitle = createTitleOf(page, kind, data);
   return {
     tab,
     list,
@@ -1355,6 +1376,7 @@ function InspectorBody({
   if (!create) return <Details page={page} id={required(id, "record ID")} ctx={ctx} />;
   if (page === "unifi") return <NewEdge ctx={ctx} cancel={dismiss} />;
   if (page === "feeds") return <FeedSettings ctx={ctx} cancelNew={dismiss} />;
+  if (page === "plugins") return <DemoPluginUpload ctx={ctx} close={dismiss} />;
   if (page === "bundles") return <NewBundle ctx={ctx} cancel={dismiss} />;
   if (isArea(page)) return <CatalogEditor ctx={ctx} page={page} dependency={dependency} cancelNew={cancelNew ?? dismiss} />;
   return <NewProfile ctx={ctx} cancel={dismiss} />;

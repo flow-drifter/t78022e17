@@ -1,3 +1,4 @@
+import { whyWaiting } from "@/lib/plugins";
 import { required } from "../demo/required";
 import { timestamp, relativeTime } from "./time";
 import { bundlesOf, feedState, FEED_STATE } from "../src/features/feeds/state";
@@ -8,6 +9,7 @@ import { supportsPresets, presetLabel } from "./layers";
 import { decisionColours } from "./decisions";
 import { newKind, catalogPages, isArea, specs, fieldName, fieldValue, protocolName } from "./catalog";
 import { icons } from "./icons";
+import { PluginState } from "./plugins";
 import { saveFile } from "./recovery";
 import { Fragment, useMemo, useState, useRef, useEffect, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import {
@@ -129,6 +131,9 @@ function columnWidth(column: string, index: number) {
   return index === 2 ? 156 : 132;
 }
 
+/** A provider that waits for its plugin is enabled too. */
+const enabledLabel = ({ values }: Pick<Data["providers"][number], "values">) => (values.enabled === "Yes" ? "Enabled" : "Disabled");
+
 function catalogTable(data: Data, page: keyof typeof catalogPages): Table {
   const spec = specs[page],
     Icon = icons[page];
@@ -159,7 +164,7 @@ function catalogTable(data: Data, page: keyof typeof catalogPages): Table {
       return {
         id: item.id,
         search: [item.name, item.id, preset, ...cells.map((c) => c.key)].join(" "),
-        tags: [page === "providers" ? value(item, "enabled") : value(item, key)],
+        tags: [page === "providers" ? enabledLabel(item) : value(item, key)],
         values: { type: [value(item, key)], preset: [preset] },
         cells: [nameCell(item.name, <Icon />), ...(withPreset ? [cell(preset)] : []), ...cells],
       };
@@ -671,6 +676,36 @@ function queriesTable(data: Data, logs: Log[], byProfile: FilterGroup): Table {
   };
 }
 
+function pluginsTable(data: Data): Table {
+  return {
+    headers: [
+      ["Plugin", 235],
+      ["Version", 96, 2],
+      ["Status", 240, 1],
+      ["Providers", 160, 3],
+      ["Uploaded", 100, 4, true],
+    ],
+    filters: ["Running", "Waiting"],
+    groups: [],
+    rows: data.plugins.map((p) => {
+      const status = p.waiting ? "Waiting" : "Running";
+      const providers = p.providers.map((used) => used.name).join(", ") || "None";
+      return {
+        id: p.id,
+        tags: [status],
+        search: [p.name, p.version, status, providers].join(" "),
+        cells: [
+          nameCell(p.name, <icons.plugins />),
+          cell(p.version),
+          cell(status, <><PluginState waiting={p.waiting} />{p.waiting && <small className="under plugin-reason">{whyWaiting(p.waiting, p.module)}</small>}</>),
+          cell(providers),
+          timeCell(p.uploaded_at, relativeTime(p.uploaded_at, undefined, { inline: true })),
+        ],
+      };
+    }),
+  };
+}
+
 function alertsTable(data: Data): Table {
   return {
     headers: [
@@ -732,6 +767,8 @@ function table(data: Data, page: List, range: TimeSpan): Table {
       return queriesTable(data, logs, byProfile);
     case "alerts":
       return alertsTable(data);
+    case "plugins":
+      return pluginsTable(data);
   }
 }
 const itemNames: Record<List, string> = {
@@ -747,6 +784,7 @@ const itemNames: Record<List, string> = {
   profiles: "profiles",
   bundles: "bundles",
   alerts: "alerts",
+  plugins: "plugins",
 };
 const singular = (page: List) => itemNames[page].replace(/ies$/, "y").replace(/s$/, "");
 export type ListFilters = Selections & {

@@ -187,9 +187,7 @@ export function asString(v: unknown): string {
   return typeof v === "string" ? v : "";
 }
 
-export function omitKey<T>(obj: Record<string, T>, key: string): Record<string, T> {
-  return Object.fromEntries(Object.entries(obj).filter(([k]) => k !== key));
-}
+export { omitKey } from "@/lib/merge";
 
 export function shouldSelectLiveRow(event: ReactMouseEvent<HTMLTableRowElement>): boolean {
   if (!(event.target instanceof Element)) return true;

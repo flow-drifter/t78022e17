@@ -1,0 +1,132 @@
+// A plugin's panel and upload in the demo, on its simulated plugins.
+import type { PluginSummary } from "../src/api/types";
+import { isPlainObject } from "../src/lib/merge";
+import { applyPluginEdits, pluginConfigErrors, untouchedSwitches } from "../src/lib/plugin-config";
+import type { DetailProps } from "./inventory";
+import type { Data } from "./model";
+import { PluginSettings, WaitingSettings, type PluginDraft, type SecretPicker } from "./plugin-form";
+import { PluginLogLines, PluginPanels, PluginUploadForm, UploadsOff, type PluginUploads } from "./plugins";
+import { HeaderLink } from "./primitives";
+import { FieldError } from "./setting-focus";
+
+type Ctx = Pick<DetailProps, "demo" | "data" | "changed" | "go">;
+
+const describe = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+export function DemoPluginUpload({
+  ctx,
+  replacing,
+  installed,
+  close,
+}: Readonly<{
+  ctx: Ctx;
+  replacing?: string;
+  /** Closes a panel that has no address of its own. */
+  installed?: () => void;
+  close: () => void;
+}>) {
+  const { demo, changed, go } = ctx;
+  const { plugins } = demo;
+  if (!plugins.uploadsAllowed) return <UploadsOff />;
+  const uploads: PluginUploads = {
+    begin: (password) => plugins.begin(password),
+    send: (id, file, signal, onProgress) => plugins.send(id, file, signal, onProgress),
+    install: (id) => {
+      plugins.install(id);
+      return Promise.resolve();
+    },
+    drop: plugins.drop,
+    wrongPassword: (e) => describe(e) === "the password is wrong",
+    describe,
+  };
+  return (
+    <PluginUploadForm
+      uploads={uploads}
+      user="admin"
+      maxSize={plugins.maxSize}
+      replacing={replacing}
+      onInstalled={({ module, version }: PluginSummary) => {
+        changed(`Installed ${module} ${version}`);
+        installed?.();
+        go("plugins", module);
+      }}
+      close={close}
+    />
+  );
+}
+
+export function PluginDetails({ plugin, ctx }: Readonly<{ plugin: Data["plugins"][number]; ctx: DetailProps }>) {
+  const { demo, changed, go } = ctx;
+  return (
+    <PluginPanels
+      plugin={plugin}
+      uploadsAllowed={demo.plugins.uploadsAllowed}
+      user="admin"
+      log={<PluginLogLines module={plugin.module} lines={demo.plugins.log(plugin.module)} />}
+      tab={ctx.tab}
+      setTab={ctx.setTab}
+      go={go}
+      upload={(close) => <DemoPluginUpload ctx={ctx} replacing={plugin.module} installed={close} close={close} />}
+      remove={(password, providers) => {
+        demo.plugins.remove(password, plugin.module);
+        if (providers.length === 0) go("plugins");
+        changed(`Removed ${plugin.module}`);
+        return Promise.resolve();
+      }}
+    />
+  );
+}
+
+/** What a provider's draft holds of its plugin's settings: a text, as the demo's other values are. */
+interface PluginValue {
+  config: Record<string, unknown>;
+  draft?: PluginDraft;
+}
+
+/** The text is always one that this file wrote. */
+function parsePluginValue(text: unknown): PluginValue {
+  const value: unknown = typeof text === "string" && text ? JSON.parse(text) : undefined;
+  return isPlainObject(value) && isPlainObject(value.config) ? { ...value, config: value.config } : { config: {} };
+}
+
+const NO_EDITS: PluginDraft = { edits: {}, reset: [] };
+
+export function DemoPluginSettings({
+  module,
+  waiting,
+  value,
+  ctx,
+  secret,
+  isNew,
+  onChange,
+}: Readonly<{ isNew: boolean; module: string; waiting: string | null | undefined; value: string; ctx: Ctx; secret: SecretPicker; onChange: (next: string) => void }>) {
+  const { config, draft = NO_EDITS } = parsePluginValue(value);
+  if (waiting) {
+    return <WaitingSettings config={config} waiting={waiting} action={<HeaderLink label="Open plugin" link={ctx.go.link("plugins", module)} />} />;
+  }
+  return (
+    <PluginSettings
+      schema={ctx.demo.plugins.schema}
+      config={config}
+      stored={isNew ? undefined : config}
+      draft={draft}
+      errors={{}}
+      secret={secret}
+      onChange={(next) => {
+        const edited = Object.keys(next.edits).length > 0 || next.reset.length > 0;
+        const same = !edited && Object.keys(config).length === 0;
+        const text = JSON.stringify(edited ? { config, draft: next } : { config });
+        onChange(same ? "" : text);
+      }}
+    />
+  );
+}
+
+/** The value to store of a draft. Refuses what the form shows as wrong. */
+export function savedPluginValue(schema: unknown, text: unknown, isNew: boolean): string {
+  const { config, draft = NO_EDITS } = parsePluginValue(text);
+  const wrong = Object.values(pluginConfigErrors(schema, config, draft.edits, isNew))[0];
+  if (wrong) throw new FieldError("Plugin settings", wrong);
+  const kept = Object.fromEntries(Object.entries(config).filter(([key]) => !draft.reset.includes(key)));
+  return JSON.stringify({ config: applyPluginEdits({ ...(isNew ? untouchedSwitches(schema, draft.edits) : {}), ...kept }, draft.edits) });
+}

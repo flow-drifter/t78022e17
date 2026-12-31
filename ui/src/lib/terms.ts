@@ -632,6 +632,7 @@ export const ALERT_KIND: Record<string, string> = {
   feed_provider_down: "A feed provider cannot be reached",
   feed_files_failing: "Selected feed files cannot be read",
   plugin_missing: "A plugin cannot run",
+  plugin_uploaded: "Plugin uploaded",
   feed_provider_listing_incomplete: "Provider's file listing incomplete",
   sqs_queue_down: "Reading or deleting an SQS queue's messages keeps failing",
   feed_rebuilt: "Feed entries rebuilt after damage",

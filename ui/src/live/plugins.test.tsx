@@ -1,0 +1,462 @@
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import type { PluginSummary, PluginView } from "@/api/types";
+import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
+import { mockUploads, type MockUpload } from "@/test/mock-xhr";
+import { renderLive } from "./queries-test-helpers";
+
+const EMPTY = { items: [], next_cursor: null };
+const FILE = new File(["a program"], "example_list-1.5.0");
+
+const plugin = (more: Partial<PluginView> = {}): PluginView => ({
+  module: "example_list",
+  kind: "download",
+  version: "1.4.0",
+  file_name: "example_list-1.4.0",
+  size: 9_437_184,
+  uploaded_at: "2026-12-30T10:00:00Z",
+  waiting: null, removed: false,
+  providers: [{ id: "threats", name: "Example threats" }],
+  last_error: null,
+  ...more,
+});
+
+const summary = (more: Partial<PluginSummary> = {}): PluginSummary => ({
+  module: "example_list",
+  version: "1.5.0",
+  file_name: FILE.name,
+  size: FILE.size,
+  replaces: "1.4.0",
+  already_installed: false,
+  older: false,
+  providers: [],
+  changed: [],
+  moved: [],
+  kept: [],
+  ...more,
+});
+
+const refusal = (status: number, code: string, message: string) => reply(status, { error: { code, message } });
+
+function setUp({ items = [plugin()], allowed = true, routes = [] }: { items?: PluginView[]; allowed?: boolean; routes?: Route[] } = {}) {
+  const uploads = mockUploads();
+  const { calls } = mockApi([
+    ...routes,
+    { path: "/plugins", body: () => ({ uploads_allowed: allowed, max_size: 200 << 20, items }) },
+    { path: /^\/plugins\/[^/]+\/log$/, body: { lines: ["INFO started", "WARN one line was left out"] } },
+    { method: "POST", path: "/plugin-uploads", status: 201, body: { id: "up1", until: "2026-12-31T10:15:00Z" } },
+    { method: "PUT", path: "/plugin-uploads/up1", body: summary() },
+    { method: "POST", path: "/plugin-uploads/up1/install", status: 204 },
+    { method: "DELETE", path: "/plugin-uploads/up1", status: 204 },
+    { path: "/feed-providers", body: EMPTY },
+  ]);
+  const made = (method: string, path: string) => calls.filter((c: Call) => c.method === method && c.path === path);
+  return { uploads, made };
+}
+
+const uploadPanel = () => screen.findByRole("dialog", { name: "Upload plugin" });
+
+/** Fills in the form and sends it. */
+async function sendFile(panel: HTMLElement, file = FILE) {
+  fireEvent.change(within(panel).getByLabelText("Plugin file"), { target: { files: [file] } });
+  fireEvent.change(within(panel).getByLabelText("Your password"), { target: { value: "the password" } });
+  fireEvent.click(within(panel).getByRole("button", { name: "Upload" }));
+  await waitFor(() => expect(within(panel).queryByRole("button", { name: "Upload" })).toBeNull());
+}
+
+async function begun(uploads: MockUpload[]): Promise<MockUpload> {
+  await waitFor(() => expect(uploads).toHaveLength(1));
+  const [upload] = uploads;
+  if (!upload) throw new Error("no upload");
+  return upload;
+}
+
+describe("the page Plugins", () => {
+  it("lists each plugin with its version, whether it runs, its providers and its age", async () => {
+    setUp({ items: [plugin(), plugin({ module: "office_lists", version: "0.9.2", waiting: 'the plugin "office_lists" was removed', providers: [] })] });
+    renderLive("/plugins");
+    const running = await screen.findByRole("row", { name: /example_list/ });
+    expect(running).toHaveTextContent("1.4.0");
+    expect(running).toHaveTextContent("Running");
+    expect(running).toHaveTextContent("Example threats");
+    const waiting = screen.getByRole("row", { name: /office_lists/ });
+    expect(waiting).toHaveTextContent('WaitingThe plugin "office_lists" was removed.');
+    expect(waiting).toHaveTextContent("None");
+    fireEvent.change(screen.getByLabelText("Search plugins"), { target: { value: "threats" } });
+    await waitFor(() => expect(screen.queryByRole("row", { name: /office_lists/ })).toBeNull());
+    expect(screen.getByText("Showing 1 of 2 plugins")).toBeInTheDocument();
+  });
+
+  it("shows a plugin's providers as links, its last error, its log and its file", async () => {
+    setUp({ items: [plugin({ last_error: { at: "2026-12-31T09:00:00Z", message: "the server answered 503" } })] });
+    renderLive("/plugins/example_list");
+    expect(await screen.findByRole("link", { name: "Example threats" })).toHaveAttribute("href", "/feed-providers/threats");
+    expect(screen.getByText("the server answered 503")).toBeInTheDocument();
+    const log = await screen.findByRole("log", { name: "Log of example_list" });
+    expect(log).toHaveTextContent("INFO started WARN one line was left out");
+    expect(log).toHaveAttribute("tabindex", "0");
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    expect(await screen.findByText("example_list-1.4.0")).toBeInTheDocument();
+    expect(screen.getByText("9.0 MiB")).toBeInTheDocument();
+  });
+
+  it("offers no removal of a plugin that was removed", async () => {
+    setUp({ items: [plugin({ waiting: 'the plugin "example_list" was removed', removed: true })] });
+    renderLive("/plugins/example_list/settings");
+    expect(await screen.findByText("Installed file")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Remove plugin" })).toBeNull();
+  });
+
+  it("says why a plugin waits, and when there is none of that name", async () => {
+    setUp({ items: [plugin({ waiting: "the plugin \"example_list\" can't run: its file is damaged" })] });
+    const { unmount } = renderLive("/plugins/example_list");
+    expect(await screen.findByText("This plugin can't run")).toBeInTheDocument();
+    expect(screen.getAllByText("Its file is damaged.")).toHaveLength(2);
+    expect(screen.getByText("Its providers wait, and their feeds keep their last version.")).toBeInTheDocument();
+    unmount();
+    renderLive("/plugins/other");
+    expect(await screen.findByText("Picket has no plugin named other.")).toBeInTheDocument();
+  });
+
+  it("says how to switch uploads on while they are off, and still shows and removes plugins", async () => {
+    setUp({ allowed: false });
+    renderLive("/plugins/example_list/settings");
+    expect(await screen.findByText("Uploads are switched off")).toBeInTheDocument();
+    expect(screen.getByText(/Environment=PICKET_ALLOW_PLUGIN_UPLOADS=1/)).toHaveTextContent("systemctl restart picket-core");
+    fireEvent.click(screen.getByRole("button", { name: "Docker" }));
+    expect(screen.getByText("-e PICKET_ALLOW_PLUGIN_UPLOADS=1")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Upload plugin" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Remove plugin" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
+    expect(await screen.findByRole("log")).toHaveTextContent("INFO started");
+    expect(screen.getByRole("button", { name: "Replace" })).toHaveAttribute("aria-disabled", "true");
+  });
+});
+
+describe("uploading a plugin", () => {
+  it("asks for the password, shows the progress, says what changes, and installs", async () => {
+    const providers = [
+      { id: "a", name: "Stays" },
+      { id: "b", name: "Changes" },
+      { id: "c", name: "Keeps" },
+      { id: "d", name: "Moves" },
+    ];
+    const move = { from: "lists.example", to: "cdn.example" };
+    const { uploads, made } = setUp({
+      routes: [
+        {
+          method: "PUT",
+          path: "/plugin-uploads/up1",
+          body: summary({
+            providers,
+            changed: [{ id: "b", name: "Changes", settings: [{ key: "api_url", old: null, new: "https://cdn.example" }, { key: "key", old: "${secret:old-key}", new: { any: "Bearer ${secret:new-key}" } }] }],
+            moved: [{ id: "b", name: "Changes", ...move, secrets: ["new-key", "other"] }, { id: "d", name: "Moves", ...move, secrets: [] }],
+            kept: [{ id: "c", name: "Keeps", reason: "region: none for asia" }],
+          }),
+        },
+      ],
+    });
+    renderLive("/new/plugins");
+    const panel = await uploadPanel();
+    expect(panel).toHaveTextContent("A plugin can do everything that Picket can. Only upload a file that you trust.");
+    fireEvent.click(within(panel).getByRole("button", { name: "Upload" }));
+    expect(await within(panel).findByRole("alert")).toHaveTextContent("Choose the plugin’s file.");
+
+    await sendFile(panel);
+    const upload = await begun(uploads);
+    expect(made("POST", "/plugin-uploads")[0]?.body).toEqual({ password: "the password", size: FILE.size });
+    expect(upload.url).toBe("/api/ui/v1/plugin-uploads/up1?file_name=example_list-1.5.0");
+    expect(upload.file).toBe(FILE);
+    expect(upload.headers.get("X-Picket-UI")).toBe("1");
+    expect(upload.headers.get("Content-Type")).toBe("application/octet-stream");
+    upload.progress(4);
+    expect(within(panel).getByRole("progressbar", { name: "Upload" })).toHaveAttribute("value", "4");
+    expect(within(panel).getByRole("status")).toHaveTextContent("Uploading the file…");
+    upload.progress(FILE.size);
+    expect(within(panel).getByRole("status")).toHaveTextContent("Picket checks the plugin.");
+
+    await upload.answer();
+    const step = await within(panel).findByRole("group", { name: "Check before you install" });
+    expect(step).toHaveFocus();
+    expect(step).toHaveTextContent("Version1.5.0ReplacesVersion 1.4.0");
+    const effects = within(panel).getAllByRole("listitem").map((item) => item.textContent);
+    expect(effects).toEqual([
+      "ChangesReads from cdn.example instead of lists.example.The plugin’s defaults changed. It is checked again at once, with:" +
+        'API URL: not set → https://cdn.exampleKey: secret old-key → {"any":"Bearer secret new-key"}',
+      "API URL: not set → https://cdn.example",
+      'Key: secret old-key → {"any":"Bearer secret new-key"}',
+      "MovesReads from cdn.example instead of lists.example.",
+      "KeepsKeeps its settings. The plugin refuses its new defaults for it: region: none for asia",
+      "StaysStays as it is.",
+    ]);
+    expect(within(panel).getByText("Secrets would go to another host")).toBeInTheDocument();
+    // One paragraph for the one provider that has secrets.
+    const warning = within(panel).getByText("cdn.example", { selector: "strong" }).parentElement;
+    expect(warning).toHaveTextContent("Changes would read from cdn.example instead of lists.example. That host would get the secrets new-key and other.");
+    expect(within(panel).queryByText("Older than the installed one")).toBeNull();
+    expect(made("POST", "/plugin-uploads/up1/install")).toHaveLength(0);
+
+    fireEvent.click(within(panel).getByRole("button", { name: "Install" }));
+    await waitFor(() => expect(window.location.pathname).toBe("/plugins/example_list"));
+    expect(made("POST", "/plugin-uploads/up1/install")).toHaveLength(1);
+    // What was installed isn't dropped, and the plugins are read again.
+    expect(made("DELETE", "/plugin-uploads/up1")).toHaveLength(0);
+    expect(made("GET", "/plugins").length).toBeGreaterThan(1);
+    expect(screen.queryByRole("dialog", { name: "Upload plugin" })).toBeNull();
+  });
+
+  it("says when the file is older, and that a new plugin replaces none", async () => {
+    const { uploads } = setUp({ routes: [{ method: "PUT", path: "/plugin-uploads/up1", body: summary({ version: "1.3.0", older: true }) }] });
+    const first = renderLive("/new/plugins");
+    const panel = await uploadPanel();
+    await sendFile(panel);
+    await (await begun(uploads)).answer();
+    expect(await within(panel).findByText("Older than the installed one")).toBeInTheDocument();
+    expect(panel).toHaveTextContent("Version 1.3.0 would replace version 1.4.0.");
+    first.unmount();
+
+    const next = setUp({ routes: [{ method: "PUT", path: "/plugin-uploads/up1", body: summary({ module: "new_list", replaces: null }) }] });
+    renderLive("/new/plugins");
+    const again = await uploadPanel();
+    await sendFile(again);
+    await (await begun(next.uploads)).answer();
+    expect(await within(again).findByText("None. This plugin is new.")).toBeInTheDocument();
+    expect(again).toHaveTextContent("No provider uses it yet.");
+  });
+
+  it("has nothing to confirm when this very file is installed", async () => {
+    const { uploads, made } = setUp({ routes: [{ method: "PUT", path: "/plugin-uploads/up1", body: summary({ already_installed: true }) }] });
+    renderLive("/new/plugins");
+    const panel = await uploadPanel();
+    await sendFile(panel);
+    await (await begun(uploads)).answer();
+    expect(await within(panel).findByText(/This very file is installed and runs: example_list 1\.5\.0/)).toBeInTheDocument();
+    expect(within(panel).queryByRole("button", { name: "Install" })).toBeNull();
+    fireEvent.click(within(panel).getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(window.location.pathname).toBe("/plugins"));
+    expect(made("DELETE", "/plugin-uploads/up1")).toHaveLength(0);
+  });
+
+  it.each([
+    [413, "too_large", "a plugin's file has at most 200 MiB"],
+    [507, "no_room", "there isn't enough free space on Picket's drive for this file"],
+    [403, "uploads_off", "uploading plugins is switched off where this Picket is started"],
+  ])("shows a refusal before anything is sent (%i %s)", async (status, code, message) => {
+    const { uploads } = setUp({ routes: [{ method: "POST", path: "/plugin-uploads", body: () => refusal(status, code, message) }] });
+    renderLive("/new/plugins");
+    const panel = await uploadPanel();
+    await sendFile(panel).catch(() => undefined);
+    expect(await within(panel).findByRole("alert")).toHaveTextContent(message);
+    expect(uploads).toHaveLength(0);
+    // The file and the password are still there for another try.
+    expect(within(panel).getByText(/example_list-1\.5\.0/)).toBeInTheDocument();
+    expect(within(panel).getByLabelText("Your password")).toHaveValue("the password");
+  });
+
+  it("shows a wrong password at its field, empties it, and says when to try again after too many", async () => {
+    let status = 403;
+    setUp({
+      routes: [
+        {
+          method: "POST",
+          path: "/plugin-uploads",
+          headers: { "Retry-After": "120" },
+          body: () => (status === 403 ? refusal(403, "forbidden", "the password is wrong") : refusal(429, "too_many_requests", "too many wrong passwords")),
+        },
+      ],
+    });
+    renderLive("/new/plugins");
+    const panel = await uploadPanel();
+    await sendFile(panel).catch(() => undefined);
+    expect(await within(panel).findByRole("alert")).toHaveTextContent("the password is wrong");
+    const password = within(panel).getByLabelText("Your password");
+    expect(password).toHaveValue("");
+    await waitFor(() => expect(password).toHaveFocus());
+    status = 429;
+    await sendFile(panel).catch(() => undefined);
+    expect(await within(panel).findByText(/too many wrong passwords\. Try again in/)).toBeInTheDocument();
+  });
+
+  it.each([
+    ["plugin_unusable", "the file is a program for another processor"],
+    ["plugin_refuses", 'the plugin refuses the settings of "Example threats": url: not allowed'],
+  ])("shows why Core or the plugin refuses the file (%s)", async (code, message) => {
+    const { uploads } = setUp({ routes: [{ method: "PUT", path: "/plugin-uploads/up1", body: () => refusal(409, code, message) }] });
+    renderLive("/new/plugins");
+    const panel = await uploadPanel();
+    await sendFile(panel);
+    await (await begun(uploads)).answer();
+    expect(await within(panel).findByRole("alert")).toHaveTextContent(message);
+    expect(within(panel).getByRole("button", { name: "Upload" })).toBeEnabled();
+  });
+
+  it.each([
+    [404, "not_found", "this upload has ended: start again with the password"],
+    [409, "configuration_changed", "the configuration kept changing while the plugin checked it: try again"],
+  ])("goes back to the start when the installation is refused (%i %s)", async (status, code, message) => {
+    const { uploads } = setUp({ routes: [{ method: "POST", path: "/plugin-uploads/up1/install", body: () => refusal(status, code, message) }] });
+    renderLive("/new/plugins");
+    const panel = await uploadPanel();
+    await sendFile(panel);
+    await (await begun(uploads)).answer();
+    fireEvent.click(await within(panel).findByRole("button", { name: "Install" }));
+    const alert = await within(panel).findByRole("alert");
+    expect(alert).toHaveTextContent("Not installed");
+    expect(alert).toHaveTextContent(message);
+    // The password was used up with the upload.
+    expect(within(panel).getByLabelText("Your password")).toHaveValue("");
+  });
+
+  it("says in plain words that a broken connection can be tried again", async () => {
+    const { uploads, made } = setUp();
+    renderLive("/new/plugins");
+    const panel = await uploadPanel();
+    await sendFile(panel);
+    (await begun(uploads)).breakOff();
+    expect(await within(panel).findByRole("alert")).toHaveTextContent("The upload was interrupted. Nothing was installed. Try again.");
+    await waitFor(() => expect(made("DELETE", "/plugin-uploads/up1")).toHaveLength(1));
+  });
+
+  it("stops and drops the upload when it is cancelled while the file is sent", async () => {
+    const { uploads, made } = setUp();
+    renderLive("/new/plugins");
+    const panel = await uploadPanel();
+    await sendFile(panel);
+    const upload = await begun(uploads);
+    fireEvent.click(within(panel).getByRole("button", { name: "Cancel" }));
+    expect(upload.aborted).toBe(true);
+    await waitFor(() => expect(made("DELETE", "/plugin-uploads/up1")).toHaveLength(1));
+    expect(within(panel).getByRole("button", { name: "Upload" })).toBeInTheDocument();
+    expect(within(panel).queryByRole("alert")).toBeNull();
+  });
+
+  it("drops what was uploaded when the panel is left before it is installed", async () => {
+    const { uploads, made } = setUp();
+    renderLive("/new/plugins");
+    const panel = await uploadPanel();
+    await sendFile(panel);
+    await (await begun(uploads)).answer();
+    fireEvent.click(await within(panel).findByRole("button", { name: "Close" }));
+    const ask = await screen.findByRole("alertdialog");
+    expect(made("DELETE", "/plugin-uploads/up1")).toHaveLength(0);
+    fireEvent.click(within(ask).getByRole("button", { name: /discard/i }));
+    await waitFor(() => expect(made("DELETE", "/plugin-uploads/up1")).toHaveLength(1));
+    expect(window.location.pathname).toBe("/plugins");
+  });
+
+  it("installs what was confirmed also when the panel is closed meanwhile, and leaves the person where they are", async () => {
+    let done = () => {};
+    const waits = new Promise<void>((resolve) => {
+      done = resolve;
+    });
+    const { uploads, made } = setUp({
+      routes: [{ method: "POST", path: "/plugin-uploads/up1/install", body: () => waits.then(() => reply(204, undefined)) }],
+    });
+    renderLive("/new/plugins");
+    const panel = await uploadPanel();
+    await sendFile(panel);
+    await (await begun(uploads)).answer();
+    fireEvent.click(await within(panel).findByRole("button", { name: "Install" }));
+    fireEvent.click(await within(panel).findByRole("button", { name: "Close" }));
+    await waitFor(() => expect(window.location.pathname).toBe("/plugins"));
+    const reads = made("GET", "/plugins").length;
+    done();
+    await waitFor(() => expect(made("GET", "/plugins").length).toBeGreaterThan(reads));
+    expect(window.location.pathname).toBe("/plugins");
+    expect(made("DELETE", "/plugin-uploads/up1")).toHaveLength(0);
+  });
+
+  it("signs the page out when the session ends during the upload", async () => {
+    const { uploads } = setUp({
+      routes: [{ method: "PUT", path: "/plugin-uploads/up1", body: () => refusal(401, "session_expired", "sign in again") }],
+    });
+    renderLive("/new/plugins");
+    await sendFile(await uploadPanel());
+    await (await begun(uploads)).answer();
+    expect(await screen.findByRole("button", { name: "Sign in" })).toBeInTheDocument();
+  });
+
+  it("warns when the file that should replace a plugin is another one", async () => {
+    const { uploads } = setUp({ routes: [{ method: "PUT", path: "/plugin-uploads/up1", body: summary({ module: "other_list", replaces: null }) }] });
+    renderLive("/plugins/example_list");
+    fireEvent.click(await screen.findByRole("button", { name: "Replace" }));
+    const panel = await screen.findByRole("dialog", { name: "Replace example_list" });
+    await sendFile(panel);
+    await (await begun(uploads)).answer();
+    expect(await within(panel).findByText("This is another plugin")).toBeInTheDocument();
+    expect(panel).toHaveTextContent("It doesn’t replace example_list, which stays as it is.");
+  });
+});
+
+describe("removing a plugin", () => {
+  async function openRemoval() {
+    fireEvent.click(await screen.findByRole("button", { name: "Remove plugin" }));
+    return screen.findByRole("dialog", { name: "Remove example_list?" });
+  }
+
+  it("names the providers that will wait, and tells Core which ones the person saw", async () => {
+    const providers = [
+      { id: "a", name: "First" },
+      { id: "b", name: "Second" },
+      { id: "c", name: "Third" },
+    ];
+    const { made } = setUp({ items: [plugin({ providers })], routes: [{ method: "DELETE", path: "/plugins/example_list", status: 204 }] });
+    renderLive("/plugins/example_list/settings");
+    const dialog = await openRemoval();
+    expect(dialog).toHaveTextContent("These providers will wait until the plugin is uploaded again: First, Second and Third.");
+    expect(within(dialog).getByRole("button", { name: "Remove" })).toBeDisabled();
+    fireEvent.change(within(dialog).getByLabelText("Your password"), { target: { value: "the password" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Remove example_list?" })).toBeNull());
+    expect(made("DELETE", "/plugins/example_list")[0]?.body).toEqual({ password: "the password", providers: ["a", "b", "c"] });
+    // Its providers wait for it, so its page stays.
+    expect(window.location.pathname).toBe("/plugins/example_list/settings");
+  });
+
+  it("goes back to the list when nobody uses it", async () => {
+    let items = [plugin({ providers: [] })];
+    mockApi([
+      { path: "/plugins", body: () => ({ uploads_allowed: true, max_size: 200 << 20, items }) },
+      {
+        method: "DELETE",
+        path: "/plugins/example_list",
+        body: () => {
+          items = [];
+          return reply(204, undefined);
+        },
+      },
+    ]);
+    renderLive("/plugins/example_list/settings");
+    const dialog = await openRemoval();
+    expect(dialog).toHaveTextContent("No provider uses this plugin.");
+    fireEvent.change(within(dialog).getByLabelText("Your password"), { target: { value: "the password" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(window.location.pathname).toBe("/plugins"));
+    expect(await screen.findByText(/No plugins yet\./)).toBeInTheDocument();
+  });
+
+  it("shows why it was refused, and the provider that uses it by now", async () => {
+    let items = [plugin()];
+    mockApi([
+      { path: "/plugins", body: () => ({ uploads_allowed: true, max_size: 200 << 20, items }) },
+      {
+        method: "DELETE",
+        path: "/plugins/example_list",
+        body: () => {
+          items = [plugin({ providers: [...plugin().providers, { id: "late", name: "Late list" }] })];
+          return refusal(409, "in_use", 'the provider "Late list" uses the plugin too: look at it again');
+        },
+      },
+    ]);
+    renderLive("/plugins/example_list/settings");
+    const dialog = await openRemoval();
+    expect(dialog).toHaveTextContent("This provider will wait until the plugin is uploaded again: Example threats.");
+    fireEvent.change(within(dialog).getByLabelText("Your password"), { target: { value: "the password" } });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+      await Promise.resolve();
+    });
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent('the provider "Late list" uses the plugin too');
+    await waitFor(() => expect(dialog).toHaveTextContent("Example threats and Late list"));
+  });
+});

@@ -58,7 +58,7 @@ describe("provider background checks, unread/incomplete status, SQS details, and
     await waitFor(() => expect(row).toHaveTextContent("Waiting for plugin"));
     const panel = await waitFor(inspectorPanel);
     expect(await within(panel).findByText("Waiting for its plugin")).toBeVisible();
-    expect(within(panel).getByText(`${waiting}.`)).toBeVisible();
+    expect(within(panel).getByText("The plugin \"example_list\" isn't there.")).toBeVisible();
     expect(within(panel).getByRole("button", { name: "Check now" })).toHaveAttribute("aria-disabled", "true");
 
     fireEvent.click(within(panel).getByRole("tab", { name: "Settings" }));

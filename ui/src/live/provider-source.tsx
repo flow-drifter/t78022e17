@@ -1,12 +1,16 @@
 import type { ReactNode } from "react";
 import { useSecrets } from "@/api/queries/core";
 import { useEntities } from "@/api/queries/entities";
+import { useDownloadModules } from "@/api/queries/lists";
 import type { FeedProviderDef, ProxyDef, ResolvedView, SecretView } from "@/api/types";
 import { deepEqual, merge3 } from "@/lib/merge";
+import { applyPluginEdits, pluginConfigErrors, type PluginEdits } from "@/lib/plugin-config";
 import { LITERAL_HEADERS, schemedReference, schemedSecretOf } from "@/lib/secret-refs";
 import { ARCHIVE_FORMATS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { Choice, FactList, InheritedField, MultiChoice, Note, Toggle, type Dependency } from "../../console/primitives";
+import { PluginSettings, WaitingSettings } from "../../console/plugin-form";
+import { Choice, HeaderLink, InheritedField, MultiChoice, Note, Toggle, type Dependency } from "../../console/primitives";
+import type { LinkProps } from "../../console/routes";
 import { FIELD_HELP } from "./field-help";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
@@ -69,6 +73,8 @@ export interface SourceDraft {
   config?: Partial<Record<SourceField, string>>;
   resetConfig?: readonly string[];
   misp?: MispDraft;
+  /** The edited settings of a plugin's module. */
+  plugin?: PluginEdits;
   pendingAuthScheme?: string;
   headers?: { base: Record<string, unknown>; rows: Header[] };
   proxy?: string;
@@ -85,14 +91,7 @@ export interface SourceInheritance {
 
 export function isSourceDraftDirty(draft: SourceDraft | undefined): boolean {
   if (!draft) return false;
-  return (
-    Boolean(draft.config && Object.keys(draft.config).length > 0) ||
-    Boolean(draft.resetConfig && draft.resetConfig.length > 0) ||
-    Boolean(draft.misp && Object.keys(draft.misp).length > 0) ||
-    draft.headers !== undefined ||
-    draft.proxy !== undefined ||
-    draft.trust_store !== undefined
-  );
+  return hasSourceConfigEdits(draft) || draft.proxy !== undefined || draft.trust_store !== undefined;
 }
 
 function literal(name: string) {
@@ -174,9 +173,11 @@ export function validateProviderSourceDraft(
     requireFields?: boolean;
     proxies?: readonly ProxyDef[];
     proxiesConfirmed?: boolean;
+    /** The description of a plugin's settings. */
+    schema?: unknown;
   } = {},
 ): Record<string, string> {
-  const { requireFields = false, proxies, proxiesConfirmed = false } = opts;
+  const { requireFields = false, proxies, proxiesConfirmed = false, schema } = opts;
   const errors: Record<string, string> = {};
   const saved = asRecord(provider.config);
 
@@ -190,6 +191,8 @@ export function validateProviderSourceDraft(
     errors["config.types"] = "Select at least one MISP attribute type.";
   }
 
+  Object.assign(errors, pluginConfigErrors(schema, saved, draft.plugin ?? {}, requireFields));
+
   const proxyError = coreProxyProblem(draft.proxy ?? provider.proxy ?? "", proxies ?? [], proxiesConfirmed);
   if (proxyError) errors.proxy = proxyError;
   return errors;
@@ -200,6 +203,7 @@ function hasSourceConfigEdits(draft: SourceDraft): boolean {
     Boolean(draft.config && Object.keys(draft.config).length > 0) ||
     Boolean(draft.resetConfig && draft.resetConfig.length > 0) ||
     Boolean(draft.misp && Object.keys(draft.misp).length > 0) ||
+    Boolean(draft.plugin && Object.keys(draft.plugin).length > 0) ||
     draft.headers !== undefined
   );
 }
@@ -217,7 +221,7 @@ function applyMispEdits(changes: Record<string, unknown>, misp: MispDraft | unde
 // Apply only edits to Core's latest stored intent. A preset's effective URL, branch
 // or headers must not become overrides just because another field was edited.
 export function applySource(stored: FeedProviderDef, draft: SourceDraft): FeedProviderDef {
-  const { config, resetConfig, misp, headers, ...route } = draft;
+  const { config, resetConfig, misp, headers, plugin, ...route } = draft;
   const next = { ...stored };
   if (route.proxy !== undefined) next.proxy = route.proxy || null;
   if (route.trust_store !== undefined) next.trust_store = route.trust_store || null;
@@ -228,7 +232,7 @@ export function applySource(stored: FeedProviderDef, draft: SourceDraft): FeedPr
   for (const [key, raw] of Object.entries(config ?? {})) changes[key] = configValue(stored.module, key, raw);
   applyMispEdits(changes, misp);
   if (headers) changes.headers = merge3(headers.base, headerMap(headers.rows), asRecord(changes.headers));
-  next.config = changes;
+  next.config = applyPluginEdits(changes, plugin ?? {});
   return next;
 }
 
@@ -777,25 +781,65 @@ function wrapMaybeInherited(
   );
 }
 
-function WaitingSource({ config, waiting }: Readonly<{ config: Record<string, unknown>; waiting: string }>) {
+/** The settings of a plugin's module. Built-in modules have their own fields. */
+function PluginSource({
+  saved,
+  draft,
+  schema,
+  secrets,
+  secretsConfirmed,
+  inheritance,
+  fieldErrors,
+  onChange,
+  onOpenNested,
+}: Readonly<{
+  saved: Record<string, unknown>;
+  draft: SourceDraft;
+  schema: unknown;
+  secrets: readonly SecretView[] | undefined;
+  secretsConfirmed: boolean;
+  inheritance: SourceInheritance | undefined;
+  fieldErrors: Record<string, string>;
+  onChange: (next: SourceDraft) => void;
+  onOpenNested: ((request: Dependency) => void) | undefined;
+}>) {
+  const fromPreset = (key: string) =>
+    provenanceEntriesFor(inheritance?.provenance, key).some((p) => p.source === "preset" || p.inherited_from === "preset");
   return (
-    <>
-      <Note title="Source settings can't be changed now">
-        <p>{escapeControl(waiting)}. It has to check every change of these settings.</p>
-      </Note>
-      <FactList
-        rows={Object.entries(config).map(([key, value]) => ({
-          label: escapeControl(key),
-          value: escapeControl(typeof value === "string" ? value : JSON.stringify(value)),
-        }))}
-      />
-    </>
+    <PluginSettings
+      schema={schema}
+      config={saved}
+      stored={inheritance?.storedConfig}
+      inherited={inheritance?.inheritedConfig ?? {}}
+      fromPreset={fromPreset}
+      draft={{ edits: draft.plugin ?? {}, reset: draft.resetConfig ?? [] }}
+      errors={fieldErrors}
+      secret={({ label, value, optional, onChange: choose }) => (
+        <CredentialSelect
+          label={label}
+          raw={value}
+          rememberedScheme=""
+          optional={optional}
+          secrets={secrets}
+          secretsConfirmed={secretsConfirmed}
+          onChangeValue={choose}
+          onOpenNested={onOpenNested}
+        />
+      )}
+      onChange={({ edits, reset }) => {
+        const next: SourceDraft = { ...draft, plugin: edits, resetConfig: reset };
+        if (Object.keys(edits).length === 0) delete next.plugin;
+        if (reset.length === 0) delete next.resetConfig;
+        onChange(next);
+      }}
+    />
   );
 }
 
 export function ProviderSource({
   provider,
   waiting,
+  pluginLink,
   draft,
   onChange,
   inheritance,
@@ -805,6 +849,8 @@ export function ProviderSource({
   provider: FeedProviderDef;
   /** Why its plugin can't accept a change now: the settings are shown only. */
   waiting?: string | null;
+  /** Leads to the page of the provider's plugin. */
+  pluginLink?: LinkProps;
   draft: SourceDraft;
   onChange: (next: SourceDraft) => void;
   inheritance?: SourceInheritance;
@@ -814,6 +860,7 @@ export function ProviderSource({
   const { module, config } = provider;
   const saved = asRecord(config);
   const secrets = useSecrets();
+  const pluginModule = useDownloadModules().data?.find((m) => m.id === module && m.plugin);
   const proxies = useEntities("proxies");
   const stores = useEntities("trust-stores");
   const secretsConfirmed = secrets.isSuccess;
@@ -909,7 +956,27 @@ export function ProviderSource({
 
   return (
     <>
-      {waiting && <WaitingSource config={saved} waiting={waiting} />}
+      {waiting && (
+        <WaitingSettings
+          config={saved}
+          waiting={waiting}
+          action={pluginLink && <HeaderLink label="Open plugin" link={pluginLink} />}
+        />
+      )}
+      {!waiting && pluginModule && (
+        <PluginSource
+          key={module}
+          saved={saved}
+          draft={draft}
+          schema={pluginModule.config_schema}
+          secrets={secrets.data}
+          secretsConfirmed={secretsConfirmed}
+          inheritance={inheritance}
+          fieldErrors={fieldErrors}
+          onChange={onChange}
+          onOpenNested={onOpenNested}
+        />
+      )}
       {module === "github" && (
         <>
           {renderTextField("owner", "Repository owner", "org-name")}

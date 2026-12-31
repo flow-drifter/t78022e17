@@ -3,6 +3,7 @@ import { dnsGroups, groupSettings, validateDnsGroups } from "./dns-groups";
 import { timestamp, relativeTime } from "./time";
 import { EndpointHealth, Failover, ServerList } from "./upstreams";
 import { validateConnection, ProxyHealth, QueueHealth } from "./connections";
+import { DemoPluginSettings, savedPluginValue } from "./plugin-details";
 import { ProviderFiles, ProviderOverview } from "./providers";
 import { parseCoreDuration } from "../src/lib/duration";
 import { Schedule, scheduleProblem } from "./schedule";
@@ -13,9 +14,11 @@ import { presetOperators } from "../src/test/net-model";
 import { Database, Plus, X, Settings, FlaskConical, ListFilter, KeyRound, ListOrdered } from "lucide-react";
 import { icons } from "./icons";
 import { MAX_TTL_S, scopeRefusal } from "../src/features/lookup-providers/policy";
+import { moduleLabel } from "../src/lib/plugins";
 import { escapeControl } from "../src/lib/text";
 import { required } from "../demo/required";
 import { isIpAddress } from "../src/lib/ip";
+import { secretNameOf, secretReference } from "../src/lib/secret-refs";
 import { useDraftId, Duplicate, DeleteResource, InlineEdit, MembershipChoices, NameCard, listedAt, showRefused } from "./actions";
 import {
   Choice,
@@ -40,7 +43,7 @@ import {
 } from "./shared";
 import { SearchChoice } from "./primitives";
 import { FieldError } from "./setting-focus";
-import { catalogPages, fieldName, LIFETIME_HINT, newKind, ruleId, specs, yes, type Area, type Field, type Entry, type Values } from "./catalog";
+import { catalogPages, fieldName, isPluginSource, LIFETIME_HINT, newKind, ruleId, specs, yes, type Area, type Field, type Entry, type Values } from "./catalog";
 import type { DetailProps } from "./inventory";
 
 const providerName = /^[a-z0-9._-]{1,64}$/;
@@ -410,6 +413,7 @@ function validateGitLab(draft: Values) {
 
 function validateProviderSave(values: Values, draft: Values) {
   validateHeader(values);
+  if (isPluginSource(draft.source)) return;
   if (draft.source === "HTTP") {
     validateHttpsUrl("Download URL", String(draft.url), "Enter an HTTPS download URL without credentials.");
     return;
@@ -543,9 +547,15 @@ function referenceFieldRows(params: {
   data: DetailProps["data"];
   coreProxy: boolean;
   lookupGroups?: ReturnType<typeof dnsGroups>;
+  current: string;
 }) {
-  const { f, scopedBundles, data, coreProxy, lookupGroups } = params;
+  const { f, scopedBundles, data, coreProxy, lookupGroups, current } = params;
   if (f.type === "bundles") return scopedBundles;
+  if (f.key === "source") {
+    // A plugin that waits can't check a new provider's settings.
+    const plugins = data.plugins.filter((p) => !p.waiting || p.module === current);
+    return [...(f.options ?? []).map((id) => ({ id, name: id })), ...plugins.map((p) => ({ id: p.module, name: moduleLabel(p.module, true) }))];
+  }
   if (!f.ref) return (f.options ?? []).map((id) => ({ id, name: id }));
   return data[f.ref].filter(
     (r) =>
@@ -606,7 +616,7 @@ function ReferenceFieldControl({
   const { data, go } = ctx;
   const ref = f.type === "bundles" ? "bundles" : f.ref;
   const create = buildDependencyCreate(f, page, coreProxy, ctx.createDependency);
-  const rows = referenceFieldRows({ f, scopedBundles, data, coreProxy, lookupGroups });
+  const rows = referenceFieldRows({ f, scopedBundles, data, coreProxy, lookupGroups, current: value });
   const options: ChoiceOption[] = rows.map((r) => ({ value: r.id, label: r.name }));
   if (f.optional) options.unshift({ value: "", label: f.empty ?? (f.ref === "stores" ? "Mozilla roots" : "None") });
   const emptySummary = draft[f.key]?.length ? undefined : f.empty;
@@ -920,8 +930,11 @@ function validateCatalogPageSave(params: {
   presetRules: NonNullable<Entry["rules"]>;
   data: DetailProps["data"];
   dependency?: Dependency;
+  /** The settings that a plugin describes. */
+  schema: unknown;
+  isNew: boolean;
 }) {
-  const { page, id, name, problem, draft, own, baseline, definitions, includedCount, customRules, presetRules, data, dependency } = params;
+  const { page, id, name, problem, draft, own, baseline, definitions, includedCount, customRules, presetRules, data, dependency, schema, isNew } = params;
   if (problem) throw new Error(problem);
   if (page === "upstreams" && !isIpAddress(String(draft.ip))) throw new FieldError("IP address", "Enter an IPv4 or IPv6 address.");
   if (page === "zones" && data.zones.some((z) => z.id !== id && z.values.zone === draft.zone)) {
@@ -936,6 +949,7 @@ function validateCatalogPageSave(params: {
     values.operator = values.operator.toLowerCase();
   }
   if (page === "providers") validateProviderSave(values, draft);
+  if (isPluginSource(draft.source)) values.pluginConfig = savedPluginValue(schema, draft.pluginConfig, isNew);
   const rules = validateLookupSave(page, data, { ...baseline, ...values }, customRules, presetRules);
   if (dependency?.coreRequired && draft.core !== "Yes") throw new Error("This proxy must be reachable from Core.");
   validateDnsRoutingSave({ page, id, name, draft, data, dependency });
@@ -1188,7 +1202,7 @@ export function CatalogEditor({
   function save() {
     const { values, rules } = validateCatalogPageSave({
       page, id, name, problem, draft, own, baseline, definitions,
-      includedCount: included.length, customRules, presetRules, data, dependency,
+      includedCount: included.length, customRules, presetRules, data, dependency, schema: demo.plugins.schema, isNew: !item,
     });
     const title = name.trim();
     const savedRules = isDns ? rules : undefined;
@@ -1230,6 +1244,28 @@ export function CatalogEditor({
     }
     if (field.key === "pattern" || field.key === "omit") {
       return <PatternRows key={field.key} field={field} rows={draft[field.key] ?? []} saved={item && (initial[field.key] ?? [])} change={change} />;
+    }
+    if (field.type === "plugin") {
+      return (
+        <DemoPluginSettings
+          key={field.key}
+          isNew={!item}
+          module={String(draft.source)}
+          waiting={item?.waiting}
+          value={value}
+          ctx={ctx}
+          secret={({ label, value: reference, optional, onChange }) => (
+            <Choice
+              label={label}
+              value={secretNameOf(reference) ?? ""}
+              options={[{ value: "", label: optional ? "None" : "Choose a secret" }, ...data.secrets.map((s) => ({ value: s.id, label: s.name }))]}
+              create={{ page: "secrets", open: ctx.createDependency }}
+              onChange={(id) => onChange(id && secretReference(id))}
+            />
+          )}
+          onChange={change}
+        />
+      );
     }
     if (field.key === "schedule") {
       return <Schedule key={field.key} label={field.label} value={value} edited={edited} onChange={change} />;

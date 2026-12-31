@@ -15,6 +15,7 @@ import zlib, { gzipSync } from "node:zlib";
 import { chromium } from "playwright-core";
 
 const CORE_BIN = process.env.PICKET_CORE_BIN || path.resolve(import.meta.dirname, "../../target/debug/picket-core");
+const PLUGIN_BIN = process.env.PICKET_PLUGIN_BIN || path.resolve(import.meta.dirname, "../../target/debug/picket-plugin-tests");
 const DIST_INDEX = path.resolve(import.meta.dirname, "../dist/index.html");
 const TMP_BASE = process.env.TMPDIR || process.env.RUNNER_TEMP || path.resolve(import.meta.dirname, "../../target/tmp");
 const MAX_STARTUP_BUFFER = 16 * 1024;
@@ -6213,6 +6214,89 @@ test("provider files reject stale source writes across concurrent sessions and r
   assert.equal(feedsAfter[0].file, "dir/keep.txt");
   assert.equal(feedsAfter[0].format, "adblock");
   await pageA.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("uploads a plugin, uses, replaces and removes it, and uploads it again in a browser against real picket-core", async (t) => {
+  const program = await readFile(PLUGIN_BIN);
+  const { core, browser } = await startTestEnvironment(t, "live-core-plugins-", { env: { PICKET_ALLOW_PLUGIN_UPLOADS: "1" } });
+  // The test program takes its module and version from the end of its file.
+  const fileOf = async (version) => {
+    const file = path.join(core.dataDir, "..", `${path.basename(core.dataDir)}-example-${version}`);
+    await writeFile(file, Buffer.concat([program, Buffer.from(`\nplugin example_list ${version}`)]));
+    t.after(() => rm(file, { force: true }));
+    return file;
+  };
+  const page = await browser.newPage({ ignoreHTTPSErrors: true });
+  page.setDefaultTimeout(20_000);
+  await page.goto(core.adminUrl);
+  const password = "plugins-test-only";
+  await completeFirstRunLogin(page, core, password);
+  const api = (method, route, body) => apiJson(page, method, core.adminUrl + "/api/ui/v1" + route, body);
+  const { caCertPem, keyPem, certPem } = await generateLoopbackTlsCert(core.dataDir, "plugin-list");
+  const server = https.createServer({ key: keyPem, cert: certPem }, (_req, res) => res.end("one.example\n"));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    server.close();
+    server.closeAllConnections();
+  });
+  await api("POST", "/trust-stores", { id: "list-ca", name: "List CA", pem: caCertPem, mozilla_roots: false });
+
+  async function upload(version) {
+    await page.goto(core.adminUrl + "/new/plugins");
+    const panel = page.getByRole("dialog", { name: "Upload plugin" });
+    await panel.getByLabel("Plugin file").setInputFiles(await fileOf(version));
+    await panel.getByLabel("Your password").fill(password);
+    await panel.getByRole("button", { name: "Upload", exact: true }).click();
+    await panel.getByText("Check before you install").waitFor();
+    const summary = await panel.innerText();
+    await panel.getByRole("button", { name: "Install", exact: true }).click();
+    await page.waitForURL(/\/plugins\/example_list/);
+    return summary;
+  }
+  assert.match(await upload("1.0.0"), /1\.0\.0/);
+  // Its module is there for a new provider, with a form of its own.
+  await page.goto(core.adminUrl + "/new/feed-providers");
+  const create = page.getByRole("dialog", { name: "New feed provider" });
+  await create.getByRole("textbox", { name: "Name", exact: true }).fill("Listed");
+  await create.getByRole("combobox", { name: "Module" }).click();
+  await page.getByRole("option", { name: "example_list · plugin" }).click();
+  await create.getByRole("textbox", { name: /^URL/ }).fill("ftp://127.0.0.1/list");
+  const submit = create.getByRole("button", { name: /^(Create|Add)/ });
+  await submit.click();
+  await create.getByText(/https/).first().waitFor();
+  assert.deepEqual((await api("GET", "/feed-providers")).items.filter((p) => p.module === "example_list"), []);
+  await create.getByRole("textbox", { name: /^URL/ }).fill(`https://127.0.0.1:${server.address().port}/list`);
+  await submit.click();
+  const provider = await waitUntil("the provider", async () =>
+    (await api("GET", "/feed-providers")).items.find((p) => p.module === "example_list"));
+  await api("PUT", `/feed-providers/${provider.id}`, {
+    ...provider, trust_store: "list-ca", files: [{ match: "domains.txt", feed: { format: "plain" } }],
+  });
+  const first = await waitUntil("the first check", async () => {
+    const all = (await api("GET", `/feed-providers/${provider.id}/checks`)).items;
+    return all[0]?.ok ? all : null;
+  });
+  assert.ok(first.length > 0);
+
+  const replaced = await upload("2.0.0");
+  assert.match(replaced, /Version 1\.0\.0/);
+  assert.match(replaced, /Listed/);
+  assert.equal((await api("GET", "/plugins")).items[0].version, "2.0.0");
+
+  await page.getByRole("tab", { name: "Settings" }).click();
+  await page.getByRole("button", { name: "Remove plugin" }).click();
+  const removal = page.getByRole("dialog", { name: "Remove example_list?" });
+  assert.match(await removal.innerText(), /Listed/);
+  await removal.getByLabel("Your password").fill(password);
+  await removal.getByRole("button", { name: "Remove", exact: true }).click();
+  await removal.waitFor({ state: "hidden" });
+  await page.goto(`${core.adminUrl}/feed-providers/${provider.id}`);
+  await page.getByText("Waiting for its plugin").first().waitFor();
+  await page.getByRole("link", { name: "Open plugin" }).first().click();
+  await page.waitForURL(/\/plugins\/example_list/);
+  await upload("2.0.0");
+  assert.equal((await api("GET", `/feed-providers/${provider.id}/status`)).waiting, null);
 });
 
 describe("embedded live core", { concurrency: 3 }, () => {

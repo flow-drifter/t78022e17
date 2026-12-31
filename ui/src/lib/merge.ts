@@ -61,3 +61,7 @@ export function merge3Together<T extends object>(base: T, mine: T, theirs: T, to
   const side = together.some((k) => !deepEqual(mine[k], base[k])) ? mine : theirs;
   return { ...merge3(base, mine, theirs), ...Object.fromEntries(together.map((k) => [k, side[k]])) };
 }
+
+export function omitKey<T>(obj: Readonly<Record<string, T>>, key: string): Record<string, T> {
+  return Object.fromEntries(Object.entries(obj).filter(([k]) => k !== key));
+}
