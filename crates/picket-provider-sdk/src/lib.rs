@@ -61,6 +61,19 @@ pub use user_agent::user_agent;
 #[cfg(feature = "lookup")]
 pub use common::*;
 
+/// An error as its whole text: what a host records of it.
+#[cfg(feature = "lookup")]
+mod error_text {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(crate) fn serialize<S: Serializer>(e: &anyhow::Error, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(&format_args!("{e:#}"))
+    }
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<anyhow::Error, D::Error> {
+        Ok(anyhow::Error::msg(String::deserialize(d)?))
+    }
+}
+
 #[cfg(feature = "lookup")]
 mod common {
     use schemars::JsonSchema;

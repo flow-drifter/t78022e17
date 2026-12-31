@@ -301,19 +301,7 @@ pub enum CheckError {
     #[error(transparent)]
     OverDownloadLimit(OverDownloadLimit),
     #[error("{0:#}")]
-    Failed(#[serde(with = "error_text")] anyhow::Error),
-}
-
-/// An error as its whole text: what a host records of it.
-mod error_text {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub(super) fn serialize<S: Serializer>(e: &anyhow::Error, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_str(&format_args!("{e:#}"))
-    }
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<anyhow::Error, D::Error> {
-        Ok(anyhow::Error::msg(String::deserialize(d)?))
-    }
+    Failed(#[serde(with = "crate::error_text")] anyhow::Error),
 }
 
 impl From<anyhow::Error> for CheckError {

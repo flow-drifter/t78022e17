@@ -26,6 +26,7 @@ use crate::time::Timestamp;
 use crate::upstream::UpstreamProtocol;
 use bytes::Bytes;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use std::sync::PoisonError;
 use tokio_util::sync::CancellationToken;
 
@@ -93,7 +94,7 @@ pub trait HttpClient: Send + Sync {
 // DNS servers
 
 /// A DNS server a provider names (providers.md §5 `dns`), by IP: never resolved.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DnsServer {
     pub transport: UpstreamProtocol,
     pub ip: IpAddr,
@@ -131,7 +132,7 @@ impl fmt::Debug for DnsServer {
 }
 
 /// Why a DNS server gave no answer.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
 pub enum DnsClientError {
     #[error("timed out")]
     Timeout,
@@ -261,10 +262,32 @@ impl LookupCtx {
         }
     }
 
+    /// The same provider context for one call, whose caller may have said when it drops it.
+    #[cfg(feature = "plugin")]
+    pub(crate) fn for_call(&self, deadline: Option<tokio::time::Instant>) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            deadline,
+        }
+    }
+
     /// When the caller drops this call, if it said: a module that tries several servers in turn
     /// fits its per-server timeouts into the time left (providers.md §5 `dns` "Transport").
     pub fn deadline(&self) -> Option<tokio::time::Instant> {
         self.deadline
+    }
+
+    /// What a host that runs the module in another process answers it from.
+    pub fn connections(&self) -> Connections {
+        Connections {
+            http: self.shared.http.clone(),
+            dns: self.shared.dns.clone(),
+        }
+    }
+
+    /// The wall clock, for the same.
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        self.shared.clock.clone()
     }
 
     /// The lookup provider's id (not the module id).

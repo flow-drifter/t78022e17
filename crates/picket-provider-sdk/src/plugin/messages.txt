@@ -1,9 +1,17 @@
-{"picket_plugin":1}
+{"picket_plugin":2}
 {"Job":"DescribeModule"}
 {"Job":{"DescribeConfig":{"config":{"url":"u"}}}}
+{"Job":{"DescribeSettings":{"config":{"url":"u"}}}}
+{"Job":"Lookups"}
 {"Job":{"Check":{"ctx":{"provider":"p","max_download":1,"now":"2026-12-31T10:00:00.500Z","last_ok":"2026-12-31T10:00:00.500Z","new_files":2,"sqs":{"messages":[{"id":"m","body":"{}","sent_at":"2026-12-31T10:00:00.500Z","message_group_id":"g","received_at":"2026-12-31T10:00:00.500Z","attributes":{"raw":{"data_type":"Binary","value":{"Binary":[0,255]}},"text":{"data_type":"String","value":{"String":"s"}}}}],"truncated":false},"secrets":{"key":"k"}},"config":{"url":"u"},"state":[null],"feeds":[{"file":"f","last":{"updated_at":"2026-12-31T10:00:00.500Z","version":"v","state":null}}],"select":["*"]}}}
 {"Job":{"History":{"ctx":{"provider":"p","max_download":1,"now":"2026-12-31T10:00:00.500Z","last_ok":null,"new_files":null,"sqs":null,"secrets":{"key":"k"}},"config":{"url":"u"},"file":"f"}}}
 {"Job":{"Maintain":{"ctx":{"provider":"p","max_download":1,"now":"2026-12-31T10:00:00.500Z","last_ok":"2026-12-31T10:00:00.500Z","new_files":2,"sqs":null,"secrets":{"key":"k"}},"config":{"url":"u"},"task":"t"}}}
+{"Lookups":{"Provider":{"provider":2,"name":"p","config":{"url":"u"},"secrets":{"key":"k"}}}}
+{"Lookups":{"Forget":{"provider":2}}}
+{"Lookups":{"Call":{"call":1,"provider":2,"names":["a.test"],"batch":false,"left":{"secs":1,"nanos":500000000}}}}
+{"Lookups":{"Call":{"call":1,"provider":2,"names":["a.test"],"batch":false,"left":null}}}
+{"Lookups":{"Cancel":{"call":1}}}
+{"Lookups":"Ping"}
 {"Ask":{"id":0,"question":{"Http":{"method":"POST","url":"https://lists.example/a","headers":[[["x-key","k"],true]],"body":true,"on_redirect":"Follow"}}}}
 {"Ask":{"id":1,"question":{"Http":{"method":"GET","url":"https://lists.example/","headers":[],"body":false,"on_redirect":"Return"}}}}
 {"Ask":{"id":2,"question":{"More":{"of":1}}}}
@@ -23,6 +31,8 @@
 {"Ask":{"id":16,"question":"Tasks"}}
 {"Ask":{"id":17,"question":{"Schedule":["t",{"at":"2026-12-31T10:00:00.500Z","every":{"secs":90,"nanos":500000000}}]}}}
 {"Ask":{"id":18,"question":{"CancelTask":"t"}}}
+{"Ask":{"id":19,"question":{"LookupHttp":{"provider":2,"request":{"method":"GET","url":"https://api.example/","headers":[],"body":false,"on_redirect":"Follow"},"timeout":{"secs":2,"nanos":0},"max_body":5}}}}
+{"Ask":{"id":20,"question":{"Dns":{"provider":2,"server":{"transport":"dot","ip":"192.0.2.1","port":853,"tls_host":"dns.example","trust_store":null,"mozilla_roots":true,"path":null,"proxy":null},"timeout":{"secs":2,"nanos":0}}}}}
 {"Answer":{"id":0,"answer":{"Ok":{"headers":[["x-a","ä"]],"redirects":1,"status":200,"url":"https://lists.example/a"}}}}
 {"Answer":{"id":1,"answer":{"Err":{"Http":{"Transport":"t"}}}}}
 {"Answer":{"id":2,"answer":{"Http":{"Timeout":"t"}}}}
@@ -46,8 +56,27 @@
 {"Answer":{"id":20,"answer":{"Invalid":"i"}}}
 {"Answer":{"id":21,"answer":"Gone"}}
 {"Answer":{"id":22,"answer":{"Unavailable":"u"}}}
+{"Answer":{"id":23,"answer":{"headers":[["x-a","b"]],"status":200}}}
+{"Answer":{"id":24,"answer":{"Ok":null}}}
+{"Answer":{"id":25,"answer":"Timeout"}}
+{"Answer":{"id":26,"answer":{"Connect":"c"}}}
+{"Answer":{"id":27,"answer":{"Transport":"t"}}}
+{"Answer":{"id":28,"answer":"TooLarge"}}
+{"Answer":{"id":29,"answer":{"RouteUnavailable":"r"}}}
 {"Over":{"id":1}}
+"Alive"
+{"Found":{"call":0,"answers":{"Ok":[["a.test",{"verdict":{"Block":{"score":0.5,"reason":"r"}},"detail":{"score":9}}],["b.test",{"verdict":"Clean","detail":null}]]}}}
+{"Found":{"call":1,"answers":{"Ok":[["a.test",{"verdict":"Unknown","detail":null}]]}}}
+{"Found":{"call":2,"answers":{"Err":{"Rejected":{"retry_after":{"secs":7,"nanos":0}}}}}}
+{"Found":{"call":3,"answers":{"Err":{"Refused":{"retry_after":null,"message":"m"}}}}}
+{"Found":{"call":4,"answers":{"Err":{"InvalidCredentials":"i"}}}}
+{"Found":{"call":5,"answers":{"Err":{"RouteUnavailable":"r"}}}}
+{"Found":{"call":6,"answers":{"Err":{"Failed":"outer: inner"}}}}
+{"Found":{"call":7,"answers":{"Err":{"Other":"o"}}}}
 {"Done":{"Module":{"module":{"id":"m","config_schema":{"type":"object"},"receives_sqs_messages":true,"lists_files":true,"fixed_file":"f","default_files":[["f",{}]],"formats":["plain"],"default_feed":{},"max_concurrent":2,"keeps_slot_while_downloading":true},"version":"1.0.0"}}}
+{"Done":{"LookupModule":{"module":{"id":"m","config_schema":{"type":"object"}},"version":"1.0.0"}}}
+{"Done":{"Settings":{"Ok":{"batch":{"max_size":2,"max_wait_ms":3},"self_test":{"name":"a.test","expect":"block","cron":"0 * * * *"}}}}}
+{"Done":{"Settings":{"Err":"no"}}}
 {"Done":{"Config":{"Ok":{"config":{},"notice":"n","location":"l","epoch_key":"e","pause_scope":"s","can_list":true,"fixed_file":null,"default_files":[]}}}}
 {"Done":{"Config":{"Err":"no"}}}
 {"Done":{"Check":{"check":{"Ok":{"state":{},"files":[["a",{"Ok":{"Unchanged":{"state":null,"observed":[{"Exact":"2026-12-31T10:00:00.500Z"},{"Interval":{"lo":"2026-12-31T10:00:00.500Z","hi":"2026-12-31T10:00:00.500Z"}}],"bytes":1,"method":"m"}}}],["changed",{"Ok":{"Changed":{"updated_at":"2026-12-31T10:00:00.500Z","version":"v","state":null,"change_times":[],"file":{"name":"list","blake3":"b","sha256":"","size":5},"bytes":1,"method":"m"}}}],["b",{"Err":"Missing"}],["c",{"Err":"NothingDownloaded"}],["d",{"Err":{"RouteUnavailable":"r"}}],["e",{"Err":{"OverDownloadLimit":1}}],["f",{"Err":{"Failed":"outer: inner"}}]],"listing":{"files":["a"],"whole":true,"adds":true},"forget_listing":true,"state_after_edit":[2]}},"incomplete":"i"}}}
