@@ -86,6 +86,8 @@ export function listUrl(kind: ListKind, rawId: string, rawBase: string): UrlChec
   return { ok: true, url: `${origin}${path}` };
 }
 
+const EDGE_ACCESS_LOST = 'Off. Access to the edge went with it: press "Save and test" to grant it again.';
+
 export function startOptions(env: OptionsEnv = defaultEnv()): void {
   const form = byId('settings', HTMLFormElement);
   const rest = byId('rest', HTMLElement);
@@ -124,7 +126,8 @@ export function startOptions(env: OptionsEnv = defaultEnv()): void {
     }
   };
 
-  let savedEdge: string | null = null;
+  /** Undefined until the stored settings are read, and when they can't be. */
+  let savedEdge: string | null | undefined;
   /** Once the user acts, the stored settings (read at start) no longer replace what is shown. */
   const ui = { acted: false };
 
@@ -152,7 +155,13 @@ export function startOptions(env: OptionsEnv = defaultEnv()): void {
     );
   });
 
-  const finishSave = async (asked: Promise<boolean>, edgeUrl: string, coreUrl: string): Promise<void> => {
+  const showDetectionAnswer = (granted: boolean): void => {
+    detection.checked = granted;
+    const on = env.detectionNeedsRestart ? DETECTION_ON_AFTER_RESTART : DETECTION_ON;
+    show(detectionStatus, granted ? on : 'Not turned on: the permission was not granted.', granted ? 'ok' : 'error');
+  };
+
+  const finishSave = async (asked: Promise<boolean>, withDetection: boolean, edgeUrl: string, coreUrl: string): Promise<void> => {
     save.disabled = true;
     try {
       let granted = false;
@@ -161,8 +170,12 @@ export function startOptions(env: OptionsEnv = defaultEnv()): void {
       } catch {
         granted = false;
       }
+      if (withDetection) {
+        showDetectionAnswer(granted);
+      }
       if (!granted) {
-        show(settingsStatus, 'Access to the edge was not granted; the extension needs it to reach the edge.', 'error');
+        const next = withDetection ? ' "Save and test" now asks only for the edge.' : '';
+        show(settingsStatus, `Access to the edge was not granted; the extension needs it to reach the edge.${next}`, 'error');
         return;
       }
       const r = await send({ type: 'saveSettings', edgeUrl, coreUrl });
@@ -170,7 +183,12 @@ export function startOptions(env: OptionsEnv = defaultEnv()): void {
         show(settingsStatus, describeError(r.error), 'error');
         return;
       }
-      if (savedEdge !== null && originPattern(savedEdge) !== originPattern(edgeUrl)) {
+      // The box doesn't show it yet when the stored settings could not be read.
+      detection.checked = r.value.detection;
+      if (r.value.edgeAccess && detectionStatus.textContent === EDGE_ACCESS_LOST) {
+        show(detectionStatus, 'Off.', 'ok');
+      }
+      if (typeof savedEdge === 'string' && originPattern(savedEdge) !== originPattern(edgeUrl)) {
         // The previous edge's access is no longer needed.
         await env.removePermissions({ origins: [originPattern(savedEdge)] }).catch(() => false);
       }
@@ -215,36 +233,42 @@ export function startOptions(env: OptionsEnv = defaultEnv()): void {
     edgeInput.value = edge.url;
     coreInput.value = core.url ?? '';
     // Firefox grants a permission only while handling the user's action, so the request comes
-    // before anything else is awaited.
-    const asked = env.requestPermissions({ origins: [originPattern(edge.url)] });
-    void finishSave(asked, edge.url, core.url ?? '');
+    // before anything else is awaited, and the first save asks for detection in the same one.
+    const withDetection = savedEdge === null && detection.checked;
+    const origins = [originPattern(edge.url)];
+    const asked = env.requestPermissions(
+      withDetection ? { ...DETECTION_PERMISSIONS, origins: [...origins, ...DETECTION_PERMISSIONS.origins] } : { origins },
+    );
+    void finishSave(asked, withDetection, edge.url, core.url ?? '');
   });
 
   detection.addEventListener('change', () => {
     ui.acted = true;
     if (detection.checked) {
       const asked = env.requestPermissions(DETECTION_PERMISSIONS);
-      void asked
-        .catch(() => false)
-        .then((granted) => {
-          detection.checked = granted;
-          const on = env.detectionNeedsRestart ? DETECTION_ON_AFTER_RESTART : DETECTION_ON;
-          show(detectionStatus, granted ? on : 'Not turned on: the permission was not granted.', granted ? 'ok' : 'error');
-        });
+      void asked.catch(() => false).then(showDetectionAnswer);
       return;
     }
     void (async () => {
       await env.removePermissions(DETECTION_PERMISSIONS).catch(() => false);
-      const s = await send({ type: 'getState' });
+      let s = await send({ type: 'getState' });
+      if (s.ok && s.value.edgeUrl !== null && !s.value.edgeAccess) {
+        // Brave removes the edge's origin with `<all_urls>`, and gives back what was granted before
+        // without a prompt. If the browser refuses, the message below says what to do.
+        await env.requestPermissions({ origins: [originPattern(s.value.edgeUrl)] }).catch(() => false);
+        s = await send({ type: 'getState' });
+      }
       detection.checked = s.ok && s.value.detection;
       if (s.ok && s.value.edgeUrl !== null && !s.value.edgeAccess) {
-        show(detectionStatus, 'Off. Access to the edge went with it: press "Save and test" to grant it again.', 'error');
+        show(detectionStatus, EDGE_ACCESS_LOST, 'error');
       } else {
         show(detectionStatus, detection.checked ? 'Could not turn it off.' : 'Off.', detection.checked ? 'error' : 'ok');
       }
     })();
   });
 
+  // What the first save asks for depends on the stored settings.
+  save.disabled = true;
   void (async () => {
     const s = await send({ type: 'getState' });
     if (!s.ok) {
@@ -261,7 +285,8 @@ export function startOptions(env: OptionsEnv = defaultEnv()): void {
     }
     edgeInput.value = s.value.edgeUrl ?? '';
     coreInput.value = s.value.coreUrl ?? '';
-    detection.checked = s.value.detection;
+    // On by default: the first save asks for it.
+    detection.checked = s.value.edgeUrl === null || s.value.detection;
     if (s.value.coreUrl !== null) {
       listBase.value = downloadsOrigin(s.value.coreUrl);
     }
@@ -272,6 +297,7 @@ export function startOptions(env: OptionsEnv = defaultEnv()): void {
       show(settingsStatus, 'The extension has no access to the edge: press "Save and test" to grant it.', 'error');
     }
   })().finally(() => {
+    save.disabled = false;
     rest.hidden = false;
   });
 }

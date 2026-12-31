@@ -105,25 +105,29 @@ function nativeDnsHost(worker: number): string {
 }
 
 /**
- * Sets the extension up as a user does: options → edge URL → Save and test; with `detection`,
- * turns blocked sub-resource detection on, and on Chromium restarts the browser as the options
- * page then asks (`restart: false` leaves that to the test).
+ * Sets the extension up as a user does: options → edge URL → Save and test. With `detection`, the
+ * box for blocked sub-resource detection stays ticked, and Chromium is restarted as the options
+ * page then asks (`restart: false` leaves that to the test); without, it is unticked first.
  */
 export async function setUp(ext: Session, edge: FakeEdge, opts: { coreUrl?: string; detection?: boolean; restart?: boolean } = {}): Promise<void> {
-  await ext.preGrant('https://127.0.0.1/*');
   const options = await ext.openExtensionTab('options.html');
   const page = options.surface();
   // Initial getState populates these inputs asynchronously after navigation completes.
   // Wait for it before typing so it cannot replace the URL before Save.
   await page.waitFor(() => document.querySelector('#settings-status')?.textContent ?? '', null);
+  if (opts.detection === true) {
+    await ext.preGrant('<all_urls>');
+  } else {
+    await page.click('#detection');
+    await page.waitFor(() => document.querySelector('#detection-status')?.textContent === 'Off.', null);
+  }
+  await ext.preGrant('https://127.0.0.1/*');
   await page.fill('#edge-url', edge.origin);
   await page.fill('#core-url', opts.coreUrl ?? '');
   await page.click('#save');
   await page.waitFor(() => document.querySelector('#settings-status')?.textContent.startsWith('Connected.') === true && document.querySelector('#settings-status')?.textContent, null);
   if (opts.detection === true) {
-    await ext.preGrant('<all_urls>');
-    await page.click('#detection');
-    const status = await page.waitFor(() => document.querySelector('#detection-status')?.textContent.startsWith('On') === true && document.querySelector('#detection-status')?.textContent, null);
+    const status = await page.text('#detection-status');
     if (ext.kind === 'chromium') {
       // Chromium passes webRequest events for access granted at run time only after a restart.
       expect(status).toBe(DETECTION_ON_AFTER_RESTART);

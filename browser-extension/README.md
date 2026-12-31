@@ -78,7 +78,7 @@ Same-URL navigations: Firefox starts a load from an extension page (the block pa
 - **Brave:** unzip `-brave.zip` into a fixed folder, open `brave://extensions`, turn on Developer mode, *Load unpacked*. To update, replace the folder's contents and press *Reload*. The ID is fixed by the manifest `key`: `aagdcikeegoglnhilmlaonmjnmlckdgk`.
 - **Firefox ESR 128 or later, Developer Edition or Nightly:** the `.xpi` is unsigned and stays so (no builds go to Mozilla; [decision 0012](../docs/decisions/0012-unsigned-firefox-extension.md)), so release Firefox can't install it. Turning signature checks off covers every add-on in a profile, so give Picket a profile of its own: `about:profiles` → *Create a New Profile* (or `firefox-esr -P`), install only this extension and the content blocker that reads Picket's browser lists there, nothing else, and in that profile only set `xpinstall.signatures.required` to `false` in `about:config`. Then check the `.xpi`'s SHA-256 against the one core shows, and `about:addons` → *Install Add-on From File…* with `-firefox.xpi`. To update, install the newer `.xpi` the same way (fixed gecko ID, settings kept; there is no update server).
 
-In Picket, open **Browser integration** and copy the **Edge API URL** (e.g. `https://dns.home.arpa:9853`) into the extension options. Leave off the `/dns-query` path used by DNS clients. Optionally enter Core’s UI URL for updates. **Save and test** grants access to the edge and checks `GET /v1/temporary-allows`. The browser must trust the LAN CA root.
+In Picket, open **Browser integration** and copy the **Edge API URL** (e.g. `https://dns.home.arpa:9853`) into the extension options. Leave off the `/dns-query` path used by DNS clients. Optionally enter Core’s UI URL for updates. **Save and test** grants access to the edge and checks `GET /v1/temporary-allows`. The first one also turns on blocked sub-resource detection, which needs access to every site, in the same prompt; untick its box first to set up without it. The browser must trust the LAN CA root.
 
 The extension uses Core’s administration URL for the update page. Browser
 lists come from the downloads service. The options page suggests the same host
@@ -93,7 +93,7 @@ Blocked sub-resource detection on Brave may work only from the browser's next st
 
 | §5 / flow | Covered (both browsers unless noted) | Spec |
 |---|---|---|
-| Setup | options page opened on install, https-only edge URL, the edge's host permission, the test `GET` with `X-Picket-Client`, only the two URLs stored | `setup` |
+| Setup | options page opened on install, https-only edge URL, the edge's host permission, the test `GET` with `X-Picket-Client`, only the two URLs stored; detection on by default, and the edge's access kept once it is turned off | `setup` |
 | Block detection | DoH probe (type A, extension header) for every block mode; PTR probe for a firewall-blocked IP literal; no block page for failures that aren't blocks | `blocks` |
 | Block page | name and bundle, lookup provider and verdict, or IP and stage; 15 min / 1 h allows as `PATCH` (`block_id` or `ip`, `subdomains` only when ticked); countdown, reload, and the second attempt after a stale answer; `403` (only "ask an admin / open core UI") and other errors (Retry); *Go back* | `blocks` |
 | Popup | blocked sub-resources (DNS and firewall) with the badge, allowing selected hosts, *End now*, *Reload page*; on Brave before its restart, no detection and the restart hint instead of an empty list | `popup` |

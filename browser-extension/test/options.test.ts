@@ -222,6 +222,208 @@ describe('blocked sub-resource detection', () => {
   });
 });
 
+describe('detection at the first setup', () => {
+  const EDGE = { origins: ['https://dns.home.arpa/*'] };
+  const BOTH = { permissions: ['webRequest'], origins: ['https://dns.home.arpa/*', '<all_urls>'] };
+  const box = (): HTMLInputElement => $<HTMLInputElement>('detection');
+
+  /** A background script that keeps the settings and reads the permissions the fake browser granted. */
+  function installed(edgeUrl: string | null = null) {
+    const settings = { edgeUrl, coreUrl: null as string | null };
+    const now = async () =>
+      state({
+        ...settings,
+        edgeAccess: settings.edgeUrl !== null && (await fake.permissions.contains({ origins: [`https://${new URL(settings.edgeUrl).hostname}/*`] })),
+        detection: await fake.permissions.contains(DETECTION_PERMISSIONS),
+      });
+    return background({
+      getState: now,
+      saveSettings: (r: { edgeUrl: string }) => {
+        settings.edgeUrl = r.edgeUrl;
+        return now();
+      },
+      testEdge: () => ({ ok: true, value: { allows: [], skewMs: 0 } }),
+    });
+  }
+
+  const loaded = (): Promise<void> =>
+    vi.waitFor(() => {
+      expect($('rest').hidden).toBe(false);
+    });
+
+  const save = (url = 'https://dns.home.arpa:9853'): void => {
+    $<HTMLInputElement>('edge-url').value = url;
+    submit();
+  };
+
+  const connected = (): Promise<void> =>
+    vi.waitFor(() => {
+      expect($('settings-status').textContent).toContain('Connected.');
+    });
+
+  const turn = (on: boolean): void => {
+    box().checked = on;
+    box().dispatchEvent(new Event('change'));
+  };
+
+  it('ticks the box only while no edge is saved', async () => {
+    installed();
+    startOptions();
+    await loaded();
+    expect(box().checked).toBe(true);
+    // Only a save asks for it.
+    expect(fake.permissions.request).not.toHaveBeenCalled();
+
+    resetFakeBrowser();
+    loadPage('options');
+    installed('https://dns.home.arpa:9853');
+    startOptions();
+    await loaded();
+    expect(box().checked).toBe(false);
+  });
+
+  it("asks for the edge and detection in one request within the user's action, then only for the edge", async () => {
+    installed();
+    startOptions();
+    await loaded();
+    save();
+    expect(fake.permissions.request.mock.calls).toEqual([[BOTH]]);
+    await connected();
+    expect(box().checked).toBe(true);
+    expect($('detection-status').textContent).toBe(DETECTION_ON_AFTER_RESTART);
+    save();
+    expect(fake.permissions.request.mock.calls).toEqual([[BOTH], [EDGE]]);
+  });
+
+  it('asks only for the edge once the box is unticked, and leaves it unticked', async () => {
+    installed();
+    startOptions();
+    await loaded();
+    expect(box().checked).toBe(true);
+    turn(false);
+    await vi.waitFor(() => {
+      expect($('detection-status').textContent).toBe('Off.');
+    });
+    expect(box().checked).toBe(false);
+    save();
+    expect(fake.permissions.request.mock.calls).toEqual([[EDGE]]);
+    await connected();
+    expect(box().checked).toBe(false);
+  });
+
+  it('saves nothing after a refusal, and the next save asks only for the edge', async () => {
+    const got = installed();
+    fake.grant = false;
+    startOptions();
+    await loaded();
+    save();
+    await vi.waitFor(() => {
+      expect($('settings-status').textContent).toContain('asks only for the edge');
+    });
+    expect(fake.permissions.request.mock.calls).toEqual([[BOTH]]);
+    expect(got.map((r) => r.type)).toEqual(['getState']);
+    expect(box().checked).toBe(false);
+    expect($('detection-status').textContent).toContain('not granted');
+    fake.grant = true;
+    save();
+    expect(fake.permissions.request.mock.calls).toEqual([[BOTH], [EDGE]]);
+    await connected();
+  });
+
+  it('keeps "Save and test" disabled until the stored settings are read', async () => {
+    const got = installed();
+    startOptions();
+    $<HTMLInputElement>('edge-url').value = 'http://dns.home.arpa';
+    $('save').click();
+    expect($<HTMLButtonElement>('save').disabled).toBe(true);
+    await loaded();
+    expect($<HTMLButtonElement>('save').disabled).toBe(false);
+    expect($('settings-status').textContent).toContain('to set up the extension');
+    expect(box().checked).toBe(true);
+    expect(got.map((r) => r.type)).toEqual(['getState']);
+  });
+
+  it('asks only for the edge when the stored settings could not be read, then shows whether detection is on', async () => {
+    fake.granted.permissions.add('webRequest');
+    fake.granted.origins.add('<all_urls>');
+    installed('https://dns.home.arpa:9853');
+    fake.runtime.sendMessage.mockRejectedValueOnce(new Error('no background'));
+    startOptions();
+    await loaded();
+    expect($<HTMLButtonElement>('save').disabled).toBe(false);
+    expect(box().checked).toBe(false);
+    save();
+    expect(fake.permissions.request.mock.calls).toEqual([[EDGE]]);
+    await connected();
+    expect(box().checked).toBe(true);
+  });
+
+  it("says that the edge's access is gone only until a save has it again", async () => {
+    installed('https://dns.home.arpa:9853');
+    // Firefox grants no origin on its own while `<all_urls>` covers it, and nothing after an await.
+    fake.granted.permissions.add('webRequest');
+    fake.granted.origins.add('<all_urls>');
+    startOptions();
+    await loaded();
+    fake.grant = false;
+    turn(false);
+    await vi.waitFor(() => {
+      expect($('detection-status').textContent).toContain('Access to the edge went with it');
+    });
+    fake.grant = true;
+    save();
+    await connected();
+    expect($('detection-status').textContent).toBe('Off.');
+    expect($('detection-status').className).toBe('status ok');
+  });
+
+  it("keeps detection when the edge changes, and the edge's access when detection is turned off", async () => {
+    installed();
+    startOptions();
+    await loaded();
+    save('https://old.home.arpa:9853');
+    await connected();
+    save();
+    await vi.waitFor(() => {
+      expect(fake.permissions.remove.mock.calls).toEqual([[{ origins: ['https://old.home.arpa/*'] }]]);
+    });
+    await connected();
+    expect(await fake.permissions.contains(DETECTION_PERMISSIONS)).toBe(true);
+    expect(box().checked).toBe(true);
+    turn(false);
+    await vi.waitFor(() => {
+      expect($('detection-status').textContent).toBe('Off.');
+    });
+    expect([...fake.granted.origins]).toEqual(['https://dns.home.arpa/*']);
+  });
+});
+
+it("asks for the edge's access again when Brave removes it with every site's", async () => {
+  const seen = { detection: true, edgeAccess: true };
+  background({ getState: () => state(seen) });
+  const e = env();
+  e.removePermissions.mockImplementation(async () => {
+    Object.assign(seen, { detection: false, edgeAccess: false });
+    return true;
+  });
+  e.requestPermissions.mockImplementation(async () => {
+    seen.edgeAccess = true;
+    return true;
+  });
+  startOptions(e);
+  const box = $<HTMLInputElement>('detection');
+  await vi.waitFor(() => {
+    expect(box.checked).toBe(true);
+  });
+  box.checked = false;
+  box.dispatchEvent(new Event('change'));
+  await vi.waitFor(() => {
+    expect($('detection-status').textContent).toBe('Off.');
+  });
+  expect(e.requestPermissions.mock.calls).toEqual([[{ origins: ['https://dns.home.arpa/*'] }]]);
+  expect(box.checked).toBe(false);
+});
+
 describe('browser lists', () => {
   it('builds the list URLs core serves', () => {
     const base = 'https://core.home.arpa:8444/ui';
