@@ -5,7 +5,7 @@ import { useDownloadModules } from "@/api/queries/lists";
 import type { FeedProviderDef, ProxyDef, ResolvedView, SecretView } from "@/api/types";
 import { deepEqual, merge3, pickKeys } from "@/lib/merge";
 import { describesItself, formSchema } from "@/lib/plugins";
-import { applyPluginEdits, pluginConfigErrors, type PluginEdits } from "@/lib/plugin-config";
+import { applyPluginEdits, knownEdits, pluginConfigErrors, type PluginEdits } from "@/lib/plugin-config";
 import { LITERAL_HEADERS, schemedSecretOf } from "@/lib/secret-refs";
 import { ARCHIVE_FORMATS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -210,6 +210,10 @@ function hasSourceConfigEdits(draft: SourceDraft): boolean {
     draft.headers !== undefined
   );
 }
+
+/** `draft` with only the edits of settings that the plugin's form has now. */
+export const withKnownEdits = (draft: SourceDraft, schema: unknown): SourceDraft =>
+  draft.plugin ? { ...draft, plugin: knownEdits(schema, draft.plugin) } : draft;
 
 function applyMispEdits(changes: Record<string, unknown>, misp: MispDraft | undefined) {
   if (!misp) return;

@@ -53,8 +53,7 @@ import type {
 import { at, keysOf, put } from "@/features/lists/inherit";
 import { FEED_FORMATS, formatOptionKeys, moduleFormats } from "@/lib/feed-formats";
 import { parseTime, timeOrder } from "@/lib/format";
-import { pickKeys } from "@/lib/merge";
-import { pluginFields, untouchedSwitches } from "@/lib/plugin-config";
+import { untouchedSwitches } from "@/lib/plugin-config";
 import { WaitsForPlugin } from "../../console/plugins";
 import { formSchema, moduleChoices, moduleLabel, startConfig } from "@/lib/plugins";
 import { generateEntityId } from "@/lib/ids";
@@ -126,6 +125,7 @@ import {
   ProviderSource,
   SHOWN_WITHOUT_VALUE,
   validateProviderSourceDraft,
+  withKnownEdits,
   type SourceDraft,
 } from "./provider-source";
 import {
@@ -850,9 +850,7 @@ function CreateProviderPanel({
   const schema = formSchema(module);
   const { shown, stored } = startConfig(moduleId, module, SHOWN_WITHOUT_VALUE[moduleId]);
   const start = { module: moduleId, config: shown };
-  // Another build of the plugin can have come meanwhile, without a setting that was edited here.
-  const known = pluginFields(schema).map((f) => f.key);
-  const edits = source.plugin ? { ...source, plugin: pickKeys(source.plugin, known) } : source;
+  const edits = withKnownEdits(source, schema);
 
   function clearFieldErrors(predicate: (key: string) => boolean) {
     setFieldErrors((prev) => {
@@ -3147,6 +3145,7 @@ function ProviderSettingsForm({
   const proxiesQuery = useEntities("proxies");
   const storesQuery = useEntities("trust-stores");
   const secretsQuery = useSecrets();
+  const modulesQuery = useDownloadModules();
   const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
 
   const liveEffective = useMemo(
@@ -3255,8 +3254,11 @@ function ProviderSettingsForm({
 
   async function handleSave(reviewed: IntentConflict<FeedProviderDef> | null) {
     patchSettings({ saveError: "", serverErrors: {} });
+    const module = modulesQuery.data?.find((m) => m.id === activeProvider.module);
+    // While Core's modules can't be read, nobody knows which settings the plugin has.
+    const source = module ? withKnownEdits(draft.source ?? {}, formSchema(module)) : (draft.source ?? {});
     const validationErrors: Record<string, string> = {
-      ...validateProviderSourceDraft(activeProvider.module, activeProvider, draft.source ?? {}, {
+      ...validateProviderSourceDraft(activeProvider.module, activeProvider, source, {
         requireFields: false,
         proxies: proxiesQuery.data,
         proxiesConfirmed,
@@ -3276,13 +3278,13 @@ function ProviderSettingsForm({
     const base = editSnapshot?.base ?? { stored: liveStored, revision: resolved.revision ?? null };
     let mine: FeedProviderDef;
     try {
-      mine = buildProviderSaveBody({ baseStored: base.stored, liveInherited, activeProvider, resolved, draft, triggerDirty });
+      mine = buildProviderSaveBody({ baseStored: base.stored, liveInherited, activeProvider, resolved, draft: { ...draft, source }, triggerDirty });
     } catch (e) {
       patchSettings({ saveError: mapWriteError(e).message });
       return;
     }
     try {
-      const sourceConfigChanged = isSourceDraftDirty(draft.source);
+      const sourceConfigChanged = isSourceDraftDirty(source);
       const sourceEdited =
         sourceConfigChanged ||
         Boolean(draft.detached) ||
