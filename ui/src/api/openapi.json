@@ -9232,7 +9232,7 @@
         "properties": {
           "max_download_mib": {
             "default": 256,
-            "description": "The download size cap, counted decoded.",
+            "description": "The most MiB of one list, counted decoded. An archive that lists come in has its provider's\n`archive_limits`.",
             "format": "uint32",
             "maximum": 4294967295,
             "minimum": 0,
@@ -23266,7 +23266,7 @@
                 "anyOf": [
                   {
                     "default": 256,
-                    "description": "The download size cap, counted decoded.",
+                    "description": "The most MiB of one list, counted decoded. An archive that lists come in has its provider's\n`archive_limits`.",
                     "format": "uint32",
                     "maximum": 4294967295,
                     "minimum": 0,
@@ -23276,7 +23276,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The download size cap, counted decoded."
+                "description": "The most MiB of one list, counted decoded. An archive that lists come in has its provider's\n`archive_limits`."
               },
               "max_per_provider": {
                 "anyOf": [

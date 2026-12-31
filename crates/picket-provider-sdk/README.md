@@ -34,10 +34,11 @@ A check gets a `download::Ctx`: `ctx.send` (one request through the host's HTTP 
 `ctx.http`; it stops the check's requests and reports `CheckError::RateLimited` when the server
 asks for a pause, and `ctx.send_with` takes a server's own rate-limit rules), the staging directory
 (`ctx.stage`, `ctx.stage_file`, `ctx.stage_sync`: streamed, hashed and bounded by the size
-cap), the check's time, its cancellation token, the provider's cooldowns (`ctx.cooldown`,
-`ctx.note_cooldown`) and `ctx.waiting` for joining another check's request without holding a
-scheduler slot. Read small answers with `ctx.bytes_limited(resp, max)`: like `ctx.stage`, it ends
-as soon as the check is cancelled, which `Resp::bytes_limited` doesn't. `download::http` has the
+cap of a list), a scratch folder for larger source files (below), the check's time, its cancellation
+token, the provider's cooldowns (`ctx.cooldown`, `ctx.note_cooldown`) and `ctx.waiting` for joining
+another check's request without holding a scheduler slot. Read small answers with
+`ctx.bytes_limited(resp, max)`, which has five minutes: like `ctx.stage`, it ends as soon as the check is
+cancelled, which `Resp::bytes_limited` doesn't. `download::http` has the
 conditional-request helpers (`etag_of`, `last_modified_of`, `bad_status`, `check_url`),
 `download::dates` the HTTP-date, `Retry-After` and date-line readers, and `download::glob` the
 language of a provider's `files` patterns.
@@ -98,6 +99,49 @@ Ok(check)
   archive: a file that a feed missed isn't sent again otherwise.
 - A new file gets a feed when the provider's `files` selects it. A removed one just stays as it was. A
   feed whose file wasn't offered yet fails until it is, which holds up no other feed.
+
+### Large source files and slow downloads
+
+`feeds.max_download_mib` limits a list. If a module makes a small list from a large file, such as an archive
+with a database in it, it downloads that with `ctx.download(resp, max)`, under a limit of its own (4 GiB at
+most). The `SourceFile` lies in the check's scratch folder, and `ctx.scratch()` gives the folder for what the
+module makes of it, such as the unpacked database, beside which SQLite writes files of its own:
+
+```rust
+let archive = ctx.download(ctx.send(Req::get(url)).await?, 1 << 30).await?;
+let scratch = ctx.scratch().await?;
+let mut list = ctx.stage_sync().map_err(anyhow::Error::from)?;
+let cancel = ctx.cancel.clone();
+let list = tokio::task::spawn_blocking(move || -> anyhow::Result<StagedFile> {
+    let db = scratch.path().join("names.db");
+    unpack(archive.path(), &db, &cancel)?; // stops when `cancel` is cancelled
+    drop(archive); // removes the archive: there is room for more
+    write_names(&db, &mut list)?;
+    Ok(list.finish()?)
+})
+.await
+.map_err(anyhow::Error::from)??;
+```
+
+- The folder is removed with all that is in it when the check has ended, however it ended, and no clone of
+  the `Scratch` is left. Move one into work on a blocking thread, as above.
+- Such work goes on after the check was cancelled or took too long, until it looks at `ctx.cancel`. Look at it
+  between blocks. Writing a list (`ctx.stage_sync`) fails then by itself.
+- The host ends the check when the disk runs short, and looks at it once a second. Unpack as a stream, under
+  a limit of your own: an archive can say it is smaller than it is.
+- When the file turns out to be the list itself, `SourceFile::into_list` makes it one, if it is within the
+  limit of a list.
+
+A download may take an hour, and fails after 30 seconds without data. It doesn't count towards the check's
+deadline (8 minutes, and one more for each further file), but the whole check ends after three hours.
+
+When a download takes longer than about 10 seconds, the check gives its scheduler slots to other checks, and
+waits for new ones after it. This changes what `max_concurrent` means: it limits the checks that do
+anything else, and more of them can be downloading. Return true from `keeps_slot_while_downloading` if that must
+not be, because of memory or the server; checks of other modules can still run meanwhile. If a check does
+several things at once, its slots come back when the last of its slow downloads and waits is done. Until then,
+what has finished downloading goes on without slots. The same goes for a check that gives up a slow download
+itself, with a timeout of its own: leave that to the host, which ends one without data after 30 seconds.
 
 Each check runs as its own task. A panic unwinds that task, releasing its slots and temporary
 files, and other providers and DNS carry on. This relies on cooperative code: yield during I/O,

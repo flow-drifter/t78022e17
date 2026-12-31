@@ -4696,7 +4696,8 @@ export type FeedsAt = {
 
 export type FeedsSettings = {
     /**
-     * The download size cap, counted decoded.
+     * The most MiB of one list, counted decoded. An archive that lists come in has its provider's
+     * `archive_limits`.
      */
     max_download_mib?: number;
     /**
@@ -10792,7 +10793,8 @@ export type SettingsPatch = {
     };
     feeds?: {
         /**
-         * The download size cap, counted decoded.
+         * The most MiB of one list, counted decoded. An archive that lists come in has its provider's
+         * `archive_limits`.
          */
         max_download_mib?: number | null;
         /**

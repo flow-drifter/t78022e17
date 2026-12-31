@@ -171,7 +171,7 @@ None of them stops 50 million names in several lists.
 | Limit | Value | Where |
 |---|---|---|
 | Size of a list, downloaded or uploaded | 256 MiB, about 12 million typical names; the setting goes up to 4,096 MiB | `feeds.max_download_mib`, `apps/picket-core/src/settings.rs` |
-| Time for a download | 5 min for a file | `body_deadline`, `crates/picket-download/src/client.rs` |
+| Time for a download | 60 min for a file; 5 min when these runs were made | `body_deadline`, `crates/picket-download/src/client.rs` |
 | Bundle budget of an edge | 512 MiB | `bundle_budget_mib`, `crates/picket-api/src/edge_config.rs` |
 | Names in a shard | splits at 1 million; at most 4,194,304 in one of up to 256 shards | `max_shard_keys` in `apps/picket-core/src/config/model.rs`, `MAX_SHARD_KEYS` in `crates/picket-bundle/src/domains.rs` |
 | Names in memory that start alike when reversed, such as all below one domain | at most 33.5 million, as they share 8 of the 256 places for shards with other names; fewer if they spread unevenly | `crates/picket-bundle/src/hash.rs` |
