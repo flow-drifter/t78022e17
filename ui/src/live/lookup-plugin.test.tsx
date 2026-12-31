@@ -166,6 +166,20 @@ describe("a lookup provider of a plugin", () => {
     await waitFor(() => expect(sent("PUT")[0]?.config).toEqual({ server: "https://b.example" }));
   });
 
+  it("shows the settings that editing began from, also when somebody else saves others", async () => {
+    let config = { server: "https://a.example", minimum_score: 10 };
+    const body = () => ({ stored: { ...PROVIDER, config }, effective: { ...DEFAULTS, ...PROVIDER, config }, inherited: DEFAULTS, provenance: {}, chain: [], revision: "r1" });
+    setUp({ routes: [{ path: "/lookup-providers/rep/resolved", body }] });
+    const { qc } = renderLive("/lookup-providers/rep/settings");
+    expect(await screen.findByLabelText("Lowest score")).toHaveValue(10);
+    type("Server", "https://b.example");
+    config = { ...config, minimum_score: 20 };
+    await qc.invalidateQueries();
+    expect(screen.getByLabelText("Lowest score")).toHaveValue(10);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.getByLabelText("Lowest score")).toHaveValue(20));
+  });
+
   it("shows what the plugin refuses at the setting it is about", async () => {
     const issue = { entity: "lookup_provider", id: "rep", field: "config.server", severity: "error", code: "bad_config", message: "this server is unknown" };
     setUp({ routes: [{ path: "/lookup-providers/rep", method: "PUT", body: () => reply(422, { error: { code: "invalid", message: "refused", issues: [issue] } }) }] });
