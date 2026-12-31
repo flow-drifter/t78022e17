@@ -77,10 +77,6 @@ pub enum Cmd {
         /// are in the start log line), so parallel test runs never race for a port.
         #[arg(long, hide = true)]
         any_port: bool,
-        /// Let administrators upload plugins in the console: programs that can do all that core can.
-        /// Those that are installed run without this too.
-        #[arg(long, env = "PICKET_ALLOW_PLUGIN_UPLOADS", value_parser = clap::builder::FalseyValueParser::new())]
-        allow_plugin_uploads: bool,
     },
     /// Print core's identity fingerprint, offline.
     Identity {
@@ -251,16 +247,11 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
             let _ = writeln!(o, "{}", out.password);
             Ok(())
         }
-        Cmd::Run {
-            dir,
-            any_port,
-            allow_plugin_uploads,
-        } => {
+        Cmd::Run { dir, any_port } => {
             reexec_with_env(&dir.data_dir)?;
             let opts = crate::run::StartOptions {
                 any_port,
                 modules,
-                plugin_uploads: allow_plugin_uploads,
                 ..Default::default()
             };
             run_service(crate::run::run_with(dir.data_dir, opts))

@@ -17287,14 +17287,9 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
-          },
-          "uploads_allowed": {
-            "description": "Plugins may be uploaded: Core was started with `--allow-plugin-uploads`.",
-            "type": "boolean"
           }
         },
         "required": [
-          "uploads_allowed",
           "max_size",
           "items"
         ],
@@ -20847,9 +20842,6 @@
         "additionalProperties": false,
         "description": "What a removal takes.",
         "properties": {
-          "password": {
-            "type": "string"
-          },
           "providers": {
             "default": [],
             "description": "The ids of the providers that the person was told of: they wait from then on. Another one that uses\nthe plugin stops the removal. Not needed if the module is built in too.",
@@ -20867,9 +20859,6 @@
             "type": "object"
           }
         },
-        "required": [
-          "password"
-        ],
         "type": "object"
       },
       "ReplayBody": {
@@ -26516,10 +26505,6 @@
         "additionalProperties": false,
         "description": "What an upload begins with. A refusal before the file is sent can be read; one while it is sent often\ncan't, as the connection breaks.",
         "properties": {
-          "password": {
-            "description": "The password of the account that is signed in.",
-            "type": "string"
-          },
           "size": {
             "description": "The file's size in bytes.",
             "format": "uint64",
@@ -26528,7 +26513,6 @@
           }
         },
         "required": [
-          "password",
           "size"
         ],
         "type": "object"
@@ -28459,7 +28443,6 @@
                 "proxy_unreachable",
                 "release_invalid",
                 "feed_provider_down",
-                "plugin_uploaded",
                 "built_in_module",
                 "plugin_missing",
                 "feed_down",
@@ -38696,16 +38679,6 @@
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
           },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "`uploads_off`: Core wasn't started with `--allow-plugin-uploads`. `forbidden`: the password is wrong (counted toward the failed-sign-in limit)."
-          },
           "409": {
             "$ref": "#/components/responses/DatasetReplaced"
           },
@@ -38718,16 +38691,6 @@
               }
             },
             "description": "`too_large`: over `max_size`."
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "`too_many_requests`: too many wrong passwords from this address; Retry-After says when to try again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -38763,7 +38726,7 @@
             "ui": []
           }
         ],
-        "summary": "Allow the upload of one plugin, for 15 minutes and this session. The password is checked like a sign-in: a plugin can do all that Core can",
+        "summary": "Allow the upload of one plugin, for 15 minutes and this session. A plugin can do all that Core can",
         "tags": [
           "feeds"
         ]
@@ -38803,7 +38766,7 @@
                 }
               }
             },
-            "description": "`not_found`: the upload has ended: 15 minutes passed, the session or the password changed, or it was installed or dropped, or another upload began."
+            "description": "`not_found`: the upload has ended: 15 minutes passed, the session ended (as it does when the password changes), or it was installed or dropped, or another upload began."
           },
           "409": {
             "$ref": "#/components/responses/DatasetReplaced"
@@ -38903,7 +38866,7 @@
                 }
               }
             },
-            "description": "`not_found`: the upload has ended: 15 minutes passed, the session or the password changed, or it was installed or dropped, or another upload began."
+            "description": "`not_found`: the upload has ended: 15 minutes passed, the session ended (as it does when the password changes), or it was installed or dropped, or another upload began."
           },
           "409": {
             "content": {
@@ -38989,7 +38952,7 @@
                 }
               }
             },
-            "description": "`not_found`: the upload has ended: 15 minutes passed, the session or the password changed, or it was installed or dropped, or another upload began."
+            "description": "`not_found`: the upload has ended: 15 minutes passed, the session ended (as it does when the password changes), or it was installed or dropped, or another upload began."
           },
           "409": {
             "content": {
@@ -39059,7 +39022,7 @@
             "description": "Error"
           }
         },
-        "summary": "The plugins, and whether one may be uploaded",
+        "summary": "The plugins",
         "tags": [
           "feeds"
         ]
@@ -39101,16 +39064,6 @@
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
           },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "`forbidden`: the password is wrong (counted toward the failed-sign-in limit). Nothing changed."
-          },
           "409": {
             "content": {
               "application/json": {
@@ -39120,16 +39073,6 @@
               }
             },
             "description": "`in_use`: a provider that `providers` doesn't name uses it. Nothing changed. `built_in_refuses`: the built-in module refuses the settings of a provider, and why. `configuration_changed`: the secrets of a provider would go to another host than `secrets_to` says. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "`too_many_requests`: too many wrong passwords from this address; Retry-After says when to try again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"

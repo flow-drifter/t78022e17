@@ -140,7 +140,7 @@ Edit device, edge, profile, bundle, network and feed settings in the side panel.
 - **Manage → Settings → Core DNS** applies to direct service connections. A direct HTTP provider can specify its own DNS group. Proxies resolve the destination themselves. Unavailable groups show the reason in the picker. Try creating a UDP-only group from **DNSSEC audit** to check that the editor keeps the draft and leaves the selected group unchanged.
 - **Manage → IDS integration** lists the bundles that publish original Suricata signatures, each with its `.rules` URL. **Suricata downloads** on a bundle opens it directly. A feed set to Ignore for Suricata contributes no originals. The download is simulated in the offline demo.
 - Under **Manage**, LAN CA simulates rotation. Its CRT and PEM downloads are inert. Backup and recovery downloads a JSON summary with counts only. It cannot restore a Picket instance.
-- **Plugins** has one that runs and one that waits, each with a feed provider, and one with a lookup provider. The simulated upload reads only the file's name and size: `example_list-2.0.0` replaces the example with other defaults, a lower number is older, the installed name has nothing to do, a name with `broken` is refused, and any other name is a new plugin. The password `wrong` is refused. The full demo data shows the page with uploads switched off.
+- **Plugins** has one that runs and one that waits, each with a feed provider, and one with a lookup provider. The simulated upload reads only the file's name and size: `example_list-2.0.0` replaces the example with other defaults, a lower number is older, the installed name has nothing to do, a name with `broken` is refused, and any other name is a new plugin.
 
 ## Network and provider settings
 

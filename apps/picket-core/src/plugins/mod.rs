@@ -1,10 +1,9 @@
 //! Plugins that people upload, replace and remove (docs/decisions/0410-uploading-plugins.md).
 //!
-//! An upload has three steps ([`api`]). The password gives a **permit** for one file. The **file** goes
-//! into `staging/`, is checked, and says what it is and what it makes of the providers; that already runs
-//! it, so nothing of this happens without the password. Then somebody **installs** it ([`switch`]). A
-//! permit counts for the session that asked for it, for [`PERMIT`], and until somebody gets another one;
-//! what was uploaded goes with it.
+//! An upload has three steps ([`api`]). Somebody who is signed in gets a **permit** for one file. The
+//! **file** goes into `staging/`, is checked, and says what it is and what it makes of the providers; that
+//! already runs it. Then somebody **installs** it ([`switch`]). A permit counts for the session that asked
+//! for it, for [`PERMIT`], and until somebody gets another one; what was uploaded goes with it.
 
 pub mod api;
 pub mod go_back;
@@ -27,7 +26,7 @@ use crate::state::SharedState;
 use crate::web::session::{Check, Key, Limits};
 use switch::{Changed, Moved, Named, Said, Told, Upload};
 
-/// How long a permit counts, from the password to the installation.
+/// How long a permit counts, until the installation.
 pub const PERMIT: Duration = Duration::from_secs(15 * 60);
 /// The largest file.
 pub const MAX_FILE: u64 = 200 << 20;
@@ -82,8 +81,6 @@ struct Permit {
 
 /// The plugins of a running core.
 pub struct Plugins {
-    /// `run --allow-plugin-uploads`.
-    allowed: bool,
     pub programs: Programs,
     permit: Mutex<Option<Permit>>,
     /// One change at a time.
@@ -93,9 +90,8 @@ pub struct Plugins {
 }
 
 impl Plugins {
-    pub fn new(allowed: bool, programs: Programs, decisions: Vec<Decision>) -> Self {
+    pub fn new(programs: Programs, decisions: Vec<Decision>) -> Self {
         Self {
-            allowed,
             programs,
             permit: Mutex::default(),
             changing: tokio::sync::Mutex::default(),
@@ -106,10 +102,6 @@ impl Plugins {
     pub fn decisions(&self) -> Vec<Decision> {
         let mut decisions = self.decisions.lock().unwrap_or_else(PoisonError::into_inner);
         std::mem::take(&mut decisions)
-    }
-
-    pub fn allowed(&self) -> bool {
-        self.allowed
     }
 
     fn permit(&self) -> MutexGuard<'_, Option<Permit>> {
@@ -135,9 +127,7 @@ fn held<T>(state: &SharedState, id: &str, session: &Key, f: impl FnOnce(&mut Per
     let now = state.clock.now();
     match state.plugins.permit().as_mut() {
         Some(p) if !ended && p.id == id && p.session == *session && now < p.until => Ok(f(p)),
-        _ => Err(CoreError::NotFound(
-            "this upload has ended: start again with the password".into(),
-        )),
+        _ => Err(CoreError::NotFound("this upload has ended: start again".into())),
     }
 }
 
@@ -150,16 +140,11 @@ fn receive(state: &SharedState, id: &str, session: &Key) -> CoreResult<Timestamp
         }
         first.then_some(p.until)
     })?
-    .ok_or_else(|| CoreError::Conflict("a permit is for one file: start again with the password".into()))
+    .ok_or_else(|| CoreError::Conflict("a permit is for one file: start again".into()))
 }
 
-/// A permit for `session`, whose password was checked just now.
+/// A permit for `session`, which counts now.
 pub fn begin(state: &SharedState, session: Key) -> CoreResult<(String, Timestamp)> {
-    if !state.plugins.allowed {
-        return Err(CoreError::Forbidden(
-            "uploading plugins is switched off where this Picket is started".into(),
-        ));
-    }
     let now = state.clock.now();
     let until = picket_api::time::saturating_add(
         now,

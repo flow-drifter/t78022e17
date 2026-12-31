@@ -75,8 +75,6 @@ pub struct StartOptions {
     pub feed_stores: Option<(crate::store::fs::FsRef, PathBuf)>,
     /// Sender-specific route selector for Core's own outbound traffic (defaults to host kernel routes).
     pub route_selector: Option<Arc<picket_proxy::RouteSelector>>,
-    /// Plugins may be uploaded (`run --allow-plugin-uploads`).
-    pub plugin_uploads: bool,
 }
 
 impl Default for StartOptions {
@@ -95,7 +93,6 @@ impl Default for StartOptions {
             disk_space,
             feed_stores: None,
             route_selector: None,
-            plugin_uploads: false,
         }
     }
 }
@@ -395,7 +392,7 @@ async fn open_after_recovery(
             data_dir: data_dir.to_path_buf(),
             marker,
             config,
-            plugins: crate::plugins::Plugins::new(opts.plugin_uploads, programs, decisions),
+            plugins: crate::plugins::Plugins::new(programs, decisions),
             auth: crate::web::auth::AuthState::new(db.clone(), Some(alerts.clone()), clock.clone()),
             alerts,
             scheduler: Scheduler::new(),

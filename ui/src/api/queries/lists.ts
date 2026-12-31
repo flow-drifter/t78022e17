@@ -254,7 +254,6 @@ export function useDownloadModules(opts: { enabled?: boolean } = {}) {
   return useQuery({
     queryKey: qk.downloadModules,
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/download-modules", { signal })),
-    staleTime: Infinity,
     enabled: opts.enabled ?? true,
   });
 }

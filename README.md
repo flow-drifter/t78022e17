@@ -77,19 +77,11 @@ docker run --rm --network host -v <data-dir>:/var/lib/picket-core picket-core:<v
 
 A plugin is a module that Picket doesn't have, for feeds or for lookups: a program that you or somebody else wrote
 ([how](crates/picket-provider-sdk/README.md#a-module-as-a-plugin)). It can do everything that Picket can, so upload only what
-you trust. Uploads are off until you allow them where Core is started; plugins that are installed run without it. With the
-Debian package:
+you trust. Upload the file in the console under Plugins.
 
-```sh
-sudo systemctl edit picket-core
-# add these two lines, save, and restart Core:
-#   [Service]
-#   Environment=PICKET_ALLOW_PLUGIN_UPLOADS=1
-sudo systemctl restart picket-core
-```
-
-In a container, add `-e PICKET_ALLOW_PLUGIN_UPLOADS=1` to `docker run`. Then upload the file in the console under
-Plugins. A backup doesn't hold the programs: after a restore, upload them again.
+**Everybody who is signed in to the console can upload one.** Picket doesn't ask for the password again and raises no alert.
+Core's log and its journal of changes (`GET /api/ui/v1/config-changes`) say what was installed and removed. A backup doesn't
+hold the programs: after a restore, upload them again.
 
 A plugin can also take the place of a download module that Picket has itself, such as `github`, to repair it before the next
 release. An update of Picket to a version as high as the plugin's goes back to Picket's own module and says so.

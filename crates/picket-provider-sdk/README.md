@@ -239,8 +239,7 @@ picket-provider-run check --module ./target/release/my-plugin --config cfg.json
 
 ### Upload
 
-Uploads are off until Picket is started with `picket-core run --allow-plugin-uploads`, or with
-`PICKET_ALLOW_PLUGIN_UPLOADS=1` in its environment. Then upload the file in the console under Plugins. Picket starts it to
+Upload the file in the console under Plugins. Every signed-in administrator can. Picket starts it to
 ask what it is, and asks it about each provider that uses the module, before anything is installed. If you upload another build, it has to take the
 settings of all these providers; new defaults apply to those that don't set a value of their own. Give each build that you hand out
 another version, so that people can tell them apart.

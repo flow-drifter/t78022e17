@@ -27,7 +27,7 @@ async fn server() -> TestServer {
 
 /// A provider of `http` with a secret, which was checked once.
 async fn with_provider(srv: &TestServer) -> Core {
-    let c = start(options(srv, true)).await;
+    let c = start(options(srv)).await;
     let secret = json!({"value": "the key"});
     let (status, _) = c.send(Method::PUT, "/secrets/list-key", secret).await;
     assert!(status.is_success());
@@ -80,8 +80,7 @@ async fn notice(c: &Core) -> Value {
 }
 
 async fn go_back(c: &Core) -> (StatusCode, Value) {
-    c.send(Method::DELETE, "/plugins/http", json!({"password": c.password}))
-        .await
+    c.send(Method::DELETE, "/plugins/http", json!({})).await
 }
 
 /// As if Core had been updated since the upload.
@@ -121,9 +120,9 @@ async fn a_newer_version_goes_on_and_the_way_back_checks_in_full() {
     assert!(went_on(&srv), "from what the built-in module left");
 
     // It stays after a start, also of a newer release, as its version is higher.
-    let c = killed_and_started(c, options(&srv, true)).await;
+    let c = killed_and_started(c, options(&srv)).await;
     assert!(plugin_runs(&c).await);
-    let c = changed_offline(c, options(&srv, true), updated).await;
+    let c = changed_offline(c, options(&srv), updated).await;
     assert!(plugin_runs(&c).await);
     assert_eq!(notice(&c).await, Value::Null);
     assert_eq!(kept(&c).await, before);
@@ -139,7 +138,7 @@ async fn a_newer_version_goes_on_and_the_way_back_checks_in_full() {
     assert!(c.checked_after(&last).await);
     assert!(!went_on(&srv), "a full check");
     assert_eq!(kept(&c).await, before);
-    let c = killed_and_started(c, options(&srv, true)).await;
+    let c = killed_and_started(c, options(&srv)).await;
     assert!(!plugin_runs(&c).await);
     until("the file to go", async || c.files() == (0, 0)).await;
 }
@@ -158,12 +157,12 @@ async fn a_newer_release_takes_over_from_an_older_version() {
         !went_on(&srv),
         "a newer version may have left what this one can't read"
     );
-    let c = killed_and_started(c, options(&srv, true)).await;
+    let c = killed_and_started(c, options(&srv)).await;
     assert!(plugin_runs(&c).await);
 
     let last = c.last_check().await;
     srv.clear();
-    let c = changed_offline(c, options(&srv, true), updated).await;
+    let c = changed_offline(c, options(&srv), updated).await;
     assert!(!plugin_runs(&c).await);
     let said = notice(&c).await;
     assert_eq!(
@@ -200,7 +199,7 @@ async fn a_plugin_that_cant_run_makes_way() {
     assert!(c.checked_after(&last).await);
     let mut program = vec![];
     let last = c.last_check().await;
-    let c = changed_offline(c, options(&srv, true), |dir| {
+    let c = changed_offline(c, options(&srv), |dir| {
         let file = program_file(dir);
         program = std::fs::read(&file).unwrap();
         // Its read fails, and not because there is none.
@@ -222,7 +221,7 @@ async fn a_plugin_that_cant_run_makes_way() {
     let (status, body) = c.send(Method::PUT, "/feed-providers/list", edited).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(c.checked_after(&last).await);
-    let c = changed_offline(c, options(&srv, true), |dir| {
+    let c = changed_offline(c, options(&srv), |dir| {
         let file = program_file(dir);
         std::fs::remove_dir(&file).unwrap();
         std::fs::write(&file, &program).unwrap();
@@ -254,7 +253,7 @@ async fn a_plugin_that_cant_run_makes_way() {
     assert!(c.check().await);
 
     let last = c.last_check().await;
-    let c = changed_offline(c, options(&srv, true), |dir| {
+    let c = changed_offline(c, options(&srv), |dir| {
         std::fs::remove_file(program_file(dir)).unwrap();
     })
     .await;
@@ -270,7 +269,7 @@ async fn a_plugin_that_cant_run_makes_way() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_plugin_stays_where_the_built_in_module_cant_go_on() {
     let srv = server().await;
-    let c = start(options(&srv, true)).await;
+    let c = start(options(&srv)).await;
     c.upload("versions_as_http", "0.0.2").await;
     let mut body = provider("");
     body["module"] = "http".into();
@@ -281,7 +280,7 @@ async fn the_plugin_stays_where_the_built_in_module_cant_go_on() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert!(c.checked_after(&Value::Null).await);
 
-    let c = changed_offline(c, options(&srv, true), updated).await;
+    let c = changed_offline(c, options(&srv), updated).await;
     assert!(plugin_runs(&c).await);
     let said = notice(&c).await;
     assert_eq!(said["runs"], "plugin", "{said}");
@@ -295,7 +294,7 @@ async fn the_plugin_stays_where_the_built_in_module_cant_go_on() {
         (StatusCode::CONFLICT, &json!("built_in_refuses"))
     );
 
-    let c = changed_offline(c, options(&srv, true), |dir| {
+    let c = changed_offline(c, options(&srv), |dir| {
         std::fs::remove_file(program_file(dir)).unwrap();
     })
     .await;
@@ -340,7 +339,7 @@ async fn a_move_of_secrets_needs_somebody() {
     let summary = c.upload("versions_as_http", "3.0.0").await;
     let moved = |from: &str, to: &str| json!([{"id": "list", "name": "The list", "from": from, "to": to, "secrets": ["list-key"]}]);
     assert_eq!(summary["moved"], moved("lists.example", "other.example"));
-    let c = changed_offline(c, options(&srv, true), |dir| {
+    let c = changed_offline(c, options(&srv), |dir| {
         sql(
             dir,
             "UPDATE plugins SET core_release = '0.0.1', version = '0.0.3'",
@@ -356,7 +355,7 @@ async fn a_move_of_secrets_needs_somebody() {
     );
 
     // Nor does an edit while neither of the two runs make it the built-in module's.
-    let c = changed_offline(c, options(&srv, true), |dir| {
+    let c = changed_offline(c, options(&srv), |dir| {
         std::fs::remove_file(program_file(dir)).unwrap();
     })
     .await;
@@ -373,7 +372,7 @@ async fn a_move_of_secrets_needs_somebody() {
         "config": edited["config"], "trigger": edited["trigger"], "files": edited["files"]});
     let (status, body) = c.send(Method::PUT, "/feed-providers/list", edited).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let c = killed_and_started(c, options(&srv, true)).await;
+    let c = killed_and_started(c, options(&srv)).await;
     assert!(
         c.plugin().await["waiting"]
             .as_str()
@@ -391,10 +390,10 @@ async fn a_move_of_secrets_needs_somebody() {
         "nobody was told"
     );
     // Knowing of another host isn't knowing of this one.
-    let other = json!({"password": c.password, "secrets_to": {"list": "third.example"}});
+    let other = json!({"secrets_to": {"list": "third.example"}});
     let (status, _) = c.send(Method::DELETE, "/plugins/http", other).await;
     assert_eq!(status, StatusCode::CONFLICT);
-    let told = json!({"password": c.password, "secrets_to": {"list": "lists.example"}});
+    let told = json!({"secrets_to": {"list": "lists.example"}});
     let (status, body) = c.send(Method::DELETE, "/plugins/http", told).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     assert!(
@@ -410,7 +409,7 @@ async fn a_move_of_secrets_needs_somebody() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_changed_preset_reaches_the_plugins_providers() {
     let srv = server().await;
-    let c = start(options(&srv, true)).await;
+    let c = start(options(&srv)).await;
     let body = json!({
         "id": "list", "name": "The list", "module": "http", "enabled": false,
         "preset": {"id": "firehol-level1"}, "files": [{"match": "response", "feed": {"format": "plain"}}]
@@ -420,7 +419,7 @@ async fn a_changed_preset_reaches_the_plugins_providers() {
     c.upload("http", "99.0.0").await;
     let url = async |c: &Core| c.get("/feed-providers/list").await["config"]["url"].clone();
     let now = url(&c).await;
-    let c = changed_offline(c, options(&srv, true), |dir| {
+    let c = changed_offline(c, options(&srv), |dir| {
         // What the release before had there.
         let old = "= replace(config_json, 'firehol_level1', 'earlier')";
         let answer = "= replace(plugin_answer_json, 'firehol_level1', 'earlier')";
@@ -442,7 +441,7 @@ async fn a_changed_preset_reaches_the_plugins_providers() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_preset_can_be_installed_with_the_plugin() {
     let srv = server().await;
-    let c = start(options(&srv, true)).await;
+    let c = start(options(&srv)).await;
     c.upload("versions_as_http", "99.0.0").await;
     let (status, done) = c
         .send(Method::POST, "/feed-presets/firehol-level1", json!({}))
@@ -463,7 +462,7 @@ async fn a_preset_can_be_installed_with_the_plugin() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugin_takes_over_many_providers() {
     let srv = server().await;
-    let c = start(options(&srv, true)).await;
+    let c = start(options(&srv)).await;
     for n in 0..70 {
         let body = json!({
             "id": format!("list-{n}"), "name": format!("List {n}"), "module": "http", "enabled": false,
@@ -475,6 +474,6 @@ async fn a_plugin_takes_over_many_providers() {
     }
     let summary = c.upload("versions_as_http", "99.0.0").await;
     assert_eq!(summary["changed"].as_array().unwrap().len(), 70);
-    let c = killed_and_started(c, options(&srv, true)).await;
+    let c = killed_and_started(c, options(&srv)).await;
     assert!(plugin_runs(&c).await);
 }

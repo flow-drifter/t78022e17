@@ -1,19 +1,8 @@
-// How uploads of plugins are switched on: where Picket is started, and nowhere else.
+// How the consoles word what they say of plugins, and which settings form a module has.
 import type { ModuleInfo } from "../api/types";
 import { formatBytes } from "./format";
 import { onlySettings } from "./plugin-config";
 import { escapeControl } from "./text";
-
-const OPTION = "PICKET_ALLOW_PLUGIN_UPLOADS=1";
-
-/** Adds the setting to the service of the Debian package, which keeps it over updates, and restarts Picket. */
-export const ALLOW_UPLOADS_SERVICE = String.raw`sudo mkdir -p /etc/systemd/system/picket-core.service.d && \
-printf '[Service]\nEnvironment=${OPTION}\n' | sudo tee /etc/systemd/system/picket-core.service.d/plugin-uploads.conf && \
-sudo systemctl daemon-reload && \
-sudo systemctl restart picket-core`;
-
-/** The option that `docker run` needs. */
-export const ALLOW_UPLOADS_CONTAINER = `-e ${OPTION}`;
 
 /** A module as lists and choices name it. */
 export const moduleLabel = (module: string, plugin: boolean | undefined) => (plugin ? `${module} · plugin` : module);

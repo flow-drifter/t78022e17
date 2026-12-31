@@ -1791,31 +1791,6 @@
   "keeps_evidence": false
  },
  {
-  "kind": "plugin_uploaded",
-  "title": "Plugin uploaded",
-  "description": "Somebody uploaded a plugin, a program that can do all that Picket can. If it wasn't you or somebody you know, remove it and change the password.",
-  "area": "health",
-  "type": "operational",
-  "delay": {
-   "applicable": false,
-   "default_s": null,
-   "effective_s": null,
-   "overridden": false,
-   "min_s": null,
-   "max_s": null,
-   "measures": null,
-   "reason": "Raised by each upload that is installed."
-  },
-  "boundary": null,
-  "resolves": {
-   "how": "by_hand",
-   "condition": null,
-   "when": null
-  },
-  "from_query_records": false,
-  "keeps_evidence": false
- },
- {
   "kind": "built_in_module",
   "title": "Built-in module or plugin",
   "description": "At a start, Picket's own version of a module took the place of a plugin with the same name, or couldn't, so that the plugin stays.",

@@ -1158,7 +1158,7 @@ export function session(dataSet: DataSet = "basic") {
   checkHistory.set(community.provider, (api("/feeds/" + community.id + "/checks") as { items: CheckView[] }).items.map(
     ({ id, t, ok, duration_ms }) => ({ id, t, ok, duration_ms, cause: "trigger" }),
   ));
-  const plugins = demoPlugins(now, dataSet === "basic", (module) =>
+  const plugins = demoPlugins(now, (module) =>
     [
       ...catalog.providers.filter((p) => p.values.source === module || (!isPluginSource(p.values.source) && providerModuleFor(p.values.source) === module)),
       ...catalog.lookups.filter((p) => p.values.module === module),
@@ -1499,16 +1499,10 @@ export function session(dataSet: DataSet = "basic") {
     plugins: {
       ...plugins,
       install(id: string) {
-        const at = Date.now();
-        const { module, version, file_name } = plugins.install(id, at);
-        resolvePluginMissing(module);
-        seedWarning(new Date(at).toISOString(), {
-          kind: "plugin_uploaded", dedupe_key: "plugin_uploaded:" + module, title: `Plugin ${module} ${version} was uploaded`,
-          details: { module, version, file: file_name },
-        });
+        resolvePluginMissing(plugins.install(id, Date.now()).module);
       },
-      remove(password: string, module: string) {
-        plugins.remove(password, module);
+      remove(module: string) {
+        plugins.remove(module);
         resolvePluginMissing(module);
         raisePluginMissing(module, new Date().toISOString());
       },
@@ -1879,7 +1873,6 @@ export function session(dataSet: DataSet = "basic") {
           stored: graceSeconds === undefined ? view.stored : [...view.stored, "firewall.grace_s"],
         },
         providers: resolved("providers").map((p) => ({ ...p, waiting: plugins.waiting(String(p.values.source)) })),
-        uploadsAllowed: plugins.uploadsAllowed,
         plugins: plugins.list().map((p) => ({ ...p, id: p.module, name: p.module })),
         groups,
         lookups,

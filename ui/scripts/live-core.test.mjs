@@ -6218,7 +6218,7 @@ test("provider files reject stale source writes across concurrent sessions and r
 
 test("uploads a plugin, uses, replaces and removes it, and uploads it again in a browser against real picket-core", async (t) => {
   const program = await readFile(PLUGIN_BIN);
-  const { core, browser } = await startTestEnvironment(t, "live-core-plugins-", { env: { PICKET_ALLOW_PLUGIN_UPLOADS: "1" } });
+  const { core, browser } = await startTestEnvironment(t, "live-core-plugins-");
   // The test program takes its module and version from the end of its file.
   const fileOf = async (version) => {
     const file = path.join(core.dataDir, "..", `${path.basename(core.dataDir)}-example-${version}`);
@@ -6246,7 +6246,6 @@ test("uploads a plugin, uses, replaces and removes it, and uploads it again in a
     await page.goto(core.adminUrl + "/new/plugins");
     const panel = page.getByRole("dialog", { name: "Upload plugin" });
     await panel.getByLabel("Plugin file").setInputFiles(await fileOf(version));
-    await panel.getByLabel("Your password").fill(password);
     await panel.getByRole("button", { name: "Upload", exact: true }).click();
     await panel.getByText("Check before you install").waitFor();
     const summary = await panel.innerText();
@@ -6288,7 +6287,6 @@ test("uploads a plugin, uses, replaces and removes it, and uploads it again in a
   await page.getByRole("button", { name: "Remove plugin" }).click();
   const removal = page.getByRole("dialog", { name: "Remove example_list?" });
   assert.match(await removal.innerText(), /Listed/);
-  await removal.getByLabel("Your password").fill(password);
   await removal.getByRole("button", { name: "Remove", exact: true }).click();
   await removal.waitFor({ state: "hidden" });
   await page.goto(`${core.adminUrl}/feed-providers/${provider.id}`);
