@@ -504,7 +504,10 @@ cat "$STUB/upstream/${3##*/}" > "$2.whole" && mv "$2.whole" "$2" || { rm "$2.who
         let text = std::fs::read_to_string(first.join(MANIFEST_NAME)).unwrap();
         let commit = format!("{:040}", 7);
         assert!(text.contains(&format!(
-            "\thttps://raw.githubusercontent.com/hagezi/dns-blocklists/{commit}/adblock/pro.txt\tgit {commit}\n"
+            "\thttps://gitlab.com/hagezi/mirror/-/raw/{commit}/dns-blocklists/adblock/pro.txt\tgit {commit}\n"
+        )));
+        assert!(text.contains(&format!(
+            "\thttps://raw.githubusercontent.com/firehol/blocklist-ipsets/{commit}/firehol_level1.netset\tgit {commit}\n"
         )));
         assert!(text.contains("\thttps://easylist.to/easylist/easylist.txt\tversion v1\n"));
         assert!(
