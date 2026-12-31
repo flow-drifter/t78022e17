@@ -1,6 +1,7 @@
 // The demo's plugins, and an upload that looks at a file's name only: `example_list-2.0.0` is the plugin
 // `example_list` in version 2.0.0, a name with `broken` is refused, and any other is a plugin of its own.
 import type { PluginGoBack, PluginSummary, PluginView } from "../src/api/types";
+import { EXAMPLE, OFFICE, REPUTATION } from "./plugin-ids";
 import { required } from "./required";
 import { iso, RELEASE } from "./seed";
 
@@ -34,19 +35,9 @@ const LOOKUP_SCHEMA = {
   required: ["server", "key"],
 };
 
-export const EXAMPLE = "example_list";
-export const REPUTATION = "name_reputation";
-export const OFFICE = "office_lists";
 /** What the plugins call themselves. The others say no name, so their id is shown. */
 export const PLUGIN_NAMES: ReadonlyMap<string, string> = new Map([[EXAMPLE, "Example list"], [REPUTATION, "Example reputation"]]);
 const nameOf = (module: string) => PLUGIN_NAMES.get(module) ?? null;
-const LOG = [
-  "INFO example_list: started, version 1.4.0",
-  "INFO example_list: checking https://lists.example/threats",
-  "INFO example_list: 18204 entries, 12 new, 3 gone",
-  "WARN example_list: 2 lines without a name were left out",
-  "INFO example_list: done in 1.2 s",
-];
 
 type Stored = Omit<PluginView, "providers">;
 type Named = PluginView["providers"][number];
@@ -57,13 +48,12 @@ function seeded(now: number): Stored[] {
   return [
     {
       module: EXAMPLE, name: nameOf(EXAMPLE), kind: "download", version: "1.4.0", file_name: "example_list-1.4.0", size: 9_437_184, uploaded_at: iso(now - 90 * HOUR), waiting: null, removed: false, built_in: null, set_aside: false,
-      last_error: { at: iso(now - 26 * HOUR), message: "https://lists.example/threats: the server answered 503" },
     },
     {
       module: REPUTATION, name: nameOf(REPUTATION), kind: "lookup", version: "2.1.0", file_name: "name_reputation-2.1.0", size: 8_388_608, uploaded_at: iso(now - 200 * HOUR), waiting: null, removed: false, built_in: null, set_aside: false,
-      last_error: null, process: { running: true, crashes: 1, memory: 23_068_672 },
+      process: { running: true, crashes: 1, memory: 23_068_672 },
     },
-    { module: OFFICE, name: nameOf(OFFICE), kind: "download", version: "0.9.2", file_name: "office_lists-0.9.2", size: 7_340_032, uploaded_at: iso(now - 700 * HOUR), waiting: missing(OFFICE), removed: false, built_in: null, set_aside: false, last_error: null },
+    { module: OFFICE, name: nameOf(OFFICE), kind: "download", version: "0.9.2", file_name: "office_lists-0.9.2", size: 7_340_032, uploaded_at: iso(now - 700 * HOUR), waiting: missing(OFFICE), removed: false, built_in: null, set_aside: false },
   ];
 }
 
@@ -100,7 +90,6 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 /** `providersOf` names the providers of a module as they are then. */
 export function demoPlugins(now: number, providersOf: (module: string) => Named[]) {
   let stored = seeded(now);
-  const logs = new Map([[EXAMPLE, LOG]]);
   const uploads = new Map<string, PluginSummary>();
   let next = 0;
   const find = (module: string) => stored.find((p) => p.module === module);
@@ -128,7 +117,6 @@ export function demoPlugins(now: number, providersOf: (module: string) => Named[
     schema: (module: string) => (find(module)?.kind === "lookup" ? LOOKUP_SCHEMA : SCHEMA),
     list: (): PluginView[] => stored.map((p) => ({ ...p, providers: providersOf(p.module) })),
     waiting: (module: string) => find(module)?.waiting ?? null,
-    log: (module: string) => logs.get(module) ?? [],
     begin() {
       const id = `upload-${++next}`;
       return Promise.resolve({ id });
@@ -148,9 +136,8 @@ export function demoPlugins(now: number, providersOf: (module: string) => Named[
       uploads.delete(id);
       const { module, kind, version, file_name, size } = summary;
       const process = kind === "lookup" ? { running: false, crashes: 0 } : null;
-      const plugin: Stored = { module, name: nameOf(module), kind, version, file_name, size, uploaded_at: iso(at), waiting: null, removed: false, built_in: builtIn(module), set_aside: false, last_error: null, process };
+      const plugin: Stored = { module, name: nameOf(module), kind, version, file_name, size, uploaded_at: iso(at), waiting: null, removed: false, built_in: builtIn(module), set_aside: false, process };
       stored = [...stored.filter((p) => p.module !== module), plugin].toSorted((a, b) => a.module.localeCompare(b.module));
-      logs.set(module, [`INFO ${module}: started, version ${version}`]);
       return summary;
     },
     lookBack: (module: string): PluginGoBack => ({ version: RELEASE, providers: providersOf(module), changed: [], moved: [], refused: [] }),
@@ -158,9 +145,8 @@ export function demoPlugins(now: number, providersOf: (module: string) => Named[
       uploads.delete(id);
     },
     remove(module: string) {
-      logs.delete(module);
       if (builtIn(module) || providersOf(module).length === 0) stored = stored.filter((p) => p.module !== module);
-      else stored = stored.map((p) => (p.module === module ? { ...p, waiting: `the plugin "${module}" was removed`, removed: true, last_error: null, process: null } : p));
+      else stored = stored.map((p) => (p.module === module ? { ...p, waiting: `the plugin "${module}" was removed`, removed: true, process: null } : p));
     },
   };
 }

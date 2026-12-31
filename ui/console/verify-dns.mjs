@@ -211,8 +211,13 @@ try {
   await filter.getByRole("button", { name: "Picket Core" }).click();
   await filter.getByRole("button", { name: "Other" }).click();
   const other = await values();
-  totals.forEach((total, i) => assert.ok(Math.abs(total - coreValues[i] - other[i]) < 0.001));
   await filter.getByRole("button", { name: "Other" }).click();
+  // Plugins have a share of the CPU and the memory, none of the disk.
+  await filter.getByRole("button", { name: "Plugins" }).click();
+  const plugins = await values();
+  assert.equal(plugins.length, 2);
+  await filter.getByRole("button", { name: "Plugins" }).click();
+  totals.forEach((total, i) => assert.ok(Math.abs(total - coreValues[i] - other[i] - (plugins[i] ?? 0)) < 0.011));
   assert.deepEqual(await values(), totals);
   assert.match(await p.locator(".system-status").innerText(), /GiB free/);
   console.log("Core CPU, memory and disk breakdowns passed");

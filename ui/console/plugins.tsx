@@ -1,8 +1,9 @@
 // What both consoles show of plugins: the upload in its steps and a plugin's panel.
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Puzzle, RefreshCw, Trash2, Undo2 } from "lucide-react";
+import { Puzzle, RefreshCw, ScrollText, Trash2, Undo2 } from "lucide-react";
 import type { PluginGoBack, PluginSummary, PluginView } from "../src/api/types";
 import { formatBytes } from "../src/lib/format";
+import { pluginComponent } from "../src/lib/log-components";
 import { nameAsLabel } from "../src/lib/plugin-config";
 import { settingText, tooLargeText, whyWaiting } from "../src/lib/plugins";
 import { escapeControl } from "../src/lib/text";
@@ -22,7 +23,7 @@ import {
 } from "./primitives";
 import type { Go, SelectTab } from "./routes";
 import { RelatedList } from "./table";
-import { relativeTime, timestamp } from "./time";
+import { timestamp } from "./time";
 
 /** The steps of an upload, as Core takes them. A refusal is an error that says why. */
 export interface PluginUploads {
@@ -84,6 +85,8 @@ const host = (name: string) => (name ? escapeControl(name) : "an unknown host");
 
 type Changed = PluginSummary["changed"][number];
 type Moved = PluginSummary["moved"][number];
+
+type Named = PluginView["providers"][number];
 
 const provided = <T extends { id: string }>(all: readonly T[], id: string) => all.find((p) => p.id === id);
 
@@ -400,8 +403,6 @@ function ReplacePlugin({ name, children }: Readonly<{ name: string; children: (c
   );
 }
 
-type Named = PluginView["providers"][number];
-
 function RemovePlugin({
   name,
   kind,
@@ -528,7 +529,7 @@ function ProcessSection({ process, waiting }: Readonly<{ process: NonNullable<Pl
 /** A plugin's panel. `log` shows its last lines. */
 export function PluginPanels({
   plugin,
-  log,
+  performance,
   tab,
   setTab,
   go,
@@ -537,7 +538,7 @@ export function PluginPanels({
   lookBack,
 }: Readonly<{
   plugin: PluginView;
-  log: ReactNode;
+  performance: ReactNode;
   tab: string;
   setTab: SelectTab;
   go: Go;
@@ -547,7 +548,7 @@ export function PluginPanels({
   /** What going back to the built-in module does, for a plugin with the name of one. */
   lookBack: () => Promise<PluginGoBack>;
 }>) {
-  const { module, version, waiting, providers, last_error: failed, kind, process } = plugin;
+  const { module, version, waiting, providers, kind, process } = plugin;
   const lookup = kind === "lookup";
   const name = escapeControl(plugin.name ?? module);
   return (
@@ -572,6 +573,9 @@ export function PluginPanels({
               )}
               <QuickActions>
                 <ReplacePlugin name={name}>{renderUpload}</ReplacePlugin>
+                <a className="action secondary" {...go.link("diagnostics", "core", undefined, undefined, undefined, { component: pluginComponent(module) })}>
+                  <ScrollText /> Plugin logs
+                </a>
               </QuickActions>
               <Section title="Providers that use it">
                 {providers.length === 0 && <p>No provider uses this plugin.</p>}
@@ -582,20 +586,11 @@ export function PluginPanels({
                 </RelatedList>
               </Section>
               {process && <ProcessSection process={process} waiting={Boolean(waiting)} />}
-              <Section title="Last error">
-                {failed ? (
-                  <>
-                    <p>{escapeControl(failed.message)}</p>
-                    <p className="under">{relativeTime(failed.at)}</p>
-                  </>
-                ) : (
-                  <p>None since Picket started.</p>
-                )}
-              </Section>
-              <Section title="Log">{log}</Section>
             </>
           ),
         },
+        // Core runs the built-in version itself then.
+        ...(plugin.set_aside ? [] : [{ label: "Performance" as const, content: performance }]),
         {
           label: "Settings",
           content: (
@@ -620,18 +615,5 @@ export function PluginPanels({
         },
       ]}
     />
-  );
-}
-
-/** What scrolls has to be in a keyboard's reach. Not every browser sees to that. */
-const SCROLLS = { tabIndex: 0 };
-
-/** The last lines that a plugin wrote, the newest at the end. */
-export function PluginLogLines({ module, lines }: Readonly<{ module: string; lines: readonly string[] }>) {
-  if (lines.length === 0) return <p>It wrote nothing since Picket started.</p>;
-  return (
-    <pre className="plugin-log" {...SCROLLS} role="log" aria-label={`Log of ${escapeControl(module)}`}>
-      {lines.map(escapeControl).join("\n")}
-    </pre>
   );
 }

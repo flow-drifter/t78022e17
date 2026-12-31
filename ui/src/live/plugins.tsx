@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Puzzle, Upload } from "lucide-react";
 import { whyWaiting } from "@/lib/plugins";
 import { ApiError } from "@/api/errors";
+import { useMetricsRange } from "@/api/queries/metrics";
 import {
   beginPluginUpload,
   dropPluginUpload,
@@ -10,30 +11,33 @@ import {
   invalidatePlugins,
   lookPluginGoBack,
   sendPluginFile,
-  usePluginLog,
   usePlugins,
   useRemovePlugin,
 } from "@/api/queries/plugins";
 import type { PluginSummary } from "@/api/types";
+import { PLUGIN_PERFORMANCE_SERIES, buildPluginPerformance, chartIntervals, metricsRangeParams } from "@/features/status/metrics";
 import { escapeControl } from "@/lib/text";
 import {
-  PluginLogLines,
   PluginPanels,
   PluginState,
   PluginUploadForm,
   type PluginUploads,
 } from "../../console/plugins";
-import { ListSearch, Note, Panels } from "../../console/primitives";
+import { ListSearch, Note, Panels, Section } from "../../console/primitives";
+import { PluginPerformanceView, PluginResourceTitle } from "../../console/resource-charts";
 import type { Go, LinkProps, SelectTab } from "../../console/routes";
 import { relativeTime } from "../../console/time";
+import { rangeLabel, type TimeSpan } from "../../console/time-span";
+import { MetricLoading } from "./chart-loading";
 import { CreatePanel } from "./create-panel";
 import { useCreateRoute } from "./create-route";
 import { InspectorShell } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
-import { Loading, loadingPanels } from "./loading";
+import { loadingPanels } from "./loading";
 import { useLiveSession } from "./provider";
-import { PageReadNote, ReadErrorNote } from "./read-note";
+import { PageReadNote, useLastRead } from "./read-note";
 import { InspectorErrorState, liveCountText } from "./references";
+import { PartialResultsNote, RangeErrorNote } from "./time-range";
 import { mapWriteError } from "./write-feedback";
 
 const uploads: PluginUploads = {
@@ -171,15 +175,39 @@ export function LivePluginsPage({
   );
 }
 
-function PluginLog({ module }: Readonly<{ module: string }>) {
-  const query = usePluginLog(module);
-  if (query.isPending) return <Loading>Loading the log…</Loading>;
+function LivePluginPerformance({
+  module,
+  range,
+  onRangeChange,
+}: Readonly<{ module: string; range: TimeSpan; onRangeChange: (next: TimeSpan) => void }>) {
+  const query = useMetricsRange(PLUGIN_PERFORMANCE_SERIES, metricsRangeParams(range), "all", { keepPrevious: Boolean(range.hours) });
+  const { data: chart, error } = useLastRead(query, range, module);
+  if (error) {
+    return (
+      <Section title="Resource usage">
+        <RangeErrorNote
+          error={error}
+          title="Could not load the plugin's resource usage"
+          inCard
+          onRetry={() => void query.refetch()}
+          onResetRange={onRangeChange}
+        />
+      </Section>
+    );
+  }
+  if (query.isPending || !chart) {
+    return (
+      <Section title={<PluginResourceTitle />} action={<small>{rangeLabel(range)}</small>}>
+        <MetricLoading label="CPU" />
+        <MetricLoading label="Memory" />
+      </Section>
+    );
+  }
+  const intervals = chartIntervals(chart, range, { completedOnly: true, now: range.to });
   return (
     <>
-      {query.isError && (
-        <ReadErrorNote title="Could not load the log" error={query.error} inCard={!query.data} onRetry={() => void query.refetch()} />
-      )}
-      {query.data && <PluginLogLines module={module} lines={query.data.lines} />}
+      <PartialResultsNote range={chart.range} />
+      <PluginPerformanceView perf={buildPluginPerformance(chart, module, intervals)} range={range} />
     </>
   );
 }
@@ -190,7 +218,17 @@ export function LivePluginInspector({
   setTab,
   go,
   dismiss,
-}: Readonly<{ module: string; tab: string; setTab: SelectTab; go: Go; dismiss: () => void }>) {
+  range,
+  onRangeChange,
+}: Readonly<{
+  module: string;
+  tab: string;
+  setTab: SelectTab;
+  go: Go;
+  dismiss: () => void;
+  range: TimeSpan;
+  onRangeChange: (next: TimeSpan) => void;
+}>) {
   const { notify } = useLiveSession();
   const query = usePlugins();
   const removal = useRemovePlugin(module);
@@ -224,7 +262,7 @@ export function LivePluginInspector({
       return (
         <PluginPanels
           plugin={plugin}
-          log={plugin.set_aside ? <PluginLogLines module={module} lines={[]} /> : <PluginLog module={module} />}
+          performance={<LivePluginPerformance module={module} range={range} onRangeChange={onRangeChange} />}
           tab={tab}
           setTab={setTab}
           go={go}
@@ -235,7 +273,7 @@ export function LivePluginInspector({
       );
     }
     if (query.isPending || removed) {
-      return <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Settings"], tab, "Loading plugin…")} />;
+      return <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Performance", "Settings"], tab, "Loading plugin…")} />;
     }
     return (
       <div className="tab-body">

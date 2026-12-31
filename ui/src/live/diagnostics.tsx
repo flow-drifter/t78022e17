@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Clock3, Download } from "lucide-react";
+import { Clock3, Download, Funnel, X } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { client, download, isDownloadCancelled, unwrap } from "@/api/http";
 import { qk } from "@/api/queries/keys";
 import { refreshPagedLists, usePagedList } from "@/api/queries/paged";
+import { usePlugins } from "@/api/queries/plugins";
 import type { DiagPage, DiagSource, EdgeDiagPage } from "@/api/types";
 import {
   MAX_DIAG_QUERY_CHARS,
@@ -19,9 +20,11 @@ import {
 } from "@/features/diagnostics/search";
 import { diagLogWords } from "@/features/edges/facts";
 import { formatBytes } from "@/lib/format";
+import { LOG_AREAS, componentLabel, componentsIn, pluginComponent } from "@/lib/log-components";
+import { moduleChoices, moduleLabel } from "@/lib/plugins";
 import { escapeControl, escapeControlKeepLines } from "@/lib/text";
 import { isComposingKey } from "../../console/keyboard";
-import { Choice, ListSearch, Note, State, Toggle, alertTone, type ChoiceOption } from "../../console/primitives";
+import { Choice, ListSearch, Note, Pop, State, Toggle, alertTone, type ChoiceOption } from "../../console/primitives";
 import {
   diagEdgeRouteId,
   diagSourceRouteId,
@@ -31,7 +34,7 @@ import {
   type Go,
   type LiveFilters,
 } from "../../console/routes";
-import { capitalise } from "../../console/table";
+import { FilterPanel, capitalise, toggle } from "../../console/table";
 import { nextTimeRowIndex, relativeTime, timestamp } from "../../console/time";
 import { ListCount, Loading } from "./loading";
 import { NoteRetry, ReadErrorNote, useAlreadyShown } from "./read-note";
@@ -238,6 +241,8 @@ function DiagnosticsToolbar({
   onTermChange,
   onTermSubmit,
   onExport,
+  components,
+  onComponentsChange,
 }: Readonly<{
   sourceRef: DiagSourceRef;
   sources: DiagSource[];
@@ -256,7 +261,10 @@ function DiagnosticsToolbar({
   onTermChange: (next: string) => void;
   onTermSubmit: () => void;
   onExport: () => void;
+  components: string[];
+  onComponentsChange: (next: string[]) => void;
 }>) {
+  const pluginLabel = usePluginLabel();
   const sourceValue = diagSourceRouteId(sourceRef);
   const searchPlaceholder =
     sourceRef.kind === "core" ? "Search messages or modules…" : "Search gateway messages…";
@@ -314,6 +322,7 @@ function DiagnosticsToolbar({
           onChange={(e) => onTermChange(e.target.value)}
           onKeyDown={handleSearchKeyDown}
         />
+        {sourceRef.kind === "core" && <ComponentFilter chosen={components} onChange={onComponentsChange} />}
         <button
           type="button"
           className="tool"
@@ -325,7 +334,62 @@ function DiagnosticsToolbar({
           <Download size={16} />
         </button>
       </div>
+      {sourceRef.kind === "core" && components.length > 0 && (
+        <div className="filter-chips">
+          {components.map((id) => {
+            const label = componentLabel(id, pluginLabel);
+            return (
+              <button
+                type="button"
+                key={id}
+                className="clear-filter"
+                aria-label={"Clear filter " + label}
+                onClick={() => onComponentsChange(toggle(components, id))}
+              >
+                {label}
+                <X size={13} />
+              </button>
+            );
+          })}
+        </div>
+      )}
     </>
+  );
+}
+
+/** How the plugins are called. One that isn't there any more has only its id. */
+function usePluginLabel(): (module: string) => string {
+  const plugins = usePlugins().data?.items;
+  return useMemo(() => {
+    const choices = moduleChoices((plugins ?? []).map((p) => ({ id: p.module, name: p.name, plugin: true })));
+    const labels = new Map(choices.map(({ value, label }) => [value, label]));
+    return (module) => labels.get(module) ?? escapeControl(moduleLabel(module, true));
+  }, [plugins]);
+}
+
+/** Which parts of Core, and which plugins, wrote the lines. */
+function ComponentFilter({ chosen, onChange }: Readonly<{ chosen: string[]; onChange: (next: string[]) => void }>) {
+  const plugins = usePlugins().data?.items ?? [];
+  const pluginLabel = usePluginLabel();
+  const shownComponent = (id: string) => componentLabel(id, pluginLabel);
+  // A chosen plugin can have been removed: its lines are still there.
+  const ids = new Set([...Object.keys(LOG_AREAS), ...plugins.map((p) => pluginComponent(p.module)), ...chosen]);
+  const options = [...ids].map((id) => ({ id, label: shownComponent(id), text: shownComponent(id) }));
+  return (
+    <Pop
+      label="Filter"
+      triggerLabel={chosen.length ? "Filter, " + chosen.map(shownComponent).join(", ") : undefined}
+      active={chosen.length > 0}
+      buttonClass="tool"
+      trigger={<Funnel size={16} />}
+    >
+      <FilterPanel
+        groups={[{ kind: "component", options }]}
+        selected={{ component: chosen }}
+        onChange={(_, id) => onChange(toggle(chosen, id))}
+        clear={() => onChange([])}
+      />
+    </Pop>
   );
 }
 
@@ -421,7 +485,8 @@ function pagerSummaryText(rowCount: number, hasNextPage: boolean): string {
   return `Showing ${fmt(rowCount)} ${noun}${suffix}`;
 }
 
-function rowTargetOf(row: DiagRow): string | null {
+function rowTargetOf(row: DiagRow, pluginLabel: (module: string) => string): string | null {
+  if ("plugin" in row && row.plugin) return pluginLabel(row.plugin);
   if ("target" in row && typeof row.target === "string" && row.target !== "") {
     return escapeControl(row.target);
   }
@@ -461,10 +526,11 @@ function DiagnosticsLogRows({
   focusedTimeRow: number;
   onSelectRow: (index: number) => void;
 }>) {
+  const pluginLabel = usePluginLabel();
   return (
     <tbody>
       {rows.map((row, rowIndex) => {
-        const target = rowTargetOf(row);
+        const target = rowTargetOf(row, pluginLabel);
         return (
           <tr key={row.id}>
             <td>
@@ -661,6 +727,8 @@ interface DiagnosticsFilter {
   severity: Severity | undefined;
   q: string | undefined;
   process?: EdgeProcess;
+  /** Of Core's lines, separated by commas. */
+  component?: string;
 }
 
 function windowStartIso(nowMs: number, win: DiagWindow): string | undefined {
@@ -686,6 +754,7 @@ function fetchDiagnosticsPage(
             ...(cursor ? { cursor } : {}),
             ...(filter.severity ? { severity: filter.severity } : {}),
             ...(filter.q ? { q: filter.q } : {}),
+            ...(filter.component ? { component: filter.component } : {}),
           },
         },
         signal,
@@ -880,7 +949,7 @@ async function exportDiagnosticsLogs(
   if (sourceRef.kind === "core") {
     await download(
       "/diagnostics/core/export",
-      { from, severity: filter.severity, q: filter.q },
+      { from, severity: filter.severity, q: filter.q, component: filter.component },
       fallbackName,
       downloadOpts,
     );
@@ -1165,7 +1234,7 @@ function SourceAvailabilityNotices({
 }
 
 function exportScopeKeyFor(sourceValue: string, filter: DiagnosticsFilter): string {
-  return JSON.stringify([sourceValue, filter.window, filter.severity ?? "", filter.q ?? "", filter.process ?? ""]);
+  return JSON.stringify([sourceValue, filter.window, filter.severity ?? "", filter.q ?? "", filter.process ?? "", filter.component ?? ""]);
 }
 
 function exportFromFor(windowKey: DiagWindow, follow: boolean, displayFrom: string | undefined): string | undefined {
@@ -1253,16 +1322,18 @@ export function LiveDiagnosticsPage({
   const sourceMissing = isEdge && sourcesQuery.isSuccess && selectedSource === undefined;
   const sourceOffline = isEdge && selectedSource !== undefined && !selectedSource.available;
 
-  // Strip gateway-only `process` parameter whenever viewing Core diagnostics.
+  // `process` is a gateway's, and `component` is Core's.
+  const strange = isEdge ? "component" : "process";
   useEffect(() => {
-    if (sourceRef.kind === "core" && filters?.process) {
-      onRouteChange({ filters: withoutFilterKey(filters, "process") }, true);
+    if (filters?.[strange]) {
+      onRouteChange({ filters: withoutFilterKey(filters, strange) }, true);
     }
-  }, [sourceRef.kind, filters, onRouteChange]);
+  }, [strange, filters, onRouteChange]);
 
   const windowKey = asDiagWindow(filters?.window);
   const severity = asDiagSeverity(filters?.severity);
   const processName = asDiagProcess(filters?.process);
+  const component = componentsIn(filters?.component).join(",");
   const [follow, setFollow] = useState(false);
   const [displayFrom, setDisplayFrom] = useState<string | undefined>(() => windowStartIso(Date.now(), windowKey));
   const [streamState, setStreamState] = useState<ScopedStreamState | null>(null);
@@ -1274,9 +1345,9 @@ export function LiveDiagnosticsPage({
       window: windowKey,
       severity: severity === "all" ? undefined : severity,
       q: committedQuery,
-      ...(sourceRef.kind === "edge" ? { process: processName } : {}),
+      ...(sourceRef.kind === "edge" ? { process: processName } : { component: component || undefined }),
     }),
-    [windowKey, severity, committedQuery, sourceRef.kind, processName],
+    [windowKey, severity, committedQuery, sourceRef.kind, processName, component],
   );
 
   const exportScopeKey = useMemo(() => exportScopeKeyFor(sourceValue, filter), [sourceValue, filter]);
@@ -1291,7 +1362,7 @@ export function LiveDiagnosticsPage({
     streamStatus === "unavailable" ||
     diagSearch.queryTooLong;
 
-  function setFilterKey(key: "window" | "severity" | "process", value: string, defaultValue: string) {
+  function setFilterKey(key: "window" | "severity" | "process" | "component", value: string, defaultValue: string) {
     const next: LiveFilters = { ...filters };
     if (value === defaultValue) Reflect.deleteProperty(next, key);
     else next[key] = value;
@@ -1333,7 +1404,7 @@ export function LiveDiagnosticsPage({
           diagExport.cancel();
           setStreamState(null);
           const nextRef = parseDiagSourceId(nextValue);
-          const nextFilters = nextRef.kind === "core" ? withoutFilterKey(filters, "process") : filters;
+          const nextFilters = withoutFilterKey(filters, nextRef.kind === "core" ? "process" : "component");
           const nextSearch = diagSearch.queryTooLong ? search : diagSearch.draftSearch;
           go("diagnostics", nextValue, nextSearch, undefined, undefined, nextFilters);
         }}
@@ -1347,6 +1418,8 @@ export function LiveDiagnosticsPage({
         onTermChange={diagSearch.onChange}
         onTermSubmit={diagSearch.onSubmit}
         onExport={handleExport}
+        components={componentsIn(component)}
+        onComponentsChange={(next) => setFilterKey("component", next.join(","), "")}
       />
 
       <SourceStatusStrip

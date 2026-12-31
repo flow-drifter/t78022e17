@@ -18,15 +18,6 @@ export function usePlugins(opts: { enabled?: boolean } = {}) {
   });
 }
 
-export function usePluginLog(module: string) {
-  return useQuery({
-    queryKey: qk.pluginLog(module),
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/plugins/{module}/log", { params: { path: { module } }, signal })),
-    refetchInterval: REFRESH_MS,
-  });
-}
-
-/** Reads again what another set of plugins changes: the modules, the providers that use them, and the alerts. */
 export function invalidatePlugins(qc: QueryClient) {
   void qc.invalidateQueries({ queryKey: qk.plugins });
   void qc.invalidateQueries({ queryKey: qk.downloadModules });

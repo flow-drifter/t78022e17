@@ -1,7 +1,7 @@
 // An example of each alert kind the Basic demo shows none open of, as Core writes it.
 import minimums from "../../packaging/firmware.json" with { type: "json" };
 import { QUAD9_ID, SQS_QUEUES } from "./connections";
-import { OFFICE } from "./plugins";
+import { OFFICE } from "./plugin-ids";
 import { required } from "./required";
 import { hex, iso, RELEASE } from "./seed";
 import { ids, mac } from "./unifi";

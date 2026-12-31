@@ -62,7 +62,6 @@ const LIVE_PLUGIN = {
   uploaded_at: "2026-12-01T10:00:00Z",
   waiting: `the plugin "office_lists" can't run: its file is missing (version 0.9.2, office_lists-0.9.2)`,
   providers: [{ id: "gh-lists", name: "GitHub lists" }],
-  last_error: null,
 };
 
 let liveServer;
@@ -1499,9 +1498,6 @@ async function installLiveCoreStub(
     }
     if (apiPath === "/plugins") {
       return json(200, { max_size: 209_715_200, items: [LIVE_PLUGIN] });
-    }
-    if (apiPath === "/plugins/office_lists/log") {
-      return json(200, { lines: ["INFO office_lists: checking https://office.example/a-path-that-is-long-enough-to-wrap-in-the-panel"] });
     }
     if (apiPath === "/browser-extension") {
       return json(200, { items: [] });

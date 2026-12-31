@@ -4,8 +4,9 @@ import { isPlainObject } from "../src/lib/merge";
 import { applyPluginEdits, pluginConfigErrors, untouchedSwitches } from "../src/lib/plugin-config";
 import type { DetailProps } from "./inventory";
 import type { Data } from "./model";
+import { PluginPerformance } from "./performance";
 import { PluginSettings, WaitingSettings, type PluginDraft, type SecretPicker } from "./plugin-form";
-import { PluginLogLines, PluginPanels, PluginUploadForm, type PluginUploads } from "./plugins";
+import { PluginPanels, PluginUploadForm, type PluginUploads } from "./plugins";
 import { HeaderLink } from "./primitives";
 import { FieldError } from "./setting-focus";
 
@@ -57,7 +58,7 @@ export function PluginDetails({ plugin, ctx }: Readonly<{ plugin: Data["plugins"
   return (
     <PluginPanels
       plugin={plugin}
-      log={<PluginLogLines module={plugin.module} lines={demo.plugins.log(plugin.module)} />}
+      performance={<PluginPerformance module={plugin.module} demo={demo} range={ctx.range} />}
       tab={ctx.tab}
       setTab={ctx.setTab}
       go={go}
