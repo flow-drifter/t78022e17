@@ -169,7 +169,7 @@ try {
   await p.locator(".setting-explanation").waitFor();
   await p.keyboard.press("Escape");
   await p.locator(".setting-explanation").waitFor({ state: "hidden" });
-  assert.equal(await field("Confirmation delay").inputValue(), "1h");
+  assert.equal(await field("Confirmation delay").inputValue(), "1d");
   await field("Confirmation delay").fill("8d");
   await button("Apply Changes");
   assert.match(await panel.innerText(), /up to 7 days/);
@@ -183,8 +183,8 @@ try {
   const feedRows = p.locator(".grid tbody tr");
   assert.equal(await feedRows.locator(".state .lucide-triangle-alert.red").count(), 2);
   assert.equal(await feedRows.locator(".state .lucide-triangle-alert.amber").count(), 1);
-  const openFailure = async (name) => {
-    const status = feedRows.filter({ hasText: name }).getByText("Checks failing");
+  const openFailure = async (name, state = "Checks failing") => {
+    const status = feedRows.filter({ hasText: name }).getByText(state);
     await status.scrollIntoViewIfNeeded();
     const box = await status.boundingBox();
     await p.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
@@ -192,11 +192,11 @@ try {
   await p.setViewportSize({ width: 375, height: 730 });
   await feedRows.locator("a .state").filter({ hasText: "Held" }).waitFor();
   assert.equal(await feedRows.locator("a .state .lucide-triangle-alert.red").count(), 2);
-  await openFailure("HaGeZi Fake");
+  await openFailure("adblock/fake.txt", "Update rejected");
   await p.setViewportSize({ width: 1280, height: 850 });
   assert.doesNotMatch(await panel.innerText(), /Failure details|Line 43/);
   await followLink("Open alert");
-  assert.match(await panel.innerText(), /HaGeZi Fake: a run was rejected by an update gate/);
+  assert.match(await panel.innerText(), /adblock\/fake\.txt: a run was rejected by an update gate/);
   assert.match(await panel.innerText(), /Line 43/);
   await expand("Previous checks");
   assert.ok(await panel.locator(".check-history li").count() > 0);
@@ -261,7 +261,7 @@ try {
   await save();
   await p.locator('a.navlink[href="#feeds"]').click();
   await openFailure("Partner threat list");
-  assert.match(await panel.innerText(), /Download timed out/);
+  assert.match(await panel.innerText(), /timed out waiting for the response/);
   await followLink("Open alert");
   assert.match(await panel.innerText(), /Partner threat list: every check is failing/);
   const providerAlert = p.url();
@@ -273,7 +273,7 @@ try {
   await panel.getByText("Successful", { exact: true }).first().waitFor({ timeout: 6500 });
   await p.goto(providerAlert);
   await panel.getByText("Cleared automatically", { exact: true }).waitFor();
-  assert.match(await panel.innerText(), /Download timed out/);
+  assert.match(await panel.innerText(), /timed out waiting for the response/);
   await show(`feeds/${PARTNER_THREATS}`);
   assert.doesNotMatch(await panel.innerText(), /Download failed|Open alert/);
   await show(lookup);

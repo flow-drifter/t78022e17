@@ -1,4 +1,4 @@
-import { EDGE_HOME, KIDS_VIDEO } from "../demo/ids";
+import { EDGE_HOME, KIDS_VIDEO, fullFeed } from "../demo/ids";
 // What the demo's figures, checks, alerts and queries say about each other.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { nextRuns } from "../src/lib/cron";
@@ -51,11 +51,11 @@ describe("lists and builds", () => {
     const demo = start(true);
     const total = (id: string) => demo.read().feeds.find((f) => f.id === id)!.status.totals.dns;
     const rules = parseList("||new-only.example.org^", "adblock");
-    demo.importRules("list-086", rules, true);
-    expect(total("list-086")).toBe(1);
-    const counted = total("list-087")!;
-    demo.importRules("list-087", rules, true, undefined, true);
-    expect(total("list-087")).toBe(counted + 1);
+    demo.importRules(fullFeed(86), rules, true);
+    expect(total(fullFeed(86))).toBe(1);
+    const counted = total(fullFeed(87))!;
+    demo.importRules(fullFeed(87), rules, true, undefined, true);
+    expect(total(fullFeed(87))).toBe(counted + 1);
   });
 });
 

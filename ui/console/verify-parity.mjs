@@ -160,7 +160,7 @@ try {
   await health.locator(".linkrow").first().click();
   await health.getByText("No recorded queries for this endpoint.").waitFor();
   assert.match(await health.innerText(), /Via Outbound proxy/);
-  await open("proxies/aac7e317-24d2-4bbb-9c80-f6a0a660c08f/settings");
+  await open("proxies/outbound-proxy/settings");
   await choose("Gateway access", "No gateways");
   await click("Apply Changes");
   await at(".inspector .inline-footer").waitFor({ state: "hidden" });

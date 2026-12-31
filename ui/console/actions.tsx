@@ -663,22 +663,23 @@ export function FeedSettings({ feed, ctx, cancelNew }: Readonly<{ feed?: Feed; c
       ? { ...feed, format, format_options: changes.format_options }
       : { format, format_options: changes.format_options };
     const lines = ruleText.trim() ? parseList(ruleText, format, target, replaceImport) : [];
+    const savedId = feed || !provider ? id : ctx.demo.newFeedId(provider, path);
     if (feed) {
       if (settingsDirty) ctx.demo.editFeed(id, changes);
     } else {
       ctx.demo.createFeed({
         ...changes,
-        id,
+        id: savedId,
         provider: provider || null,
         file: provider ? path : null,
         format,
       });
     }
-    const added = pendingImport ? ctx.demo.importRules(id, lines, replaceImport, importedSource(ruleText, format)) : 0;
+    const added = pendingImport ? ctx.demo.importRules(savedId, lines, replaceImport, importedSource(ruleText, format)) : 0;
     resetTransfer();
     set(name.trim());
     ctx.changed(feedSaveMessage({ settingsDirty, feed, name, added, replace, pendingImport }));
-    if (!feed) ctx.go("feeds", id);
+    if (!feed) ctx.go("feeds", savedId);
   }
   const hasNewUnsaved = !!(handling.dirty || name || provider || file || pendingImport || !enabled || category !== "mixed" || format !== "adblock");
   return (

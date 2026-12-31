@@ -177,12 +177,12 @@ function raisedEventLabel(alert: Data["alerts"][number], entry: AlertHistoryEntr
     const observed = (entry.detail as { observed?: number } | null)?.observed;
     if (observed) return `${observed} late confirmations in 5 min`;
   }
-  return isEarliest ? "Alert opened" : "Detected again";
+  return isEarliest && entry.change === "raised" ? "Alert opened" : "Detected again";
 }
 
 function historyEventLabel(alert: Data["alerts"][number], entry: AlertHistoryEntry, isEarliest: boolean) {
   if (entry.change === "repair_verified") return "Repair verified";
-  if (entry.change === "raised") return raisedEventLabel(alert, entry, isEarliest);
+  if (entry.change === "raised" || entry.change === "repeated") return raisedEventLabel(alert, entry, isEarliest);
   if (entry.change === "resolved") {
     if (alert.kind === "edge_fw_ack_late" && !alert.resolved_by_hand) return "Recovered";
     if (isRedirectRepairKind(alert.kind) && alert.type === "operational") return "Repair verified";

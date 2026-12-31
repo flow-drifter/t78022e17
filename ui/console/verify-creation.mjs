@@ -186,7 +186,7 @@ try {
   assert.equal(await detailIcon.getAttribute("class"), await icon.getAttribute("class"));
   const colour = (svg) => svg.evaluate((el) => getComputedStyle(el).color);
   assert.equal(await colour(detailIcon), await colour(icon));
-  assert.match(await panel.innerText(), /port was in use.*confirmed the settings were active/s);
+  assert.match(await panel.innerText(), /removing the firewall rules first.*confirmed the settings were active/s);
   await page.getByRole("tab", { name: "History" }).click();
   const history = panel.locator(".check-history time");
   assert.deepEqual(await history.allInnerTexts(), ["2h ago", "3h ago"]);
@@ -476,7 +476,7 @@ try {
     await writeFile(file, html
       .replaceAll("CN=Home CA", "CN=Home\u202e\u200b CA")
       .replaceAll("examples/community.rules", "examples/community\u202e\u200b.rules")
-      .replaceAll("Download timed out after 30 seconds.", "Timeout\u202e\u0085")
+      .replaceAll("timed out waiting for the response", "Timeout\u202e\u0085")
       .replaceAll(packet.toString("base64"), "invalid-base64!"));
     await open("stores/home-ca", file);
     assert.equal(await panel.locator(".certificate-row bdi").first().innerText(), String.raw`Home\u{202e}\u{200b} CA`);
@@ -488,17 +488,17 @@ try {
     assert.equal(raw.evidence.items[0].response, "invalid-base64!");
     await open(`providers/${PARTNER_THREATS}`, file);
     await panel.locator("summary").filter({ hasText: "Previous checks" }).click();
-    assert.equal(await panel.getByText(String.raw`Timeout\u{202e}\x85`, { exact: true }).count(), 3);
+    assert.equal(await panel.getByText(String.raw`every file failed: Timeout\u{202e}\x85`, { exact: true }).count(), 6);
     await open("providers/hagezi/files", file);
     const path = String.raw`examples/community\u{202e}\u{200b}.rules`;
     await field("Select " + path).check();
     await button("File actions (1 selected)").click();
     await button("Create feeds").click();
     const feed = panel.getByRole("link", { name: path, exact: true });
-    assert.equal(await feed.getAttribute("title"), "Open HaGeZi · " + path);
+    assert.equal(await feed.getAttribute("title"), "Open " + path);
     await feed.click();
     await page.waitForURL(/#feeds\//);
-    assert.equal(await panel.locator(".panel-head").innerText(), "HaGeZi · " + path);
+    assert.equal(await panel.locator(".panel-head").innerText(), path);
     assert.doesNotMatch(await page.locator(".workspace").innerText(), /[\u202e\u200b]/);
   } finally {
     await rm(dir, { recursive: true, force: true });

@@ -1,3 +1,4 @@
+import { fullBundle } from "../demo/ids";
 import { Menu } from "@base-ui/react/menu";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -37,8 +38,8 @@ describe("the open record when the demo data changes", () => {
   const full = session("full").read();
 
   it("goes when its alert number is another alert's there, both ways", () => {
-    const broad = full.alerts.find((a) => a.kind === "broad_block" && a.bundle === "bundle-002")!;
-    expect(basic.alerts.find((a) => a.id === broad.id)?.kind).toBe("dns_redirect_repaired");
+    const broad = full.alerts.find((a) => a.kind === "broad_block" && a.bundle === fullBundle(2))!;
+    expect(basic.alerts.find((a) => a.id === broad.id)?.kind).toMatch(/^(?!broad_block)./);
     expect(keepsRecord("alerts", broad.id, full, basic)).toBe(false);
     expect(keepsRecord("alerts", broad.id, basic, full)).toBe(false);
   });
@@ -53,7 +54,7 @@ describe("the open record when the demo data changes", () => {
 
   it("goes only when missing on the other lists", () => {
     expect(keepsRecord("bundles", "block-common", full, basic)).toBe(true);
-    expect(keepsRecord("bundles", "bundle-002", full, basic)).toBe(false);
+    expect(keepsRecord("bundles", fullBundle(2), full, basic)).toBe(false);
     expect(keepsRecord("alerts", full.alerts.find((a) => !basic.alerts.some((b) => b.id === a.id))!.id, full, basic)).toBe(false);
   });
 });

@@ -1054,14 +1054,14 @@ describe("chart ranges, status windows, and queue labels", () => {
       fireEvent.keyDown(s, { key: "End" });
       return s.getAttribute("aria-valuetext") ?? "";
     };
-    expect(lastBucketEnd()).toContain("08:30 – 08:45");
+    expect(lastBucketEnd()).toContain("08:50 – 08:55");
 
     // Crossing 09:00:00Z refreshes the relative Last 24 hours window and admits the newly completed interval.
     act(() => {
       vi.advanceTimersByTime(10_000);
     });
     expect(observedRanges.at(-1)?.to).toBe(afterBoundary);
-    expect(lastBucketEnd()).toContain("08:45 – 09:00");
+    expect(lastBucketEnd()).toContain("08:55 – 09:00");
     expect(deliverySummary()).toHaveTextContent(/in 24h/);
     expect(deliverySummary()).not.toHaveTextContent("Stale data");
 

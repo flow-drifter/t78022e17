@@ -235,8 +235,8 @@ describe("provider import totals and bundle rebuild consistency", () => {
     const fakeExport = picketJsonExport("adblock", ["||imported-fake.example^"]);
     expect(demo.importRules("hagezi-adblock-fake", parseList(fakeExport, "adblock", beforeFake), false)).toBe(1);
     const afterFake = demo.read().feeds.find((f) => f.id === "hagezi-adblock-fake")!;
-    expect(afterFake.status.totals.dns).toBe(184_001);
-    expect(afterFake.status.failures).toBe(1);
+    expect(afterFake.status.totals.dns).toBe(14_821);
+    expect(afterFake.status.failures).toBe(0);
     expect(afterFake.status.latest_run?.status).toBe("rejected");
     expect(demo.feedUpdates(afterFake).map((r) => r.id)).toEqual([12, 13, 11]);
   });
@@ -404,7 +404,7 @@ describe("FeedRecords actual record kinds and placeholder filters", () => {
   it(`combines imported rows with remaining placeholders accurately for ${PARTNER_THREATS}`, () => {
     const demo = session();
     const partner = demo.read().feeds.find((f) => f.id === PARTNER_THREATS)!;
-    expect(partner.status.totals).toEqual({ dns: 184_000, ip: 0, browser: 120 });
+    expect(partner.status.totals).toEqual({ dns: 3_120, ip: 0, browser: 120 });
 
     const mixed = picketJsonExport("adblock", ["example.org##.partner-custom", "198.51.100.0/24"]);
     expect(demo.importRules(PARTNER_THREATS, parseList(mixed, "adblock", partner), false)).toBe(2);
@@ -415,7 +415,7 @@ describe("FeedRecords actual record kinds and placeholder filters", () => {
     expect(within(rowByText("example.org##.partner-custom")).getByText("Browser")).toBeInTheDocument();
     expect(within(rowByText("198.51.100.0/24")).getByText("IP")).toBeInTheDocument();
     expect(within(rowByText("||partner-threat-list-3.example^")).getByText("DNS")).toBeInTheDocument();
-    expect(screen.getByText(/Showing 1–50 of 184,122 records/)).toBeInTheDocument();
+    expect(screen.getByText(/Showing 1–50 of 3,242 records/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Filter records" }));
     clickFilterOption("Browser");
@@ -430,7 +430,7 @@ describe("FeedRecords actual record kinds and placeholder filters", () => {
 
     clickFilterOption("IP");
     clickFilterOption("DNS");
-    expect(screen.getByText(/Showing 1–50 of 184,000 records/)).toBeInTheDocument();
+    expect(screen.getByText(/Showing 1–50 of 3,120 records/)).toBeInTheDocument();
   });
 });
 

@@ -13,16 +13,18 @@ function demo() {
 }
 
 describe("the demo Secrets endpoint", () => {
-  it("refuses a bad name or value, and starts the controllers that use a stored secret over", () => {
+  it("refuses a bad name or value, and starts the controller that uses a stored secret over", () => {
     const request = demo();
     const generations = () => (request("GET", "/unifi/status").body as StatusView).edges.map((e) => e.controller.generation);
     const before = generations();
     expect(request("PUT", "/secrets/Bad.Name", { value: "x" }).status).toBe(422);
-    expect(request("PUT", "/secrets/unifi_key", { value: "" }).status).toBe(422);
+    expect(request("PUT", "/secrets/home-gateway-unifi-api-key", { value: "" }).status).toBe(422);
     expect(request("PUT", "/secrets/example_key", { value: "first" }).status).toBe(204);
     expect(generations()).toEqual(before);
-    expect(request("PUT", "/secrets/unifi_key", { value: "replacement" }).status).toBe(204);
-    for (const [i, generation] of generations().entries()) expect(generation).not.toBe(before[i]);
+    expect(request("PUT", "/secrets/home-gateway-unifi-api-key", { value: "replacement" }).status).toBe(204);
+    const [home, cabin] = generations();
+    expect(home).not.toBe(before[0]);
+    expect(cabin).toBe(before[1]);
   });
 });
 

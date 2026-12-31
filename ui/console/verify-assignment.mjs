@@ -55,7 +55,7 @@ try {
       await panel.getByText("No assignment", { exact: true }).waitFor();
       assert.doesNotMatch(await panel.innerText(), /Effective protection|DNS is refused/);
       await panel.getByRole("link", { name: "View logs" }).click();
-      assert.match(page.url(), /#diagnostics\/core\?q=e-home/);
+      assert.ok(page.url().includes(`#diagnostics/core?q=${EDGE_HOME}`));
     }
     console.log(engine.name(), "Both inventories retain devices without an assignment.");
   } finally {

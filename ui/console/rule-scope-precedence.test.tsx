@@ -50,7 +50,7 @@ describe("safety checks DNS participation on both sides", () => {
   it("excludes IP-only block memberships from DNS comparisons while preserving unassigned and other DNS block bundles", () => {
     const feeds: FeedDef[] = [
       { id: LOCAL_IDS, name: "Local IDS rules", category: "security", enabled: true, format: "suricata" },
-      { id: "hagezi-adblock-fake", name: "HaGeZi Fake", category: "security", enabled: true, format: "adblock", provider: "hagezi" },
+      { id: "hagezi-adblock-fake", name: "adblock/fake.txt", category: "security", enabled: true, format: "adblock", provider: "hagezi" },
       { id: "allow-provider", name: "Provider allow", category: "mixed", enabled: true, format: "adblock", provider: "partner" },
       { id: "manual-warn", name: "Manual warn", category: "mixed", enabled: true, format: "adblock" },
     ];

@@ -236,7 +236,7 @@ try {
   assert.deepEqual(bounds, [start, end, start, end, start, end, start, end]);
   for (const metric of ["CPU", "Memory"]) {
     const graph = panel.getByRole("slider", { name: "Router " + metric, exact: true });
-    assert.equal(await graph.locator(".bucket").count(), 10);
+    assert.equal(await graph.locator(".bucket").count(), 20);
     assert.equal(await graph.locator(".bucket.missing").count(), 0);
     await graph.focus();
     await graph.press("ArrowRight");
@@ -255,7 +255,7 @@ try {
     await button.click();
     for (const metric of ["CPU", "Memory"]) {
       const graph = panel.getByRole("slider", { name: name + " " + metric, exact: true });
-      assert.equal(await graph.locator(".bar-stack span").count(), 10);
+      assert.equal(await graph.locator(".bar-stack span").count(), 20);
     }
     assert.equal(await selected.count(), 1);
     await button.click();
@@ -263,10 +263,10 @@ try {
   }
   await click("Picket Edge");
   await click("Firewall helper");
-  assert.equal(await panel.locator(".resource-bars .bar-stack span").count(), 40);
+  assert.equal(await panel.locator(".resource-bars .bar-stack span").count(), 80);
   await click("Other");
   assert.equal(await selected.count(), 3);
-  assert.equal(await panel.locator(".resource-bars .bar-stack span").count(), 60);
+  assert.equal(await panel.locator(".resource-bars .bar-stack span").count(), 120);
   console.log(engine.name(), "custom performance interval passed");
   // Finish a two-provider swap. The original provider is eligible only once
   // the last forwarding profile has moved away from it.
@@ -409,7 +409,7 @@ try {
     assert.match(await rollbackTicks.nth(1).getAttribute("aria-label"), /UTC\+00:00[\s\S]*01:05:00 UTC/);
     for (const metric of ["CPU", "Memory"]) {
       const graph = dstPanel.getByRole("slider", { name: "Router " + metric, exact: true });
-      assert.equal(await graph.locator(".bucket").count(), 10);
+      assert.equal(await graph.locator(".bucket").count(), 20);
       assert.equal(await graph.locator(".bucket.missing").count(), 0);
     }
     // Reopening Custom preserves both repeated-hour offsets and allows selecting the second occurrence.
@@ -435,7 +435,7 @@ try {
     ]);
     for (const metric of ["CPU", "Memory"]) {
       const graph = dstPanel.getByRole("slider", { name: "Router " + metric, exact: true });
-      assert.equal(await graph.locator(".bucket").count(), 10);
+      assert.equal(await graph.locator(".bucket").count(), 20);
       assert.equal(await graph.locator(".bucket.missing").count(), 0);
     }
     assert.deepEqual(dstErrors, []);

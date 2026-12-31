@@ -1,4 +1,5 @@
-import { COMMUNITY_IDS, EDGE_HOME, EDGE_OFFICE, EXAMPLE_THREATS, KIDS_BUNDLE, KIDS_SOCIAL, LOCAL_IDS, MISP_EVENTS, OFFICE_LIST, PARTNER_THREATS } from "../demo/ids";
+import FEED_PRESETS from "../../apps/picket-core/data/feed-presets.json" with { type: "json" };
+import { COMMUNITY_IDS, EDGE_HOME, EDGE_OFFICE, EXAMPLE_THREATS, KIDS_BUNDLE, KIDS_SOCIAL, LOCAL_IDS, MISP_EVENTS, OFFICE_LIST, PARTNER_THREATS, providerFeedId } from "../demo/ids";
 import { groupSettings, dnsGroups } from "./dns-groups";
 import type { FeedModes } from "./feed-policy";
 import { escapeControl } from "../src/lib/text";
@@ -7,7 +8,7 @@ import { QUAD9_ID, SQS_QUEUES } from "../demo/connections";
 import { defaultSafety, sampleOverlaps, usesReference, type SafetySettings, type Overlap } from "./safety";
 import { acceptsFeed, appendSource, ruleValue, sourceRows, writeSource, parseList, type ImportedRule } from "./feed-files";
 import { groupServers, layerFor } from "./layers";
-import { isProfileId } from "../src/lib/ids";
+import { isProfileId, slugFromName } from "../src/lib/ids";
 import { fillCatalog, fillState, truncateTimings } from "../demo/full";
 import { EXAMPLE, OFFICE, REPUTATION } from "../demo/plugin-ids";
 import { demoPlugins, PLUGIN_NAMES } from "../demo/plugins";
@@ -34,12 +35,12 @@ export {
   type Page,
   type SelectTab,
 } from "./routes";
-import { areaOfKind, bundleEntries, feedRuns, feedTotals, includesDns, queryLogged, recordManualRun, recordProviderImport, seed, HELD_CHANGE, LISTED, RELEASE, RUNNING, SEEDED_ENTRIES, hex, startBuild, type DemoBundle } from "../demo/seed";
+import { ANSWERED_BY, TABLET, VIDEO_ALLOW, areaOfKind, bundleEntries, feedRuns, feedTotals, includesDns, queryLogged, recordManualRun, recordProviderImport, seed, LISTED, RELEASE, RUNNING, signaturesOf, hex, startBuild, type DemoBundle } from "../demo/seed";
 import { demoRetentionH } from "../demo/system";
 import { trialStarted, wouldBlocks } from "../demo/protect";
 import { initInvestigate, recordId, trimStoreToCap } from "../demo/investigate";
 import { intents } from "../demo/intents";
-import { excludeFile, globMatches, resolveReviewed } from "../demo/lists";
+import { excludeFile, globMatches, PARTNER_FAILURES, resolveReviewed } from "../demo/lists";
 import { handle } from "../demo/api";
 import {
   CORE_STATUS_SERIES,
@@ -196,7 +197,7 @@ export type GuardReport =
     }
   | { status: "Not installed" | "Unknown" };
 const guardReports: Record<string, GuardReport> = {
-  [EDGE_HOME]: { status: "Enforcing", mode: "Enforcing", version: RELEASE, checkedAt: now - 60_000, repairs: 0 },
+  [EDGE_HOME]: { status: "Enforcing", mode: "enforce", version: RELEASE, checkedAt: now - 60_000, repairs: 0 },
   [EDGE_OFFICE]: { status: "Not installed" },
 };
 function guardReport(edge: string, online: boolean): GuardReport {
@@ -237,6 +238,9 @@ function hageziFormatForPath(path: string): FeedFormat {
   return "adblock";
 }
 
+/** A connected gateway was heard from moments ago, whenever the page is read. */
+const heardFrom = (online: boolean, lastSeen: number, at: number) => (online ? at - 15_000 : lastSeen);
+
 function sampleEdgeVersion(id: string, lastSeen: number) {
   return lastSeen ? (RUNNING[id] ?? RELEASE) : undefined;
 }
@@ -246,6 +250,11 @@ type Investigation = ReturnType<typeof initInvestigate>;
 type DemoCatalog = ReturnType<typeof initialCatalog>;
 type ApiCall = (path: string, method?: string, body?: unknown, params?: URLSearchParams) => unknown;
 
+/** Why an edge took no new configuration (edge/bundles). */
+export const ACTIVATION_FAILED = "removing the firewall rules first: iptables-restore: Resource temporarily unavailable (os error 11)";
+/** The grant that a gateway refused. */
+const REFUSED_GRANT = "g-" + hex("grant:refused", 12);
+const REJECTED_BLOB = hex("hagezi-adblock-fake-12");
 const DEMO_REJECTION = {
   run: 12,
   status: "rejected",
@@ -256,13 +265,12 @@ const DEMO_REJECTED_PARSE = {
   rule_lines: 10000,
   errors: 300,
   error_samples: [
-    { line_no: 43, reason: "Missing domain", text: "||^" },
-    { line_no: 78, reason: "Invalid address", text: "192.0.2.999/32" },
+    { line_no: 43, reason: "BadName", text: "||-ads-.example^" },
+    { line_no: 78, reason: "BadAddress", text: "192.0.2.999/32" },
   ],
 };
 
 const SEED_EXTRA_RULES: Record<string, string[]> = {
-  canaries: ["canary.example.net", "check.example.org", "test.example.com"],
   "lookup-exclude": ["accounts.example.net", "billing.example.org", "private.example.com"],
   [KIDS_SOCIAL]: ["messages.example.social"],
   "manual-warn": ["connectivitycheck.gstatic.com", "time.apple.com", "ocsp.digicert.com"],
@@ -330,7 +338,10 @@ function prepareSeedState(
   // in DemoState so feed status, history, and bundle builds share one source of truth.
   const communityTotals = sourceTotals(community.rules);
   state.providerTotals.set(community.id, communityTotals);
-  state.providerTotals.set(PARTNER_THREATS, { dns: SEEDED_ENTRIES, ip: 0, browser: 120 });
+  state.providerTotals.set(PARTNER_THREATS, { dns: 3_120, ip: 0, browser: 120 });
+  // Its browser rules are wanted for the browser lists.
+  const partner = required(state.feeds.find((f) => f.id === PARTNER_THREATS), "partner feed");
+  partner.modes = { ...partner.modes, browser: { mode: "replace" } };
   // The Block bundle also uses the extracted records.
   const common = required(state.bundles.find((b) => b.def.id === "block-common"), "block bundle");
   common.def.feeds ??= [];
@@ -466,7 +477,8 @@ function makeRedirectAlert(
       type: gap ? "security" : "operational",
       area: "health",
       severity: gap ? "warning" : "info",
-      first_seen: detected,
+      // Core hears of it with the repair.
+      first_seen: restored,
       last_seen: restored,
       count: 1,
       state: gap ? "open" : "resolved",
@@ -493,12 +505,12 @@ function seedRedirectAlerts(state: SeedState, investigation: Investigation) {
     [networkIds.main, "Home", 45, true],
   ] as const) {
     const id = Math.max(...state.alerts.map((a) => a.id)) + 1;
-    const { detected, restored, alert } = makeRedirectAlert(id, network, name, ago, gap);
+    const { restored, alert } = makeRedirectAlert(id, network, name, ago, gap);
     state.alerts.push(alert);
-    const history: { at: string; change: "raised" | "reopened" | "reopened_by_hand" | "resolved"; detail: null }[] = [
-      { at: detected, change: "raised", detail: null },
+    const history: { at: string; change: "raised" | "reopened" | "reopened_by_hand" | "resolved"; detail: unknown }[] = [
+      { at: restored, change: "raised", detail: alert.details },
     ];
-    if (!gap) history.push({ at: restored, change: "resolved", detail: null });
+    if (!gap) history.push({ at: restored, change: "resolved", detail: { verified_at: restored, uninterrupted_protection: true } });
     investigation.history.set(id, history);
   }
 }
@@ -509,8 +521,10 @@ function buildSeededQueries(state: SeedState, replies: Map<string, string[]>) {
   const day = 86400000;
   const existing = new Set(state.logs.map((l) => l.id));
   const earlier = [1, 2].flatMap((i) =>
-    seed(structuredClone(fixtures), now - i * day).logs.filter((l) => {
+    seed(structuredClone(fixtures), now - i * day, now).logs.filter((l) => {
       const t = Date.parse(l.ts);
+      // The tablet's temporary allow is of today.
+      if ((l.reason as { kind?: string } | null)?.kind === "temp_allow") return false;
       return !existing.has(l.id) && t < now - i * day && t >= now - (i + 1) * day;
     }),
   );
@@ -519,9 +533,10 @@ function buildSeededQueries(state: SeedState, replies: Map<string, string[]>) {
   const rewrites: Log[] = [19, 72, 245, 605, 990].map((minutes, i) => ({
     ...source, id: recordId(now - minutes * 60000, source.edge, 30000 + i), seq: 30000 + i, ts: new Date(now - minutes * 60000).toISOString(),
     qname: "search.example.com", qtype: "A", decision: "rewrite", rcode: "NOERROR",
-    reason: { kind: "rewrite", bundle: KIDS_BUNDLE, key: "search.example.com" },
-    answers: ["safe.search.example.com"], cname: ["safe.search.example.com"], targets: [],
-    upstream: null, us: { filter: 20, total: 65 },
+    reason: { step: 3, bundle: KIDS_BUNDLE, key: "search.example.com", kind: "rich", stage: "query", block_id: null },
+    answers: ["203.0.113.10"], cname: ["safe.search.example.com"], targets: [],
+    // The edge asks for the name that the rule gives instead.
+    upstream: { ...ANSWERED_BY, cached: false, group: "cloudflare", ms: 18, stale: false }, us: { filter: 20, total: 18_065 },
   }));
   const queries: (Log & { name: string })[] = [...state.logs, ...earlier, ...rewrites]
     .sort((a, b) => b.ts.localeCompare(a.ts))
@@ -534,7 +549,8 @@ function buildSeededQueries(state: SeedState, replies: Map<string, string[]>) {
     ...state.logs.filter((l) => !seenTraffic.has(l.id)),
     ...rewrites,
   ]
-    .filter((l) => !l.refusal && Date.parse(l.ts) >= now - day)
+    // What is asked now: of a gateway that is there and has a controller, and as it answers today.
+    .filter((l) => l.edge === EDGE_HOME && !l.refusal && Date.parse(l.ts) >= now - day && !(l.device === TABLET && l.qname === VIDEO_ALLOW.name && l.decision === "block"))
     .sort((a, b) => b.ts.localeCompare(a.ts))
     .map((l) => ({ ...l, name: l.qname, returnedRecords: replies.get(l.id) }));
   // The offline seed only supplies inline checks. Pair one live lookup with
@@ -547,7 +563,7 @@ function buildSeededQueries(state: SeedState, replies: Map<string, string[]>) {
       truncated: false,
       spans: [
         {
-          provider: "reputation",
+          provider: lookupId("q9"),
           prior_failures: 0,
           outcome: "clean",
           shared: true,
@@ -561,7 +577,7 @@ function buildSeededQueries(state: SeedState, replies: Map<string, string[]>) {
   // Two recent background failures account for the temporary pause on Core.
   const retryAt = now + 10 * 60000;
   const fallbackTargets = queries
-    .filter((q) => q.decision === "allow" && !lookupsOf(q).length && (!example || q.ts < example.ts))
+    .filter((q) => q.decision === "allow" && q.profile === "default" && !lookupsOf(q).length && (!example || q.ts < example.ts))
     .slice(0, 2);
   for (const [i, log] of fallbackTargets.entries()) {
     log.async_waterfall = {
@@ -593,13 +609,13 @@ function normalizeSeededCatalog(state: SeedState, catalog: DemoCatalog) {
   }
   // Keep controller API key secrets separate from typed controller origin and certificate trust.
   for (const c of Object.values(state.unifi.controllers)) {
-    c.api_key_secret = "unifi-" + c.edge;
+    const name = `${state.edges.find((e) => e.def.id === c.edge)?.def.name} UniFi API key`;
+    c.api_key_secret = slugFromName(name);
     c.pin_sha256 = hex("demo-console-" + c.edge);
-    const name = state.edges.find((e) => e.def.id === c.edge)?.def.name;
     catalog.secrets.push(
-      entry(c.api_key_secret, `${name} UniFi API key`, {
+      entry(c.api_key_secret, name, {
         kind: "Generic credential",
-        revision: "1",
+        revision: hex("secret:" + c.api_key_secret, 16),
       }),
     );
   }
@@ -614,7 +630,7 @@ function seedOperationalAlerts(state: SeedState, investigation: Investigation) {
     title: "Edge Home gateway can't put its new configuration into service; the settings before it stay in use", edge: EDGE_HOME,
     type: "operational", area: "health", severity: "warning", state: "resolved", resolved_by_hand: false,
     first_seen: failedAt, last_seen: failedAt, count: 1,
-    details: { edge: EDGE_HOME, target: { config: hex("config:0") }, part: "listeners", stage: "load", reason: "The DNS listener couldn’t start because its port was in use.", dns_ends: null },
+    details: { edge: EDGE_HOME, target: { config: hex("config:0") }, part: null, stage: "firewall", reason: ACTIVATION_FAILED, dns_ends: null },
   });
   investigation.history.set(activationId, [
     { at: failedAt, change: "raised", detail: null },
@@ -636,11 +652,11 @@ function seedOperationalAlerts(state: SeedState, investigation: Investigation) {
   const cleanupAt = new Date(now - 26 * 60000).toISOString();
   state.alerts.push({
     id: cleanupId, kind: "network_cleanup_failed", type: "operational", area: "health", severity: "warning",
-    edge: EDGE_HOME, dedupe_key: `network_cleanup_failed:${EDGE_HOME}:Guest lab:ipv4`,
+    edge: EDGE_HOME, dedupe_key: `network_cleanup_failed:${EDGE_HOME}:${networkIds.guestLab}:ipv4`,
     title: "Home gateway couldn't remove an obsolete IPV4 DNS redirect", state: "open", count: 1,
     first_seen: cleanupAt, last_seen: cleanupAt, resolved_by_hand: false,
     details: {
-      edge: EDGE_HOME, network: "Guest lab", family: "ipv4", marker: hex("marker:0", 16), rule_id: "00000000-0000-4000-8000-000000000001",
+      edge: EDGE_HOME, network: networkIds.guestLab, family: "ipv4", marker: hex("marker:0", 16), rule_id: "00000000-0000-4000-8000-000000000001",
       code: "forbidden", reason: "UniFi denied permission to remove the IPv4 redirect.",
       steps: [
         "Verify UniFi controller write permissions for Home gateway.",
@@ -670,7 +686,9 @@ function buildProviderListings(api: ApiCall) {
   );
   const mispPaths = (api(`/feed-providers/${MISP_EVENTS}/listing`, "GET") as { items: { file: string }[] }).items.map((r) => r.file);
   const misp = new Map<string, FeedFormat | undefined>(mispPaths.map((path) => [path, "plain"]));
-  return { samples, hagezi, emergingThreats, misp };
+  const oisdPaths = (api("/feed-providers/oisd-big/listing", "GET") as { items: { file: string }[] }).items.map((r) => r.file);
+  const oisd = new Map<string, FeedFormat | undefined>(oisdPaths.map((path) => [path, path.endsWith(".txt") ? "adblock" : undefined]));
+  return { samples, hagezi, emergingThreats, misp, oisd };
 }
 
 function resolveOverlapAlert(
@@ -695,11 +713,12 @@ function raiseOverlapAlert(
 ) {
   const existing = state.alerts.find((a) => a.dedupe_key === key);
   if (existing) {
+    const reopened = existing.state === "resolved";
     existing.state = "open";
     existing.resolved_by_hand = false;
     existing.last_seen = at;
     existing.count++;
-    investigation.history.get(existing.id)?.push({ at, change: "raised", detail: null });
+    investigation.history.get(existing.id)?.push({ at, change: reopened ? "reopened" : "repeated", detail: existing.details });
     return;
   }
   const r = examples[0];
@@ -775,24 +794,6 @@ function validateCorePortCollisions(
 
 /** A gateway's lines have no area. */
 type DiagLine = Omit<DiagRecord, "area" | "plugin"> & Partial<Pick<DiagRecord, "area" | "plugin">>;
-
-function appendFirewallDiagnosticLogs(
-  records: DiagLine[],
-  firewallReports: readonly { at: number; observed: number; reports: number }[],
-  since: number,
-  process: string,
-) {
-  for (const { at, observed } of firewallReports) {
-    if (at < since || at > Date.now()) continue;
-    records.push({
-      at: new Date(at).toISOString(),
-      id: `edge/fw-${at}`,
-      target: process,
-      severity: observed ? "warn" : "info",
-      text: observed ? `${observed} late firewall confirmations in the last 5 minutes.` : "Firewall confirmations on time for 5 minutes.",
-    });
-  }
-}
 
 function fetchDiagnosticPages(api: ApiCall, path: string, process: string, q: URLSearchParams, gaps: Set<EdgeDiagGap>, records: DiagLine[]) {
   for (;;) {
@@ -887,24 +888,29 @@ function updateManualFeedSource(params: {
 function applyFeedStatusOverrides(
   f: FeedDef,
   status: FeedStatus,
+  rejected: boolean,
   failedCheck: ProviderCheckView | undefined,
   checkRows: ProviderCheckView[] | undefined,
   rejectedChecks: CheckView[],
   source: ImportedRule[],
 ) {
   if (failedCheck) {
-    status.failures = 3;
+    status.failures = PARTNER_FAILURES;
     status.last_check = failedCheck.t;
     status.last_ok = checkRows?.find((row) => row.ok)?.t;
   }
   // A rejected parse and a failed download leave the last accepted records in service.
-  if (f.id === "hagezi-adblock-fake" && status.latest_run) {
-    status.failures = 1;
-    status.last_ok = rejectedChecks.find((row) => row.ok)?.t;
+  if (rejected && status.latest_run) {
+    status.last_download = status.last_check;
     status.pending_update = rejectedUpdate(status.latest_run, required(rejectedChecks[0], "rejected feed check").t);
     status.latest_run = {
       ...status.latest_run,
       id: DEMO_REJECTION.run,
+      blob: REJECTED_BLOB,
+      version: hex("commit:hagezi:12", 40),
+      // Its lines are judged before anything is compared.
+      added: { dns: 0, ip: 0, browser: 0 },
+      removed: { dns: 0, ip: 0, browser: 0 },
       status: DEMO_REJECTION.status,
       gate: DEMO_REJECTION.gate,
       confirmed_at: null,
@@ -915,14 +921,15 @@ function applyFeedStatusOverrides(
     };
   }
   if (f.format === "suricata") {
-    status.original_signatures = source.length;
+    status.original_signatures = source.length || signaturesOf(f.id ?? "");
   }
 }
 
 function rejectedUpdate(inUse: NonNullable<FeedStatus["latest_run"]>, downloadedAt: string): NonNullable<FeedStatus["pending_update"]> {
   return {
-    ...DEMO_REJECTION, since: null, downloaded_at: downloadedAt, blob: hex("hagezi-fake-12"), parse: DEMO_REJECTED_PARSE,
-    changes: [{ rule_type: "dns", added: 640, removed: 210, previous: inUse.total.dns ?? 0, limit: HELD_CHANGE.limit }],
+    ...DEMO_REJECTION, since: null, downloaded_at: downloadedAt, blob: REJECTED_BLOB, parse: DEMO_REJECTED_PARSE,
+    // Its lines are judged before anything is compared.
+    changes: [{ rule_type: "dns", added: 0, removed: 0, previous: inUse.total.dns ?? 0, limit: Math.floor((inUse.total.dns ?? 0) / 2) }],
     in_use: { run: inUse.id, at: inUse.confirmed_at, total: inUse.total },
     next: {
       kind: "none", ways: [], earliest: null,
@@ -946,7 +953,7 @@ export function session(dataSet: DataSet = "basic") {
     {
       key: "SHA256:Zk3vQ0p7m1Xc9sLwT2bYh8RjN4uEa6dGf5oKiPqUxWy",
       claimed_name: "garage-gateway",
-      addr: "192.0.2.47:51820",
+      addr: "192.0.2.47",
       last_seen: new Date(now - 40000).toISOString(),
     },
   ];
@@ -1133,25 +1140,25 @@ export function session(dataSet: DataSet = "basic") {
     alertChecks.set(id, checks.slice());
   }
   const rejectedChecks = (api("/feeds/hagezi-adblock-fake/checks") as { items: CheckView[] }).items;
-  rejectedChecks[0] = { ...required(rejectedChecks[0], "rejected feed check"), ok: false, error: DEMO_REJECTION.reason };
+  // The check found a new file. Its rules were rejected afterwards.
+  const foundRejected = { ...required(rejectedChecks[0], "rejected feed check"), changed: true, method: "download", bytes: 4_210_000 };
+  rejectedChecks[0] = foundRejected;
   const inUse = required((api("/feeds/hagezi-adblock-fake/status") as FeedStatus).latest_run, "update in use");
   failureAlert(rejectedChecks, {
     kind: "feed_held", dedupe_key: "feed_held:hagezi-adblock-fake", feed: "hagezi-adblock-fake",
-    title: "Feed HaGeZi Fake: a run was rejected by an update gate", details: {
+    title: "Feed adblock/fake.txt: a run was rejected by an update gate", details: {
       ...DEMO_REJECTION,
-      pending_update: rejectedUpdate(inUse, rejectedChecks[0].t),
+      pending_update: rejectedUpdate(inUse, foundRejected.t),
     },
   });
   for (const provider of catalog.providers) {
     const rows = (api("/feed-providers/" + provider.id + "/checks") as { items: ProviderCheckView[] }).items;
-    // Three checks 35 minutes apart cross the default one-hour provider alert threshold.
-    if (provider.id === PARTNER_THREATS && rows[2]) {
-      const error = "Download timed out after 30 seconds.";
-      for (const row of rows.slice(0, 3)) Object.assign(row, { ok: false, error, duration_ms: 30_000 });
-      rows.length = Math.min(rows.length, 6);
+    // Failing for longer than the alert's delay of an hour.
+    const since = rows[PARTNER_FAILURES - 1];
+    if (provider.id === PARTNER_THREATS && since) {
       failureAlert(rows, {
         kind: "feed_provider_down", dedupe_key: "feed_provider_down:" + provider.id, feed_provider: provider.id,
-        title: `Feed provider ${provider.name}: every check is failing`, details: { since: rows[2].t, last_error: error },
+        title: `Feed provider ${provider.name}: every check is failing`, details: { since: since.t, last_error: rows[0]?.error, plugin_in_place_of: null },
       });
     }
     checkHistory.set(provider.id, rows);
@@ -1169,10 +1176,11 @@ export function session(dataSet: DataSet = "basic") {
       ...catalog.lookups.filter((p) => p.values.module === module),
     ].map(({ id, name }) => ({ id, name })));
   seedPluginProviders();
-  const { samples, hagezi, emergingThreats, misp } = buildProviderListings(api);
+  const { samples, hagezi, emergingThreats, misp, oisd } = buildProviderListings(api);
   function listing(provider: Entry) {
     if (provider.values.source === "Emerging Threats Open") return emergingThreats;
     if (provider.values.source === "MISP") return misp;
+    if (provider.id === "oisd-big") return oisd;
     if (isPluginSource(provider.values.source)) return new Map<string, FeedFormat>([["domains.txt", "plain"]]);
     return provider.id === "hagezi" || provider.values.preset === "hagezi" ? hagezi : samples;
   }
@@ -1205,8 +1213,8 @@ export function session(dataSet: DataSet = "basic") {
   };
   const refusalId = seedWarning(new Date(now - 12 * 60000).toISOString(), {
     kind: "temporary_allow_refused", edge: EDGE_HOME, title: `Temporary allow refused for ${mac(22)} on Home gateway`,
-    dedupe_key: `temporary_allow_refused:${EDGE_HOME}:g-31`,
-    details: { edge: EDGE_HOME, grant: "g-31", record: asked.id, device: mac(22), source_addr: asked.source_addr, name: refused.name, profile: asked.profile, code: "bypass_off", reason: refused.refusal },
+    dedupe_key: `temporary_allow_refused:${EDGE_HOME}:${REFUSED_GRANT}`,
+    details: { edge: EDGE_HOME, grant: REFUSED_GRANT, record: asked.id, device: mac(22), source_addr: asked.source_addr, name: refused.name, profile: asked.profile, code: "bypass_off", reason: refused.refusal },
   });
   const grantRequests = new Map([
     [mac(22), { ...refused, alertId: String(refusalId) }],
@@ -1268,7 +1276,7 @@ export function session(dataSet: DataSet = "basic") {
       } else {
         alert.state = "resolved";
       }
-      investigation.history.get(lateId)?.push({ at, change: report.observed ? "raised" : "resolved", detail: report.observed ? alert.details : null });
+      investigation.history.get(lateId)?.push({ at, change: report.observed ? "repeated" : "resolved", detail: report.observed ? alert.details : null });
     }
   }
   function lookupUsers(id: string) {
@@ -1360,6 +1368,28 @@ export function session(dataSet: DataSet = "basic") {
     const checking = !!rows[0] && Date.parse(rows[0].t) > at;
     return { at, checking, rows: checking ? rows.slice(1) : rows, last: rows[checking ? 1 : 0] };
   }
+  /** The next sample that its gateway would answer the same way now: it is still there, and no allow began or ended since. */
+  function nextAsked(at: number) {
+    for (let tries = 0; tries < replay.length; tries++) {
+      const l = required(replay[sequence++ % replay.length], "sample request");
+      const allowed = investigation.allows.some((a) => a.state === "active" && a.kind === "dns" && a.edge === l.edge && a.device === l.device
+        && a.target === l.qname && Date.parse(a.expires_at) > at);
+      const byAllow = (l.reason as { kind?: string } | null)?.kind === "temp_allow";
+      const same = byAllow ? allowed : !(allowed && l.decision === "block");
+      if (same && state.edges.some((e) => e.def.id === l.edge)) return l;
+    }
+    return undefined;
+  }
+  /** The id of a new feed: a provider with one file gives its feed its own. */
+  const fileFeedId = (provider: string, file: string) => {
+    const oneFile = catalog.providers.some((p) => p.id === provider && (p.values.source === "HTTP" || p.values.source === "alphaMountain"));
+    return freeId(oneFile ? provider : providerFeedId(provider, file), state.feeds);
+  };
+  /** Core adds `-2`, `-3` … to an id that another feed has. */
+  const freeId = (wanted: string, taken: readonly { id?: string }[], n = 1): string => {
+    const id = n === 1 ? wanted : `${wanted}-${n}`;
+    return taken.some((r) => r.id === id) ? freeId(wanted, taken, n + 1) : id;
+  };
   function addProviderFiles(
     provider: Entry,
     paths: string[],
@@ -1385,9 +1415,9 @@ export function session(dataSet: DataSet = "basic") {
     }
     const ids = selected.map((f) => required(f.id, "feed ID"));
     for (const { file, format } of additions) {
-      const key = demoId();
+      const key = fileFeedId(provider.id, file);
       state.feeds.push({
-        id: key, provider: provider.id, file, name: escapeControl(provider.name + " · " + file),
+        id: key, provider: provider.id, file, name: escapeControl(file),
         enabled: true, system: false, format, category: "mixed",
       });
       ids.push(key);
@@ -1446,7 +1476,7 @@ export function session(dataSet: DataSet = "basic") {
     const check = f.provider && f.id === PARTNER_THREATS ? providerChecks(f.provider, at) : undefined;
     const failedCheck = check?.last?.ok === false ? check.last : undefined;
     const source: ImportedRule[] = investigation.rules.filter((r) => r.feed === f.id);
-    applyFeedStatusOverrides(f, feedStatus, failedCheck, check?.rows, rejectedChecks, source);
+    applyFeedStatusOverrides(f, feedStatus, f.id === "hagezi-adblock-fake" && !state.deleted.has(f.id), failedCheck, check?.rows, rejectedChecks, source);
     const modes: FeedModes | undefined = f.modes;
     const idsMode = f.format === "suricata" ? modes?.suricata?.mode ?? "replace" : undefined;
     const special = f.format === "suricata" || f.format === "misp-warninglist";
@@ -1463,7 +1493,7 @@ export function session(dataSet: DataSet = "basic") {
       // One retained DNS example for the offline Aggregate view.
       retainedRule: id === "hagezi-adblock-light" && modes?.dns?.mode === "aggregate" ? "||ocsp.digicert.com^" : undefined,
       idsMode,
-      idsRules: f.format === "suricata" ? source.length : undefined,
+      idsRules: f.format === "suricata" ? feedStatus.original_signatures : undefined,
       mispType: mispTypes.get(id) ?? source[0]?.mispType,
       recordKinds: new Map(source.map((r) => [r.text, r.recordKind])),
       regex: special ? source.filter((r) => r.recordKind === "regex").length : undefined,
@@ -1570,9 +1600,6 @@ export function session(dataSet: DataSet = "basic") {
       }
       const path = ref.kind === "core" ? "/diagnostics/core" : "/diagnostics/edges/" + encodeURIComponent(ref.id);
       const records: DiagLine[] = [];
-      if (ref.kind === "edge" && ref.id === EDGE_HOME && process === "edge") {
-        appendFirewallDiagnosticLogs(records, firewallReports, since ?? 0, process);
-      }
       const gaps = new Set<EdgeDiagGap>();
       if (expired) gaps.add("removed");
       fetchDiagnosticPages(api, path, process, q, gaps, records);
@@ -1601,12 +1628,18 @@ export function session(dataSet: DataSet = "basic") {
     },
     layer,
     connect,
+    /** The id of a new record: a preset's own for a provider, a UUID for one without and for a lookup provider, else the name's. */
+    entryId(page: Area, name: string, values: Entry["values"], drawn: string) {
+      if (page === "lookups") return drawn;
+      if (page === "providers") return freeId(FEED_PRESETS.find((p) => p.id === values.preset)?.provider?.id ?? drawn, catalog.providers);
+      return freeId(slugFromName(page === "zones" ? String(values.zone) : name) || drawn, namedRecords(page));
+    },
     saveEntry(page: Area, item: Entry, create: boolean, rotate = false) {
       const values = { ...item.values, updated: new Date().toISOString() };
       checkName(page, item.name, item.id);
       if (page === "secrets") {
         const previous = catalog.secrets.find((s) => s.id === item.id);
-        Object.assign(values, { revision: String(Number(previous?.values.revision || 0) + Number(create || rotate)) });
+        Object.assign(values, { revision: create || rotate ? hex(`secret:${item.id}:${Date.now()}`, 16) : previous?.values.revision });
         if (create || rotate) {
           api("/secrets/" + encodeURIComponent(item.id), "PUT", { value: "demo-secret" });
         }
@@ -1687,7 +1720,7 @@ export function session(dataSet: DataSet = "basic") {
         device: log.device ?? null,
         source_addr: log.source_addr,
         profile: log.profile ?? null,
-        allow_id: `demo-${created}`,
+        allow_id: "g-" + hex(`grant:${created}`, 12),
         kind: "dns",
         target: log.qname.replace(/\.$/, ""),
         state: "active",
@@ -1707,9 +1740,10 @@ export function session(dataSet: DataSet = "basic") {
     },
     followQuery() {
       // Replay a sample at the current time without altering the historical record.
-      const sample = required(replay[sequence++ % replay.length], "sample request");
       const timestamp = Date.now();
-      const row = { ...sample, id: `live-${sequence}`, seq: 40000 + sequence, ts: new Date(timestamp).toISOString() };
+      const sample = nextAsked(timestamp);
+      if (!sample) return timestamp + 1;
+      const row = { ...sample, id: recordId(timestamp, sample.edge, 40000 + sequence), seq: 40000 + sequence, ts: new Date(timestamp).toISOString() };
       row.trials = wouldBlocks(state, row);
       const warm = flushed.get(row.edge);
       if (warm && row.upstream && row.decision === "allow") {
@@ -1846,7 +1880,7 @@ export function session(dataSet: DataSet = "basic") {
           // Sample the version reported by each gateway independently of Core.
           edgeVersion: sampleEdgeVersion(id, lastSeen),
           dnsEndpoints: lastSeen ? reportedEndpoints(online) : [],
-          lastSeen,
+          lastSeen: heardFrom(online, lastSeen, readAt),
           gatewayId: gateway?.id ?? gatewayOf(state, id) ?? id,
           gateway,
         };
@@ -1964,7 +1998,7 @@ export function session(dataSet: DataSet = "basic") {
     addEdge(name: string, key: string) {
       if (state.edges.some((e) => e.def.key?.replace(/=$/, "") === key)) throw new Error("This key is already registered.");
       checkName("unifi", name);
-      const id = demoId();
+      const id = "gw-" + demoId().slice(0, 8);
       const intent = { id, name, key };
       const { effective } = api("/edge-drafts/resolve", "POST", intent) as ResolvedView;
       intents(state, "edges").set(id, intent);
@@ -2016,6 +2050,10 @@ export function session(dataSet: DataSet = "basic") {
       }
       state.feeds.push({ ...f, file, system: false });
     },
+    /** The id that Core gives a new feed of the provider for the file. */
+    newFeedId(provider: string, file: string) {
+      return fileFeedId(provider, file.trim());
+    },
     trialStarted(profile: string, bundle: string) {
       return trialStarted(state, profile, bundle);
     },
@@ -2024,7 +2062,7 @@ export function session(dataSet: DataSet = "basic") {
       const f = required(state.feeds.find((f) => f.id === feed), "feed");
       if (f.enabled === false || !acceptsFeed("block", f.format)) throw new Error("Choose an enabled feed for a block bundle.");
       const trials = p.trial_bundles ?? [];
-      const id = "trial-" + demoId();
+      const id = trimTrailingHyphens(`trial-${feed}`.slice(0, 52)) + "-" + demoId().slice(0, 8);
       const base = required(f.name, "feed name").trim();
       let name = base;
       let i = 2;

@@ -1,4 +1,5 @@
 import { PLUGIN_NAMES } from "../demo/plugins";
+import { random } from "../demo/ids";
 import { SECURITY_GROUP } from "../src/test/net-model";
 import { required } from "../demo/required";
 import { SQS_QUEUES } from "../demo/connections";
@@ -512,7 +513,7 @@ export function initialCatalog(
     upstreams: [
       entry("quad9-dot", "Quad9 DoT", { preset: "quad9" }),
       entry("quad9-secondary", "Quad9 secondary", { preset: "quad9", addressSlot: "v4b" }),
-      entry("home-dns", "Home DNS server", { operator: "home-dns", transport: "UDP", ip: "192.0.2.53", port: "53" }),
+      entry("home-dns-server", "Home DNS server", { operator: "home-dns", transport: "UDP", ip: "192.0.2.53", port: "53" }),
     ],
     groups: [
       ...(fixtures["/upstream-groups"] as { items: UpstreamGroupDef[] }).items.map((g) =>
@@ -520,15 +521,15 @@ export function initialCatalog(
       ),
       entry(SECURITY_GROUP.id, SECURITY_GROUP.name, { preset: SECURITY_GROUP.preset.id, members: [] }),
       entry("quad9", "Quad9", { strategy: "Failover", members: ["quad9-dot", "quad9-secondary"] }),
-      entry("lan", "Home LAN", { strategy: "Failover", members: ["home-dns"] }),
+      entry("home-lan", "Home LAN", { strategy: "Failover", members: ["home-dns-server"] }),
     ],
     lookups: [
       entry(required(lookup.id, "lookup ID"), "Quad9", { module: required(lookup.module, "lookup module"), preset: (lookup.preset as { id: string }).id, group: "quad9" }),
     ],
-    zones: [entry("home-lan", "Home LAN", { zone: "localdomain", group: "lan", fallback: "None" })],
+    zones: [entry("localdomain", "Home LAN", { zone: "localdomain", group: "home-lan", fallback: "None" })],
     stores: [trustStore(entry("home-ca", "Home CA", { roots: "No", certificates: HOME_CA_PEM }))],
     proxies: [
-      entry("aac7e317-24d2-4bbb-9c80-f6a0a660c08f", "Outbound proxy", {
+      entry("outbound-proxy", "Outbound proxy", {
         address: "192.0.2.10:443",
         protocol: "HTTPS",
         core: "Yes",
@@ -536,11 +537,11 @@ export function initialCatalog(
         serverName: "proxy.example.org",
       }),
     ],
-    secrets: [entry("partner-key", "Partner key", { kind: genericCredential, revision: "1" })],
+    secrets: [entry("partner-key", "Partner key", { kind: genericCredential, revision: random("secret:partner-key", 16) })],
     queues: [
-      entry(queue.id, "Partner events", {
+      entry(queue.id, queue.name, {
         url: queue.queue_url,
-        access: "EXAMPLEPARTNERKEY01",
+        access: queue.access_key_id,
         secret: "partner-key",
       }),
     ],

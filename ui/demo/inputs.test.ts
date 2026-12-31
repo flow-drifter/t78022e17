@@ -127,7 +127,8 @@ describe("a provider's glob", () => {
     expect(etFiles).toMatchObject({
       "rules/emerging-malware.rules": true,
       "rules/compromised-ips.txt": true,
-      "rules/emerging-info.rules": false,
+      "rules/emerging-info.rules": true,
+      "rules/tor.rules": false,
     });
   });
 });

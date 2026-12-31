@@ -1,10 +1,11 @@
-import { EDGE_CABIN, EDGE_HOME, EDGE_OFFICE, OFFICE_LIST } from "./ids";
+import { EDGE_CABIN, EDGE_HOME, EDGE_OFFICE, fingerprint, fullBundle, fullFeed, OFFICE_LIST, PARTNER_THREATS, random } from "./ids";
 // An example of each alert kind the Basic demo shows none open of, as Core writes it.
 import minimums from "../../packaging/firmware.json" with { type: "json" };
 import { QUAD9_ID, SQS_QUEUES } from "./connections";
+import { checksOf } from "./lists";
 import { OFFICE } from "./plugin-ids";
 import { required } from "./required";
-import { hex, iso, RELEASE } from "./seed";
+import { BOOTS, hex, iso, RELEASE } from "./seed";
 import { ids, mac } from "./unifi";
 
 type Severity = "info" | "warning" | "critical";
@@ -24,6 +25,8 @@ export interface AlertExample {
 
 const minimum = (target: string) => required(minimums.find((m) => m.target === target), target).min;
 const minNetwork = minimum("UniFi Network");
+const PORT_TAKEN = "TCP [::]:853: Address already in use (os error 98)";
+const PROXY_DOWN = "connecting to proxy 192.0.2.10:443: Connection refused (os error 111)";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -34,14 +37,18 @@ const cabin = { id: EDGE_CABIN, name: "Cabin" };
 const common = { id: "block-common", name: "Common blocks" };
 /** The one profile that blocks with the bundle, which the manual feed is in. */
 const profile = { id: "office-001", name: "Office DNS profile office-001" };
-export const bundle = { id: "bundle-002", name: "Office blocklist 002" };
-export const feed = { id: "list-008", name: "Supplementary manual feed list-008" };
+export const bundle = { id: fullBundle(2), name: "Office blocklist 002" };
+export const feed = { id: fullFeed(8), name: "Supplementary manual feed list-008" };
 const downloaded = { id: "hagezi-adblock-light", name: "HaGeZi Light" };
+/** One that last changed long ago. */
+const quiet = { id: "alphamountain", name: "alphaMountain community threat 1000" };
+/** One whose file its provider dropped. */
+const gone = { id: "emerging-threats-rules-threatview-cs-c2", name: "ET Open Cobalt Strike C2 (Threatview)" };
 const provider = { id: "hagezi", name: "HaGeZi" };
 const accessPoint = { mac: mac(3), name: "Hall access point" };
 const formerAccessPoint = { mac: "02:00:00:02:00:29", name: "Access point 041" };
 export const workstation = { mac: "02:00:00:01:00:01", name: "Workstation 001", address: "10.77.2.11", profile: "office-002" };
-const proxy = { id: "aac7e317-24d2-4bbb-9c80-f6a0a660c08f", name: "Outbound proxy" };
+const proxy = { id: "outbound-proxy", name: "Outbound proxy" };
 const queue = { id: required(SQS_QUEUES[0], "queue").id, name: "Partner events" };
 const quad9 = { id: QUAD9_ID, name: "Quad9" };
 
@@ -71,13 +78,13 @@ export function alertExamples(now: number): Record<string, AlertExample> {
     const fingerprint = "SHA256:" + hex("full:certificate:" + verb);
     return plain("home-ca:" + fingerprint, verb === "expired" ? "critical" : "warning", `Trust store Home CA: certificate ${subject} ${verb} on ${day(at).slice(0, 10)}`, {
       trust_store: "home-ca", trust_store_name: "Home CA", subject, issuer: subject, not_after: day(at),
-      fingerprint, used_by: [{ kind: "feed_provider", id: provider.id, name: provider.name }],
+      fingerprint, used_by: [{ kind: "feed_provider", id: PARTNER_THREATS, name: "Partner threat list" }],
     });
   };
   const transition = (what: "block" | "allow", more: Record<string, unknown>): AlertExample => {
     const attempt = hex("full:attempt:" + what, 16);
     return { count: 3, ...on(home, "warning", `Edge ${home.name}: 3 false ${what}(s) during activation transition (1840 checked)`, {
-      attempt_id: attempt, boot: "b-demo", window_kind: "attempt", close_reason: "completed", seq_start: 4100, seq_end: 5940,
+      attempt_id: attempt, boot: BOOTS[EDGE_HOME], window_kind: "attempt", close_reason: "completed", seq_start: 4100, seq_end: 5940,
       started_at: ago(2 * HOUR), closed_at: ago(2 * HOUR - 4000), previous_object: hex("full:previous"), target_object: hex("full:target"),
       checked: 1840, determined: 1836, indeterminate: 4, ["false_" + what + "s"]: 3, not_kept: 0, ...more,
     }, attempt) };
@@ -118,19 +125,20 @@ export function alertExamples(now: number): Record<string, AlertExample> {
     },
 
     // Feeds and their providers.
-    feed_rules_dropped: ofFeed(`Feed ${feed.name}: rules its rule_policy drops`, {
-      run: 4, new_by_option: { client: 1, dnsrewrite: 3 }, samples: ["||router.example.org^$dnsrewrite=203.0.113.9"],
-    }),
+    feed_rules_dropped: { ...ofFeed(`Feed ${downloaded.name}: rules its rule_policy drops`, {
+      run: 11, new_by_option: { client_rules: 4 }, samples: ["||router.example.org^$client=192.0.2.9"],
+    }), key: downloaded.id, feed: downloaded.id },
     feed_redirect_added: { ...ofFeed(`Feed ${downloaded.name} added redirects`, { run: 5, added: 2, samples: ["||www.example.org^$dnsrewrite=203.0.113.10"] }), key: downloaded.id, feed: downloaded.id },
-    feed_stale: { ...ofFeed(`Feed ${downloaded.name}: quieter than its history explains`, {
+    feed_stale: { ...ofFeed(`Feed ${quiet.name}: quieter than its history explains`, {
       last_change: ago(21 * DAY), pattern: "daily at 04:10 UTC; about 1 changes a day", pattern_now: "daily at 04:10 UTC; no change in the last week",
       usual_gap_s: 86_400, expected_changes: 20.9, threshold: 3.4, changes_in_60d: 60,
-    }), key: downloaded.id, feed: downloaded.id, feed_provider: provider.id },
-    feed_down: { key: "oisd-big", severity: "warning", feed: "oisd-big", feed_provider: "oisd-big", title: "Feed OISD big: every check is failing",
-      details: { since: ago(7 * HOUR), last_error: "the provider no longer has this file", file_gone: true, provider: "oisd-big" } },
+    }), key: quiet.id, feed: quiet.id, feed_provider: quiet.id },
+    // One file of several: a provider that can read none of its files has its own alert.
+    feed_down: { key: gone.id, severity: "warning", feed: gone.id, feed_provider: "emerging-threats", title: `Feed ${gone.name}: every check is failing`,
+      details: { since: checksOf("emerging-threats", now)[6]?.t, last_error: "the provider no longer has this file", file_gone: true, provider: "emerging-threats" } },
     feed_parser_replay: ofFeed(`Feed ${feed.name}: reading its file again waits for approval`, {
       run: 6, status: "held", gate: "parser_scope",
-      reason: `Picket reads this feed's lines differently since it was last applied, and 1 of the changes would let more through or skip more lookups (${bundle.id})`,
+      reason: `Picket reads this feed's lines differently since it was last applied, and 1 of the changes would let more through or skip more lookups (${bundle.name})`,
       added: { dns: 1, ip: 0, browser: 0 }, removed: { dns: 0, ip: 0, browser: 0 },
       changes: {
         added: [{ rule_type: "dns", line: "@@||shop.example.org^", value: "shop.example.org", matches: "name_and_subdomains" }], removed: [], widened: 1,
@@ -139,23 +147,23 @@ export function alertExamples(now: number): Record<string, AlertExample> {
       },
     }),
     feed_rebuilt: ofFeed(`Feed ${feed.name}: its stored entries were damaged and rebuilt`, {
-      run: 7, why: "checksum mismatch", records_expected: 9000, records_read: 8712, entries_before: 9000, entries_read: 9014, entries_added: 14, entries_removed: 0, entries: 9014, downloads: 3, downloads_skipped: 0,
+      run: 7, why: "segment-0007.seg: damaged store file: segment trailer checksum mismatch", records_expected: 9000, records_read: 8712, entries_before: 9000, entries_read: 9014, entries_added: 14, entries_removed: 0, entries: 9014, downloads: 3, downloads_skipped: 0,
     }),
     feed_files_failing: ofProvider(`Feed provider ${provider.name}: 2 selected files can't be read`, {
       since: ago(9 * HOUR), last_error: "404 Not Found", files: ["adblock/example-one.txt", "adblock/example-two.txt"], count: 2,
     }),
     plugin_missing: plain(OFFICE, "warning", `Plugin ${OFFICE} can't run: 1 feed provider waits for it`, {
-      module: OFFICE, reason: `the plugin "${OFFICE}" isn't there`, count: 1, providers: [{ id: OFFICE_LIST, name: "Office list" }],
+      module: OFFICE, reason: `the plugin "${OFFICE}" can't run: the plugin's file isn't there (version 0.9.2, office_lists-0.9.2)`, count: 1, providers: [{ id: OFFICE_LIST, name: "Office list" }],
     }),
     built_in_module: plain("github", "warning", "Picket's own version of github runs instead of the plugin", {
-      module: "github", version: "0.0.9", file: "github-0.0.9", runs: "built_in", reason: `Picket ${RELEASE} is newer than the plugin "github" 0.0.9`,
+      module: "github", version: "1.0.3", file: "github-1.0.3", runs: "built_in", reason: `Picket ${RELEASE} is newer than the plugin "github" 1.0.3`,
     }),
-    feed_provider_listing_incomplete: ofProvider(`Feed provider ${provider.name} can't list the files its files can select`, { reason: "The listing was truncated by the server." }),
+    feed_provider_listing_incomplete: ofProvider(`Feed provider ${provider.name} can't list the files its files can select`, { reason: "listing the folder takes more than 20 requests of 100 files and folders: name a folder with fewer, or set a token, which allows more" }),
     feed_limit_reached: ofProvider(`Feed provider ${provider.name}: 2 selected files got no feed, the configuration's feed limit (2048) is reached`, {
       provider: provider.id, limit: 2048, feeds: 2048, skipped: 2, files: ["adblock/example-four.txt", "adblock/example-three.txt"],
       guidance: "Every feed counts toward the limit, manual ones and other providers' too. Delete feeds you don't use, or narrow this provider's files or exclude; its skipped files get feeds as soon as there is room.",
     }),
-    sqs_queue_down: plain(queue.id ?? "", "warning", `SQS queue ${queue.name}: it can't be read`, { queue: queue.id, failing: ["receive"], since: ago(3 * HOUR), last_error: "AccessDenied" }),
+    sqs_queue_down: plain(queue.id ?? "", "warning", `SQS queue ${queue.name}: it can't be read`, { queue: queue.id, failing: ["receive"], since: ago(3 * HOUR), last_error: "SQS answered HTTP 400 (AccessDenied)" }),
 
     // Bundles.
     bundle_build_failed: ofBundle(`Bundle ${bundle.name} failed to build; the previous build is retained`, { error: "no space left on device", previous: "version" }),
@@ -163,7 +171,7 @@ export function alertExamples(now: number): Record<string, AlertExample> {
       warning: "major_site", feed: feed.id, count: 1, sites: [{ name: "example.com", rule: "||example.com^", line: 30 }],
     }), key: `${bundle.id}:major_site:${feed.id}`, feed: feed.id },
     bundle_over_budget: { ...ofBundle(`Bundle ${bundle.name}'s new version doesn't fit edge ${home.name}'s bundle budget; the edge stays on its version`, {
-      edge: home.id, kept_head: hex("full:kept"), wanted_head: hex("full:wanted"), budget_bytes: 268_435_456, named_bytes: 291_504_128, changes_waiting: false,
+      edge: home.id, kept_head: hex("full:kept"), wanted_head: hex("full:wanted"), budget_bytes: 536_870_912, named_bytes: 583_008_256, changes_waiting: false,
       overlay_budget_bytes: 16_777_216, overlay_bytes: 2_097_152, compaction_requested: true,
     }), key: `${home.id}:${bundle.id}`, edge: home.id },
     bundle_cold_share: ofBundle(`Bundle ${bundle.name}: 12.5 % of its blocks in the last 24 h came from its cold part`, {
@@ -171,21 +179,21 @@ export function alertExamples(now: number): Record<string, AlertExample> {
     }),
 
     // Conditions an edge reports.
-    edge_upstream_down: condition("upstream_down", "every upstream of group Home LAN is down", { key: "lan" }),
+    edge_upstream_down: condition("upstream_down", "every upstream of group Home LAN is down", { key: "home-lan" }),
     edge_redirect_missing: condition("redirect_missing", "Picket can't verify that every ipv4 DNS query on br20 is intercepted (the gateway's addresses can't be read); clients there may use another resolver and bypass its DNS filtering", {
       key: "ipv4", detail: { interfaces: ["br20"], reason: "the gateway's addresses can't be read" }, severity: "critical",
       steps: "Picket couldn't check ipv4 DNS interception on the redirected networks (br20) at all, so clients on these networks may use another resolver and bypass Picket's DNS filtering. It checks again every few seconds; if this persists, see picket-edge-helper's log on the edge.",
     }),
     edge_helper_unreachable: condition("helper_unreachable", "picket-edge-helper is unreachable"),
     edge_unifi_conflict: condition("unifi_conflict", "a UniFi setting conflicts with Picket (dns_shield)", { key: "dns_shield" }),
-    edge_listener_failed: condition("listener_failed", "it doesn't answer DNS over TLS: address already in use", {
-      key: "dot", detail: "address already in use",
+    edge_listener_failed: condition("listener_failed", `it doesn't answer DNS over TLS: ${PORT_TAKEN}`, {
+      key: "dot", detail: PORT_TAKEN,
       steps: 'Devices that use DNS over TLS get no answers from this edge. If another process on the gateway holds port 853 (ss -ltnup shows it), stop it. The edge keeps trying to open the port. Or set another port, which then applies to all edges: change "Gateway DNS over TLS port" under Administration → Gateway DNS ports.',
     }),
-    edge_ssd_unavailable: condition("ssd_unavailable", "the SSD is unavailable"),
-    edge_memory_low: condition("memory_low", "memory is low"),
+    edge_ssd_unavailable: condition("ssd_unavailable", "the SSD is unavailable", { detail: "unmounted" }),
+    edge_memory_low: condition("memory_low", "memory is low", { detail: 468_713_472 }),
     edge_fw_set_full: condition("fw_set_full", "firewall set picket4 is nearly full", { key: "picket4" }),
-    edge_spool_evicting: condition("spool_evicting", "the log spool is evicting records"),
+    edge_spool_evicting: condition("spool_evicting", "the log spool is evicting records", { detail: "ssd_dir" }),
     edge_helper_disabled: condition("helper_disabled", "Picket's firewall rules are disabled (picket-edge-helper disable)", { severity: "critical" }),
     edge_fw_layout_unknown: condition("fw_layout_unknown", "no place for the firewall check on br20 (ipv4: matches Picket can't read); where UniFi blocks this network by default, its clients may not be able to open new connections", {
       key: "br20", detail: { ipv4: "matches Picket can't read" },
@@ -196,32 +204,32 @@ export function alertExamples(now: number): Record<string, AlertExample> {
       steps: "Add a Block All policy with action Reject for every connection state as the catch-all of br20 (IPv4)'s zone → External chain in the UniFi Network app.",
     }),
     edge_fw_drift: condition("fw_drift", "kernel firewall entries differ from the edge's own", { detail: { missing: 4, unknown: 1, longer: 0 } }),
-    edge_firmware_check_failed: condition("firmware_check_failed", "the self-check after a firmware change failed"),
+    edge_firmware_check_failed: condition("firmware_check_failed", "the self-check after a firmware change failed", { detail: { from: "UCGF.ipq9574.v5.1.12.0000000.000000.0000", to: firmware, failed: ["redirect"] } }),
     edge_cold_unchecked: { ...on(office, "warning", `Edge ${office.name}: it can't check names against bundle ${bundle.name}, and REFUSES those that may be blocked (the drive answers too slowly)`, {
       condition: "cold_unchecked", key: bundle.id, since: ago(5 * HOUR), detail: { reason: "slow" }, profiles: [profile.name],
       steps: "Devices get SERVFAIL for these names and ask again, so that no blocked name gets through. A lookup whose scope names the bundle isn't made for them either; with fail_mode open the name is answered all the same. Names that a list in memory blocks, that a rule allows or that the edge answers itself work as ever. The edge gets the files back from its SSD, or from core onto the gateway's own storage. If it lasts, see whether the edge reaches core and has free space. Until then, allow a name that must work.",
     }, bundle.id), bundle: bundle.id },
     edge_secrets_unavailable: condition("secrets_unavailable", "it can't use the secrets core sent (they can't be opened with its key); lookups that need them fail until it can", {
-      detail: { reason: "unopened", envelope: hex("full:envelope", 16) },
+      detail: { reason: "unopened" },
     }),
     edge_oom_killed: condition("oom_killed", "picket-edge was killed for want of memory", { detail: { at: ago(5 * HOUR), source: "systemd" } }),
     edge_start_fallback: condition("start_fallback", "DNS is off on purpose: it can't load its filter, because starting with its stored configuration crashed it (3 crashes in a row)", {
-      detail: { crashes: 3, cause: "panic", config, at: ago(5 * HOUR) }, severity: "critical",
+      detail: { crashes: 3, cause: "panic", config: config.slice(0, 16), at: ago(5 * HOUR) }, severity: "critical",
       steps: "The edge tries the current configuration as soon as it has it; its rollout status shows why that doesn't run. Change the configuration, for example remove the block list named there, and the edge tries it at once. If it crashes with every configuration, update the edge to another release.",
     }),
     edge_diag_off_ssd: condition("diag_off_ssd", "diagnostics can't be written to its SSD and go to the gateway's own storage (the SSD is down to its free-space floor)", { detail: { reason: "floor" } }),
     edge_spool_off_ssd: condition("spool_off_ssd", "its log spool writes bulk records to the gateway's own storage instead of its SSD (there is no room for them on the SSD)", { key: "bulk", detail: { reason: "no_room" } }),
-    edge_bundles_off_ssd: condition("bundles_off_ssd", "it keeps its lists on the gateway's own storage while its SSD is down", { key: "copy", detail: { state: "in_use" } }),
+    edge_bundles_off_ssd: condition("bundles_off_ssd", "it keeps its lists on the gateway's own storage while its SSD is down", { key: "copy", detail: { state: "in_use", reason: "" } }),
     edge_proxy_unreachable: condition("proxy_unreachable", `it can't reach proxy ${proxy.name}; the upstream groups and lookup providers that route through it fail there (check the proxy's reachable_from)`, {
-      key: proxy.id, detail: { error: "connection refused" },
+      key: proxy.id, detail: { error: PROXY_DOWN },
     }),
     edge_unifi_assignment: condition("unifi_assignment", "its UniFi assignment expired; it refuses DNS", {
-      key: "expired", detail: { assignment: hex("full:assignment"), expires_at: Math.floor((now - 5 * HOUR) / 1000) }, severity: "critical", edge: cabin,
+      key: "expired", detail: { assignment: hex("full:assignment"), expires_at: Math.floor((now - 5 * HOUR) / 1000), ahead_s: null }, severity: "critical", edge: cabin,
     }),
     edge_unifi_controller: condition("unifi_controller", "its UniFi controller refuses the API key, or there is none (unauthorized): set a new key; it refuses DNS until a complete read", {
-      key: "unauthorized", detail: { detail: "The controller answered 401." }, edge: cabin,
+      key: "unauthorized", detail: { detail: "https://cabin.example/proxy/network/integration/v1/sites: the API key was refused" }, edge: cabin,
     }),
-    edge_unifi_assignment_conflict: condition("unifi_assignment_conflict", `client ${mac(28)}'s UniFi groups map to several profiles, none its network's; it is refused`, { key: "group:" + mac(28), edge: home }),
+    edge_unifi_assignment_conflict: condition("unifi_assignment_conflict", `client ${mac(28)}'s UniFi groups map to several profiles, none its network's; it is refused`, { key: "group:" + mac(28), detail: { assignment: hex("full:assignment"), profiles: ["kids", "guests"], profile_count: 2 }, edge: home }),
     edge_unifi_nat: condition("unifi_nat", "a UniFi DNS redirect rule a network needs isn't created yet", {
       key: "missing", detail: { keys: [hex("full:nat", 32)] }, edge: home,
       steps: "Check the gateway's UniFi controller write permissions and Policy Table NAT rules for port 53 (target port 5335). Remove any conflicting rule or dismiss released entries once checked.",
@@ -233,7 +241,7 @@ export function alertExamples(now: number): Record<string, AlertExample> {
       key: "boot-script", detail: { summary: "The boot script was missing", repaired_issues: ["boot script restored"], repair_count: 1, last_repair_at_unix: Math.floor((now - 5 * HOUR) / 1000) },
     }),
     edge_ap_guard_deploy_failed: condition("ap_guard_deploy_failed", `AP guard deployment failed for ${accessPoint.name}`, {
-      key: accessPoint.mac, detail: { name: accessPoint.name, model: "Access point", version: RELEASE, error: "SSH connection refused", failures: 3 }, edge: home,
+      key: accessPoint.mac, detail: { name: accessPoint.name, model: "UX", version: RELEASE, error: "SSH connection refused", failures: 3 }, edge: home,
       steps: "Verify that Device SSH Authentication is enabled in UniFi Network (or configure ap_guard.ssh_key_path in edge.json) and that the access point is reachable from the gateway.",
     }),
     edge_ap_guard_left_behind: condition("ap_guard_left_behind", `AP guard may still be on ${formerAccessPoint.name}, which is no longer a target for it`, {
@@ -252,10 +260,10 @@ export function alertExamples(now: number): Record<string, AlertExample> {
     // What happened on an edge.
     edge_update_failed: on(cabin, "warning", `Edge ${cabin.name}: the update to ${RELEASE} failed`, { result_id: hex("full:update", 16), version: RELEASE, stage: "verify", at: ago(6 * HOUR) }),
     edge_activation_failed: on(office, "warning", `Edge ${office.name} can't put its new configuration into service; the settings before it stay in use`, {
-      target: { config }, part: "listeners", stage: "load", reason: "The DNS listener couldn’t start because its port was in use.", dns_ends: null,
+      target: { config }, part: null, stage: "firewall", reason: "removing the firewall rules first: iptables-restore: Resource temporarily unavailable (os error 11)", dns_ends: null,
     }, "config:" + config),
     recovery_unavailable: on(office, "warning", `Edge ${office.name}: a failed activation can't be undone (manifest ${manifest.slice(0, 16)})`, {
-      target: manifest, claimed_target: null, reason: "The previous files are gone.", tries: 3, boot: "b-demo",
+      target: manifest, claimed_target: null, reason: "The previous files are gone.", tries: 3, boot: BOOTS[EDGE_HOME],
     }),
     edge_firmware_unsupported: on(office, "warning", `Edge ${office.name}: UniFi OS ${firmware} is not supported`, { firmware, problem: `below the minimum ${minimum("UCGF")} for UCGF` }),
     edge_crash_loop: on(office, "critical", `Edge ${office.name} keeps restarting`, { starts: 6, boots_in_10_min: 6 }),
@@ -266,7 +274,7 @@ export function alertExamples(now: number): Record<string, AlertExample> {
     }, workstation.mac),
     edge_fw_repairs: on(office, "warning", `Edge ${office.name}: Picket's firewall rules keep being repaired`, { repairs_last_hour: 14 }),
     upstream_invalid_spike: on(office, "warning", `Edge ${office.name}: invalid upstream answers above 1 % of misses`, { invalid: 62, misses: 4100 }),
-    edge_key_mismatch: on(office, "critical", `A key that isn't edge ${office.name}'s claims its name`, { claimed_name: office.name, key: "SHA256:" + hex("full:key", 43), addr: "198.51.100.60" }),
+    edge_key_mismatch: on(office, "critical", `A key that isn't edge ${office.name}'s claims its name`, { claimed_name: office.name, key: fingerprint("full:key"), addr: "198.51.100.60" }),
     edge_names_skipped: on(home, "warning", `Edge ${home.name}: too many new connections at once to check every name`, { skipped: 12_400, since: ago(3 * HOUR) }),
     lanca_listener_other_root: on(office, "warning", `Edge ${office.name} serves listener certificates from another LAN CA root`, {
       current_root: "SHA256:" + hex("full:root"), listeners: [{ listener: "dot", state: "other_root", root: "SHA256:" + hex("full:old-root") }], clock_synced: true,
@@ -276,7 +284,7 @@ export function alertExamples(now: number): Record<string, AlertExample> {
       bundle: bundle.id, head, reason: `feed ${feed.id} can no longer be read at run 3`,
     }, `${bundle.id}:${head}`), bundle: bundle.id },
     attribution_mismatch: { ...on(home, "warning", `Edge ${home.name}: replay of a query decided by ${common.name} doesn't find the logged decision`, {
-      boot: "b-demo", seq: 0, qname: "ads.example.net", qtype: "A", logged: { step: 3, bundle: common.id, key: "ads.example.net" }, replayed: null, reason: "ladder", record: "",
+      boot: BOOTS[EDGE_HOME], seq: 0, qname: "ads.example.net", qtype: "A", logged: { step: 3, bundle: common.id, key: "ads.example.net" }, replayed: null, reason: "ladder", record: "",
     }, common.id), bundle: common.id },
     transition_false_block: transition("block", { leftover_objects: [], mixed_state: false, leftover_revisions: [] }),
     transition_false_allow: transition("allow", {}),
@@ -285,9 +293,9 @@ export function alertExamples(now: number): Record<string, AlertExample> {
     unifi_read_failed: on(home, "warning", `Edge ${home.name}: the UniFi controller read failed (capability_lost); the last complete snapshot stays in force`, {
       read_id: hex("full:read", 16), code: "capability_lost", detail: "the read lacks client groups, device tags or adoption state that the last snapshot had; that snapshot stays in force",
     }),
-    unifi_snapshot_stale: on(home, "warning", `Edge ${home.name}: UniFi controller reconciliation has stopped`, { observed_at: ago(6 * HOUR), max_age_s: 86_400 }),
+    unifi_snapshot_stale: on(cabin, "warning", `Edge ${cabin.name}: UniFi controller reconciliation has stopped`, { observed_at: ago(6 * HOUR), max_age_s: 86_400 }),
     unifi_snapshot_expired: on(cabin, "critical", `Edge ${cabin.name}: no complete UniFi controller read within the maximum age; it refuses DNS`, { observed_at: ago(26 * HOUR), max_age_s: 86_400 }),
-    unifi_profiles_lost: on(cabin, "critical", `Edge ${cabin.name}: its UniFi controller changed. Until it is confirmed again, Cabin LAN have no profile, so DNS is refused there`, {
+    unifi_profiles_lost: on(cabin, "critical", `Edge ${cabin.name}: its UniFi controller changed. Until it is confirmed again, Cabin LAN has no profile, so DNS is refused there`, {
       without_profile: { [ids.cabinLan]: "Cabin LAN" }, without_additional: {}, without_access: {},
       steps: "In Networks, check that these are the networks you expect. If UniFi still lists them, confirm their profile and destination access there. If it lists them as new networks, set the profile and destination access of the new ones, and for the old entries remove the assignments and turn the destination access off.",
     }),
@@ -297,22 +305,22 @@ export function alertExamples(now: number): Record<string, AlertExample> {
     }),
     unifi_profile_object: on(home, "warning", `Edge ${home.name}: UniFi client group "Picket:Default:old-office" matches no profile`, { kind: "client_group", id: oldGroup, name: "Picket:Default:old-office", reason: "untracked" }, oldGroup),
     unifi_member_without_client: on(home, "warning", "UniFi group member has no client record", {
-      generation: "demo-e-home", mac: "02:00:00:01:ff:01", groups: [{ id: hex("full:kids-group", 24), name: "Picket:Default:kids", profile: "kids" }],
+      generation: random(`generation:${EDGE_HOME}`, 16), mac: "02:00:00:01:ff:01", groups: [{ id: hex("full:kids-group", 24), name: "Picket:Default:kids", profile: "kids" }],
     }, "02:00:00:01:ff:01"),
 
     // Core and what it connects to.
-    proxy_unreachable: plain(proxy.id, "warning", `Core can't reach proxy ${proxy.name}; its connections through it fail (check the proxy's reachable_from)`, { proxy: proxy.id, error: "connection refused" }),
-    release_invalid: plain("", "critical", `The edge release ${RELEASE} bundled with core fails its signature check`, { version: RELEASE, failures: ["aarch64: bad signature"] }),
-    core_disk_low: plain("", "warning", "Little free space for core's data or logs", { free_bytes: 1_610_612_736, total_bytes: 51_000_000_000, directory: "/data", logs_paused: false, logs_pause_below_bytes: 536_870_912 }),
+    proxy_unreachable: plain(proxy.id, "warning", `Core can't reach proxy ${proxy.name}; its connections through it fail (check the proxy's reachable_from)`, { proxy: proxy.id, error: PROXY_DOWN }),
+    release_invalid: plain("", "critical", `The edge release ${RELEASE} bundled with core fails its signature check`, { version: RELEASE, failures: ["aarch64: no trusted signature for edge release manifest"] }),
+    core_disk_low: plain("", "warning", "Little free space for core's data or logs", { free_bytes: 1_610_612_736, total_bytes: 51_380_224_000, directory: "/data", logs_paused: false, logs_pause_below_bytes: 536_870_912 }),
     ui_auth_failures: plain("198.51.100.77", "warning", "Repeated failed UI sign-ins from 198.51.100.77", { ip: "198.51.100.77", failures: 10, window: "10m" }),
-    alert_evidence_full: plain("", "warning", "Alert evidence is over 80 % of alerts.evidence_total_mib", { used_bytes: 218_103_808, total_bytes: 268_435_456 }),
+    alert_evidence_full: plain("", "warning", "Alert evidence is over 80 % of alerts.evidence_total_mib", { used_bytes: 109_051_904, total_bytes: 134_217_728 }),
     trust_store_certificate_expiring: certificate("expires", -12 * DAY),
     trust_store_certificate_expired: certificate("expired", 2 * DAY),
     lookup_provider_auth_failed: plain(quad9.id, "warning", `Lookup provider ${quad9.name} credentials failed`, {
       provider: quad9.id, failed_on_core: true, failed_on_edges: [home.id], retry_at: iso(Math.round((now + HOUR) / MIN) * MIN),
     }),
     lookup_self_test_failed: plain(quad9.id, "warning", `Lookup provider ${quad9.name} failed its self-test twice`, {
-      provider: quad9.id, provider_name: quad9.name, name: "blocked.example.net", expect: "block", result: "wrong", verdict: "clean", reason: null, detail: null, why: null,
+      provider: quad9.id, provider_name: quad9.name, name: "isitblocked.org", expect: "block", result: "wrong", verdict: "clean", reason: null, detail: null, why: null,
       flush: { action: `lookup-providers/${quad9.id}/flush`, label: "Flush cached verdicts" },
     }),
     dnssec_unavailable: plain("", "warning", "DNSSEC validation is stalled: candidates wait and none is validated", {

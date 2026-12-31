@@ -93,7 +93,7 @@ try {
   console.log("Short screens keep rows and fields in sight");
 
   // The overrides filter opens up for a field that a save needs.
-  t = await open("upstreams/home-dns/settings");
+  t = await open("upstreams/home-dns-server/settings");
   await t.at(".override-filter").click();
   await t.pick("Protocol", "DoH");
   await t.page.getByRole("button", { name: "Apply Changes" }).click();

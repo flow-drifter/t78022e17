@@ -10,7 +10,7 @@ import { edgeMetrics } from "./edge-metrics";
 import { lists } from "./lists";
 import { protect } from "./protect";
 import { demoRetentionH, withRevisions, withSettingsVersion, withSystem } from "./system";
-import { feedRuns, iso, lastSeenOf, publishConfig, settleBuild, startBuild, type DemoBundle, type DemoState } from "./seed";
+import { feedRuns, iso, lastSeenOf, publishConfig, RELEASE, settleBuild, startBuild, type DemoBundle, type DemoState } from "./seed";
 import { uniFi } from "./unifi";
 import { presetLayerOf, resolveLayers } from "../src/test/layers";
 import { intents } from "./intents";
@@ -46,7 +46,7 @@ function dnsPresetLayer(fixtures: Record<string, unknown>, preset: unknown): { i
   if (ref.id === "cloudflare-security" && Object.keys(params).length === 0) {
     const config: Rec = {
       qtype: "A",
-      rules: [{ id: "blocked", when: { ede: [15, 16, 17] }, verdict: "block" }],
+      rules: [{ id: "cf5ec000000040008000000000000001", reason: "Blocked by Cloudflare", when: { ede: [15, 16, 17] }, verdict: "block" }],
       self_test: { name: "malware.testcategory.com", expect: "block", cron: "0 * * * *" },
     };
     return { id: "cloudflare-security", layer: { config, category: "security" } };
@@ -56,8 +56,8 @@ function dnsPresetLayer(fixtures: Record<string, unknown>, preset: unknown): { i
     const config: Rec = {
       qtype: "A",
       rules: [
-        { id: "blocked", when: { ede: [15, 16, 17] }, verdict: "block" },
-        { id: "sinkhole", when: { answers_in: ["0.0.0.0", "::"] }, verdict: "block" },
+        { id: "aecd0000000040008000000000000001", reason: "Blocked by NextDNS", when: { ede: [15, 16, 17] }, verdict: "block" },
+        { id: "aecd0000000040008000000000000002", reason: "Blocked by NextDNS (sinkhole)", when: { answers_in: ["0.0.0.0", "::"] }, verdict: "block" },
       ],
       ...(name ? { self_test: { name, expect: "block", cron: "0 * * * *" } } : {}),
     };
@@ -232,7 +232,7 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
   if (listed) return listed;
 
   if (method === "GET") {
-    if (path === "/identity") return ok({ ...(s.fixtures["/identity"] as object), services: { downloads: "", root: "", downloads_http: null, metrics: null }, version: "0.1.0-demo", started_at: iso(s.startedAt - 9 * 86_400_000) });
+    if (path === "/identity") return ok({ ...(s.fixtures["/identity"] as object), services: { downloads: "", root: "", downloads_http: null, metrics: null }, version: RELEASE, started_at: iso(s.startedAt - 9 * 86_400_000) });
     // Profiles and edges with live defaults (#71): what each sets here, what it inherits.
     if (seg[0] === "profiles" && seg[2] === "resolved") {
       const p = s.profiles.find((x) => x.id === seg[1]);

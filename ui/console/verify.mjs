@@ -299,10 +299,10 @@ try {
   assert.deepEqual(await headerPositions(), compactPositions);
   assert.ok(await at('a[href="#alerts"] b').isVisible());
   assert.equal(await at(".attention-list .attention").count(), 4);
-  await followLink("View all 24 alerts");
+  await followLink("View all 22 alerts");
   assert.match(await at(".segments [aria-pressed=true]").innerText(), /Open/);
-  assert.equal(await at(".grid tbody tr").count(), 24);
-  assert.match(await at(".list-foot").innerText(), /Showing all 24 matching alerts/);
+  assert.equal(await at(".grid tbody tr").count(), 22);
+  assert.match(await at(".list-foot").innerText(), /Showing all 22 matching alerts/);
   assert.equal(await byLabel("Next page").count(), 0);
   const severities = await at(".grid tbody td:nth-child(5)").allTextContents();
   const priority = ["Critical", "Warning", "Info"];
@@ -317,7 +317,7 @@ try {
   const security = await types();
   assert.ok(security.length && security.every((type) => type === "Security"));
   await option("Operational").click();
-  assert.equal((await types()).length, 24);
+  assert.equal((await types()).length, 22);
   await option("Security").click();
   await at(".filter-panel .segments button").filter({ hasText: "Severity" }).click();
   await option("Warning").click();
@@ -330,7 +330,7 @@ try {
   await page.keyboard.press("Escape");
   await at(".segments button").filter({ hasText: "All" }).click();
   const allAlerts = await at(".grid tbody tr").count();
-  assert.equal(allAlerts, 29);
+  assert.equal(allAlerts, 27);
   await row("Safety check against");
   assert.match(await panel(), /No results were recorded/);
   assert.ok((await at(".inspector .linkrow").count()) >= 1);
@@ -539,8 +539,8 @@ try {
   await click(".record-counts summary");
   assert.equal(await records.getByRole("button").count(), 0);
   assert.match(await records.innerText(), /Regular expressions \(regex\)/);
-  assert.deepEqual(await dnsCounts(), [137632, 43424, 2576, 368]);
-  assert.equal(await records.locator("dd").first().innerText(), "184,000");
+  assert.deepEqual(await dnsCounts(), [2335, 736, 43, 6]);
+  assert.equal(await records.locator("dd").first().innerText(), "3,120");
   assert.doesNotMatch(await panel(), /IDS source rules/);
   await row("Local IDS rules");
   await click(".record-counts summary");
@@ -572,7 +572,7 @@ try {
   await row("Social networks");
   assert.equal(await at('.identity .feed-emblem[aria-label="Manual feed · Mixed"] .lucide-file').count(), 1);
   assert.equal(await viewAlert.count(), 0);
-  await row("HaGeZi Threat Intelligence");
+  await row("HaGeZi Threat Intelligence Feeds");
   assert.equal(await at('.identity .feed-emblem[aria-label="Provider feed · Security"]').count(), 1);
   assert.equal(await at(".toolbar input").count(), 0);
   await button("Search Picket");
@@ -763,7 +763,7 @@ try {
       }
       assert.deepEqual(observed, new Set(["Yes · Fresh", "No"]));
     } else {
-      assert.equal(await cache.innerText(), outcome === "Failed" ? "No" : "Not recorded");
+      assert.equal(await cache.innerText(), ["Failed", "Rewritten"].includes(outcome) ? "No" : "Not recorded");
     }
     await tab("Timeline");
     const summary = at(".timing-total");
@@ -933,9 +933,9 @@ try {
   assert.equal(await viewAlert.count(), 0);
   await nav("alerts");
   await row("files not added past its feed cap");
-  assert.match(await panel(), /adblock\/native.apple.txt/);
+  assert.match(await panel(), /rules\/ciarmy.rules/);
   assert.deepEqual(await at(".quick-actions .action").allInnerTexts(), ["Review files", "Resolve"]);
-  await row("New feed HaGeZi Ultimate");
+  await row("New feed adblock/fake.txt");
   assert.deepEqual(await at(".quick-actions .action").allInnerTexts(), ["Review files", "Resolve"]);
   await hoverHint("Review files", /HaGeZi files/);
   await followLink("Review files");
@@ -949,7 +949,7 @@ try {
   await choose("File action", "Ignore");
   await button("Ignore files");
   await nav("alerts");
-  assert.equal(await openCount(), initial - 5);
+  assert.equal(await openCount(), initial - 4);
   await row("update[.]files-cdn");
   await confirm("Add to manual block feed", "Add rule");
   assert.match(await panel(), /Rule added/);
@@ -957,12 +957,12 @@ try {
   await button("Cancel");
   assert.match(await panel(), /Rule added/);
   await confirm("Delete", "Delete alert");
-  assert.equal(await openCount(), initial - 6);
-  assert.equal(await at(".grid tbody tr").count(), initial - 6);
+  assert.equal(await openCount(), initial - 5);
+  assert.equal(await at(".grid tbody tr").count(), initial - 5);
   await at(".segments button").filter({ hasText: "All" }).click();
   assert.equal(await at(".grid tbody tr").count(), allAlerts - 1);
   await nav("overview");
-  assert.match(await at(".attention-list").innerText(), /View all 18 alerts/);
+  assert.match(await at(".attention-list").innerText(), /View all 17 alerts/);
   console.log("Alert actions, history and dashboard counts passed.");
   assert.equal(await at('a[href="#edges"]').count(), 0);
   await nav("unifi");
@@ -1031,14 +1031,15 @@ try {
   const switchPosition = await positionOf(autoUpdate);
   await autoUpdate.click();
   assert.deepEqual(await positionOf(autoUpdate), switchPosition);
-  assert.equal(await filterOverrides.innerText(), "1 override");
+  assert.equal(await filterOverrides.innerText(), "2 overrides");
   await filterOverrides.click();
   assert.equal(await filterOverrides.getAttribute("aria-pressed"), "true");
-  assert.equal(await fieldsShown(), 1);
+  assert.equal(await fieldsShown(), 2);
   assert.equal(await autoUpdate.isChecked(), false);
   await button("Reset Install Picket edge updates automatically to default");
-  assert.match(await panel(), /No overrides.*Show all settings/s);
-  assert.equal(await fieldsShown(), 0);
+  // The saved one: its queries have a timeline.
+  assert.match(await panel(), /1 override\b.*Keep query timing details/s);
+  assert.equal(await fieldsShown(), 1);
   await filterOverrides.click();
   await group("Answer cache");
   const cacheSize = byLabel("Cache size (MiB)");
@@ -1047,7 +1048,7 @@ try {
   assert.deepEqual(await positionOf(cacheSize), cachePosition);
   assert.equal((await positionOf(byLabel("Keep expired answers (seconds)")))[0], cachePosition[0]);
   await filterOverrides.click();
-  assert.equal(await fieldsShown(), 1);
+  assert.equal(await fieldsShown(), 2);
   assert.equal(await cacheSize.inputValue(), "9");
   assert.equal(await byLabel("Keep expired answers (seconds)").isVisible(), false);
   assert.doesNotMatch(await panel(), /Delete gateway|Replace the key/);
@@ -1074,17 +1075,17 @@ try {
   assert.equal(await byLabel("Bundles (MiB)").inputValue(), "640");
 
   await filterOverrides.click();
-  assert.equal(await filterOverrides.innerText(), "2 overrides");
-  assert.equal(await fieldsShown(), 2);
+  assert.equal(await filterOverrides.innerText(), "3 overrides");
+  assert.equal(await fieldsShown(), 3);
   await row("Cabin gateway");
   assert.equal(await filterOverrides.getAttribute("aria-pressed"), "true");
-  assert.equal(await fieldsShown(), 0);
+  assert.equal(await fieldsShown(), 1);
   await row("Home gateway");
-  assert.equal(await fieldsShown(), 2);
+  assert.equal(await fieldsShown(), 3);
   await button("Reset Queries per second to default");
-  assert.equal(await fieldsShown(), 2);
+  assert.equal(await fieldsShown(), 3);
   assert.equal(await byLabel("Queries per second").inputValue(), "100");
-  assert.equal(await filterOverrides.innerText(), "1 override");
+  assert.equal(await filterOverrides.innerText(), "2 overrides");
   await filterOverrides.click();
   await save();
   await tab("Settings");
@@ -1265,7 +1266,7 @@ try {
   assert.equal(await at(".inline-footer").count(), 0);
   assert.match(await panel(), /Office laptop/);
   await nav("feeds");
-  await row("HaGeZi Pop-up Ads");
+  await row("adblock/popupads.txt");
   await tab("Settings");
   await byLabel("Name").fill("Test list");
   await button("Apply Changes");
@@ -1469,7 +1470,7 @@ try {
   await cacheSize.fill("16");
   assert.deepEqual(await positionOf(cacheSize), narrowPosition);
   await filterOverrides.click();
-  assert.equal(await fieldsShown(), 1);
+  assert.equal(await fieldsShown(), 2);
   await filterOverrides.click();
   await button("Cancel");
   assert.match(await panel(), /Home gateway/);

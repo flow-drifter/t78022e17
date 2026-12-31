@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { packagedBuilds } from "./extension";
+import { RELEASE } from "./seed";
 
 const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
 
@@ -29,7 +30,7 @@ describe("the demo's browser extension builds", () => {
     // A directory named like a build isn't one.
     mkdirSync(path.join(d, "picket-browser-extension-0.2.0-firefox.xpi"));
     const builds = packagedBuilds(d);
-    expect(builds.map((b) => b.view.file)).toEqual(["picket-browser-extension-0.2.0-brave.zip", "picket-browser-extension-0.1.0-demo-firefox.xpi"]);
+    expect(builds.map((b) => b.view.file)).toEqual(["picket-browser-extension-0.2.0-brave.zip", `picket-browser-extension-${RELEASE}-firefox.xpi`]);
     expect(builds[0].view).toMatchObject({ browser: "brave", version: "0.2.0", size: 11, sha256: sha(Buffer.from("brave build")) });
     expect(builds[0].body.toString()).toBe("brave build");
   });
@@ -37,9 +38,9 @@ describe("the demo's browser extension builds", () => {
   it("shows a new package without a restart, and the placeholders without one", () => {
     const d = dist({});
     const dir = path.join(d, "dist");
-    expect(packagedBuilds(dir).map((b) => b.view.version)).toEqual(["0.1.0-demo", "0.1.0-demo"]);
+    expect(packagedBuilds(dir).map((b) => b.view.version)).toEqual([RELEASE, RELEASE]);
     mkdirSync(dir);
     writeFileSync(path.join(dir, "picket-browser-extension-0.2.0-firefox.xpi"), "firefox build");
-    expect(packagedBuilds(dir).map((b) => b.view.file)).toEqual(["picket-browser-extension-0.1.0-demo-brave.zip", "picket-browser-extension-0.2.0-firefox.xpi"]);
+    expect(packagedBuilds(dir).map((b) => b.view.file)).toEqual([`picket-browser-extension-${RELEASE}-brave.zip`, "picket-browser-extension-0.2.0-firefox.xpi"]);
   });
 });
