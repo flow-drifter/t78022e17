@@ -28,6 +28,15 @@ const OF_THE_TEST: &[&str] = &[
     "/settings.version:",
 ];
 
+/// Without the alert for an old UniFi Network: its floor follows `packaging/firmware.json`, not the release
+/// that left the data, and rises often.
+fn without_version_alerts(mut answers: Value) -> Value {
+    if let Some(items) = answers["items"].as_array_mut() {
+        items.retain(|a| a["kind"] != "unifi_version_unsupported");
+    }
+    answers
+}
+
 struct Release {
     dir: PathBuf,
     version: String,
@@ -94,7 +103,12 @@ async fn compare(c: &Core, r: &Release, skip: &[&str]) {
     for (path, was) in answers.iter().filter(|(p, _)| !skip.contains(&p.as_str())) {
         let (status, now) = get(c, path).await;
         assert!(status.is_success(), "{path}: {status} {now}");
-        differences(was, &now, path, &mut found);
+        if path.starts_with("/alerts?") {
+            let (was, now) = (without_version_alerts(was.clone()), without_version_alerts(now));
+            differences(&was, &now, path, &mut found);
+        } else {
+            differences(was, &now, path, &mut found);
+        }
     }
     found.retain(|f| !OF_THE_TEST.iter().any(|at| f.starts_with(at)));
     found.retain(|f| {
