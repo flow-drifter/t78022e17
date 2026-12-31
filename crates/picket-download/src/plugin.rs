@@ -12,11 +12,10 @@
 //! The descriptions come from a program that may be wrong. They are checked and bounded once, as they
 //! arrive ([`check_module`], [`check_config`]).
 
-use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
+use picket_api::answers::{Answer, Answers, check_schema};
 use serde_json::Value;
 
 use crate::{
@@ -36,8 +35,6 @@ const MAX_TEXT: usize = 4096;
 const MAX_DEFAULT_FILES: usize = 256;
 /// The most checks of one plugin at once: all that feed checks have.
 const MAX_CONCURRENT: usize = 4;
-/// Answers for configurations that aren't stored (yet), the latest ones.
-const MAX_ASKED: usize = 64;
 
 /// Runs a plugin's module, one call at a time or several at once. The arguments and results are
 /// those of [`DownloadModule`]'s methods, `config`'s secrets resolved except for `describe`.
@@ -57,54 +54,13 @@ pub trait Runner: Send + Sync {
     async fn maintain(&self, ctx: &Ctx, config: &Value, task: &str) -> anyhow::Result<()>;
 }
 
-/// A configuration that a plugin has to describe first.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Question {
-    pub module: String,
-    pub config: Value,
-}
-
-thread_local! {
-    static UNASKED: RefCell<Option<Vec<Question>>> = const { RefCell::new(None) };
-}
-
-/// Runs `f` and returns what it wanted to know of plugins that run and weren't asked yet, on this thread.
-/// What `f` returns is of no use if there is any.
-pub fn unasked<T>(f: impl FnOnce() -> T) -> (T, Vec<Question>) {
-    UNASKED.set(Some(Vec::new()));
-    let out = f();
-    (out, UNASKED.take().unwrap_or_default())
-}
-
-type Answer = Result<Arc<ConfigDescription>, String>;
-
-#[derive(Default)]
-struct Answers {
-    /// Those of stored configurations.
-    stored: HashMap<Value, Arc<ConfigDescription>>,
-    asked: VecDeque<(Value, Answer)>,
-}
-
-impl Answers {
-    fn of(&self, config: &Value) -> Option<Answer> {
-        if let Some(d) = self.stored.get(config) {
-            return Some(Ok(d.clone()));
-        }
-        let asked = self.asked.iter().rev().find(|(c, _)| c == config);
-        asked.map(|(_, a)| a.clone())
-    }
-
-    fn bound(&mut self) {
-        let over = self.asked.len().saturating_sub(MAX_ASKED);
-        self.asked.drain(..over);
-    }
-}
+pub use picket_api::answers::{Question, unasked};
 
 pub struct Plugin {
     identity: String,
     module: ModuleDescription,
     runner: Result<Arc<dyn Runner>, String>,
-    answers: RwLock<Answers>,
+    answers: Answers<ConfigDescription>,
 }
 
 impl Plugin {
@@ -117,28 +73,25 @@ impl Plugin {
         stored: impl IntoIterator<Item = ConfigDescription>,
         runner: Result<Arc<dyn Runner>, String>,
     ) -> Self {
-        let stored = stored
-            .into_iter()
-            .map(|d| (d.config.clone(), Arc::new(d)))
-            .collect();
+        let stored = stored.into_iter().map(|d| (d.config.clone(), Arc::new(d)));
         Self {
             identity,
             module,
             runner,
-            answers: RwLock::new(Answers {
-                stored,
-                asked: VecDeque::new(),
-            }),
+            answers: Answers::new(stored),
         }
     }
 
     /// The same plugin without its program, for the reason `why`: it answers for the stored configurations.
     pub fn without_program(&self, why: String) -> Self {
-        let answers = self.answers.read().unwrap_or_else(PoisonError::into_inner);
-        let stored = answers.stored.iter().map(|(config, d)| ConfigDescription {
-            config: config.clone(),
-            ..d.as_ref().clone()
-        });
+        let stored = self
+            .answers
+            .stored()
+            .into_iter()
+            .map(|(config, d)| ConfigDescription {
+                config,
+                ..d.as_ref().clone()
+            });
         Self::new(self.identity.clone(), self.module.clone(), stored, Err(why))
     }
 
@@ -156,7 +109,7 @@ impl Plugin {
     /// [`Self::forget_refusal`].
     pub async fn describe(&self, config: &Value) {
         let Ok(runner) = &self.runner else { return };
-        if matches!(self.known(config), Some(Ok(_))) {
+        if matches!(self.answers.known(config), Some(Ok(_))) {
             return;
         }
         let answer = match tokio::time::timeout(DESCRIBE_DEADLINE, runner.describe(config)).await {
@@ -164,64 +117,22 @@ impl Plugin {
             Ok(Err(e)) => Err(e),
             Err(_) => Err("the plugin didn't answer in time: save again, or look at its log".into()),
         };
-        self.tell(config, answer);
+        let normal = answer.as_ref().ok().map(|d| d.config.clone());
+        self.answers.tell(config, normal.as_ref(), answer);
     }
 
-    fn tell(&self, config: &Value, answer: Answer) {
-        let mut answers = self.answers.write().unwrap_or_else(PoisonError::into_inner);
-        // Another save may have asked too: what it was told stands, whatever became of this question.
-        if answer.is_err() && answers.of(config).is_some_and(|a| a.is_ok()) {
-            return;
-        }
-        answers.asked.retain(|(c, _)| c != config);
-        if let Ok(d) = &answer
-            && d.config != *config
-        {
-            // Its normal form is asked about next.
-            answers.asked.push_back((d.config.clone(), answer.clone()));
-        }
-        answers.asked.push_back((config.clone(), answer));
-        answers.bound();
-    }
-
-    /// Keeps the answer for `config` as those of stored configurations are kept, for somebody who goes on
-    /// with it after more questions than [`MAX_ASKED`].
+    /// [`Answers::keep`]
     pub fn keep(&self, config: &Value) {
-        let mut answers = self.answers.write().unwrap_or_else(PoisonError::into_inner);
-        if let Some(Ok(d)) = answers.of(config) {
-            answers.stored.insert(d.config.clone(), d.clone());
-            answers.stored.insert(config.clone(), d);
-        }
+        self.answers.keep(config, |d| d.config.clone());
     }
 
     /// Asks again the next time: a refusal may have been the plugin's bad moment.
     pub fn forget_refusal(&self, config: &Value) {
-        let mut answers = self.answers.write().unwrap_or_else(PoisonError::into_inner);
-        answers.asked.retain(|(c, a)| a.is_ok() || c != config);
+        self.answers.forget_refusal(config);
     }
 
-    fn known(&self, config: &Value) -> Option<Answer> {
-        let answers = self.answers.read().unwrap_or_else(PoisonError::into_inner);
-        answers.of(config)
-    }
-
-    fn answer(&self, config: &Value) -> Option<Answer> {
-        let answer = self.known(config);
-        if answer.is_none() && self.runner.is_ok() {
-            UNASKED.with_borrow_mut(|u| {
-                if let Some(u) = u
-                    && !u
-                        .iter()
-                        .any(|q| q.module == self.module.id && q.config == *config)
-                {
-                    u.push(Question {
-                        module: self.module.id.clone(),
-                        config: config.clone(),
-                    });
-                }
-            });
-        }
-        answer
+    fn answer(&self, config: &Value) -> Option<Answer<ConfigDescription>> {
+        self.answers.of(&self.module.id, config, self.runner.is_ok())
     }
 
     /// What the plugin said of `config`, if it accepted it.
@@ -232,19 +143,7 @@ impl Plugin {
     /// `configs` are those that are stored now: their answers stay, and any other is only one of the
     /// latest.
     pub fn stored_now<'a>(&self, configs: impl IntoIterator<Item = &'a Value>) {
-        let mut answers = self.answers.write().unwrap_or_else(PoisonError::into_inner);
-        let stored: HashMap<Value, Arc<ConfigDescription>> = configs
-            .into_iter()
-            .filter_map(|c| Some((c.clone(), answers.of(c)?.ok()?)))
-            .collect();
-        for (config, d) in std::mem::take(&mut answers.stored) {
-            // A save may be storing it again at this moment.
-            if !stored.contains_key(&config) {
-                answers.asked.push_back((config, Ok(d)));
-            }
-        }
-        answers.stored = stored;
-        answers.bound();
+        self.answers.stored_now(configs);
     }
 }
 
@@ -402,15 +301,7 @@ fn check_default_files(files: &[(String, Value)], formats: &[FeedFormat]) -> Res
 pub fn check_module(m: &ModuleDescription) -> Result<(), String> {
     picket_provider_sdk::check_module_id(&m.id)?;
     check_size(m, MAX_MODULE_DESCRIPTION)?;
-    let schema = m.config_schema.as_object();
-    if schema.and_then(|s| s.get("type")) != Some(&Value::from("object"))
-        || schema.and_then(|s| s.get("properties")).is_some_and(|p| {
-            !p.as_object()
-                .is_some_and(|p| p.values().all(|v| v.is_object() || v.is_boolean()))
-        })
-    {
-        return Err("the plugin's schema doesn't describe an object".into());
-    }
+    check_schema(&m.config_schema)?;
     if m.formats.is_empty() {
         return Err("the plugin names no format".into());
     }
@@ -457,6 +348,8 @@ pub fn check_config(d: &ConfigDescription, formats: &[FeedFormat]) -> Result<(),
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    use picket_api::answers::MAX_ASKED;
 
     use super::*;
     use crate::Registry;
@@ -597,14 +490,16 @@ mod tests {
         let plugin = Plugin::new("a".into(), module(), [], Ok(Arc::new(Fails)));
         let used = json!({"first": true});
         plugin.describe(&used).await;
-        plugin.tell(&used, Err("no".into()));
+        plugin.answers.tell(&used, None, Err("no".into()));
         assert!(
             plugin.described(&used).is_some(),
             "a later refusal doesn't replace it"
         );
         plugin.stored_now([&used]);
         for n in 0..2 * MAX_ASKED {
-            plugin.tell(&json!({"n": n}), Ok(Arc::new(config(json!({"n": n})))));
+            plugin
+                .answers
+                .tell(&json!({"n": n}), None, Ok(Arc::new(config(json!({"n": n})))));
         }
         assert!(plugin.described(&used).is_some());
         assert!(plugin.described(&json!({"n": 0})).is_none());
@@ -613,7 +508,7 @@ mod tests {
         // No longer stored, but a save may just be storing it again.
         plugin.stored_now([&latest]);
         assert!(plugin.described(&used).is_some());
-        assert_eq!(plugin.answers.read().unwrap().stored.len(), 1);
+        assert_eq!(plugin.answers.stored().len(), 1);
     }
 
     #[test]
