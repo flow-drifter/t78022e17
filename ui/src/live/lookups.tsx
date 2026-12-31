@@ -1395,14 +1395,12 @@ function matchesLookupProviderSearch(p: LookupProviderDef, moduleName: string | 
 export function LiveLookupsPage({
   selectedId,
   rowLink,
-  selectRow,
   search,
   onSearchChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
   go: Go;
@@ -1473,10 +1471,8 @@ export function LiveLookupsPage({
           return (
             <ListRow
               key={id}
-              id={id}
               selected={selectedId === id}
               link={rowLink(id)}
-              select={selectRow}
               icon={Radar}
               name={escapeControl(p.name || id)}
             >

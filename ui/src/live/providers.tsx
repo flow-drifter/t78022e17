@@ -991,7 +991,6 @@ function asProviderStateFilter(value: string | undefined): ProviderStateFilter {
 export function LiveProvidersPage({
   selectedId,
   rowLink,
-  selectRow,
   search,
   onSearchChange,
   filters,
@@ -1000,7 +999,6 @@ export function LiveProvidersPage({
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
   filters?: LiveFilters;
@@ -1135,10 +1133,8 @@ export function LiveProvidersPage({
         return (
           <ListRow
             key={id}
-            id={id}
             selected={selectedId === id}
             link={rowLink(id)}
-            select={selectRow}
             icon={FolderGit2}
             name={escapeControl(p.name || id)}
           >

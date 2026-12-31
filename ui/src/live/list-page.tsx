@@ -1,7 +1,6 @@
 import { Children, isValidElement, type ReactElement, type ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 import type { LinkProps } from "../../console/routes";
-import { shouldSelectLiveRow } from "./helpers";
 import { ListCount, Loading } from "./loading";
 import { sortAriaValue, SortIcon } from "./sorting";
 
@@ -95,32 +94,23 @@ export function ListPage({
   );
 }
 
-/** One object of a list page. Its first cell links to it, and so does the rest of the row. */
+/** One object of a list page. Its first cell links to it, and so does the rest of the row (`useRowLinks`). */
 export function ListRow({
-  id,
   selected,
   link,
-  select,
   icon,
   name,
   children,
 }: Readonly<{
-  id: string;
   selected: boolean;
   link: LinkProps;
-  select: (id: string) => void;
   icon: LucideIcon | ReactElement;
   name: ReactNode;
   children: ReactNode;
 }>) {
   const Icon = isValidElement(icon) ? undefined : (icon);
   return (
-    <tr
-      aria-selected={selected || undefined}
-      onClick={(event) => {
-        if (shouldSelectLiveRow(event)) select(id);
-      }}
-    >
+    <tr aria-selected={selected || undefined}>
       <td>
         <a className="row-link" {...link}>
           {Icon ? <Icon size={16} /> : (icon as ReactElement)}

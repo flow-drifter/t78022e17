@@ -162,7 +162,6 @@ function NetworksTableRow({
   policyState,
   protection,
   rowLink,
-  selectRow,
 }: Readonly<{
   row: UnifiedNetworkRow;
   selected: boolean;
@@ -173,7 +172,6 @@ function NetworksTableRow({
   policyState: { loading: boolean; error: boolean; hasData: boolean };
   protection: NetworkProtectionSummary;
   rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
 }>) {
   const bindingsUnavailable = (bindingsPending || bindingsError) && !bindingsHasData;
   const statusBadge = bindingsUnavailable
@@ -184,10 +182,8 @@ function NetworksTableRow({
 
   return (
     <ListRow
-      id={row.key}
       selected={selected}
       link={rowLink(row.key)}
-      select={selectRow}
       icon={Network}
       name={
         <span title={label}>
@@ -239,7 +235,6 @@ function NetworksTableRow({
 export function LiveNetworksPage({
   selectedId,
   rowLink,
-  selectRow,
   search,
   onSearchChange,
   filters,
@@ -247,7 +242,6 @@ export function LiveNetworksPage({
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
   filters?: LiveFilters;
@@ -488,7 +482,6 @@ export function LiveNetworksPage({
           policyState={policyState}
           protection={protections.get(row.key) ?? protectionOf(row)}
           rowLink={rowLink}
-          selectRow={selectRow}
         />
       ))}
     </ListPage>

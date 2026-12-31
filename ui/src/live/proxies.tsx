@@ -97,14 +97,12 @@ function validateProxyEndpoint(raw: string): string | null {
 export function LiveProxiesPage({
   selectedId,
   rowLink,
-  selectRow,
   search,
   onSearchChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
   go: Go;
@@ -158,10 +156,8 @@ export function LiveProxiesPage({
       {proxies.map((p) => (
         <ListRow
           key={p.id}
-          id={p.id}
           selected={selectedId === p.id}
           link={rowLink(p.id)}
-          select={selectRow}
           icon={Network}
           name={escapeControl(p.name || p.id)}
         >

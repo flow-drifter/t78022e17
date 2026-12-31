@@ -201,7 +201,6 @@ function ClientsTableRow({
   countsPending,
   allowsCell,
   rowLink,
-  selectRow,
 }: Readonly<{
   ctx: ClientRowContext;
   profiles: readonly ProfileDef[];
@@ -210,7 +209,6 @@ function ClientsTableRow({
   countsPending: boolean;
   allowsCell: ReactNode;
   rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
 }>) {
   const { row, edgeName, netName, effective, connection } = ctx;
   const connText = connection.connectionDetail
@@ -218,10 +216,8 @@ function ClientsTableRow({
     : connection.connectionLabel;
   return (
     <ListRow
-      id={row.rowId}
       selected={selected}
       link={rowLink(row.rowId)}
-      select={selectRow}
       icon={<DeviceArt device={{ name: row.name }} size={20} />}
       name={escapeControl(row.name)}
     >
@@ -545,7 +541,6 @@ function nextClientSort(prev: ClientSortState, column: ClientSortColumn): Client
 export function LiveClientsPage({
   selectedId,
   rowLink,
-  selectRow,
   search,
   onSearchChange,
   filters: routeFilters,
@@ -555,7 +550,6 @@ export function LiveClientsPage({
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
   filters?: LiveFilters;
@@ -704,7 +698,6 @@ export function LiveClientsPage({
             truncated: tempAccessTruncated,
           })}
           rowLink={rowLink}
-          selectRow={selectRow}
         />
       ))}
     </ListPage>

@@ -3540,10 +3540,10 @@ test("demo invalid links, prototype keys, missing record IDs, and unavailable se
   page.setDefaultTimeout(10_000);
 
   for (const [badHash, expectedHash, expectedHeading, expectInspector] of [
-    ["#no-such-page", "#clients", "Client Devices", false],
-    ["#__proto__", "#clients", "Client Devices", false],
-    ["#constructor", "#clients", "Client Devices", false],
-    ["#toString", "#clients", "Client Devices", false],
+    ["#no-such-page", "#no-such-page", "Page not found", false],
+    ["#__proto__", "#__proto__", "Page not found", false],
+    ["#constructor", "#constructor", "Page not found", false],
+    ["#toString", "#toString", "Page not found", false],
     ["#profiles/no-such-profile", "#profiles/no-such-profile", "Profiles", false],
     ["#profiles/default/nonexistent-tab", "#profiles/default", "Profiles", true],
     ["#profiles/default/__proto__", "#profiles/default", "Profiles", true],
@@ -3568,6 +3568,64 @@ test("demo invalid links, prototype keys, missing record IDs, and unavailable se
   await page.getByRole("status").filter({ hasText: /unavailable/i }).waitFor();
   assert.deepEqual(errors, []);
 });
+
+// The row opens from anywhere, and still its text can be selected.
+for (const mode of ["live", "demo"]) {
+  test(`${mode} lets the text of a list be selected, and opens a row by a plain click`, async (t) => {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    t.after(() => context.close());
+    const page = await context.newPage();
+    page.setDefaultTimeout(10_000);
+    if (mode === "live") await installLiveCoreStub(page, { startSignedIn: true });
+    await page.goto(mode === "live" ? liveURL + "/profiles" : demoURL + "#profiles");
+    const list = page.url();
+    const row = page.locator("main.workspace .grid tbody tr").first();
+    const name = row.locator("td:first-child a span").last();
+    const selection = () => page.evaluate(() => window.getSelection().toString().trim());
+    // The text itself, as a cell can be wider.
+    const drag = async (cell) => {
+      const box = await cell.evaluate((el) => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const { x, y, width, height } = range.getBoundingClientRect();
+        return { x, y: y + height / 2, end: x + width };
+      });
+      await page.mouse.move(box.x + 1, box.y);
+      await page.mouse.down();
+      await page.mouse.move(box.end - 1, box.y, { steps: 5 });
+      await page.mouse.up();
+    };
+    for (const cell of [name, row.locator("td").last()]) {
+      const text = (await cell.innerText()).trim();
+      await drag(cell);
+      assert.ok((await selection()).length >= text.length - 1, `${await selection()} of ${text}`);
+      assert.equal(page.url(), list);
+    }
+    for (const how of [{ button: "middle" }, { modifiers: ["ControlOrMeta"] }]) {
+      const [tab] = await Promise.all([context.waitForEvent("page"), row.locator("td").last().click(how)]);
+      await tab.close();
+      assert.equal(page.url(), list);
+    }
+    // Text that is selected already stops no click: not one on another page's link, nor one on a row.
+    await drag(row.locator("td").last());
+    await page.getByRole("link", { name: "Networks" }).first().click();
+    await page.getByRole("heading", { name: "Networks", level: 1 }).waitFor();
+    await page.goBack();
+    // The demo has its search in a menu.
+    if (mode === "live") {
+      await page.getByRole("searchbox").first().fill("default");
+      await page.getByRole("searchbox").first().selectText();
+    }
+    for (const cell of [row.locator("a").first(), row.locator("td").last()]) {
+      await cell.click();
+      await page.locator("aside.inspector").waitFor();
+      await page.goBack();
+      await page.locator("aside.inspector").waitFor({ state: "detached" });
+    }
+    await row.locator("a").first().press("Enter");
+    await page.locator("aside.inspector").waitFor();
+  });
+}
 
 for (const mode of ["live", "demo"]) {
   test(`${mode} keeps Manage collapsed across Back and Forward within Manage`, async (t) => {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import type {
   EdgeView,
   LogDetail,
@@ -188,11 +188,6 @@ export function asString(v: unknown): string {
 }
 
 export { omitKey } from "@/lib/merge";
-
-export function shouldSelectLiveRow(event: ReactMouseEvent<HTMLTableRowElement>): boolean {
-  if (!(event.target instanceof Element)) return true;
-  return event.currentTarget.contains(event.target) && !event.target.closest("a, button, input, select, label");
-}
 
 export function liveListCount(
   shown: number,

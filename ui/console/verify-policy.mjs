@@ -251,6 +251,8 @@ try {
   await field("Clean lifetime").fill("31d");
   await button("Apply Changes");
   assert.match(await panel.innerText(), /up to 30d/);
+  // The refusal moves the focus to the field, which would take what is typed next.
+  await p.waitForFunction(() => document.activeElement?.matches("input"));
   await field("Clean lifetime").fill("4h");
   await field("Block lifetime").fill("2d");
   await expand("Advanced");

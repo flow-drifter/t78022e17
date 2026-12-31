@@ -1375,14 +1375,12 @@ function NewUpstreamDialog({
 export function LiveUpstreamsPage({
   selectedId,
   rowLink,
-  selectRow,
   search,
   onSearchChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
   go: Go;
@@ -1439,10 +1437,8 @@ export function LiveUpstreamsPage({
           return (
             <ListRow
               key={id}
-              id={id}
               selected={selectedId === id}
               link={rowLink(id)}
-              select={selectRow}
               icon={Server}
               name={escapeControl(u.name || id)}
             >
@@ -2911,14 +2907,12 @@ export function NewUpstreamGroupDialog({
 export function LiveUpstreamGroupsPage({
   selectedId,
   rowLink,
-  selectRow,
   search,
   onSearchChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
   go: Go;
@@ -2978,10 +2972,8 @@ export function LiveUpstreamGroupsPage({
           return (
             <ListRow
               key={id}
-              id={id}
               selected={selectedId === id}
               link={rowLink(id)}
-              select={selectRow}
               icon={Globe}
               name={escapeControl(g.name || id)}
             >

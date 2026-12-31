@@ -311,7 +311,6 @@ function ProfilesTableRow({
   groupLabel,
   assignmentLabel,
   rowLink,
-  selectRow,
 }: Readonly<{
   profile: ProfileDef;
   selected: boolean;
@@ -319,7 +318,6 @@ function ProfilesTableRow({
   groupLabel: string;
   assignmentLabel: ReactNode;
   rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
 }>) {
   const id = profile.id ?? "";
   const { label: colourLabel } = resolveProfileColour(profile.colour);
@@ -332,10 +330,8 @@ function ProfilesTableRow({
   const link = { ...rowLink(id), "aria-description": `Profile colour ${colourLabel}` };
   return (
     <ListRow
-      id={id}
       selected={selected}
       link={link}
-      select={selectRow}
       icon={ShieldCheck}
       name={<ProfileLabel profile={profile} />}
     >
@@ -374,7 +370,6 @@ function matchesProfileSearch(p: ProfileDef, needle: string, groupName: string):
 export function LiveProfilesPage({
   selectedId,
   rowLink,
-  selectRow,
   search,
   onSearchChange,
   range,
@@ -383,7 +378,6 @@ export function LiveProfilesPage({
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
   range: TimeSpan;
@@ -532,7 +526,6 @@ export function LiveProfilesPage({
               usageByProfile.get(id),
             )}
             rowLink={rowLink}
-            selectRow={selectRow}
           />
         );
       })}

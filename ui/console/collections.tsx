@@ -11,7 +11,7 @@ import { newKind, catalogPages, isArea, specs, fieldName, fieldValue, protocolNa
 import { icons } from "./icons";
 import { PluginState } from "./plugins";
 import { saveFile } from "./recovery";
-import { Fragment, useMemo, useState, useRef, useEffect, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { Fragment, useMemo, useState, useRef, useEffect, type ReactNode } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -882,11 +882,6 @@ function keptToolbarFilters(selected: ListFilters): ListFilters | undefined {
   return Object.keys(kept).length ? kept : undefined;
 }
 
-function shouldSelectRow(event: ReactMouseEvent<HTMLTableRowElement>) {
-  if (!(event.target instanceof Element)) return true;
-  return event.currentTarget.contains(event.target) && !event.target.closest("a, button");
-}
-
 function renderScopeChips(entries: QueryScopeEntry[], dropScope: (key: QueryScopeKey) => void) {
   if (!entries.length) return false;
   return entries.map(({ key, label }) => (
@@ -1254,7 +1249,6 @@ function CollectionCellContent({
       </a>
     );
   }
-  if (value.time) return <a {...rowLink(r.id)} tabIndex={-1}>{value.text}</a>;
   return value.text;
 }
 
@@ -1551,9 +1545,6 @@ export function Collection({
               <tr
                 key={r.id}
                 aria-selected={id === r.id}
-                onClick={(e) => {
-                  if (shouldSelectRow(e)) select(r.id);
-                }}
               >
                 {visible.map(({ i, right }) => {
                   const value = required(r.cells[i], "table cell");

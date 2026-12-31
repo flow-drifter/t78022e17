@@ -92,14 +92,12 @@ function listQueueBadge(
 export function LiveQueuesPage({
   selectedId,
   rowLink,
-  selectRow,
   search,
   onSearchChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
   go: Go;
@@ -171,10 +169,8 @@ export function LiveQueuesPage({
         return (
           <ListRow
             key={q.id}
-            id={q.id}
             selected={selectedId === q.id}
             link={rowLink(q.id)}
-            select={selectRow}
             icon={Inbox}
             name={escapeControl(q.name || q.id)}
           >

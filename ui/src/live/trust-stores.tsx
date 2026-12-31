@@ -152,14 +152,12 @@ function alertsForTrustStore(alerts: readonly Alert[], storeId: string): Alert[]
 export function LiveTrustStoresPage({
   selectedId,
   rowLink,
-  selectRow,
   search,
   onSearchChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
   go: Go;
@@ -207,10 +205,8 @@ export function LiveTrustStoresPage({
         return (
           <ListRow
             key={s.id}
-            id={s.id}
             selected={selectedId === s.id}
             link={rowLink(s.id)}
-            select={selectRow}
             icon={ShieldCheck}
             name={escapeControl(s.name || s.id)}
           >

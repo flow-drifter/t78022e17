@@ -843,7 +843,6 @@ function feedFilterStatus(params: {
 export function LiveFeedsPage({
   selectedId,
   rowLink,
-  selectRow,
   search,
   onSearchChange,
   filters,
@@ -852,7 +851,6 @@ export function LiveFeedsPage({
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
   filters?: LiveFilters;
@@ -1025,10 +1023,8 @@ export function LiveFeedsPage({
         return (
           <ListRow
             key={id}
-            id={id}
             selected={selectedId === id}
             link={rowLink(id)}
-            select={selectRow}
             icon={List}
             name={escapeControl(f.name || id)}
           >

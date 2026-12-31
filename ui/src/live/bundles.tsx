@@ -354,7 +354,6 @@ function asBundlePurposeFilter(value: string | undefined): "" | BundlePurpose {
 export function LiveBundlesPage({
   selectedId,
   rowLink,
-  selectRow,
   search,
   onSearchChange,
   filters,
@@ -363,7 +362,6 @@ export function LiveBundlesPage({
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
   filters?: LiveFilters;
@@ -448,10 +446,8 @@ export function LiveBundlesPage({
         return (
           <ListRow
             key={id}
-            id={id}
             selected={selectedId === id}
             link={rowLink(id)}
-            select={selectRow}
             icon={Layers}
             name={
               <>
