@@ -21,13 +21,14 @@ use std::task::{Context, Poll};
 use std::{fmt, str};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use picket_api::edge_config::{Proxy, ProxyProtocol};
 use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
-use crate::Socks5;
+use crate::{Credentials, MtlsTunnel, Socks5};
 
 /// The longest HTTP CONNECT reply head read (status line and headers): a proxy that sends more
 /// is refused rather than buffered.
@@ -567,6 +568,38 @@ pub enum StreamRoute {
 }
 
 impl StreamRoute {
+    /// The route through `proxy` with its `credentials`, which the caller has read: the fields of
+    /// `proxy` that name secrets aren't looked at. An HTTPS proxy's or a relay's own certificate is
+    /// checked against the proxy's trust store.
+    pub fn of(proxy: &Proxy, credentials: Option<Credentials>) -> anyhow::Result<Self> {
+        let name = proxy.tls_server_name.as_deref();
+        let roots = || {
+            picket_api::roots::store(
+                proxy.trust_store.as_deref(),
+                proxy.mozilla_roots,
+                &[],
+                "the proxy's trust store",
+            )
+        };
+        let basic = credentials.clone().and_then(Credentials::basic);
+        Ok(match proxy.protocol {
+            ProxyProtocol::Socks5 => Self::Socks5(Socks5::new(proxy.address, basic)?),
+            ProxyProtocol::Http => Self::Connect(HttpConnect::new(proxy.address, None, basic)?),
+            ProxyProtocol::Https => {
+                let tls = ProxyTls::new(name, roots()?)?;
+                Self::Connect(HttpConnect::new(proxy.address, Some(tls), basic)?)
+            }
+            ProxyProtocol::MtlsTunnel => {
+                let (Some(certificate), Some(Credentials::ClientKey(key))) =
+                    (&proxy.client_certificate, credentials)
+                else {
+                    anyhow::bail!("an mTLS relay needs its client certificate and key");
+                };
+                Self::Mtls(MtlsTunnel::new(proxy.address, name, roots()?, certificate, &key)?)
+            }
+        })
+    }
+
     /// The proxy's own address.
     pub fn proxy_address(&self) -> SocketAddr {
         match self {

@@ -28,8 +28,8 @@ impl Default for Catalogues {
     }
 }
 
-/// Host-owned client construction. Use `Http::with_route` to supply a resolver
-/// and proxy while retaining Picket's TLS, redirect and credential rules.
+/// Host-owned client construction. `Http::new` takes the resolver
+/// and the proxy in its options and keeps Picket's TLS, redirect and credential rules.
 pub trait DownloadTransport: Send + Sync + std::fmt::Debug {
     fn build(
         &self,

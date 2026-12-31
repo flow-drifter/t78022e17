@@ -17,8 +17,9 @@
 //!
 //! Errors never carry a URL (`reqwest::Error::without_url`): a URL may hold a resolved secret.
 //!
-//! Through an mTLS relay (#327) requests go through [`RelayClient`] rather than reqwest, with the
-//! same redirects, deadlines, limits and route guard.
+//! The connections, the checks of the route and one request with its answer are in [`Exchange`], which
+//! core's lookup client uses too. Through an mTLS relay (#327) requests go through a client of its own rather
+//! than reqwest, with the same redirects, deadlines, limits and route guard.
 //!
 //! [`Ctx::bytes_limited`]: super::Ctx::bytes_limited
 //! [`Ctx::download`]: super::Ctx::download
@@ -29,31 +30,32 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{StreamExt, future::BoxFuture};
-use url::Url;
 
-use picket_provider_sdk::download::http::{Body, HttpClient, redirect, refuse_user_info};
+pub use exchange::{Exchange, ExchangeError, Pool};
+use picket_provider_sdk::download::http::{Body, HttpClient, redirect};
 pub use picket_provider_sdk::download::http::{HttpError, OnRedirect, Req, Resp};
-use picket_provider_sdk::http::Head;
+use picket_provider_sdk::http::{Head, Request, is_encoded};
 pub use picket_provider_sdk::http::{Header, HttpError as Fault};
 pub use picket_proxy::{
     Socks5,
     http::{HttpRoute, ProxyTrust, valid_tls_name},
 };
-pub use relay::RelayClient;
+use relay::RelayClient;
 
+mod exchange;
 mod relay;
 
 /// How a client's requests go out: reqwest (direct, or through a SOCKS5 or HTTP(S) proxy), or
 /// connections of its own through an mTLS relay (#327). Cheap to clone.
 #[derive(Clone)]
-pub enum Transport {
+enum Transport {
     Reqwest(reqwest::Client),
     Relay(RelayClient),
 }
 
 impl Transport {
     /// Sends `req` and returns once its response head arrived.
-    pub async fn execute(&self, req: reqwest::Request) -> Result<reqwest::Response, SendError> {
+    async fn execute(&self, req: reqwest::Request) -> Result<reqwest::Response, SendError> {
         match self {
             Self::Reqwest(c) => c.execute(req).await.map_err(SendError::Reqwest),
             Self::Relay(c) => c.execute(req).await.map_err(SendError::Relay),
@@ -252,6 +254,12 @@ impl Default for HttpOptions {
     }
 }
 
+/// The connections a download provider keeps.
+const POOL: Pool = Pool {
+    per_host: 4,
+    idle: Duration::from_secs(60),
+};
+
 /// A reqwest failure as an [`HttpError`].
 fn from_reqwest(e: reqwest::Error) -> HttpError {
     from_send(SendError::Reqwest(e))
@@ -261,9 +269,6 @@ fn from_reqwest(e: reqwest::Error) -> HttpError {
 /// (the source chain: connect errors, TLS alerts).
 fn from_send(e: SendError) -> HttpError {
     {
-        if let Some(skip) = e.route_unavailable() {
-            return Fault::RouteUnavailable(skip.description().into()).into();
-        }
         if matches!(&e, SendError::Reqwest(e) if e.is_timeout()) {
             return Fault::Timeout("waiting for the server".into()).into();
         }
@@ -291,74 +296,12 @@ fn from_send(e: SendError) -> HttpError {
 
 /// The client. Cheap to clone.
 #[derive(Clone)]
-pub struct Http {
-    client: Transport,
-    opts: Arc<HttpOptions>,
-}
+pub struct Http(Exchange);
 
 impl std::fmt::Debug for Http {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Http").finish_non_exhaustive()
     }
-}
-
-/// The roots `opts` trusts for destinations: its trust store's certificates, alone or beside the
-/// Mozilla roots and `extra_roots`, or the Mozilla roots and `extra_roots` without a store.
-pub fn roots(opts: &HttpOptions) -> anyhow::Result<rustls::RootCertStore> {
-    store_roots(
-        opts.trust_store.as_deref(),
-        opts.mozilla_roots,
-        &opts.extra_roots,
-        "the trust store",
-    )
-}
-
-/// A trust store's certificates (`pem`), with the public roots when `mozilla` is set (#73): then
-/// it may be empty. Otherwise it must hold at least one certificate, so an empty or missing store
-/// trusts nothing rather than falling back, and text without one is refused either way. `None`:
-/// the public roots.
-pub fn store_roots(
-    pem: Option<&str>,
-    mozilla: bool,
-    extra: &[Vec<u8>],
-    what: &str,
-) -> anyhow::Result<rustls::RootCertStore> {
-    use rustls_pki_types::pem::PemObject;
-    let Some(pem) = pem else {
-        return public_roots(extra);
-    };
-    let mut roots = if mozilla {
-        public_roots(extra)?
-    } else {
-        rustls::RootCertStore::empty()
-    };
-    let mut own = 0usize;
-    for c in rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
-        roots
-            .add(c.map_err(|e| anyhow::anyhow!("{what}: {e}"))?)
-            .map_err(|e| anyhow::anyhow!("{what}: {e}"))?;
-        own += 1;
-    }
-    // None is fine only for a store that adds Mozilla's roots and holds nothing at all: text that
-    // reads as no certificate is refused, never quietly left out.
-    anyhow::ensure!(
-        own > 0 || (mozilla && pem.trim().is_empty()),
-        "{what} holds no certificate"
-    );
-    Ok(roots)
-}
-
-/// The Mozilla roots as Picket trusts them (`picket_api::roots`, less those with a TLS
-/// distrust-after date) and the test hook's extra roots.
-fn public_roots(extra: &[Vec<u8>]) -> anyhow::Result<rustls::RootCertStore> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(picket_api::roots::mozilla());
-    for der in extra {
-        roots
-            .add(rustls_pki_types::CertificateDer::from(der.clone()))
-            .map_err(|e| anyhow::anyhow!("bad extra root: {e}"))?;
-    }
-    Ok(roots)
 }
 
 use rustls::client::WebPkiServerVerifier;
@@ -429,10 +372,14 @@ impl ServerCertVerifier for SplitVerifier {
 
 /// The TLS configuration of a client of `opts` (no ALPN set): the destinations' roots, and with
 /// an HTTPS proxy a verifier that checks the proxy's own name against the proxy's trust store
-/// and every other name against the destinations' roots (decision record 0220). Core's lookup
-/// HTTP client builds a provider's proxied client with it too (#66).
-pub fn client_tls(opts: &HttpOptions) -> anyhow::Result<rustls::ClientConfig> {
-    let roots = roots(opts)?;
+/// and every other name against the destinations' roots (decision record 0220).
+fn client_tls(opts: &HttpOptions) -> anyhow::Result<rustls::ClientConfig> {
+    let roots = picket_api::roots::store(
+        opts.trust_store.as_deref(),
+        opts.mozilla_roots,
+        &opts.extra_roots,
+        "the trust store",
+    )?;
     let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?;
@@ -440,7 +387,7 @@ pub fn client_tls(opts: &HttpOptions) -> anyhow::Result<rustls::ClientConfig> {
         // reqwest checks the proxy hop and the destinations with this one configuration: the
         // proxy's own name goes to the proxy's roots, every other name to the destinations'.
         Some((name, store)) => {
-            let proxy_roots = store_roots(
+            let proxy_roots = picket_api::roots::store(
                 store.map(|t| t.pem.as_str()),
                 store.is_some_and(|t| t.mozilla_roots),
                 &opts.extra_roots,
@@ -465,180 +412,50 @@ pub fn client_tls(opts: &HttpOptions) -> anyhow::Result<rustls::ClientConfig> {
 
 impl Http {
     pub fn new(opts: HttpOptions) -> anyhow::Result<Self> {
-        if opts.proxy.is_some() {
-            return Self::with_route(opts, None, None);
-        }
-        let resolver: Option<Arc<dyn reqwest::dns::Resolve>> = match &opts.resolver {
-            Some(group) => {
-                let r = resolver::CoreResolver::with_routes(
-                    group,
-                    opts.routes.clone(),
-                    opts.resolver_observer.clone(),
-                )?;
-                #[cfg(feature = "testkit")]
-                let r = r.with_answer_port(opts.test_dns_port);
-                Some(Arc::new(r))
-            }
-            None => opts.routes.clone().map(|routes| {
-                Arc::new(resolver::SystemRouteResolver::new(routes)) as Arc<dyn reqwest::dns::Resolve>
-            }),
-        };
-        Self::with_route(opts, resolver, None)
-    }
-
-    /// Build the bounded HTTPS transport with the host's DNS and optional outbound proxy.
-    pub fn with_route(
-        opts: HttpOptions,
-        resolver: Option<Arc<dyn reqwest::dns::Resolve>>,
-        proxy: Option<reqwest::Proxy>,
-    ) -> anyhow::Result<Self> {
-        let mut tls = client_tls(&opts)?;
-        tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        if let Some(HttpRoute::Relay(relay)) = &opts.proxy {
-            let client = RelayClient::new(
-                relay.clone(),
-                tls,
-                opts.route_guard.clone(),
-                opts.connect_timeout,
-                Duration::from_secs(60),
-                4,
-            );
-            return Ok(Self {
-                client: Transport::Relay(client),
-                opts: Arc::new(opts),
-            });
-        }
-        let mut b = reqwest::Client::builder()
-            .tls_backend_preconfigured(tls)
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .gzip(true)
-            .no_proxy()
-            .referer(false)
-            // The resolver group's lookup is part of connecting: its budget (each member's
-            // attempt in turn) comes on top of the TCP/TLS one, so a silent member can't spend
-            // the connection's time before a healthy one is asked.
-            .connect_timeout(opts.connect_timeout + resolver::lookup_budget(opts.resolver.as_ref()))
-            .pool_idle_timeout(Duration::from_secs(60))
-            .pool_max_idle_per_host(4);
-        if let Some(guard) = opts.route_guard.clone() {
-            // Hyper can reconnect internally, including after an idle socket fails.
-            // Check at the connector as well as at the HTTP request boundary.
-            b = b.connector_layer(tower::filter::AsyncFilterLayer::new(move |destination| {
-                let check = guard.check();
-                async move { check.await.map(|()| destination) }
-            }));
-        }
-        if let Some(route) = &opts.proxy {
-            b = route.configure_http(b)?;
-        } else {
-            for (host, addr) in &opts.resolve {
-                b = b.resolve(host, *addr);
-            }
-            if let Some(resolver) = resolver {
-                b = b.dns_resolver(resolver);
-            }
-            if let Some(proxy) = proxy {
-                b = b.proxy(proxy);
-            }
-        }
-        Ok(Self {
-            client: Transport::Reqwest(b.build()?),
-            opts: Arc::new(opts),
-        })
+        Exchange::new(opts, POOL).map(Self)
     }
 
     pub fn options(&self) -> &HttpOptions {
-        &self.opts
+        self.0.options()
     }
 
     /// Sends `req`, following at most `max_redirects` HTTPS redirects; credential headers go
     /// only with the first request, and a body never to another origin. A request with
     /// [`OnRedirect::Return`] follows none. Returns once the response head of the last hop arrived.
     pub async fn send(&self, req: Req) -> Result<Resp, HttpError> {
-        self.send_with_redirect_limit(req, self.opts.max_redirects).await
+        self.send_with_redirect_limit(req, self.options().max_redirects)
+            .await
     }
 
-    fn validate_destination(&self, url: &Url) -> Result<(), HttpError> {
-        if url.scheme() != "https" {
-            return Err(Fault::Refused("downloads are HTTPS only".into()).into());
+    /// One hop.
+    async fn exchange(&self, req: Request) -> Result<reqwest::Response, HttpError> {
+        let resp = self.0.send(req).await.map_err(|e| match e {
+            ExchangeError::NotSent(e) => e,
+            ExchangeError::Failed(e) => from_send(e),
+        })?;
+        // The relay's client decodes nothing: such a body would be read as the file.
+        if self.0.is_relayed() && is_encoded(resp.headers()) {
+            return Err(Fault::Transport(
+                "the server sent a content-encoded body, though asked for none".into(),
+            )
+            .into());
         }
-        if let Some(route) = &self.opts.proxy {
-            route
-                .validate_http_destination(url)
-                .map_err(|e| Fault::Refused(e.to_string()))?;
-        }
-        Ok(())
-    }
-
-    /// One hop: the route guard's check, proxy next-hop route check, then the request; the proxy's
-    /// watch hears how it went.
-    async fn exchange(&self, req: reqwest::Request) -> Result<reqwest::Response, HttpError> {
-        if let Some(guard) = &self.opts.route_guard {
-            guard.check().await?;
-        }
-        if let Some(proxy) = &self.opts.proxy {
-            let skip = if let Some(watch) = &self.opts.proxy_watch {
-                watch.dialer.0.route_status(&watch.proxy).skip_reason()
-            } else {
-                self.opts
-                    .routes
-                    .as_ref()
-                    .and_then(|r| r.check_proxy(proxy.address().ip(), true).skip_reason())
-            };
-            if let Some(skip) = skip {
-                return Err(Fault::RouteUnavailable(skip.description().into()).into());
-            }
-        } else if let Some(routes) = &self.opts.routes {
-            let host_ip = match req.url().host() {
-                Some(url::Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
-                Some(url::Host::Ipv6(ip)) => Some(std::net::IpAddr::V6(ip)),
-                _ => None,
-            };
-            if let Some(ip) = host_ip
-                && let Some(skip) = routes.check(ip).skip_reason()
-            {
-                return Err(Fault::RouteUnavailable(skip.description().into()).into());
-            }
-        }
-        let sent = self.client.execute(req);
-        let sent = match &self.opts.proxy_watch {
-            Some(watch) => watch.send(sent).await,
-            None => sent.await,
-        };
-        sent.map_err(from_send)
+        Ok(resp)
     }
 
     /// Signed requests set a zero redirect limit so their headers and body stay at the signed
     /// origin: a redirect fails them. The limit is for requests that follow redirects; one with
     /// [`OnRedirect::Return`] gets the redirect back, whatever the limit.
     pub async fn send_with_redirect_limit(&self, req: Req, max_redirects: usize) -> Result<Resp, HttpError> {
-        // README §2 Secrets: reqwest would send user info as Basic auth on every hop of a
-        // same-host redirect. Modules refuse such URLs; the client does too.
-        refuse_user_info(&req.url)?;
-        let mut url = req.url.clone();
-        let mut method = req.method.clone();
-        let mut body = req.body.clone();
+        let on_redirect = req.on_redirect;
+        let mut hop = req.request;
         let mut redirects = 0usize;
         loop {
-            self.validate_destination(&url)?;
-            let mut hop = reqwest::Request::new(method.clone(), url.clone());
-            for h in &req.headers {
-                if h.credential && redirects > 0 {
-                    continue; // never across a redirect (README §2 Secrets)
-                }
-                hop.headers_mut().append(h.name.clone(), h.value.clone());
-            }
-            hop.headers_mut()
-                .entry(http::header::USER_AGENT)
-                .or_insert_with(picket_provider_sdk::user_agent);
-            if let Some(b) = &body {
-                *hop.body_mut() = Some(b.clone().into());
-            }
-            let exchange = self.exchange(hop);
+            let exchange = self.exchange(hop.clone());
             // Until the response head arrives, the resolver group's lookup included: its budget
             // comes on top, as it does for connecting.
-            let head_by = self.opts.response_timeout + resolver::lookup_budget(self.opts.resolver.as_ref());
+            let head_by =
+                self.options().response_timeout + resolver::lookup_budget(self.options().resolver.as_ref());
             let resp = tokio::time::timeout(head_by, exchange)
                 .await
                 .map_err(|_| Fault::Timeout("waiting for the response".into()))??;
@@ -647,11 +464,11 @@ impl Http {
                 .headers()
                 .get(http::header::LOCATION)
                 .and_then(|v| v.to_str().ok());
-            if req.on_redirect == OnRedirect::Follow
+            if on_redirect == OnRedirect::Follow
                 && let Some(next) = redirect(
-                    &url,
-                    &method,
-                    body.as_ref(),
+                    &hop.url,
+                    &hop.method,
+                    hop.body.as_ref(),
                     status,
                     location,
                     redirects,
@@ -659,11 +476,13 @@ impl Http {
                 )?
             {
                 redirects += 1;
-                url = next.url;
-                method = next.method;
+                hop.url = next.url;
+                hop.method = next.method;
                 if !next.keep_body {
-                    body = None;
+                    hop.body = None;
                 }
+                // Credentials never cross a redirect.
+                hop.headers.retain(|h| !h.credential);
                 continue;
             }
             return Ok(Resp {
@@ -671,9 +490,9 @@ impl Http {
                     status,
                     headers: resp.headers().clone(),
                 },
-                url,
+                url: hop.url,
                 redirects,
-                body: body_of(resp, self.opts.idle_timeout, self.opts.body_deadline),
+                body: body_of(resp, self.options().idle_timeout, self.options().body_deadline),
             });
         }
     }
@@ -1037,7 +856,7 @@ pub mod resolver {
         conn.port = up.port;
         let ns = NameServerConfig::new(up.ip, true, vec![conn]);
         let cfg = ResolverConfig::from_name_servers(vec![ns]);
-        let roots = super::store_roots(
+        let roots = picket_api::roots::store(
             up.trust_store.as_deref(),
             up.mozilla_roots,
             &[],
@@ -1478,6 +1297,7 @@ pub mod resolver {
 mod tests {
     use super::*;
     use http::StatusCode;
+    use url::Url;
 
     /// #73: a trust store's certificates alone, or beside the public roots (and the test hook's
     /// extra roots, which stand in for them); an empty store only beside them; text without a
@@ -1491,7 +1311,9 @@ mod tests {
         let pem = ca.pem();
         let extra = vec![ca.der().to_vec()];
         let public = picket_api::roots::mozilla().count();
-        let n = |pem: Option<&str>, mozilla| store_roots(pem, mozilla, &extra, "the store").map(|r| r.len());
+        let n = |pem: Option<&str>, mozilla| {
+            picket_api::roots::store(pem, mozilla, &extra, "the store").map(|r| r.len())
+        };
         assert_eq!(
             n(None, false).unwrap(),
             public + 1,
@@ -1506,6 +1328,9 @@ mod tests {
         );
         assert!(n(Some(""), false).is_err(), "an empty store alone trusts nothing");
         assert!(n(Some("not a certificate"), true).is_err());
+        let most = picket_api::edge_limits::TRUST_STORE_CERTS;
+        assert_eq!(n(Some(&pem.repeat(most)), true).unwrap(), public + 1 + most);
+        assert!(n(Some(&pem.repeat(most + 1)), true).is_err(), "too many");
     }
 
     /// README §2 Secrets: a request's `Debug` prints no resolved secret (user info, query,

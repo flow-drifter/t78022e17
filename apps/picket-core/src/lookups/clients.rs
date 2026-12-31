@@ -8,7 +8,8 @@
 //!   the options' version; each provider's HTTP client then rebuilds its connections before its
 //!   next request, keeping the provider's breaker, pause and token bucket.
 //!
-//! - **HTTP** ([`CoreHttp`]): `reqwest` over rustls with the Mozilla roots, or the provider's
+//! - **HTTP** ([`CoreHttp`]): the connections and the request are the downloads' too
+//!   ([`Exchange`]); this adds a lookup's rules. `reqwest` over rustls with the Mozilla roots, or the provider's
 //!   trust store, alone or beside them as the store says (#73; one provider's store never vouches
 //!   for another's servers), HTTPS only, HTTP/2
 //!   where the server offers it, **no redirect followed** (a 3xx comes back as a response, so
@@ -36,7 +37,9 @@ use picket_lookup::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::modules::download::client::{HttpOptions, HttpRoute, ProxyWatch, RelayClient, Transport};
+use crate::modules::download::client::{
+    Exchange, ExchangeError, HttpError as DownloadError, HttpOptions, Pool, ProxyWatch,
+};
 use std::sync::PoisonError;
 
 /// Most response headers kept (README §2 Bounded).
@@ -45,6 +48,11 @@ const MAX_HEADERS: usize = 100;
 const MAX_DNS: usize = 65_535;
 /// DoH clients one provider keeps (one per server it names; README §2 Bounded).
 const MAX_DOH_CLIENTS: usize = 16;
+/// The connections a lookup provider keeps.
+const POOL: Pool = Pool {
+    per_host: 8,
+    idle: Duration::from_secs(90),
+};
 /// How long connecting to a TCP, DoT or DoH server (and its TLS handshake) may take before the
 /// server counts as unreachable (`DnsClientError::Connect`), not as a request that timed out: a
 /// server behind a firewall that drops packets is unreachable, not slow (#72: the DNSSEC audit
@@ -68,12 +76,12 @@ async fn connecting<T, E: std::fmt::Display>(
 /// the Mozilla roots (and the test hook's extra roots) as the store says (#73), or the Mozilla
 /// roots and the extra roots without a store.
 fn roots(extra: &[Vec<u8>], s: &DnsServer) -> anyhow::Result<rustls::RootCertStore> {
-    crate::modules::download::client::store_roots(
+    Ok(picket_api::roots::store(
         s.trust_store.as_deref(),
         s.mozilla_roots,
         extra,
         "trust_store",
-    )
+    )?)
 }
 
 fn tls_config(roots: rustls::RootCertStore, alpn: &[&[u8]]) -> anyhow::Result<rustls::ClientConfig> {
@@ -300,7 +308,7 @@ pub struct CoreHttp {
 /// Requests still open on the old client go on.
 struct Pending<'a> {
     http: &'a CoreHttp,
-    built: Arc<Built>,
+    built: Arc<Exchange>,
     ended: bool,
 }
 
@@ -317,26 +325,7 @@ impl Drop for Pending<'_> {
 }
 
 /// A provider's client, or why it can't be built.
-type BuiltClient = Result<Arc<Built>, String>;
-
-/// A provider's HTTP client, the proxy it goes through, and who hears whether it was reached.
-struct Built {
-    client: Transport,
-    proxy: Option<crate::modules::download::client::HttpRoute>,
-    proxy_watch: Option<ProxyWatch>,
-    routes: Option<Arc<picket_proxy::RouteSelector>>,
-}
-
-impl Built {
-    fn of(opts: &HttpOptions) -> anyhow::Result<Self> {
-        Ok(Self {
-            client: build_http(opts)?,
-            proxy: opts.proxy.clone(),
-            proxy_watch: opts.proxy_watch.clone(),
-            routes: opts.routes.clone(),
-        })
-    }
-}
+type BuiltClient = Result<Arc<Exchange>, String>;
 
 impl CoreHttp {
     /// A client that follows `live` (module docs), trusting `trust_store` when set: alone, or
@@ -349,7 +338,7 @@ impl CoreHttp {
     ) -> Self {
         let (v, opts) = live.for_provider(provider);
         let built = opts.and_then(|o| {
-            Built::of(&with_roots(&o, &trust_store, mozilla_roots))
+            Exchange::new(with_roots(o, &trust_store, mozilla_roots), POOL)
                 .map(Arc::new)
                 .map_err(|e| format!("{e:#}"))
         });
@@ -369,13 +358,13 @@ impl CoreHttp {
             provider: String::new(),
             trust_store: opts.trust_store.clone(),
             mozilla_roots: opts.mozilla_roots,
-            built: Mutex::new((Some(0), Ok(Arc::new(Built::of(opts)?)))),
+            built: Mutex::new((Some(0), Ok(Arc::new(Exchange::new(opts.clone(), POOL)?)))),
         })
     }
 
     /// The client for the current options (rebuilt first when they changed, or when a request on it
     /// got no answer).
-    fn client(&self) -> Result<Arc<Built>, HttpError> {
+    fn client(&self) -> Result<Arc<Exchange>, HttpError> {
         let mut g = self.built.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(live) = &self.live {
             let (v, opts) = live.for_provider(&self.provider);
@@ -383,7 +372,7 @@ impl CoreHttp {
                 *g = (
                     Some(v),
                     opts.and_then(|o| {
-                        Built::of(&with_roots(&o, &self.trust_store, self.mozilla_roots))
+                        Exchange::new(with_roots(o, &self.trust_store, self.mozilla_roots), POOL)
                             .map(Arc::new)
                             .map_err(|e| format!("{e:#}"))
                     }),
@@ -396,129 +385,30 @@ impl CoreHttp {
 }
 
 /// Core's options with a provider's own roots.
-fn with_roots(opts: &HttpOptions, trust_store: &Option<String>, mozilla_roots: bool) -> HttpOptions {
+fn with_roots(opts: HttpOptions, trust_store: &Option<String>, mozilla_roots: bool) -> HttpOptions {
     HttpOptions {
         trust_store: trust_store.clone(),
         mozilla_roots,
-        ..opts.clone()
+        ..opts
     }
 }
 
-/// Builds the HTTP client of `opts` (module docs). With a proxy (#66), every request tunnels
-/// through it by name, the proxy's own certificate checked against its trust store and the
-/// destination's against the provider's roots; no name is resolved here. Through an mTLS relay
-/// (#327) every request goes to the relay's origin, the destination's name checked inside.
-fn build_http(opts: &HttpOptions) -> anyhow::Result<Transport> {
-    let mut tls = crate::modules::download::client::client_tls(opts)?;
-    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let idle = Duration::from_secs(90);
-    if let Some(HttpRoute::Relay(relay)) = &opts.proxy {
-        return Ok(Transport::Relay(RelayClient::new(
-            relay.clone(),
-            tls,
-            None,
-            opts.connect_timeout,
-            idle,
-            8,
-        )));
+/// Why a request got no answer, as a lookup judges it: a connection that couldn't be opened has a kind
+/// of its own.
+fn failure(e: ExchangeError) -> HttpError {
+    match e {
+        ExchangeError::NotSent(DownloadError::Http(e)) => e,
+        // A download's own kinds: a lookup's client has no route guard and writes no file.
+        ExchangeError::NotSent(e) => HttpError::Refused(e.to_string()),
+        ExchangeError::Failed(e) if e.is_connect() => HttpError::Connect(error_text(&e.text())),
+        ExchangeError::Failed(e) => HttpError::Transport(error_text(&e.text())),
     }
-    let mut b = reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .gzip(true)
-        .no_proxy()
-        .referer(false)
-        // The resolver group's lookup comes on top of the TCP/TLS budget (`lookup_budget`).
-        .connect_timeout(
-            opts.connect_timeout
-                + crate::modules::download::client::resolver::lookup_budget(opts.resolver.as_ref()),
-        )
-        .pool_idle_timeout(idle)
-        .pool_max_idle_per_host(8);
-    if let Some(route) = &opts.proxy {
-        return Ok(Transport::Reqwest(route.configure_http(b)?.build()?));
-    }
-    for (host, addr) in &opts.resolve {
-        b = b.resolve(host, *addr);
-    }
-    if let Some(group) = &opts.resolver {
-        let r = crate::modules::download::client::resolver::CoreResolver::with_routes(
-            group,
-            opts.routes.clone(),
-            opts.resolver_observer.clone(),
-        )?;
-        #[cfg(feature = "testkit")]
-        let r = r.with_answer_port(opts.test_dns_port);
-        b = b.dns_resolver(Arc::new(r));
-    } else if let Some(routes) = &opts.routes {
-        b = b.dns_resolver(Arc::new(
-            crate::modules::download::client::resolver::SystemRouteResolver::new(Arc::clone(routes)),
-        ));
-    }
-    Ok(Transport::Reqwest(b.build()?))
 }
 
 impl CoreHttp {
-    async fn exchange(built: &Built, req: HttpRequest) -> Result<HttpResponse, HttpError> {
-        if req.url.scheme() != "https" {
-            return Err(HttpError::Refused("lookup providers are HTTPS only".into()));
-        }
-        if let Some(route) = &built.proxy {
-            route
-                .validate_http_destination(&req.url)
-                .map_err(|e| HttpError::Refused(format!("{e:#}")))?;
-            let skip = if let Some(watch) = &built.proxy_watch {
-                watch.dialer.0.route_status(&watch.proxy).skip_reason()
-            } else {
-                built
-                    .routes
-                    .as_ref()
-                    .and_then(|r| r.check_proxy(route.address().ip(), true).skip_reason())
-            };
-            if let Some(skip) = skip {
-                return Err(HttpError::RouteUnavailable(skip.to_string()));
-            }
-        } else if let Some(routes) = &built.routes {
-            let host_ip = match req.url.host() {
-                Some(url::Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
-                Some(url::Host::Ipv6(ip)) => Some(std::net::IpAddr::V6(ip)),
-                _ => None,
-            };
-            if let Some(ip) = host_ip
-                && let Some(skip) = routes.check(ip).skip_reason()
-            {
-                return Err(HttpError::RouteUnavailable(skip.to_string()));
-            }
-        }
-        let mut sending = reqwest::Request::new(req.method.clone(), req.url.clone());
-        for h in &req.headers {
-            sending.headers_mut().append(h.name.clone(), h.value.clone());
-        }
-        sending
-            .headers_mut()
-            .entry(http::header::USER_AGENT)
-            .or_insert_with(picket_provider_sdk::user_agent);
-        if let Some(b) = req.body.clone() {
-            *sending.body_mut() = Some(b.into());
-        }
-        let sent = built.client.execute(sending);
-        let sent = match &built.proxy_watch {
-            Some(watch) => watch.send(sent).await,
-            None => sent.await,
-        };
-        let resp = sent.map_err(|e| {
-            if let Some(skip) = e.route_unavailable() {
-                return HttpError::RouteUnavailable(skip.to_string());
-            }
-            let connect = e.is_connect();
-            let text = error_text(&e.text());
-            if connect {
-                HttpError::Connect(text)
-            } else {
-                HttpError::Transport(text)
-            }
-        })?;
+    async fn exchange(built: &Exchange, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let max_body = req.max_body;
+        let resp = built.send(req.request).await.map_err(failure)?;
         let status = resp.status();
         let mut headers = http::HeaderMap::new();
         for (k, v) in resp.headers().iter().take(MAX_HEADERS) {
@@ -528,8 +418,8 @@ impl CoreHttp {
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| HttpError::Transport(reqwest_text(e)))?;
-            if body.len() + chunk.len() > req.max_body {
-                return Err(HttpError::TooLarge(req.max_body as u64));
+            if body.len() + chunk.len() > max_body {
+                return Err(HttpError::TooLarge(max_body as u64));
             }
             body.extend_from_slice(&chunk);
         }

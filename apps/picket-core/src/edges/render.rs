@@ -369,6 +369,16 @@ pub(crate) fn edge_proxy(
     model: &Model,
     p: &crate::config::model::ProxyDef,
 ) -> picket_api::edge_config::Proxy {
+    let trust = crate::config::trust::roots_of(model, p.trust_store.as_deref());
+    resolved_proxy(p, trust)
+}
+
+/// `p` with its trust store resolved to `trust`: as [`edge_proxy`] sends it, and as core builds its own
+/// route.
+pub(crate) fn resolved_proxy(
+    p: &crate::config::model::ProxyDef,
+    trust: crate::config::trust::Roots,
+) -> picket_api::edge_config::Proxy {
     use crate::config::model::{ProxyAuth, ProxyProtocol};
     use picket_api::edge_config::ProxyProtocol as Wire;
     let reference = |name: &str| format!("{}{name}}}", picket_lookup::secrets::SECRET_PREFIX);
@@ -397,7 +407,6 @@ pub(crate) fn edge_proxy(
             Some(reference(password_secret)),
         ),
     };
-    let trust = crate::config::trust::roots_of(model, p.trust_store.as_deref());
     picket_api::edge_config::Proxy {
         protocol: match p.protocol {
             ProxyProtocol::Socks5 => Wire::Socks5,

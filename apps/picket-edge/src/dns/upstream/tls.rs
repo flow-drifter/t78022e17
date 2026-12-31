@@ -12,35 +12,14 @@ use anyhow::{Context, Result, anyhow};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
 
-/// Most certificates read from one `trust_store` (README §2 Bounded); core refuses more at save
-/// time (`picket_api::edge_limits`).
-pub const MAX_TRUST_CERTS: usize = picket_api::edge_limits::TRUST_STORE_CERTS;
-
-/// The roots: `trust_store`'s certificates, beside the Mozilla roots when `mozilla_roots` is set
-/// (then it may hold none), or the Mozilla roots without a store. A store that adds nothing and
-/// holds no certificate is refused, so nothing falls back to the public roots.
+/// A trust store's roots ([`picket_api::roots::store`]).
 pub fn roots(trust_store: Option<&str>, mozilla_roots: bool) -> Result<RootCertStore> {
-    let mut store = RootCertStore::empty();
-    match trust_store {
-        None => store.extend(picket_api::roots::mozilla()),
-        Some(pem) => {
-            if mozilla_roots {
-                store.extend(picket_api::roots::mozilla());
-            }
-            let mut n = 0usize;
-            for c in CertificateDer::pem_slice_iter(pem.as_bytes()).take(MAX_TRUST_CERTS) {
-                let c = c.map_err(|e| anyhow!("trust_store: {e}"))?;
-                store.add(c).context("trust_store certificate")?;
-                n += 1;
-            }
-            // None is fine only for a store that adds the Mozilla roots and holds nothing at
-            // all: text that reads as no certificate is refused, never quietly left out.
-            if n == 0 && !(mozilla_roots && pem.trim().is_empty()) {
-                return Err(anyhow!("trust_store holds no certificate"));
-            }
-        }
-    }
-    Ok(store)
+    Ok(picket_api::roots::store(
+        trust_store,
+        mozilla_roots,
+        &[],
+        "trust_store",
+    )?)
 }
 
 /// A client config for lookup providers' HTTPS APIs, TLS 1.2 and 1.3, ALPN `alpn`: the
@@ -54,14 +33,10 @@ pub fn web_client_config(
     alpn: &[&[u8]],
 ) -> Result<Arc<ClientConfig>> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut store = roots(trust_store, mozilla_roots)?;
-    if let (true, Some(pem)) = (trust_store.is_none() || mozilla_roots, extra) {
-        for c in CertificateDer::pem_slice_iter(pem.as_bytes()).take(MAX_TRUST_CERTS) {
-            store
-                .add(c.map_err(|e| anyhow!("extra roots: {e}"))?)
-                .context("extra root")?;
-        }
-    }
+    let extra: Vec<Vec<u8>> = CertificateDer::pem_slice_iter(extra.unwrap_or_default().as_bytes())
+        .map(|c| c.map(|c| c.to_vec()).map_err(|e| anyhow!("extra roots: {e}")))
+        .collect::<Result<_>>()?;
+    let store = picket_api::roots::store(trust_store, mozilla_roots, &extra, "trust_store")?;
     let mut cfg = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .context("TLS versions")?

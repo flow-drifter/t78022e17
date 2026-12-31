@@ -57,6 +57,7 @@ deny = [
         "picket-edge-update",
         "picket-lookup",
         "picket-provider-run",
+        "picket-proxy",
         "picket-rules",
         "picket-schedule",
         "picket-wire",
