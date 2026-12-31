@@ -1,6 +1,9 @@
 //! A running core whose API the tests use.
 #![allow(dead_code, reason = "each test program uses a part")]
 
+#[path = "../../../../apps/picket-core/tests/common/snapshot.rs"]
+mod snapshot;
+
 use std::path::Path;
 use std::time::Duration;
 
@@ -107,30 +110,11 @@ pub async fn killed_and_started(c: Core, opts: StartOptions) -> Core {
 /// The same, with `change` made to the data directory before the start.
 pub async fn changed_offline(c: Core, opts: StartOptions, change: impl FnOnce(&Path)) -> Core {
     let dir = tempfile::tempdir().unwrap();
-    // On the database's writer, as a checkpoint during the copy would tear it.
-    let (from, to) = (c.dir.path().to_owned(), dir.path().to_owned());
-    let copied = c.state.db.write(move |_| {
-        copy(&from, &to);
-        Ok::<_, anyhow::Error>(())
-    });
-    copied.await.unwrap();
+    snapshot::snapshot_dir(c.dir.path(), dir.path());
     let password = c.password.clone();
     drop(c);
     change(dir.path());
     start_in(dir, password, opts).await
-}
-
-pub fn copy(from: &Path, to: &Path) {
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let (path, kind) = (to.join(entry.file_name()), entry.file_type().unwrap());
-        if kind.is_dir() {
-            std::fs::create_dir_all(&path).unwrap();
-            copy(&entry.path(), &path);
-        } else if kind.is_file() {
-            std::fs::copy(entry.path(), &path).unwrap();
-        }
-    }
 }
 
 impl Core {

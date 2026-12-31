@@ -2527,6 +2527,7 @@ dependencies = [
  "reference-download",
  "reference-lookup",
  "reqwest",
+ "rusqlite",
  "rustix",
  "rustls",
  "schemars",
