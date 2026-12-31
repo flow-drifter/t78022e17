@@ -580,6 +580,15 @@ fn the_config_is_checked_and_normalised() {
             .unwrap(),
         json!({"base_url": "https://git.example/git", "project": "a/b", "folder": "x/y"})
     );
+    // A reference stays one. What it stands for isn't known here.
+    assert_eq!(
+        saved(
+            json!({"base_url": "https://git.example/${secret:a}/", "project": "/a/${secret:b}/",
+                     "folder": "/${secret:c}/"})
+        )
+        .unwrap(),
+        json!({"base_url": "https://git.example/${secret:a}", "project": "a/${secret:b}", "folder": "${secret:c}"})
+    );
     for none in ["", "/"] {
         assert_eq!(
             saved(json!({"project": "a/b", "folder": none})).unwrap()["folder"],

@@ -56,6 +56,7 @@ use picket_provider_sdk::download::{
     Listing, Normalized, ProviderCheck, StagedFile, config_of, dates, glob, is_secret_ref, parse_config,
     schema_of,
 };
+use picket_provider_sdk::secrets::with_placeholders;
 use picket_provider_sdk::time;
 
 /// The most entries GitLab gives in one answer.
@@ -862,7 +863,12 @@ impl DownloadModule for Module {
             ("folder", c.folder.into()),
         ] {
             if let Some(given) = config.get_mut(k) {
-                *given = v;
+                // Where it holds a reference, `v` has a placeholder in its place.
+                let is_whole = with_placeholders(given).is_ok_and(|same| same == *given);
+                *given = match given.as_str().filter(|_| !is_whole) {
+                    Some(given) => given.trim_matches('/').into(),
+                    None => v,
+                };
             }
         }
         Ok(Normalized { config, notice: None })
