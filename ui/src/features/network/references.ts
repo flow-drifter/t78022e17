@@ -10,7 +10,8 @@ export type Consumer = { kind: string; label: string; to: string; params?: Recor
 const profileLabel = (p: ProfileDef) => p.name || p.id || "";
 
 /** The shared upstream group a `dns` lookup provider's servers come from (`config.servers: {"group": …}`, #11), if they do. */
-export function lookupGroupOf(p: Pick<LookupProviderDef, "config">): string | null {
+export function lookupGroupOf(p: Pick<LookupProviderDef, "module" | "config">): string | null {
+  if (p.module !== "dns") return null;
   const servers = (p.config as { servers?: unknown } | null | undefined)?.servers;
   if (servers === null || typeof servers !== "object" || Array.isArray(servers)) return null;
   const g = (servers as { group?: unknown }).group;
