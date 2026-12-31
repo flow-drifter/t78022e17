@@ -91,6 +91,9 @@ sudo systemctl restart picket-core
 In a container, add `-e PICKET_ALLOW_PLUGIN_UPLOADS=1` to `docker run`. Then upload the file in the console under
 Plugins. A backup doesn't hold the programs: after a restore, upload them again.
 
+A plugin can also take the place of a download module that Picket has itself, such as `github`, to repair it before the next
+release. An update of Picket to a version as high as the plugin's goes back to Picket's own module and says so.
+
 ## Reaching core through NAT or a port forward (containers, WSL)
 
 Core's `Host` allowlist accepts its names (`web.names`, or `picket.home.arpa` while none is set:
