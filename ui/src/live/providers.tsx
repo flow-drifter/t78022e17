@@ -53,8 +53,9 @@ import type {
 import { at, keysOf, put } from "@/features/lists/inherit";
 import { FEED_FORMATS, formatOptionKeys, moduleFormats } from "@/lib/feed-formats";
 import { parseTime, timeOrder } from "@/lib/format";
-import { untouchedSwitches } from "@/lib/plugin-config";
-import { formSchema, moduleLabel, whyWaiting } from "@/lib/plugins";
+import { pickKeys } from "@/lib/merge";
+import { pluginFields, untouchedSwitches } from "@/lib/plugin-config";
+import { formSchema, moduleLabel, startConfig, whyWaiting } from "@/lib/plugins";
 import { generateEntityId } from "@/lib/ids";
 import { BARE_IPS, CHECK_TRIGGER, DOMAINS_AS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -121,6 +122,7 @@ import {
   applySource,
   isSourceDraftDirty,
   ProviderSource,
+  SHOWN_WITHOUT_VALUE,
   validateProviderSourceDraft,
   type SourceDraft,
 } from "./provider-source";
@@ -731,14 +733,14 @@ function isNewProviderDirty(name: string, module: string, source: SourceDraft, t
 /** `proxies`: undefined until they are read, when nothing can be said of the chosen one. */
 function newProviderErrors(
   name: string,
-  module: string,
+  start: Pick<FeedProviderDef, "module" | "config">,
   source: SourceDraft,
   trigger: TriggerDraft,
   proxies: ReturnType<typeof useEntities<"proxies">>["data"],
   schema: unknown,
 ): Record<string, string> {
   return {
-    ...validateProviderSourceDraft(module, { module }, source, {
+    ...validateProviderSourceDraft(start.module, start, source, {
       schema,
       requireFields: true,
       proxies,
@@ -841,7 +843,13 @@ function CreateProviderPanel({
   const { suspended, unverified } = interrupted;
 
   const queues = queuesQuery.data ?? [];
-  const schema = formSchema(modulesQuery.data?.find((m) => m.id === moduleId));
+  const module = modulesQuery.data?.find((m) => m.id === moduleId);
+  const schema = formSchema(module);
+  const { shown, stored } = startConfig(moduleId, module, SHOWN_WITHOUT_VALUE[moduleId]);
+  const start = { module: moduleId, config: shown };
+  // Another build of the plugin can have come meanwhile, without a setting that was edited here.
+  const known = pluginFields(schema).map((f) => f.key);
+  const edits = source.plugin ? { ...source, plugin: pickKeys(source.plugin, known) } : source;
 
   function clearFieldErrors(predicate: (key: string) => boolean) {
     setFieldErrors((prev) => {
@@ -853,19 +861,19 @@ function CreateProviderPanel({
   async function handleCreate() {
     if (preset.chosen) return preset.install(preset.chosen);
     const trimmedName = name.trim();
-    const errs = newProviderErrors(trimmedName, moduleId, source, triggerDraft, proxiesQuery.isSuccess ? proxiesQuery.data : undefined, schema);
+    const errs = newProviderErrors(trimmedName, start, edits, triggerDraft, proxiesQuery.isSuccess ? proxiesQuery.data : undefined, schema);
     if (Object.keys(errs).length > 0) {
       setFieldErrors(errs);
       throw new Error(Object.values(errs)[0] ?? "Fix the highlighted settings.");
     }
     const trigger = buildProviderTrigger(undefined, triggerDraft);
-    const config = schema ? { config: untouchedSwitches(schema, source.plugin ?? {}) } : {};
+    const config = module?.plugin ? { ...stored, ...untouchedSwitches(module.config_schema, edits.plugin ?? {}) } : stored;
     const sameWorkspace = workspaceCheck();
     interrupted.forgetSave();
 
     try {
       await saveProvider.mutateAsync({
-        body: applySource({ id: generatedId, name: trimmedName, module: moduleId, enabled: true, trigger, ...config }, source),
+        body: applySource({ id: generatedId, name: trimmedName, module: moduleId, enabled: true, trigger, ...(Object.keys(config).length > 0 || module?.plugin ? { config } : {}) }, edits),
       });
       if (!sameWorkspace()) return;
       notify(`Created provider ${trimmedName}`);
@@ -886,7 +894,7 @@ function CreateProviderPanel({
       {...newProviderLabels(suspended, preset.restores)}
       icon={<Plus size={15} />}
       title="New feed provider"
-      submitDisabled={(!preset.chosen && !name.trim()) || (interrupted.save && !saveProvider.isError)}
+      submitDisabled={(!preset.chosen && (!name.trim() || modulesQuery.isPending)) || (interrupted.save && !saveProvider.isError)}
       unsaved={dirty}
       suspended={suspended}
       onOpenChange={(open) => {
@@ -925,13 +933,13 @@ function CreateProviderPanel({
               options={moduleOptions(modulesQuery.data)}
               onChange={(next) => {
                 setModuleId(next);
-                setSource(next === "emerging_threats" ? { config: { suricata_version: "8.0.7" } } : {});
+                setSource({});
                 setFieldErrors({});
               }}
             />
           </Field>
           <ProviderSource
-            provider={{ module: moduleId }}
+            provider={start}
             draft={source}
             fieldErrors={fieldErrors}
             onOpenNested={setNestedReq}

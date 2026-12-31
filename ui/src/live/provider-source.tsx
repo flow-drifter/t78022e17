@@ -54,6 +54,15 @@ export const MISP_ATTRIBUTE_TYPES = [
 
 const GITLAB_SERVER = "https://gitlab.com";
 
+/** What the controls of a built-in module show without a value. */
+export const SHOWN_WITHOUT_VALUE: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
+  http: { archive: "auto" },
+  gitlab: { base_url: GITLAB_SERVER },
+  emerging_threats: { suricata_version: "8.0.7" },
+  alphamountain_threat_1000: { min_risk_score: 7 },
+  misp: { types: MISP_ATTRIBUTE_TYPES },
+};
+
 const CREDENTIAL_CONFIG_KEYS = new Set(["token", "headers"]);
 const SECRET_REF_FRAGMENT = /\$\{secret:[^}]*\}/;
 
