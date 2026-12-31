@@ -212,16 +212,31 @@ impl Core {
         last["ok"] == true
     }
 
-    /// Checks the provider `list` and waits for how it ended. Where core checks it by itself, because its
-    /// source or its module changed, wait for that one ([`Self::checked_after`]).
+    /// Checks the provider `list` and says whether that was a success. A check that core makes by itself, because
+    /// the source or the module changed, comes first and doesn't count: for that one, [`Self::checked_after`].
     pub async fn check(&self) -> bool {
-        // Read first: a check that ends after it would make this one wait for the shortest interval.
-        let before = self.last_check().await;
-        self.state.feeds.clear_last_check("list");
-        let (status, body) = self
-            .send(Method::POST, "/feed-providers/list/check", json!({}))
+        let edited = *self.state.config.subscribe().borrow();
+        let mut before = Value::Null;
+        for _ in 0..5 {
+            // Core stores a check before the check has ended. One asked for in between has to wait for the
+            // shortest interval, which is longer than a test waits.
+            let feeds = &self.state.feeds;
+            until(
+                "the feeds to see the edit, and the check under way to end",
+                async || feeds.config_seen().get() >= edited && !feeds.is_checking("list"),
+            )
             .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            before = self.last_check().await;
+            feeds.clear_last_check("list");
+            let (status, body) = self
+                .send(Method::POST, "/feed-providers/list/check", json!({}))
+                .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            // Else a check of core's own came first.
+            if body["result"] == "started" {
+                break;
+            }
+        }
         self.checked_after(&before).await
     }
 }
