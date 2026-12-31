@@ -411,6 +411,99 @@ async fn a_check_whose_feeds_were_not_recorded_is_repeated() {
     }
 }
 
+/// Recording the feeds can be what ends core, though the provider's part of the check was a success. So each end in
+/// a row makes the wait longer, wherever in the check it comes, until a check has ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn ends_of_core_count_until_a_check_has_recorded_its_feeds() {
+    // With one of them all is stored as when core ends right before that part.
+    let feeds =
+        "CREATE TRIGGER feeds BEFORE INSERT ON feed_checks WHEN (SELECT 1 FROM refuse WHERE part = 'feeds')
+                 BEGIN SELECT RAISE(ABORT, 'no'); END";
+    let provider = "CREATE TRIGGER provider BEFORE INSERT ON feed_provider_checks
+                    WHEN (SELECT 1 FROM refuse WHERE part = 'provider') BEGIN SELECT RAISE(ABORT, 'no'); END";
+    let time = ManualTime::new();
+    let (srv, mut c) = setup(&time).await;
+    create_feed(&c, feed("p", json!({"url": url("another")}))).await;
+    wait_until("the first check", || async {
+        checks(&c, "p").await == 1 && !c.state.feeds.is_checking("p") && !c.state.feeds.is_busy("p")
+    })
+    .await;
+    // Its next time is far away.
+    edit(&c, "p", |p| {
+        p["trigger"] = json!({"kind": "cron", "cron": "0 3 1 1 *"})
+    })
+    .await;
+    exec(&c, "CREATE TABLE refuse (part TEXT)").await;
+    exec(&c, feeds).await;
+    exec(&c, provider).await;
+
+    let mut recorded_before = 1;
+    for (refused, end, minutes) in [
+        ("feeds", Killed, Some(1)),
+        ("feeds", Killed, Some(2)),
+        ("provider", Killed, Some(4)),
+        ("feeds", Killed, Some(8)),
+        // It isn't one more, and those before still count.
+        ("feeds", Stopped(0), None),
+        ("feeds", Killed, Some(16)),
+        // A check that ends.
+        ("", Stopped(0), None),
+        ("feeds", Killed, Some(1)),
+    ] {
+        exec(&c, "DELETE FROM refuse").await;
+        if refused == "provider" {
+            exec(&c, "INSERT INTO refuse VALUES ('provider')").await;
+        } else if refused == "feeds" {
+            exec(&c, "INSERT INTO refuse VALUES ('feeds')").await;
+        }
+        // The wait after the end before, and the provider's shortest interval.
+        time.advance(Duration::from_secs(20 * 60));
+        let began = Timestamp::from_microsecond(c.state.clock.now().as_microsecond()).unwrap();
+        // The first one, and the one after a check that ended. The others are repeated by themselves.
+        if minutes == Some(1) {
+            c.state.feeds.clear_last_check("p");
+            let r = ui(&c, Method::POST, "/feed-providers/p/check").json(&json!({}));
+            assert!(r.send().await.unwrap().status().is_success());
+        }
+        recorded_before += i64::from(refused != "provider");
+        wait_until("the check", || async {
+            let ran = state(&c, "check_started_at").await == refused_since(refused, began)
+                && recorded(&c, "p").await == (recorded_before, None);
+            ran && !c.state.feeds.is_checking("p") && !c.state.feeds.is_busy("p")
+        })
+        .await;
+        assert_eq!(
+            state(&c, "failures").await,
+            "0",
+            "no failure of the provider's own"
+        );
+        c = again(c, &srv, &time, end).await;
+        let wait = minutes.map(|m| began + jiff::SignedDuration::from_mins(m));
+        assert_eq!(c.state.feeds.retry_pending("p"), wait, "{refused:?} {minutes:?}");
+    }
+    let alert = c.state.alerts.get_by_key("feed_provider_down:p").await;
+    assert!(alert.unwrap().is_none());
+}
+
+/// The start mark of a check that began at `began` and was `refused` a part; none after one that ended.
+fn refused_since(refused: &str, began: Timestamp) -> String {
+    if refused.is_empty() {
+        return "none".into();
+    }
+    picket_core::util::ts(&began)
+}
+
+/// A column of the state of the provider `p`.
+async fn state(c: &Core, column: &'static str) -> String {
+    let read = move |db: &mut rusqlite::Connection| {
+        let sql = format!(
+            "SELECT coalesce(CAST({column} AS TEXT), 'none') FROM feed_provider_state WHERE provider_id = 'p'"
+        );
+        Ok::<_, anyhow::Error>(db.query_row(&sql, [], |r| r.get(0))?)
+    };
+    c.state.db.write(read).await.unwrap()
+}
+
 async fn exec(c: &Core, sql: &'static str) {
     let run = move |db: &mut rusqlite::Connection| Ok::<_, anyhow::Error>(db.execute_batch(sql)?);
     c.state.db.write(run).await.unwrap();
