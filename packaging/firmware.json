@@ -1,4 +1,4 @@
 [
   {"target": "UCGF", "min": "6.1.13"},
-  {"target": "UniFi Network", "min": "11.1.65"}
+  {"target": "UniFi Network", "min": "11.1.69"}
 ]
