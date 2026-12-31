@@ -902,14 +902,15 @@ function LookupSettingsForm({
   const preview = useDebouncedLookupPreview();
   const initialDraft = useMemo(() => lookupIntentFromResolved(provider, resolved), [provider, resolved]);
   const [draftOverride, setDraftOverride] = useState<LookupIntentDraft | null>(null);
-  /** What editing began from: the stored intent, and the body that saves the form unchanged. */
-  const [editBase, setEditBase] = useState<{ stored: Record<string, unknown>; body: LookupProviderDef } | null>(null);
+  /** What editing began from: the stored intent, the body that saves the form unchanged, and the settings in use. */
+  const [editBase, setEditBase] = useState<{ stored: Record<string, unknown>; body: LookupProviderDef; config: Record<string, unknown> } | null>(null);
   const [staleEntity, setStaleEntity] = useState<StaleEntity<ResolvedView> | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState("");
   const draft = draftOverride ?? initialDraft;
   const activeView = preview.view ?? resolved;
   const effective = asRecord(activeView.effective);
+  const config = asRecord(asRecord(resolved.effective).config);
   const presetProblem = activeView.preset_problem ?? undefined;
   const dirty = draftOverride !== null;
   const dnsPresets = modules.find((m) => m.id === "dns")?.presets ?? [];
@@ -917,7 +918,7 @@ function LookupSettingsForm({
 
   function beginEditIfNeeded() {
     if (draftOverride === null) {
-      setEditBase({ stored: comparableLookupStored(resolved.stored), body: buildLookupPayload(providerId, initialDraft) });
+      setEditBase({ stored: comparableLookupStored(resolved.stored), body: buildLookupPayload(providerId, initialDraft), config });
     }
     setStaleEntity(null);
     setFieldErrors({});
@@ -1072,7 +1073,7 @@ function LookupSettingsForm({
         onPatchDraft={(patch) => mutateDraft((cur) => ({ ...cur, ...patch }))}
         onTrustStoreChange={(trustStore) => mutateDraft((cur) => ({ ...cur, trustStore }))}
         onClearCachedChange={(clearCachedOnSave) => mutateDraft((cur) => ({ ...cur, clearCachedOnSave }))}
-        config={asRecord(asRecord(resolved.effective).config)}
+        config={draftOverride === null ? config : (editBase?.config ?? config)}
         inherited={inheritedConfig(activeView)}
         pluginLink={pluginLink}
       />
