@@ -60,6 +60,12 @@
 //!   fails uses an attempt: while the breaker is open or the provider is paused after a rejection,
 //!   its items wait (the dispatcher holds the provider back until then), and afterwards the
 //!   client's token bucket paces the backlog.
+//! - **No route to the provider:** nothing was asked, so the row isn't written: it stays due, with all its
+//!   attempts. The provider is held ([`super::Held::Route`], in memory) until core's routes or the
+//!   configuration change, or a call gets through. Every [`super::ROUTE_PROBE`] one name is tried, as an
+//!   address that a name server gives can change without either. After a restart the first calls find it out
+//!   again. If another name's call got through in the last [`super::ROUTE_PROBE`], only this name has no route
+//!   (a plugin can ask another host for each name): it is put off for that long, and the others go on.
 //! - **Too old:** work due longer ago than the log retention window is dropped and counted (a
 //!   re-check deadline still ahead is never old), once the wall clock is synchronised (README §2
 //!   Clocks: a boot clock days ahead never discards persisted work).
@@ -72,6 +78,7 @@ use crate::queues::{Backoff, Capacity, Claims, Completion, DropReason, ItemQueue
 use jiff::Timestamp;
 use picket_api::edge_config::LookupTiming;
 use picket_lookup::{AsyncResult, ErrorKind};
+use rand::seq::IteratorRandom;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -379,7 +386,7 @@ pub(super) fn read_row(
     .optional()
 }
 
-/// Writes a row back that waits for no route: deleted when nothing is left, else with its schedule.
+/// Writes a row back: deleted when nothing is left, else with its schedule.
 fn write_row(
     tx: &Transaction<'_>,
     provider: &str,
@@ -387,19 +394,6 @@ fn write_row(
     attempts: i64,
     ctx: &ItemCtx,
     now: &str,
-) -> rusqlite::Result<()> {
-    write_row_route(tx, provider, name, attempts, ctx, now, Some(false))
-}
-
-/// [`write_row`], for one that waits for a route or not (`None`: as it did).
-fn write_row_route(
-    tx: &Transaction<'_>,
-    provider: &str,
-    name: &str,
-    attempts: i64,
-    ctx: &ItemCtx,
-    now: &str,
-    waiting_route: Option<bool>,
 ) -> rusqlite::Result<()> {
     let Some((next_at, class, reason)) = ctx.schedule() else {
         tx.execute(
@@ -410,11 +404,11 @@ fn write_row_route(
     };
     let json = serde_json::to_string(ctx).unwrap_or_else(|_| "{}".into());
     tx.execute(
-        "INSERT INTO lookup_queue(provider_id, name, reason, first_seen, attempts, next_at, context_json, class, trace_key, waiting_route)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, coalesce(?10, 0))
+        "INSERT INTO lookup_queue(provider_id, name, reason, first_seen, attempts, next_at, context_json, class, trace_key)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(provider_id, name) DO UPDATE SET reason = excluded.reason, attempts = excluded.attempts,
              next_at = excluded.next_at, context_json = excluded.context_json, class = excluded.class,
-             trace_key = excluded.trace_key, waiting_route = coalesce(?10, waiting_route)",
+             trace_key = excluded.trace_key",
         params![
             provider,
             name,
@@ -424,8 +418,7 @@ fn write_row_route(
             next_at,
             json,
             class,
-            ctx.trace_key,
-            waiting_route
+            ctx.trace_key
         ],
     )?;
     Ok(())
@@ -435,32 +428,6 @@ fn write_row_route(
 pub(crate) fn drop_provider_in(tx: &Transaction<'_>, provider: &str) -> rusqlite::Result<()> {
     tx.execute("DELETE FROM lookup_queue WHERE provider_id = ?1", [provider])?;
     Ok(())
-}
-
-/// Clears route-unavailable backoff on queued lookup rows waiting for a usable route so they run
-/// immediately once Core's routes change.
-pub(crate) async fn wake_route_blocked(state: &SharedState) -> anyhow::Result<usize> {
-    let which = "waiting_route = 1";
-    let any = format!("SELECT EXISTS(SELECT 1 FROM lookup_queue WHERE {which})");
-    let has_waiting = state
-        .db
-        .read(move |c| Ok::<_, anyhow::Error>(c.query_row(&any, [], |r| r.get::<_, bool>(0))?))
-        .await?;
-    if !has_waiting {
-        return Ok(0);
-    }
-    let now = state.lookups.now();
-    state
-        .db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            // Their needs keep the time they wait for.
-            let never = crate::util::ts(&Timestamp::MAX);
-            let n = make_due_in(&tx, which, (&never, &never), &crate::util::ts(&now))?;
-            tx.commit()?;
-            Ok::<_, anyhow::Error>(n)
-        })
-        .await
 }
 
 /// Longer than any failure or pause puts a lookup off.
@@ -541,7 +508,7 @@ fn make_due_in(
                 now.clone_into(due);
             }
         }
-        write_row_route(tx, &r.provider, &r.name, r.attempts, &ctx, now, Some(false))?;
+        write_row(tx, &r.provider, &r.name, r.attempts, &ctx, now)?;
     }
     Ok(rows.len())
 }
@@ -698,8 +665,7 @@ pub(super) fn admit_with_observation(
                 .clone(),
         );
     }
-    // It keeps its `retry_at`, and so what it waits for.
-    write_row_route(tx, p.id, name, attempts, &ctx, &crate::util::ts(&now), None)?;
+    write_row(tx, p.id, name, attempts, &ctx, &crate::util::ts(&now))?;
     admission.result = if unchanged {
         Admitted::Unchanged
     } else if had {
@@ -813,6 +779,37 @@ fn unheld_rows(c: &rusqlite::Connection, held: &str) -> rusqlite::Result<bool> {
 
 type Due = (String, String, i64);
 
+/// The rows due by `now` whose providers aren't `held` (a JSON array of ids), and when the next one is due.
+fn page(
+    c: &rusqlite::Connection,
+    now: &str,
+    held_json: &str,
+    any_held: bool,
+) -> anyhow::Result<(Vec<Due>, Option<String>)> {
+    // Every provider with rows is held: nothing to page until a released claim, a gate's
+    // deadline or new work.
+    if any_held && !unheld_rows(c, held_json)? {
+        return Ok((Vec::new(), None));
+    }
+    let mut st = c.prepare_cached(
+        "SELECT provider_id, name, class FROM lookup_queue WHERE next_at <= ?1
+           AND provider_id NOT IN (SELECT value FROM json_each(?2))
+         ORDER BY class, next_at LIMIT 512",
+    )?;
+    let due = st
+        .query_map(params![now, held_json], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let next: Option<String> = c
+        .query_row(
+            "SELECT min(next_at) FROM lookup_queue WHERE next_at > ?1",
+            [now],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok((due, next))
+}
+
 /// One dispatch pass, returning how long to wait before the next.
 async fn dispatch(state: &SharedState) -> anyhow::Result<Duration> {
     // No call before the wall clock is synchronised (module docs, README §2 Clocks).
@@ -826,6 +823,7 @@ async fn dispatch(state: &SharedState) -> anyhow::Result<Duration> {
     // Held providers' rows stay out of the page, so they never crowd out the others'.
     let mut held = Vec::new();
     let mut next_gate = Duration::from_secs(5);
+    let instant = state.clock.instant();
     let q = &state.lookups.queue;
     let mut batches = HashMap::new();
     for (provider, definition) in &state.lookups.model().lookup_providers {
@@ -859,6 +857,11 @@ async fn dispatch(state: &SharedState) -> anyhow::Result<Duration> {
             // A token is due at `retry_in`. A full provider waits for a released claim
             // (CAPACITY_RECHECK).
             Some(Held::Client(Refusal::Limits { retry_in })) => retry_in.unwrap_or(CAPACITY_RECHECK),
+            // One of its names goes out to see whether there is a route by now.
+            Some(Held::Route { probe_at: Some(at) }) if at <= instant => continue,
+            Some(Held::Route { probe_at }) => {
+                probe_at.map_or(next_gate, |at| at.saturating_duration_since(instant))
+            }
             None => continue,
         };
         held.push(provider.clone());
@@ -868,37 +871,17 @@ async fn dispatch(state: &SharedState) -> anyhow::Result<Duration> {
     let any_held = !held.is_empty();
     let (due, next): (Vec<Due>, Option<String>) = state
         .db
-        .read(move |c| {
-            // Every provider with rows is held: nothing to page until a released claim, a gate's
-            // deadline or new work.
-            if any_held && !unheld_rows(c, &held_json)? {
-                return Ok((Vec::new(), None));
-            }
-            let mut st = c.prepare_cached(
-                "SELECT provider_id, name, class FROM lookup_queue WHERE next_at <= ?1
-                   AND provider_id NOT IN (SELECT value FROM json_each(?2))
-                 ORDER BY class, next_at LIMIT 512",
-            )?;
-            let due = st
-                .query_map(params![now, held_json], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let next: Option<String> = c
-                .query_row(
-                    "SELECT min(next_at) FROM lookup_queue WHERE next_at > ?1",
-                    [&now],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .flatten();
-            Ok::<_, anyhow::Error>((due, next))
-        })
+        .read(move |c| page(c, &now, &held_json, any_held))
         .await?;
     let mut due = due.into_iter().peekable();
     while let Some((provider, first, class)) = due.next() {
         if state.shutdown.is_cancelled() {
             break;
         }
-        if state.lookups.queue_refusal(&provider).is_some() {
+        if let Some(held) = state.lookups.queue_refusal(&provider) {
+            if !dispatch_probe(state, &held, &provider, first, class, &mut due).await? {
+                return Ok(Duration::from_secs(1));
+            }
             continue;
         }
         let batch = batches.get_mut(&provider);
@@ -917,7 +900,7 @@ async fn dispatch(state: &SharedState) -> anyhow::Result<Duration> {
             due.next_if(|(p, _, priority)| p == &provider && *priority == class)
                 .map(|(_, name, _)| name)
         }));
-        if !dispatch_group(state, &provider, names, batch).await? {
+        if !dispatch_group(state, &provider, names, batch, None).await? {
             return Ok(Duration::from_secs(1));
         }
     }
@@ -931,12 +914,40 @@ async fn dispatch(state: &SharedState) -> anyhow::Result<Duration> {
         .clamp(Duration::from_millis(20), Duration::from_secs(5)))
 }
 
-/// Return false when the claim limit or the light lane is full.
+/// Sends one name of a `held` provider to see whether there is a route by now, if it is time for that. Returns
+/// as [`dispatch_group`].
+async fn dispatch_probe(
+    state: &SharedState,
+    held: &super::Held,
+    provider: &str,
+    first: String,
+    class: i64,
+    due: &mut std::iter::Peekable<std::vec::IntoIter<Due>>,
+) -> anyhow::Result<bool> {
+    if !matches!(held, super::Held::Route { .. }) {
+        return Ok(true);
+    }
+    let Some(probe) = super::Probe::start(state, provider) else {
+        return Ok(true);
+    };
+    // Any due name of the class whose turn it is: if only the first has no route, the others would wait
+    // for good.
+    let others = std::iter::from_fn(|| due.next_if(|(p, _, c)| p == provider && *c == class));
+    let names: Vec<_> = std::iter::once(first)
+        .chain(others.map(|(_, name, _)| name))
+        .collect();
+    let name = names.into_iter().choose(&mut rand::rng());
+    dispatch_group(state, provider, name.into_iter(), None, Some(probe)).await
+}
+
+/// Return false when the claim limit or the light lane is full. `probe`: the name sees whether its held
+/// provider has a route by now.
 async fn dispatch_group(
     state: &SharedState,
     provider: &str,
     names: impl Iterator<Item = String>,
     batch: Option<&mut (usize, usize)>,
+    probe: Option<super::Probe>,
 ) -> anyhow::Result<bool> {
     let max = batch.as_deref().map_or(1, |&(size, left)| size.min(left));
     let mut busy = false;
@@ -977,7 +988,7 @@ async fn dispatch_group(
                 }
                 let mut unstarted = Vec::new();
                 if st.clock.synced()
-                    && st.lookups.queue_refusal(&provider).is_none()
+                    && st.lookups.may_start(&provider, probe.is_some())
                     && let Err(e) = process_group(&st, &provider, rows, Some(&slot), &mut unstarted).await
                 {
                     let error = format!("{e:#}");
@@ -989,6 +1000,7 @@ async fn dispatch_group(
                         tracing::debug!(%provider, %error, "a queued lookup can't be started");
                     }
                 }
+                drop(probe);
                 // The others' claims go now. Those whose rows are still due wait before their
                 // release wakes the dispatcher, in a task of their own: this job's slot is free.
                 claims.retain(|claim| unstarted.contains(&claim.key().1));
@@ -1190,8 +1202,6 @@ struct Outcome {
     retry_at: Option<Option<String>>,
     /// A reload wait can follow a generation change; attempt and provider backoffs cannot.
     reload_wait: bool,
-    /// Deferred solely because Core had no usable route to this provider.
-    waiting_route: bool,
     last_error: Option<Option<String>>,
     /// A re-check reserved a share of this day's `max_per_day` but its call doesn't count: give
     /// it back.
@@ -1363,7 +1373,7 @@ fn apply_in(
         Some(super::waterfall::Covered { work, after, through })
     });
     let gone = ctx.is_empty();
-    write_row_route(tx, p, n, attempts, &ctx, now, Some(o.waiting_route))?;
+    write_row(tx, p, n, attempts, &ctx, now)?;
     let dropped = match completion {
         Completion::Dropped(reason) if need.is_some() || !cleared.is_empty() => {
             Some(reason.metric("lookup", clock.now(), 1.0))
@@ -1606,11 +1616,12 @@ async fn process_group(
         .collect::<Vec<_>>();
     let call_start = crate::util::ts(&state.lookups.now());
     let started = super::waterfall::tick();
+    let routes = state.lookups.routes().changes;
     let results = group.client.lookup_queued_batch(&claims).await;
     // Let each row submit its write even when a sibling is backing off after a rollback.
     let writes = ready.into_iter().zip(results).map(|(row, (out, charged))| {
         let observed = super::waterfall::Execution::from_result(started, &out);
-        reconcile(&group, row, out, charged, &call_start, observed)
+        reconcile(&group, row, out, charged, &call_start, routes, observed)
     });
     for result in futures_util::future::join_all(writes).await {
         if let Err(e) = result {
@@ -2048,10 +2059,6 @@ fn count_request(
         AsyncResult::Answer { .. } | AsyncResult::GenerationMoved { called: true } => {}
         AsyncResult::Rejected { .. } => increment("lookup_rejected"),
         AsyncResult::Error {
-            kind: ErrorKind::RouteUnavailable,
-            ..
-        } => return,
-        AsyncResult::Error {
             kind: ErrorKind::InvalidCredentials,
             ..
         } => {
@@ -2079,10 +2086,54 @@ async fn reconcile(
     out: picket_lookup::AsyncOutcome,
     charged: bool,
     call_start: &str,
+    routes: u64,
     observed: Option<super::waterfall::Execution>,
 ) -> anyhow::Result<()> {
     let (state, provider, slot) = (group.state, group.provider, group.slot);
     let recheck = row.reserved.is_some();
+    if let AsyncResult::Error {
+        kind: ErrorKind::RouteUnavailable,
+        message,
+        ..
+    } = &out.result
+    {
+        // Nothing was asked, so no attempt is used. While the provider is held, the row stays due as it
+        // is: names that wait for weeks cost no writes.
+        tracing::debug!(provider, why = %message, "a queued lookup finds no route to its provider");
+        let instant = state.clock.instant();
+        if !state.lookups.note_route(provider, routes, false, instant) && state.clock.synced() {
+            let next = state.lookups.now()
+                + jiff::SignedDuration::try_from(super::ROUTE_PROBE)
+                    .unwrap_or(jiff::SignedDuration::from_secs(30));
+            let later = Outcome {
+                retry_at: Some(Some(crate::util::ts(&next))),
+                release_recheck: row.reserved,
+                ..Outcome::default()
+            };
+            return retry_commit(state, slot, || {
+                finish(state, provider, &row.name, &row.snapshot, later.clone())
+            })
+            .await;
+        }
+        let Some(day) = row.reserved else {
+            return Ok(());
+        };
+        return retry_commit(state, slot, || {
+            let (pid, day) = (provider.to_owned(), day.clone());
+            state.db.write(move |c| {
+                let tx = c.transaction()?;
+                release_recheck(&tx, &pid, &day)?;
+                tx.commit()?;
+                Ok::<_, anyhow::Error>(())
+            })
+        })
+        .await;
+    }
+    if charged {
+        state
+            .lookups
+            .note_route(provider, routes, true, state.clock.instant());
+    }
     let mut metrics = Vec::new();
     if !recheck {
         state.lookups.record_cache_miss(provider);
@@ -2172,18 +2223,6 @@ async fn reconcile(
             // doesn't plug in: nothing to store, nothing left to do.
             o.clear_need_due_by = Some(call_start.to_owned());
             o.clear_rechecks_by = recheck.then(|| call_start.to_owned());
-        }
-        AsyncResult::Error {
-            kind: ErrorKind::RouteUnavailable,
-            message,
-            ..
-        } => {
-            // Sender has no route: wait for routes to recover without burning an attempt or
-            // counting a provider failure.
-            let next = now + jiff::SignedDuration::from_secs(30);
-            o.retry_at = Some(Some(crate::util::ts(&next)));
-            o.waiting_route = true;
-            o.last_error = Some(Some(crate::util::sanitize_for_message(&message, 300)));
         }
         AsyncResult::Error {
             kind: ErrorKind::InvalidCredentials,

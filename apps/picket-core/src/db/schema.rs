@@ -282,38 +282,53 @@ pub struct Schema {
 /// an edit of its files (`feed_provider_state.state_after_edit_json`), and how many checks in a row core didn't
 /// survive (`cut_offs`). HaGeZi's `github` providers become
 /// `gitlab` ones.
+/// Version 121: `lookup_queue` has one index by time (`lookup_queue_next` was the beginning of
+/// `lookup_queue_order`), and no `waiting_route`: a name that waits for a route isn't written.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 120,
+    version: 121,
     sql: CORE_SQL,
-    steps: &[Step {
-        version: 119,
-        sql: include_str!("upgrades/core-119.sql"),
-        tables: &[
-            Table {
-                name: "feed_providers",
-                set: &[("plugin_identity", "NULL"), ("plugin_answer_json", "NULL")],
-                dropped: &[],
-            },
-            Table {
-                name: "lookup_providers",
-                set: &[("plugin_identity", "NULL"), ("plugin_answer_json", "NULL")],
-                dropped: &[],
-            },
-            Table {
-                name: "feed_provider_state",
-                // The next check says the state. The releases before kept the start of a check that has ended.
-                set: &[
-                    ("state_after_edit_json", "NULL"),
-                    ("check_started_at", "NULL"),
-                    ("cut_offs", "0"),
-                ],
-                dropped: &[],
-            },
-        ],
-        dropped: &[],
-        data: super::upgrades::core_119::data,
-    }],
+    steps: &[
+        Step {
+            version: 119,
+            sql: include_str!("upgrades/core-119.sql"),
+            tables: &[
+                Table {
+                    name: "feed_providers",
+                    set: &[("plugin_identity", "NULL"), ("plugin_answer_json", "NULL")],
+                    dropped: &[],
+                },
+                Table {
+                    name: "lookup_providers",
+                    set: &[("plugin_identity", "NULL"), ("plugin_answer_json", "NULL")],
+                    dropped: &[],
+                },
+                Table {
+                    name: "feed_provider_state",
+                    // The next check says the state. The releases before kept the start of a check that has ended.
+                    set: &[
+                        ("state_after_edit_json", "NULL"),
+                        ("check_started_at", "NULL"),
+                        ("cut_offs", "0"),
+                    ],
+                    dropped: &[],
+                },
+            ],
+            dropped: &[],
+            data: super::upgrades::core_119::data,
+        },
+        Step {
+            version: 120,
+            sql: include_str!("upgrades/core-120.sql"),
+            tables: &[Table {
+                name: "lookup_queue",
+                set: &[],
+                dropped: &["waiting_route"],
+            }],
+            dropped: &[],
+            data: |_| Ok(()),
+        },
+    ],
 };
 
 /// `metrics.db`. Version 3 is the first baseline (1 and 2 were migration steps before it).
@@ -1875,10 +1890,8 @@ CREATE TABLE lookup_queue (
     -- class orders the queue (core.md §7 Order: 0 retries, 1 async attachments, 2 re-checks);
     -- context_json holds the item's pending lookup, its re-check deadlines and who asked.
     class INTEGER NOT NULL DEFAULT 1,
-    waiting_route INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (provider_id, name)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX lookup_queue_next ON lookup_queue(next_at);
 CREATE UNIQUE INDEX lookup_queue_trace ON lookup_queue(trace_key) WHERE trace_key IS NOT NULL;
 
 -- Retained Core-clock observations. A shared completion is written once irrespective
@@ -2502,6 +2515,8 @@ CREATE TABLE suricata_rules_served (
 CREATE INDEX lookup_verdicts_changed ON lookup_verdicts(provider_id, changed_seq);
 CREATE INDEX lookup_verdicts_obtained ON lookup_verdicts(provider_id, obtained_at);
 CREATE INDEX lookup_blocks_unchecked ON lookup_blocks(id) WHERE answers_checked = 0;
+-- The queue's only index by time: also the search for the next due row begins with next_at. Each lookup
+-- writes every index of its row two or three times, so another one costs as much log as the row itself.
 CREATE INDEX lookup_queue_order ON lookup_queue(next_at, class);
 
 -- Re-check calls per provider and UTC day, so `recheck.max_per_day` holds across restarts: each

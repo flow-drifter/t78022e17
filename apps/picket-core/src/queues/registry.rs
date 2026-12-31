@@ -152,7 +152,9 @@ fn merge_waiting_reason(current: &mut Option<WaitingReason>, candidate: WaitingR
     let rank = |reason: WaitingReason| match reason {
         WaitingReason::InvalidCredentials => 5,
         WaitingReason::CircuitOpen => 4,
-        WaitingReason::UpstreamUnreachable | WaitingReason::WaitingForPlugin => 3,
+        WaitingReason::UpstreamUnreachable
+        | WaitingReason::WaitingForPlugin
+        | WaitingReason::WaitingForRoute => 3,
         WaitingReason::RateLimited => 2,
         WaitingReason::ProviderBusy => 1,
         _ => 0,
@@ -234,6 +236,7 @@ async fn rows(s: &AppState, table: &'static str) -> anyhow::Result<Counts> {
             use picket_lookup::client::Refusal;
             s.lookups.queue_refusal(&provider).map(|held| match held {
                 Held::Plugin(_) => WaitingReason::WaitingForPlugin,
+                Held::Route { .. } => WaitingReason::WaitingForRoute,
                 Held::Client(refusal) => match refusal {
                     Refusal::BreakerOpen { .. } => WaitingReason::CircuitOpen,
                     Refusal::InvalidCredentials { .. } => WaitingReason::InvalidCredentials,

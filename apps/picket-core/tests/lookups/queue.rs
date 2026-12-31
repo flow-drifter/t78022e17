@@ -316,15 +316,11 @@ async fn retries_wait_for_late_answers() {
     assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 0);
 }
 
-/// A lookup that finds no route to its provider waits without using up an attempt, and goes on as
-/// soon as the routes change rather than at its retry, 30 s later.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_lookup_without_a_route_goes_on_when_the_routes_change() {
-    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-    let routed = Arc::new(AtomicBool::new(false));
-    let route = routed.clone();
-    let module = ScriptedModule::new("http_json", move |_cfg, _name, _n| {
-        let routed = route.load(SeqCst);
+/// A provider that has a route while `routed`, except for names that begin with `away`.
+fn routed_module(routed: &Arc<std::sync::atomic::AtomicBool>) -> Arc<ScriptedModule> {
+    let routed = routed.clone();
+    ScriptedModule::new("http_json", move |_cfg, name, _n| {
+        let routed = routed.load(Ordering::SeqCst) && !name.starts_with("away");
         Box::pin(async move {
             if !routed {
                 return Err(LookupError::RouteUnavailable("no route".into()));
@@ -334,35 +330,170 @@ async fn a_lookup_without_a_route_goes_on_when_the_routes_change() {
                 detail: None,
             })
         })
-    });
-    let s = Setup::new(
-        http_json(json!({})),
+    })
+}
+
+/// What the queue holds, without the note of what was asked since the last claim: the first claim takes it.
+async fn queued(c: &Core) -> Vec<(String, i64, String, String)> {
+    c.state
+        .db
+        .read(|c| {
+            let mut st = c.prepare(
+                "SELECT name, attempts, next_at, json_remove(context_json, '$.async_merge') FROM lookup_queue ORDER BY name",
+            )?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            Ok::<_, anyhow::Error>(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+        .unwrap()
+}
+
+async fn waiting_reason(c: &Core) -> Option<picket_core::queues::WaitingReason> {
+    use picket_core::queues::{registry, report::QueueReport};
+    let queue = registry::ALL.iter().find(|q| q.id() == "lookup").unwrap();
+    queue.counts(&c.state).await.unwrap().waiting
+}
+
+/// While there is no route to a provider, its names stay as they are: one of them is tried every 30 s, no
+/// row changes and no attempt is used, however long it takes. All are asked at once when the routes change,
+/// or when the one that is tried gets through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn names_without_a_route_stay_as_they_are() {
+    for routes_change in [true, false] {
+        let routed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let time = picket_core::clock::ManualTime::new();
+        let s = Setup::with_time(
+            vec![http_json(json!({}))],
+            json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+            routed_module(&routed),
+            Some(&time),
+            true,
+        )
+        .await;
+        let state = &s.c.state;
+        let names = ["a.example", "b.example", "c.example"];
+        let released = async || {
+            for name in names {
+                state.lookups.wait_released("q9", name).await;
+            }
+        };
+        s.post(names.iter().map(|n| s.query(n)).collect()).await;
+        wait_for("the provider to be held", 10, || async {
+            waiting_reason(&s.c).await == Some(picket_core::queues::WaitingReason::WaitingForRoute)
+        })
+        .await;
+        released().await;
+        let before = queued(&s.c).await;
+        assert_eq!(before.len(), 3);
+        for _ in 0..10 {
+            let calls = s.module.calls();
+            time.advance(picket_core::lookups::ROUTE_PROBE);
+            // The dispatcher can have been about to sleep: its deadline is then counted from the new time.
+            picket_core::lookups::queue::turn(state).await.unwrap();
+            wait_for("one name to be tried", 10, || async { s.module.calls() > calls }).await;
+            released().await;
+            picket_core::lookups::queue::turn(state).await.unwrap();
+            assert_eq!(s.module.calls(), calls + 1);
+        }
+        assert_eq!(queued(&s.c).await, before);
+        assert!(before.iter().all(|row| row.1 == 0), "{before:?}");
+        assert_eq!(state.lookups.core_cache_counts("q9"), (0, 0));
+
+        let calls = s.module.calls();
+        routed.store(true, Ordering::SeqCst);
+        if routes_change {
+            state.routes.invalidate();
+        } else {
+            // An edge has answered two of them meanwhile. Trying these makes no call, so another follows at once.
+            let answered = ["a.example", "b.example"];
+            s.post(
+                answered
+                    .iter()
+                    .map(|n| s.late("q9", n, "clean", &now_ts()))
+                    .collect(),
+            )
+            .await;
+            time.advance(picket_core::lookups::ROUTE_PROBE);
+            // The dispatcher can have been about to sleep: its deadline is then counted from the new time.
+            picket_core::lookups::queue::turn(state).await.unwrap();
+        }
+        wait_for("all answers", 10, || async {
+            q::<i64>(&s.c, "SELECT count(*) FROM lookup_verdicts").await == 3 && queued(&s.c).await.is_empty()
+        })
+        .await;
+        assert_eq!(waiting_reason(&s.c).await, None);
+        assert_eq!(s.module.calls() - calls, if routes_change { 3 } else { 1 });
+    }
+}
+
+/// If only some names of a provider have no route, as a plugin can ask another host for each, these are put
+/// off and the others go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_without_a_route_of_its_own_doesnt_hold_the_others() {
+    let routed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::with_time(
+        vec![http_json(json!({}))],
         json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
-        module,
+        routed_module(&routed),
+        Some(&time),
+        true,
+    )
+    .await;
+    s.post(vec![s.query("first.example")]).await;
+    wait_for("the first answer", 10, || async { queued(&s.c).await.is_empty() }).await;
+    let asked = s.c.state.clock.now();
+    s.post(vec![s.query("away.example")]).await;
+    let later = ts_at(asked + jiff::SignedDuration::try_from(picket_core::lookups::ROUTE_PROBE).unwrap());
+    wait_for("the name to be put off", 10, || async {
+        matches!(queued(&s.c).await.as_slice(), [(_, 0, next, _)] if *next == later)
+    })
+    .await;
+    s.post(vec![s.query("other.example")]).await;
+    wait_for("the other's answer", 10, || async {
+        queued(&s.c).await.len() == 1
+    })
+    .await;
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_verdicts").await, 2);
+}
+
+/// A re-check that finds no route gives its share of `max_per_day` back, and stays due.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recheck_without_a_route_costs_none_of_the_days_share() {
+    let routed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::with_time(
+        vec![http_json(
+            json!({"recheck": {"enabled": true, "after": ["24h"], "jitter": "0s", "max_per_day": 1}}),
+        )],
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+        routed_module(&routed),
+        Some(&time),
+        true,
     )
     .await;
     s.post(vec![s.query("a.example")]).await;
-    wait_for("the lookup to wait for a route", 10, || async {
-        q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue WHERE waiting_route = 1").await == 1
+    wait_for("the first answer", 10, || async {
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_verdicts").await == 1
     })
     .await;
-    assert_eq!(q::<i64>(&s.c, "SELECT attempts FROM lookup_queue").await, 0);
-    // Asked again meanwhile, it still waits for the route.
-    s.post(vec![s.query("a.example")]).await;
-    assert_eq!(q::<i64>(&s.c, "SELECT waiting_route FROM lookup_queue").await, 1);
-    routed.store(true, SeqCst);
-    s.c.state.routes.invalidate();
-    // (Up to 9 s.)
-    wait_for("the lookup to go on", 3, || async {
-        q::<i64>(
-            &s.c,
-            "SELECT count(*) FROM lookup_verdicts WHERE name = 'a.example'",
-        )
-        .await
-            == 1
+    s.c.state.lookups.wait_released("q9", "a.example").await;
+    let before = queued(&s.c).await;
+    assert_eq!(before.len(), 1);
+    routed.store(false, Ordering::SeqCst);
+    // Past the time that was asked, which is the host's own clock.
+    time.advance(Duration::from_secs(25 * 3600));
+    picket_core::lookups::queue::turn(&s.c.state).await.unwrap();
+    wait_for("the re-check to find no route", 10, || async {
+        s.module.calls() == 2
     })
     .await;
-    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 0);
+    s.c.state.lookups.wait_released("q9", "a.example").await;
+    assert_eq!(queued(&s.c).await, before);
+    assert_eq!(
+        q::<i64>(&s.c, "SELECT coalesce(sum(count), 0) FROM lookup_recheck_days").await,
+        0
+    );
 }
 
 /// A plugin that runs `module` in this process, unless it is in a pause.
