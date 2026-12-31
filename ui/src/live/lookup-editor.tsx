@@ -499,10 +499,11 @@ function cleanHttpVerdictNulls(stored: Record<string, unknown>): Record<string, 
 export const withKnownEdits = (draft: LookupIntentDraft, schema: unknown): LookupIntentDraft =>
   draft.pluginDraft && schema !== undefined ? { ...draft, pluginDraft: { ...draft.pluginDraft, edits: knownEdits(schema, draft.pluginDraft.edits) } } : draft;
 
-/** `draft` of a new provider with the switches of its plugin that need a value and that nobody touched. */
-export function withUntouchedSwitches(draft: LookupIntentDraft, schema: unknown): LookupIntentDraft {
+/** `draft` of a new provider with the switches of its plugin that need a value and that nobody touched, as they are `shown`. */
+export function withUntouchedSwitches(draft: LookupIntentDraft, schema: unknown, shown: Record<string, unknown>): LookupIntentDraft {
   if (hasOwnLookupForm(draft.module)) return draft;
-  const config = { ...asRecord(draft.stored.config), ...untouchedSwitches(schema, draft.pluginDraft?.edits ?? {}) };
+  const switches = Object.keys(untouchedSwitches(schema, draft.pluginDraft?.edits ?? {}));
+  const config = { ...asRecord(draft.stored.config), ...Object.fromEntries(switches.map((key) => [key, shown[key] === true])) };
   return { ...draft, stored: { ...draft.stored, config } };
 }
 
