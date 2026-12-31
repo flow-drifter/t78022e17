@@ -54,6 +54,7 @@ import { wholeFailures } from "@/lib/guard-failures";
 import { ALERT_AREA, ALERT_STATE, ALERT_TYPE, label, options, SELF_TEST_RESULT, SEVERITY } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { DeviceArt } from "../../console/art";
+import { firstNames } from "../../console/more";
 import {
   Action,
   ActionHint,
@@ -2458,9 +2459,8 @@ function GenericAlertSummary({
   if (alert.bundle) rows.push({ label: "Bundle", value: <EntityName kind="bundles" id={alert.bundle} noun="bundle" /> });
   if (alert.feed) rows.push({ label: "Feed", value: <EntityName kind="feeds" id={alert.feed} noun="feed" /> });
   if (alert.kind === "feed_files_failing" && Array.isArray(d.files)) {
-    const more = (d.count ?? 0) - d.files.length;
-    const names = d.files.map(escapeControl).join(", ");
-    rows.push({ label: "Files", value: more > 0 ? `${names} and ${fmt(more)} more` : names });
+    const names = d.files.map(escapeControl);
+    rows.push({ label: "Files", value: firstNames(names, { shown: names.length, all: Math.max(d.count ?? 0, names.length), sentence: true }) });
   }
   rows.push(...pluginRows(alert));
 

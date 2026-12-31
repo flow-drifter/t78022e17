@@ -23,6 +23,7 @@ import {
   PluginUploadForm,
   type PluginUploads,
 } from "../../console/plugins";
+import { NamesCell } from "../../console/more";
 import { ListSearch, Note, Panels, Section } from "../../console/primitives";
 import { PluginPerformanceView, PluginResourceTitle } from "../../console/resource-charts";
 import type { Go, LinkProps, SelectTab } from "../../console/routes";
@@ -167,7 +168,7 @@ export function LivePluginsPage({
             <PluginState plugin={p} />
             {p.waiting && <div className="under">{whyWaiting(p.waiting, { ...p, own: true })}</div>}
           </td>
-          <td className="col-secondary">{p.providers.map((used) => escapeControl(used.name)).join(", ") || "None"}</td>
+          <td className="col-secondary"><NamesCell names={p.providers.map((used) => escapeControl(used.name))} none="None" /></td>
           <td>{relativeTime(p.uploaded_at, undefined, { inline: true })}</td>
         </ListRow>
       ))}

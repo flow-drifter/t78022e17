@@ -129,7 +129,7 @@ try {
   await panelOf(page).getByRole("tab", { name: "Settings" }).click();
   await button(page, "Remove plugin").click();
   const dialog = page.getByRole("dialog", { name: "Remove new_lists?" });
-  assert.match(await dialog.innerText(), /This provider will wait[^]*New threats/);
+  assert.match(await dialog.innerText(), /New threats[^]*It waits until the plugin is uploaded again/);
   await dialog.getByRole("button", { name: "Remove", exact: true }).click();
   await row(page, "new_lists").filter({ hasText: "was removed" }).waitFor();
   await page.locator('.navlink[href="#alerts"]').click();
@@ -174,7 +174,7 @@ try {
   await panelOf(lookups).getByRole("tab", { name: "Settings" }).click();
   await button(lookups, "Remove plugin").click();
   const removal = lookups.getByRole("dialog", { name: "Remove Example reputation?" });
-  assert.match(await removal.innerText(), /These providers will wait[^]*new names aren’t looked up until then/);
+  assert.match(await removal.innerText(), /2 providers[^]*They wait[^]*new names aren’t looked up until then/);
   await removal.getByRole("button", { name: "Remove", exact: true }).click();
   await lookups.locator('.navlink[href="#alerts"]').click();
   await row(lookups, "2 lookup providers wait for it").locator("a").first().click();

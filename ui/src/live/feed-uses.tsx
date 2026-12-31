@@ -3,8 +3,9 @@ import { useEntities } from "@/api/queries/entities";
 import { useFeedUses } from "@/api/queries/lists";
 import type { FeedDef, FeedUses } from "@/api/types";
 import { escapeControl } from "@/lib/text";
+import { firstNames } from "../../console/more";
 import { LinkRow, Section } from "../../console/primitives";
-import { fmt, type Go } from "../../console/routes";
+import type { Go } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { Loading } from "./loading";
 import { ProfileLabel } from "./profile-label";
@@ -23,9 +24,7 @@ type Relation = {
 };
 
 function scopeNames(ids: readonly string[], name: (id: string) => string) {
-  const shown = ids.slice(0, 3).map(name);
-  const more = ids.length - shown.length;
-  return shown.join(", ") + (more ? ` +${fmt(more)} more` : "");
+  return firstNames(ids.slice(0, 3).map(name), { all: ids.length });
 }
 
 // Core reports the effects and their scope. Group them by destination so each link appears once.

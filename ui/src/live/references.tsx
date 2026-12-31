@@ -4,6 +4,7 @@ import { reloadAfterConflict, useReferences } from "@/api/queries/core";
 import type { Alert, ProxyDef, RefEntityKind, RefItem, References, SecretView, TrustStoreDef } from "@/api/types";
 import { alertKindLabel } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
+import { firstNames } from "../../console/more";
 import { icons } from "../../console/icons";
 import { Action, AlertIcon, LinkRow, Note, Section, State, UnavailableAction } from "../../console/primitives";
 import type { Go, Page } from "../../console/routes";
@@ -214,9 +215,7 @@ function formatRefUser(u: RefItem): string {
 }
 
 function summarizeUsers(usedBy: readonly RefItem[]): string {
-  const labels = usedBy.slice(0, 3).map(formatRefUser);
-  const extra = usedBy.length > 3 ? ` and ${usedBy.length - 3} more` : "";
-  return `In use by ${labels.join(", ")}${extra}. Update or remove those references first.`;
+  return `In use by ${firstNames(usedBy.map(formatRefUser), { sentence: true })}. Update or remove those references first.`;
 }
 
 export function useEntityConflictReload(
