@@ -1457,6 +1457,8 @@ async fn install_preset(
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ModuleInfo {
     pub id: String,
+    /// Its name for people. Null: the module says none.
+    pub name: Option<String>,
     /// True for a plugin: a module that isn't part of core but a program of its own.
     pub plugin: bool,
     /// Picket has a module of this name itself. With `plugin`, a plugin is in its place.
@@ -1501,6 +1503,7 @@ async fn download_modules(State(s): State<SharedState>) -> Json<Vec<ModuleInfo>>
             .filter_map(|id| r.get(&id))
             .map(|m| ModuleInfo {
                 id: m.id().to_string(),
+                name: m.display_name().map(str::to_owned),
                 plugin: r.plugin(m.id()).is_some(),
                 built_in: r.has_built_in(m.id()),
                 extra_settings: extra_settings(r, m.as_ref()),

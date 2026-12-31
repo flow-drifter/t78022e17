@@ -35,6 +35,8 @@ pub const MAX_FILE: u64 = 200 << 20;
 #[derive(Clone, Debug, serde::Serialize, schemars::JsonSchema)]
 pub struct Summary {
     pub module: String,
+    /// Its name for people. Null: the module says none.
+    pub name: Option<String>,
     pub kind: Kind,
     pub version: String,
     pub file_name: String,
@@ -315,6 +317,7 @@ async fn look_at_lookup(
         older: older(row.as_ref(), version),
         replaces: row.map(|r| r.version),
         module: upload.module.id.clone(),
+        name: upload.module.name.clone(),
         built_in: None,
         kind: Kind::Lookup,
         version: version.clone(),
@@ -406,6 +409,7 @@ async fn look_at_download(
             .has_built_in(&module)
             .then(|| picket_api::release_version().to_owned()),
         module,
+        name: upload.described.module.name.clone(),
         kind: Kind::Download,
         version: version.clone(),
         file_name: upload.file_name.clone(),

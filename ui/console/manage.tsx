@@ -43,7 +43,7 @@ import {
 } from "./shared";
 import { SearchChoice } from "./primitives";
 import { FieldError } from "./setting-focus";
-import { catalogPages, fieldName, isPluginLookup, isPluginSource, LIFETIME_HINT, newKind, ruleId, specs, yes, type Area, type Field, type Entry, type Values } from "./catalog";
+import { catalogPages, fieldName, isPluginLookup, isPluginSource, LIFETIME_HINT, moduleValue, newKind, ruleId, specs, yes, type Area, type Field, type Entry, type Values } from "./catalog";
 import type { DetailProps } from "./inventory";
 
 const providerName = /^[a-z0-9._-]{1,64}$/;
@@ -562,7 +562,7 @@ function referenceFieldRows(params: {
     const kind = f.key === "source" ? "download" : "lookup";
     // A plugin that waits can't check a new provider's settings.
     const plugins = data.plugins.filter((p) => p.kind === kind && (!p.waiting || p.module === current));
-    return [...(f.options ?? []).map((id) => ({ id, name: id })), ...plugins.map((p) => ({ id: p.module, name: moduleLabel(p.module, true) }))];
+    return [...(f.options ?? []).map((id) => ({ id, name: id })), ...plugins.map((p) => ({ id: p.module, name: moduleLabel(p.module, true, p.name) }))];
   }
   if (!f.ref) return (f.options ?? []).map((id) => ({ id, name: id }));
   return data[f.ref].filter(
@@ -1096,7 +1096,7 @@ function CatalogNameSection({
         (item ? (
           <div className="meta-row">
             <span>Module</span>
-            <code>{item.values.module}</code>
+            <span>{moduleValue(page, item, "module")}</span>
           </div>
         ) : (
           renderControl(required(fields.find((f) => f.key === "module"), "module field"))

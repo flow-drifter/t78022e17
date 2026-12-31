@@ -162,6 +162,9 @@ impl LookupModule for Plugin {
     fn id(&self) -> &str {
         &self.module.id
     }
+    fn display_name(&self) -> Option<&str> {
+        self.module.name.as_deref()
+    }
     fn config_schema(&self) -> schemars::Schema {
         schemars::Schema::try_from(self.module.config_schema.clone()).unwrap_or_default()
     }
@@ -198,6 +201,9 @@ impl LookupModule for Plugin {
 /// Refuses a description of a module that the host couldn't work with.
 pub fn check_module(m: &ModuleDescription) -> Result<(), String> {
     picket_provider_sdk::check_module_id(&m.id)?;
+    if let Some(name) = &m.name {
+        picket_provider_sdk::check_module_name(name)?;
+    }
     let size = m.config_schema.to_string().len();
     if size > MAX_MODULE_DESCRIPTION {
         return Err(format!(

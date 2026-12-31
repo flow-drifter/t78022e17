@@ -44,6 +44,8 @@ pub struct LookupPresetInfo {
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct LookupModuleInfo {
     pub id: String,
+    /// Its name for people. Null: the module says none.
+    pub name: Option<String>,
     /// The `Config` JSON Schema (the UI renders the provider form from it; field warnings as
     /// `x-picket-warning`).
     pub config_schema: Value,
@@ -280,6 +282,7 @@ async fn modules(State(s): State<SharedState>) -> Json<Vec<LookupModuleInfo>> {
                 plugin: r.plugin(m.id()).is_some(),
                 waiting: r.waiting(m.id()),
                 id: m.id().to_string(),
+                name: m.display_name().map(str::to_owned),
                 config_schema: serde_json::to_value(m.config_schema()).unwrap_or(Value::Null),
                 presets: m
                     .presets()

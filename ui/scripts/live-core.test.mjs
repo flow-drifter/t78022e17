@@ -6259,7 +6259,7 @@ test("uploads a plugin, uses, replaces and removes it, and uploads it again in a
   const create = page.getByRole("dialog", { name: "New feed provider" });
   await create.getByRole("textbox", { name: "Name", exact: true }).fill("Listed");
   await create.getByRole("combobox", { name: "Module" }).click();
-  await page.getByRole("option", { name: "example_list · plugin" }).click();
+  await page.getByRole("option", { name: "Example list · plugin" }).click();
   await create.getByRole("textbox", { name: /^URL/ }).fill("ftp://127.0.0.1/list");
   const submit = create.getByRole("button", { name: /^(Create|Add)/ });
   await submit.click();
@@ -6285,7 +6285,7 @@ test("uploads a plugin, uses, replaces and removes it, and uploads it again in a
 
   await page.getByRole("tab", { name: "Settings" }).click();
   await page.getByRole("button", { name: "Remove plugin" }).click();
-  const removal = page.getByRole("dialog", { name: "Remove example_list?" });
+  const removal = page.getByRole("dialog", { name: "Remove Example list?" });
   assert.match(await removal.innerText(), /Listed/);
   await removal.getByRole("button", { name: "Remove", exact: true }).click();
   await removal.waitFor({ state: "hidden" });

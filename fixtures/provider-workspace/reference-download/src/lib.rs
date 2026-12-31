@@ -25,6 +25,9 @@ impl DownloadModule for Example {
     fn id(&self) -> &'static str {
         "example_list"
     }
+    fn display_name(&self) -> Option<&str> {
+        Some("Example list")
+    }
     fn config_schema(&self) -> schemars::Schema {
         picket_provider_sdk::schema_of::<Config>()
     }

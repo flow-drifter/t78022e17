@@ -37,6 +37,9 @@ const LOOKUP_SCHEMA = {
 export const EXAMPLE = "example_list";
 export const REPUTATION = "name_reputation";
 export const OFFICE = "office_lists";
+/** What the plugins call themselves. The others say no name, so their id is shown. */
+export const PLUGIN_NAMES: ReadonlyMap<string, string> = new Map([[EXAMPLE, "Example list"], [REPUTATION, "Example reputation"]]);
+const nameOf = (module: string) => PLUGIN_NAMES.get(module) ?? null;
 const LOG = [
   "INFO example_list: started, version 1.4.0",
   "INFO example_list: checking https://lists.example/threats",
@@ -53,14 +56,14 @@ const missing = (module: string) => `the plugin "${module}" can't run: the plugi
 function seeded(now: number): Stored[] {
   return [
     {
-      module: EXAMPLE, kind: "download", version: "1.4.0", file_name: "example_list-1.4.0", size: 9_437_184, uploaded_at: iso(now - 90 * HOUR), waiting: null, removed: false, built_in: null, set_aside: false,
+      module: EXAMPLE, name: nameOf(EXAMPLE), kind: "download", version: "1.4.0", file_name: "example_list-1.4.0", size: 9_437_184, uploaded_at: iso(now - 90 * HOUR), waiting: null, removed: false, built_in: null, set_aside: false,
       last_error: { at: iso(now - 26 * HOUR), message: "https://lists.example/threats: the server answered 503" },
     },
     {
-      module: REPUTATION, kind: "lookup", version: "2.1.0", file_name: "name_reputation-2.1.0", size: 8_388_608, uploaded_at: iso(now - 200 * HOUR), waiting: null, removed: false, built_in: null, set_aside: false,
+      module: REPUTATION, name: nameOf(REPUTATION), kind: "lookup", version: "2.1.0", file_name: "name_reputation-2.1.0", size: 8_388_608, uploaded_at: iso(now - 200 * HOUR), waiting: null, removed: false, built_in: null, set_aside: false,
       last_error: null, process: { running: true, crashes: 1, memory: 23_068_672 },
     },
-    { module: OFFICE, kind: "download", version: "0.9.2", file_name: "office_lists-0.9.2", size: 7_340_032, uploaded_at: iso(now - 700 * HOUR), waiting: missing(OFFICE), removed: false, built_in: null, set_aside: false, last_error: null },
+    { module: OFFICE, name: nameOf(OFFICE), kind: "download", version: "0.9.2", file_name: "office_lists-0.9.2", size: 7_340_032, uploaded_at: iso(now - 700 * HOUR), waiting: missing(OFFICE), removed: false, built_in: null, set_aside: false, last_error: null },
   ];
 }
 
@@ -110,7 +113,7 @@ export function demoPlugins(now: number, providersOf: (module: string) => Named[
     // Another first number stands for other defaults.
     const changes = old !== undefined && numbers(version)[0] !== numbers(old.version)[0];
     return {
-      module, kind: old?.kind ?? "download", version, file_name: file.name, size: file.size, replaces: old?.version ?? null, built_in: builtIn(module),
+      module, name: nameOf(module), kind: old?.kind ?? "download", version, file_name: file.name, size: file.size, replaces: old?.version ?? null, built_in: builtIn(module),
       already_installed: old !== undefined && !old.waiting && old.file_name === file.name,
       older: isLower(version, old?.version ?? builtIn(module) ?? version),
       providers,
@@ -145,7 +148,7 @@ export function demoPlugins(now: number, providersOf: (module: string) => Named[
       uploads.delete(id);
       const { module, kind, version, file_name, size } = summary;
       const process = kind === "lookup" ? { running: false, crashes: 0 } : null;
-      const plugin: Stored = { module, kind, version, file_name, size, uploaded_at: iso(at), waiting: null, removed: false, built_in: builtIn(module), set_aside: false, last_error: null, process };
+      const plugin: Stored = { module, name: nameOf(module), kind, version, file_name, size, uploaded_at: iso(at), waiting: null, removed: false, built_in: builtIn(module), set_aside: false, last_error: null, process };
       stored = [...stored.filter((p) => p.module !== module), plugin].toSorted((a, b) => a.module.localeCompare(b.module));
       logs.set(module, [`INFO ${module}: started, version ${version}`]);
       return summary;

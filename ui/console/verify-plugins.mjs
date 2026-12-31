@@ -32,7 +32,7 @@ try {
 
   // The list and the panel of one that waits.
   const page = await start("plugins");
-  assert.match(await row(page, "example_list").innerText(), /1\.4\.0[^]*Running[^]*Example threats/);
+  assert.match(await row(page, "Example list").innerText(), /1\.4\.0[^]*Running[^]*Example threats/);
   assert.match(await row(page, "office_lists").innerText(), /Waiting[^]*The plugin's file isn't there/);
   await row(page, "office_lists").locator("a").first().click();
   assert.match(await panelOf(page).innerText(), /This plugin can't run[^]*its providers wait/i);
@@ -143,17 +143,17 @@ try {
   assert.equal(await panelOf(lookups).getByText(/Verdict rules|Self-test|Failure mode/).count(), 0);
   await lookups.goto(base + "#new/lookups");
   await panelOf(lookups).getByLabel("Name", { exact: true }).first().fill("Second opinion");
-  await choose(lookups, "Module", "name_reputation · plugin");
+  await choose(lookups, "Module", "Example reputation · plugin");
   await panelOf(lookups).getByLabel("Server", { exact: true }).fill("https://second.example");
   await choose(lookups, "Access key", "Partner key");
   await button(lookups, "Create lookup provider").click();
   await lookups.waitForURL(/#lookups\/(?!new)/);
-  await row(lookups, "Second opinion").filter({ hasText: "name_reputation · plugin" }).waitFor();
+  await row(lookups, "Second opinion").filter({ hasText: "Example reputation · plugin" }).waitFor();
   await lookups.locator('.manage-nav a[href="#plugins"]').click();
-  await row(lookups, "name_reputation").locator("a").first().click();
+  await row(lookups, "Example reputation").locator("a").first().click();
   await panelOf(lookups).getByRole("tab", { name: "Settings" }).click();
   await button(lookups, "Remove plugin").click();
-  const removal = lookups.getByRole("dialog", { name: "Remove name_reputation?" });
+  const removal = lookups.getByRole("dialog", { name: "Remove Example reputation?" });
   assert.match(await removal.innerText(), /These providers will wait[^]*new names aren’t looked up until then/);
   await removal.getByRole("button", { name: "Remove", exact: true }).click();
   await lookups.locator('.navlink[href="#alerts"]').click();

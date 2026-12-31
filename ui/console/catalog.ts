@@ -1,3 +1,4 @@
+import { PLUGIN_NAMES } from "../demo/plugins";
 import { SECURITY_GROUP } from "../src/test/net-model";
 import { required } from "../demo/required";
 import { SQS_QUEUES } from "../demo/connections";
@@ -565,9 +566,9 @@ export function fieldName(page: Area, key: string) {
   return labels[key] ?? specs[page].fields.find((f) => f.key === key)?.label ?? key;
 }
 /** The module that an entry names, if `key` is that. */
-function moduleValue(page: Area, { values }: Entry, key: string): string | undefined {
-  if (page === "providers" && key === "source") return moduleLabel(String(values.source), isPluginSource(values.source));
-  if (page === "lookups" && key === "module") return moduleLabel(String(values.module), isPluginLookup(values));
+export function moduleValue(page: Area, { values }: Entry, key: string): string | undefined {
+  if (page === "providers" && key === "source") return moduleLabel(String(values.source), isPluginSource(values.source), PLUGIN_NAMES.get(String(values.source)));
+  if (page === "lookups" && key === "module") return moduleLabel(String(values.module), isPluginLookup(values), PLUGIN_NAMES.get(String(values.module)));
   return undefined;
 }
 export function fieldValue(page: Area, row: Entry, key: string, all: Catalog) {

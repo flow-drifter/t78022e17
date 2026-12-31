@@ -76,8 +76,8 @@ function UploadForm({
       }}
       maxSize={maxSize}
       replacing={replacing}
-      onInstalled={({ module, version }: PluginSummary) => {
-        notify(`Installed ${module} ${version}`);
+      onInstalled={({ module, name, version }: PluginSummary) => {
+        notify(`Installed ${escapeControl(name ?? module)} ${escapeControl(version)}`);
         installed?.();
         go("plugins", module);
       }}
@@ -122,7 +122,7 @@ export function LivePluginsPage({
   const plugins = query.data?.items ?? [];
   const needle = search.trim().toLowerCase();
   const shown = plugins.filter((p) =>
-    [p.module, p.version, ...p.providers.map((used) => used.name)].some((text) => text.toLowerCase().includes(needle)),
+    [p.name ?? "", p.module, p.version, ...p.providers.map((used) => used.name)].some((text) => text.toLowerCase().includes(needle)),
   );
   return (
     <ListPage
@@ -160,12 +160,12 @@ export function LivePluginsPage({
           link={rowLink(p.module)}
           select={selectRow}
           icon={Puzzle}
-          name={escapeControl(p.module)}
+          name={escapeControl(p.name ?? p.module)}
         >
           <td className="col-secondary">{escapeControl(p.version)}</td>
           <td>
             <PluginState plugin={p} />
-            {p.waiting && <div className="under">{whyWaiting(p.waiting, p.module)}</div>}
+            {p.waiting && <div className="under">{whyWaiting(p.waiting, { ...p, own: true })}</div>}
           </td>
           <td className="col-secondary">{p.providers.map((used) => escapeControl(used.name)).join(", ") || "None"}</td>
           <td>{relativeTime(p.uploaded_at, undefined, { inline: true })}</td>
@@ -208,7 +208,8 @@ export function LivePluginInspector({
     } catch (e) {
       throw new Error(uploads.describe(e), { cause: e });
     }
-    notify(plugin?.built_in ? `Picket's own ${module} runs again` : `Removed ${module}`);
+    const name = plugin?.name ?? module;
+    notify(plugin?.built_in ? `Picket's own ${module} runs again` : `Removed ${escapeControl(name)}`);
     if (providers.length > 0 && !plugin?.built_in) return;
     setRemoved(true);
     go("plugins");
@@ -254,7 +255,7 @@ export function LivePluginInspector({
   }
 
   return (
-    <InspectorShell title={escapeControl(module)} dismiss={dismiss}>
+    <InspectorShell title={escapeControl(plugin?.name ?? module)} dismiss={dismiss}>
       {content()}
     </InspectorShell>
   );

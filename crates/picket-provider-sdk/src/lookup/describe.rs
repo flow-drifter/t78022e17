@@ -11,6 +11,9 @@ use super::{BatchSettings, LookupModule, SelfTest};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModuleDescription {
     pub id: String,
+    /// Its name for people. A plugin may say none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub config_schema: Value,
 }
 
@@ -18,6 +21,7 @@ impl ModuleDescription {
     pub fn of(m: &dyn LookupModule) -> Self {
         Self {
             id: m.id().to_owned(),
+            name: m.display_name().map(str::to_owned),
             config_schema: m.config_schema().to_value(),
         }
     }

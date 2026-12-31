@@ -47,6 +47,7 @@ pub fn stand_in(
     };
     let described = description.unwrap_or_else(|| ModuleDescription {
         id: module.to_owned(),
+        name: None,
         config_schema: json!({"type": "object"}),
     });
     Ok(Plugin::new(identity.to_owned(), described, answers, runner))

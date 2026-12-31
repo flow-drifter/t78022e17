@@ -55,7 +55,7 @@ import { FEED_FORMATS, formatOptionKeys, moduleFormats } from "@/lib/feed-format
 import { parseTime, timeOrder } from "@/lib/format";
 import { pickKeys } from "@/lib/merge";
 import { pluginFields, untouchedSwitches } from "@/lib/plugin-config";
-import { formSchema, moduleLabel, startConfig, whyWaiting } from "@/lib/plugins";
+import { formSchema, moduleChoices, moduleLabel, startConfig, whyWaiting } from "@/lib/plugins";
 import { generateEntityId } from "@/lib/ids";
 import { BARE_IPS, CHECK_TRIGGER, DOMAINS_AS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -689,10 +689,10 @@ function changedSourceFields(source: SourceDraft, next: SourceDraft): Set<string
 }
 
 /** Before Core has said which modules it has, the built-in ones. */
-function moduleOptions(modules: readonly Pick<ModuleInfo, "id" | "plugin" | "waiting">[] | undefined) {
+function moduleOptions(modules: readonly Pick<ModuleInfo, "id" | "name" | "plugin" | "waiting">[] | undefined) {
   const builtIn = ["http", "github", "gitlab", "emerging_threats", "alphamountain_threat_1000", "misp"].map((id) => ({ id, plugin: false }));
   const usable = modules?.length ? modules.filter((m) => !m.waiting) : builtIn;
-  return usable.map(({ id, plugin }) => ({ value: id, label: escapeControl(moduleLabel(id, plugin)) }));
+  return moduleChoices(usable);
 }
 
 /** What became of a new provider whose form was open when the session ended. */
@@ -1008,7 +1008,7 @@ export function LiveProvidersPage({
 }>) {
   const providersQuery = useEntities("feed-providers");
   const statusesQuery = useProviderStatuses();
-  const plugins = new Set(useDownloadModules().data?.filter((m) => m.plugin).map((m) => m.id));
+  const modules = new Map(useDownloadModules().data?.map((m) => [m.id, m]));
   const { notify, datasetReplaced } = useLiveSession();
   const [presetOutcome, setPresetOutcome] = useState<PresetInstallOutcome | null>(null);
   const [localStateFilter, setLocalStateFilter] = useState<ProviderStateFilter>("all");
@@ -1049,7 +1049,8 @@ export function LiveProvidersPage({
         return (
           (p.name ?? "").toLowerCase().includes(needle) ||
           (p.id ?? "").toLowerCase().includes(needle) ||
-          (p.module ?? "").toLowerCase().includes(needle)
+          (p.module ?? "").toLowerCase().includes(needle) ||
+          (modules.get(p.module ?? "")?.name ?? "").toLowerCase().includes(needle)
         );
       });
 
@@ -1140,7 +1141,7 @@ export function LiveProvidersPage({
             icon={FolderGit2}
             name={escapeControl(p.name || id)}
           >
-            <td className="col-secondary">{escapeControl(moduleLabel(p.module ?? "—", plugins.has(p.module ?? "")))}</td>
+            <td className="col-secondary">{escapeControl(moduleLabel(p.module ?? "—", modules.get(p.module ?? "")?.plugin, modules.get(p.module ?? "")?.name))}</td>
             <td>
               <State tone={badge.tone}>{badge.label}</State>
             </td>
@@ -1394,7 +1395,8 @@ function ProviderOverviewTab({
   const reopenedCount = pendingReview.filter((p) => p.reopened).length;
   const missingStatusText = statusPlaceholder(readState);
   const uncheckable = whyUncheckable(provider, status);
-  const isPlugin = useDownloadModules().data?.some((m) => m.id === provider.module && m.plugin);
+  const module = useDownloadModules().data?.find((m) => m.id === provider.module);
+  const moduleText = escapeControl(moduleLabel(provider.module ?? "—", module?.plugin, module?.name));
   const pluginLink = go.link("plugins", provider.module ?? "");
 
   return (
@@ -1403,7 +1405,7 @@ function ProviderOverviewTab({
         <State tone={badge.tone}>{badge.label}</State>
         <span>
           {" "}
-          · {isPlugin ? <a className="text-link" {...pluginLink}>{escapeControl(moduleLabel(provider.module ?? "", true))}</a> : escapeControl(provider.module ?? "—")}
+          · {module?.plugin ? <a className="text-link" {...pluginLink}>{moduleText}</a> : moduleText}
         </span>
       </Identity>
 
@@ -1419,7 +1421,7 @@ function ProviderOverviewTab({
 
       {status?.waiting && (
         <Note severity="warning" title="Waiting for its plugin" action={<HeaderLink label="Open plugin" link={pluginLink} />}>
-          <p>{whyWaiting(status.waiting)}</p>
+          <p>{whyWaiting(status.waiting, { module: provider.module, name: module?.name })}</p>
           <p>The feeds keep their last version. They are updated again when the plugin is back.</p>
         </Note>
       )}

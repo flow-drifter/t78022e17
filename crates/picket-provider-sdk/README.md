@@ -25,7 +25,8 @@ tokio = { version = "1", features = ["macros", "rt"] }
 ## Download modules
 
 Implement `download::DownloadModule`. Supply a stable ID of 1 to 64 characters from `a-z`, `0-9`
-and `_` (the host refuses others), a configuration JSON Schema (`schema_of`), the normalized
+and `_` (the host refuses others), a name for people (`display_name`, such as `Example list`; the console
+shows the ID without one), a configuration JSON Schema (`schema_of`), the normalized
 configuration and the source location. Configure file identity, supported formats and default
 files in the trait when needed. Several providers can share one module at once: keep
 per-provider state in the returned `ProviderCheck` and per-file state in the file outcome.

@@ -155,6 +155,38 @@ describe("the page Plugins", () => {
   });
 });
 
+describe("a plugin's name", () => {
+  it("stands wherever the plugin is shown, with the id once on its page", async () => {
+    setUp({ items: [plugin({ name: "Example list" }), plugin({ module: "office_lists", providers: [] })] });
+    renderLive("/plugins/example_list/settings");
+    expect(await screen.findByRole("row", { name: /Example list/ })).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: /office_lists/ })).toBeInTheDocument();
+    expect((await screen.findByText("Installed file")).closest("section")).toHaveTextContent("Moduleexample_list");
+    fireEvent.click(screen.getByRole("button", { name: "Remove plugin" }));
+    expect(await screen.findByRole("dialog", { name: "Remove Example list?" })).toBeInTheDocument();
+  });
+
+  it("is found in the list, and so is the id", async () => {
+    setUp({ items: [plugin({ name: "Threats of today" }), plugin({ module: "office_lists" })] });
+    renderLive("/plugins");
+    await screen.findByRole("row", { name: /Threats of today/ });
+    for (const term of ["of today", "example_li"]) {
+      fireEvent.change(screen.getByLabelText("Search plugins"), { target: { value: term } });
+      await waitFor(() => expect(screen.queryByRole("row", { name: /office_lists/ })).toBeNull());
+      expect(screen.getByRole("row", { name: /Threats of today/ })).toBeInTheDocument();
+    }
+  });
+
+  it("can change with an upload, whose summary says for which module it is", async () => {
+    const { uploads } = setUp({ routes: [{ method: "PUT", path: "/plugin-uploads/up1", body: summary({ name: "GitHub" }) }] });
+    renderLive("/new/plugins");
+    const panel = await uploadPanel();
+    await sendFile(panel);
+    await (await begun(uploads)).answer();
+    expect(await within(panel).findByRole("region", { name: "Check before you install" })).toHaveTextContent("PluginGitHubModuleexample_list");
+  });
+});
+
 describe("uploading a plugin", () => {
   it("shows the progress, says what changes, and installs", async () => {
     const providers = [
@@ -380,7 +412,7 @@ describe("uploading a plugin", () => {
     await sendFile(panel);
     await (await begun(uploads)).answer();
     expect(await within(panel).findByText("This is another plugin")).toBeInTheDocument();
-    expect(panel).toHaveTextContent("It doesn’t replace example_list, which stays as it is.");
+    expect(panel).toHaveTextContent("It doesn’t replace the plugin that you opened, which stays as it is.");
   });
 });
 

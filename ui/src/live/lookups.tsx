@@ -1386,9 +1386,9 @@ function renderProviderActivityCell(
   return parts.length > 0 ? parts.join(" · ") : "Idle";
 }
 
-function matchesLookupProviderSearch(p: LookupProviderDef, needle: string): boolean {
+function matchesLookupProviderSearch(p: LookupProviderDef, moduleName: string | null | undefined, needle: string): boolean {
   if (!needle) return true;
-  const fields = [p.name, p.id, p.module, p.category, ...lookupDnsRuleIds(p)];
+  const fields = [p.name, p.id, p.module, moduleName, p.category, ...lookupDnsRuleIds(p)];
   return fields.filter((v): v is string => typeof v === "string").some((v) => v.toLowerCase().includes(needle));
 }
 
@@ -1424,7 +1424,7 @@ export function LiveLookupsPage({
     [statusesQuery.data],
   );
   const needle = search.trim().toLowerCase();
-  const visible = providers.filter((p) => matchesLookupProviderSearch(p, needle));
+  const visible = providers.filter((p) => matchesLookupProviderSearch(p, moduleOf(modulesQuery.data, p.module)?.name, needle));
 
   return (
     <>
@@ -1483,7 +1483,7 @@ export function LiveLookupsPage({
               <td>{renderProviderHealthCell(summary, statusesQuery.isPending, Boolean(module?.waiting))}</td>
               <td className="col-secondary">{renderProviderSelfTestCell(summary, statusesQuery.isPending)}</td>
               <td className="col-secondary">{renderProviderActivityCell(summary, statusesQuery.isPending)}</td>
-              <td className="col-secondary">{escapeControl(moduleLabel(p.module ?? "—", module?.plugin))}</td>
+              <td className="col-secondary">{escapeControl(moduleLabel(p.module ?? "—", module?.plugin, module?.name))}</td>
               <td className="col-secondary">{escapeControl(p.category ?? "—")}</td>
               <td className="col-secondary">{presetId ? escapeControl(presetId) : "Custom"}</td>
             </ListRow>
@@ -1536,9 +1536,9 @@ function LookupIdentity({
     <>
       <Identity icon={<Radar size={22} />} title={escapeControl(provider.name || provider.id || "")}>
         {module?.plugin ? (
-          <a className="text-link" {...pluginLink}>{escapeControl(moduleLabel(provider.module ?? "", true))}</a>
+          <a className="text-link" {...pluginLink}>{escapeControl(moduleLabel(provider.module ?? "", true, module.name))}</a>
         ) : (
-          <span>{escapeControl(provider.module ?? "—")}</span>
+          <span>{escapeControl(moduleLabel(provider.module ?? "—", false, module?.name))}</span>
         )}
         {module?.waiting && <> · <State tone="amber">Waiting for plugin</State></>}
         {status && !module?.waiting && (
@@ -1551,7 +1551,7 @@ function LookupIdentity({
       </Identity>
       {module?.waiting && (
         <Note severity="warning" title="Waiting for its plugin" action={<HeaderLink label="Open plugin" link={pluginLink} />}>
-          <p>{whyWaiting(module.waiting)}</p>
+          <p>{whyWaiting(module.waiting, { module: module.id, name: module.name })}</p>
           <p>New names aren’t looked up until the plugin is back.</p>
         </Note>
       )}

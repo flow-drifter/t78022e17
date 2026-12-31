@@ -34,7 +34,17 @@ async fn upload_use_replace_remove_and_upload_again() {
         (&summary["replaces"], &summary["already_installed"]),
         (&Value::Null, &json!(false))
     );
+    assert_eq!(summary["name"], "Example list");
+    assert_eq!(c.plugin().await["name"], "Example list");
     let modules = c.get("/download-modules").await;
+    let name = |id: &str| {
+        let mut all = modules.as_array().unwrap().iter();
+        all.find(|m| m["id"] == id).unwrap()["name"].clone()
+    };
+    assert_eq!(
+        (name("example_list"), name("http")),
+        (json!("Example list"), json!("Web address"))
+    );
     let module = modules
         .as_array()
         .unwrap()
@@ -116,6 +126,12 @@ async fn upload_use_replace_remove_and_upload_again() {
         c.plugin().await["waiting"],
         "the plugin \"example_list\" was removed"
     );
+    until("the alert that names the plugin", async || {
+        let key = "plugin_missing:example_list";
+        let alert = c.state.alerts.get_by_key(key).await.unwrap();
+        alert.is_some_and(|a| a.title == "Plugin Example list can't run: 1 feed provider waits for it")
+    })
+    .await;
     let (status, _) = c
         .send(Method::POST, "/feed-providers/list/check", json!({}))
         .await;

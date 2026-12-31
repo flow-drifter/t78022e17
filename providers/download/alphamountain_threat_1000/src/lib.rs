@@ -187,6 +187,10 @@ impl DownloadModule for Module {
         "alphamountain_threat_1000"
     }
 
+    fn display_name(&self) -> Option<&str> {
+        Some("alphaMountain")
+    }
+
     fn config_schema(&self) -> schemars::Schema {
         picket_provider_sdk::download::schema_of::<Config>()
     }

@@ -97,6 +97,19 @@ mod common {
         }
     }
 
+    /// A module's name for people: 1 to 128 characters without control characters, and no space around it.
+    pub fn check_module_name(name: &str) -> Result<(), String> {
+        let fits = !name.is_empty() && name.trim() == name && name.chars().count() <= 128;
+        if fits && !name.chars().any(char::is_control) {
+            Ok(())
+        } else {
+            Err(
+                "the module's name must be 1 to 128 characters without control characters or space around it"
+                    .into(),
+            )
+        }
+    }
+
     /// A provider's category, as for feeds (feeds.md §1); default for lookup providers:
     /// `security` (providers.md §4). Same values and JSON as core's feed category.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -214,6 +227,16 @@ mod common {
             assert!(check_module_id(&"a".repeat(65)).is_err());
             assert!(check_module_id(&"a".repeat(64)).is_ok());
             assert!(check_module_id("third_party_2").is_ok());
+        }
+
+        #[test]
+        fn module_names() {
+            for bad in ["", " ", "GitHub ", "two\nlines", &"ü".repeat(129)] {
+                assert!(check_module_name(bad).is_err(), "{bad:?}");
+            }
+            for good in ["GitHub", "Überblick 24", &"ü".repeat(128)] {
+                check_module_name(good).unwrap();
+            }
         }
     }
 }

@@ -2246,6 +2246,20 @@ const pluginOf = (alert: Alert) =>
   (asRecord(alert.details).runs === "built_in" ? undefined : recordedIdOf(alert, "built_in_module", "module")) ??
   recordedIdOf(alert, "feed_provider_down", "plugin_in_place_of");
 
+/** A plugin by its name, once it is known. */
+function usePluginName(module: string | undefined): string {
+  return usePlugins({ enabled: module !== undefined }).data?.items.find((p) => p.module === module)?.name ?? module ?? "";
+}
+
+function AlertPluginRow({ module, go }: Readonly<{ module: string; go: Go }>) {
+  const name = usePluginName(module);
+  return <LinkRow go={go} page="plugins" id={module} label={escapeControl(name)} meta="Plugin" icon={<Puzzle size={16} />} />;
+}
+
+function AlertPluginInPlace({ module }: Readonly<{ module: string }>) {
+  return <PluginInPlace name={usePluginName(module)} />;
+}
+
 /** The providers of a `plugin_missing` alert. Only the plugin itself says whether they are of feeds or of lookups. */
 function WaitingProviderRows({ alert, go }: Readonly<{ alert: Alert; go: Go }>) {
   const plugins = usePlugins();
@@ -2288,6 +2302,7 @@ function AlertRelatedItems({
   const hasNetwork = Boolean(alert.edge && networkId);
   const queueId = recordedIdOf(alert, "sqs_queue_down", "queue");
   const groupId = recordedIdOf(alert, "edge_upstream_down", "key");
+  const plugin = pluginOf(alert);
   const hasRelated = Boolean(
     alert.edge ||
       hasNetwork ||
@@ -2298,14 +2313,14 @@ function AlertRelatedItems({
       isCrosscheckPaused ||
       alert.feed ||
       alert.feed_provider ||
-      pluginOf(alert) ||
+      plugin ||
       alert.kind === "safety_check_incomplete",
   );
   if (!hasRelated) return null;
   const inPlaceOf = recordedIdOf(alert, "feed_provider_down", "plugin_in_place_of");
   return (
     <Section title="Related">
-      {inPlaceOf && <PluginInPlace module={inPlaceOf} />}
+      {inPlaceOf && <AlertPluginInPlace module={inPlaceOf} />}
       {alert.edge && <GatewayRelatedRow edgeId={alert.edge} edges={edges} go={go} />}
       {alert.edge && networkId && <AlertNetworkLinkRow edgeId={alert.edge} networkId={networkId} go={go} />}
       {alert.bundle && (
@@ -2336,9 +2351,7 @@ function AlertRelatedItems({
       {alert.feed_provider && (
         <VerifiedEntityRow kind="feed-providers" id={alert.feed_provider} page="providers" meta="Feed provider" icon={<FolderGit2 size={16} />} go={go} />
       )}
-      {pluginOf(alert) && (
-        <LinkRow go={go} page="plugins" id={pluginOf(alert)} label={escapeControl(pluginOf(alert) ?? "")} meta="Plugin" icon={<Puzzle size={16} />} />
-      )}
+      {plugin && <AlertPluginRow module={plugin} go={go} />}
       {alert.kind === "plugin_missing" && <WaitingProviderRows alert={alert} go={go} />}
       {alert.kind === "feed_added" && alert.feed_provider && (
         <LinkRow

@@ -34,12 +34,14 @@ const jsonText = (value: unknown) => (typeof value === "string" ? value : JSON.s
 const settingRows = (settings: readonly [string, unknown][]) =>
   settings.map(([key, value]) => ({ label: escapeControl(key), value: escapeControl(jsonText(value)) }));
 
+type Waiting = { module?: string; name?: string | null };
+
 /** The settings of a provider whose plugin can't check a change now. */
-export function WaitingSettings({ config, waiting, action }: Readonly<{ config: Record<string, unknown>; waiting: string; action?: ReactNode }>) {
+export function WaitingSettings({ config, waiting, plugin, action }: Readonly<{ config: Record<string, unknown>; waiting: string; plugin: Waiting; action?: ReactNode }>) {
   return (
     <>
       <Note title="Plugin settings can't be changed now" action={action}>
-        <p>{whyWaiting(waiting)} The plugin has to check every change of these settings.</p>
+        <p>{whyWaiting(waiting, plugin)} The plugin has to check every change of these settings.</p>
       </Note>
       <FactList rows={settingRows(Object.entries(config))} />
     </>
@@ -47,10 +49,10 @@ export function WaitingSettings({ config, waiting, action }: Readonly<{ config: 
 }
 
 /** The same for a plugin in the place of a built-in module, whose own version can take the provider over. */
-export function WaitingInPlace({ waiting, action }: Readonly<{ waiting: string; action?: ReactNode }>) {
+export function WaitingInPlace({ waiting, plugin, action }: Readonly<{ waiting: string; plugin: Waiting; action?: ReactNode }>) {
   return (
     <Note severity="warning" title="Neither the plugin nor Picket's own version runs" action={action}>
-      <p>{whyWaiting(waiting)} You can change the settings to what Picket&rsquo;s own version takes, and then go back to it.</p>
+      <p>{whyWaiting(waiting, plugin)} You can change the settings to what Picket&rsquo;s own version takes, and then go back to it.</p>
     </Note>
   );
 }

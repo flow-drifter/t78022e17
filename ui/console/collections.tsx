@@ -163,7 +163,7 @@ function catalogTable(data: Data, page: keyof typeof catalogPages): Table {
       });
       return {
         id: item.id,
-        search: [item.name, item.id, preset, ...cells.map((c) => c.key)].join(" "),
+        search: [item.name, item.id, preset, item.values.source, item.values.module, ...cells.map((c) => c.key)].join(" "),
         tags: [page === "providers" ? enabledLabel(item) : value(item, key)],
         values: { type: [value(item, key)], preset: [preset] },
         cells: [nameCell(item.name, <Icon />), ...(withPreset ? [cell(preset)] : []), ...cells],
@@ -693,11 +693,11 @@ function pluginsTable(data: Data): Table {
       return {
         id: p.id,
         tags: [status],
-        search: [p.name, p.version, status, providers].join(" "),
+        search: [p.name, p.module, p.version, status, providers].join(" "),
         cells: [
           nameCell(p.name, <icons.plugins />),
           cell(p.version),
-          cell(status, <><PluginState plugin={p} />{p.waiting && <small className="under plugin-reason">{whyWaiting(p.waiting, p.module)}</small>}</>),
+          cell(status, <><PluginState plugin={p} />{p.waiting && <small className="under plugin-reason">{whyWaiting(p.waiting, { ...p, own: true })}</small>}</>),
           cell(providers),
           timeCell(p.uploaded_at, relativeTime(p.uploaded_at, undefined, { inline: true })),
         ],

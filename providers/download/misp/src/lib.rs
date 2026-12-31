@@ -337,6 +337,10 @@ impl DownloadModule for Module {
         "misp"
     }
 
+    fn display_name(&self) -> Option<&str> {
+        Some("MISP")
+    }
+
     fn config_schema(&self) -> schemars::Schema {
         schema_of::<Config>()
     }

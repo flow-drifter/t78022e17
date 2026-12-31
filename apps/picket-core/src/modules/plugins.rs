@@ -53,6 +53,17 @@ pub struct Row {
     pub removed: bool,
 }
 
+impl Row {
+    /// The module's name for people, if it says one.
+    pub fn name(&self) -> Option<&str> {
+        let lookup = self.lookup.as_ref().and_then(|d| d.name.as_deref());
+        self.description
+            .as_ref()
+            .and_then(|d| d.name.as_deref())
+            .or(lookup)
+    }
+}
+
 pub fn rows(conn: &Connection) -> Result<Vec<Row>> {
     let mut st = conn.prepare(
         "SELECT module, identity, description_json, version, protocol, file_name, size, uploaded_at,
@@ -193,6 +204,7 @@ pub(super) fn bytes(r: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Ve
 fn undescribed(module: &str) -> ModuleDescription {
     ModuleDescription {
         id: module.to_owned(),
+        name: None,
         config_schema: json!({"type": "object"}),
         // Their bodies are kept for it.
         receives_sqs_messages: true,

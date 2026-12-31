@@ -22,6 +22,7 @@ import { useSecrets, useSettings } from "@/api/queries/core";
 import { useEdges, usePendingEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { usePlugins } from "@/api/queries/plugins";
+import { useLookupModules } from "@/api/queries/lookups";
 import {
   useKnownDevices,
   useUnifiBindings,
@@ -220,6 +221,7 @@ function LiveFinder({
   const storesQuery = useEntities("trust-stores");
   const queuesQuery = useEntities("sqs-queues");
   const pluginsQuery = usePlugins();
+  const lookupModulesQuery = useLookupModules();
   const alerts = alertsQuery.data?.items;
   const results = useMemo(
     () =>
@@ -247,6 +249,7 @@ function LiveFinder({
             proxies: proxiesQuery.data,
             queues: queuesQuery.data,
             plugins: pluginsQuery.data?.items,
+            lookupModules: lookupModulesQuery.data,
           }),
     [
       chosen,
@@ -273,6 +276,7 @@ function LiveFinder({
       proxiesQuery.data,
       queuesQuery.data,
       pluginsQuery.data,
+      lookupModulesQuery.data,
     ],
   );
 

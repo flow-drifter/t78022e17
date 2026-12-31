@@ -347,6 +347,10 @@ pub struct Normalized {
 #[async_trait::async_trait]
 pub trait DownloadModule: Send + Sync {
     fn id(&self) -> &str;
+    /// Its name for people. Without one the console shows the id.
+    fn display_name(&self) -> Option<&str> {
+        None
+    }
     /// Schema of a feed provider's `config`.
     fn config_schema(&self) -> schemars::Schema;
     /// The URL prefix all files of a provider with this config are under, so the UI can warn

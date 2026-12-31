@@ -42,8 +42,8 @@ export function DemoPluginUpload({
       uploads={uploads}
       maxSize={plugins.maxSize}
       replacing={replacing}
-      onInstalled={({ module, version }: PluginSummary) => {
-        changed(`Installed ${module} ${version}`);
+      onInstalled={({ module, name, version }: PluginSummary) => {
+        changed(`Installed ${name ?? module} ${version}`);
         installed?.();
         go("plugins", module);
       }}
@@ -65,7 +65,7 @@ export function PluginDetails({ plugin, ctx }: Readonly<{ plugin: Data["plugins"
       remove={(providers) => {
         demo.plugins.remove(plugin.module);
         if (providers.length === 0) go("plugins");
-        changed(plugin.built_in ? `Picket's own ${plugin.module} runs again` : `Removed ${plugin.module}`);
+        changed(plugin.built_in ? `Picket's own ${plugin.module} runs again` : `Removed ${plugin.name}`);
         return Promise.resolve();
       }}
       lookBack={() => Promise.resolve(demo.plugins.lookBack(plugin.module))}
@@ -98,7 +98,7 @@ export function DemoPluginSettings({
 }: Readonly<{ isNew: boolean; module: string; waiting: string | null | undefined; value: string; ctx: Ctx; renderSecret: SecretPicker; onChange: (next: string) => void }>) {
   const { config, draft = NO_EDITS } = parsePluginValue(value);
   if (waiting) {
-    return <WaitingSettings config={config} waiting={waiting} action={<HeaderLink label="Open plugin" link={ctx.go.link("plugins", module)} />} />;
+    return <WaitingSettings config={config} waiting={waiting} plugin={{ module, name: ctx.data.plugins.find((p) => p.module === module)?.name }} action={<HeaderLink label="Open plugin" link={ctx.go.link("plugins", module)} />} />;
   }
   return (
     <PluginSettings

@@ -4,8 +4,20 @@ import { formatBytes } from "./format";
 import { onlySettings, pluginFields } from "./plugin-config";
 import { escapeControl } from "./text";
 
-/** A module as lists and choices name it. */
-export const moduleLabel = (module: string, plugin: boolean | undefined) => (plugin ? `${module} · plugin` : module);
+/** A module as lists name it: by its name for people, or by its id if it says none. */
+export const moduleLabel = (module: string, plugin: boolean | undefined, name?: string | null) =>
+  `${name ?? module}${plugin ? " · plugin" : ""}`;
+
+type Labelled = Pick<ModuleInfo, "id" | "name" | "plugin">;
+
+/** Modules to choose from. Those with the same name show their id too. */
+export function moduleChoices(modules: readonly Labelled[]) {
+  const nameOf = (m: Labelled) => m.name ?? m.id;
+  return modules.map((m) => {
+    const twice = modules.some((other) => other !== m && nameOf(other).toLowerCase() === nameOf(m).toLowerCase());
+    return { value: m.id, label: escapeControl(moduleLabel(m.id, m.plugin, twice ? `${nameOf(m)} (${m.id})` : m.name)) };
+  });
+}
 
 /** Whether a module's settings form comes from its description. A plugin in the place of a built-in module has that one's. */
 export const describesItself = (module: { plugin: boolean; built_in: boolean }) => module.plugin && !module.built_in;
@@ -45,11 +57,15 @@ export const hasOwnLookupForm = (module: string | undefined) => module === "dns"
 export const tooLargeText = (max: number) => `This file is too large. A plugin has at most ${formatBytes(max)}.`;
 
 /**
- * Why a plugin can't run, as a sentence. Core's reasons name the plugin; on its own page (`module`) that is left out.
+ * Why a plugin can't run, as a sentence. Core's reasons name the plugin by its id: `name` takes that place. On its own
+ * page (`own`) "can't run" is left out.
  */
-export function whyWaiting(reason: string, module?: string): string {
-  const named = module === undefined ? "" : `the plugin "${module}" can't run: `;
-  const why = named && reason.startsWith(named) ? reason.slice(named.length) : reason;
+export function whyWaiting(reason: string, plugin?: { module?: string; name?: string | null; own?: boolean }): string {
+  const id = `the plugin "${plugin?.module ?? ""}"`;
+  const start = `${id} can't run: `;
+  let why = plugin?.own && reason.startsWith(start) ? reason.slice(start.length) : reason;
+  const name = plugin?.name;
+  if (name) why = why.replace(id, () => `the plugin "${name}"`);
   return escapeControl(`${why.charAt(0).toUpperCase()}${why.slice(1)}.`);
 }
 
