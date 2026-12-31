@@ -267,7 +267,13 @@ pub fn running_provider_definition(
     modules: &crate::modules::Catalogues,
     p: &FeedProviderDef,
 ) -> Result<FeedProviderDef, String> {
-    let def = resolve_provider_definition(modules, p)?;
+    let mut def = resolve_provider_definition(modules, p)?;
+    // A plugin's provider runs with the configuration that its row has an answer for. Where the plugin
+    // has other defaults now, its own switch brings the rows in line (modules::plugins), never a load.
+    if modules.downloads.plugin(&p.module).is_some() {
+        def.config = p.config.clone();
+        return Ok(def);
+    }
     // A release whose module no longer takes what the provider sets (a setting it dropped)
     // leaves it with the last definition it ran with, as a preset it dropped does.
     if let (Err(e), Ok(_)) = (
@@ -316,6 +322,14 @@ pub fn kept_source(
     before: &FeedProviderDef,
     mut next: FeedProviderDef,
 ) -> FeedProviderDef {
+    // Without the plugin's answer about it nothing says where it leads: it is refused, or asked about.
+    let plugin = modules.downloads.plugin(&next.module);
+    if plugin
+        .as_ref()
+        .is_some_and(|p| p.described(&next.config).is_none())
+    {
+        return next;
+    }
     if before.preset != next.preset
         || before.module != next.module
         || !moves_credentials(modules, before, &next)
@@ -334,6 +348,15 @@ pub fn kept_source(
     // that host is the approval; anything else stays on it.
     let mut held = before.clone();
     held.config = layers::overlay(&before.config, &own);
+    if plugin
+        .as_ref()
+        .is_some_and(|p| p.described(&held.config).is_none())
+    {
+        // The plugin doesn't take that, so it can't say that the host is left on purpose: the save is
+        // refused with what it says of it.
+        next.config = held.config;
+        return next;
+    }
     if destination(modules, &held) != host {
         return next;
     }

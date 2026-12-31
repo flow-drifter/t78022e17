@@ -78,8 +78,7 @@ impl DownloadModule for Source {
         let list = CheckOutcome::downloaded(list.finish().await?, None, ctx.now, Value::Null);
         let mut check = ProviderCheck {
             state: Value::Null,
-            files: vec![],
-            listing: None,
+            ..Default::default()
         };
         check
             .files

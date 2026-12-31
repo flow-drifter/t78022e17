@@ -39,7 +39,7 @@ impl State {
     pub fn unchanged(&self, feeds: &[FileCheck]) -> ProviderCheck {
         ProviderCheck {
             state: serde_json::json!({"archive": self}),
-            listing: None,
+            forget_listing: !self.multi,
             files: feeds
                 .iter()
                 .map(|f| {
@@ -53,6 +53,7 @@ impl State {
                     )
                 })
                 .collect(),
+            ..Default::default()
         }
     }
 }
@@ -84,5 +85,7 @@ pub(super) async fn check(
             whole: true,
             adds: false,
         }),
+        forget_listing: !extracted.multi,
+        ..Default::default()
     })
 }

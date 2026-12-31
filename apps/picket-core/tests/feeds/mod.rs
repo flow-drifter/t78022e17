@@ -7,6 +7,7 @@ mod downloads;
 mod ingest;
 mod live_defaults;
 mod maintenance;
+mod plugins;
 mod providers;
 mod reload;
 mod review_alerts;

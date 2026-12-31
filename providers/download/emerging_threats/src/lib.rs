@@ -126,7 +126,6 @@ impl State {
         let mut remaining_bytes = bytes;
         ProviderCheck {
             state: serde_json::to_value(self).unwrap_or(Value::Null),
-            listing: None,
             files: feeds
                 .iter()
                 .map(|f| {
@@ -140,6 +139,7 @@ impl State {
                     (f.file.clone(), out)
                 })
                 .collect(),
+            ..Default::default()
         }
     }
 }
@@ -526,6 +526,7 @@ impl DownloadModule for Module {
                 whole: true,
                 adds: false,
             }),
+            ..Default::default()
         })
     }
 }

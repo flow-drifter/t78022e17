@@ -238,7 +238,13 @@ async fn open_after_recovery(
     let secrets_key =
         SecretsKey::load(data_dir).map_err(|e| failed(format!("cannot read secrets.key: {e:#}")))?;
 
+    // The plugins core knows, before anything asks for a provider's module.
     let modules = opts.modules.clone();
+    let modules = db
+        .read(move |c| crate::modules::plugins::with_stored(c, &modules))
+        .await
+        .map_err(|e| failed(format!("cannot read the plugins from core.db: {e:#}")))?;
+    let stored = modules.clone();
     let now = clock.now();
     // Also where the start finishes a restore that an earlier release began.
     let changed_release = upgraded || at.other_release;
@@ -246,7 +252,7 @@ async fn open_after_recovery(
     let refused = db
         .read(move |c| {
             let (model, unreadable) =
-                crate::config::unreadable::collect(|| crate::config::store::load_selected(c, None, &modules));
+                crate::config::unreadable::collect(|| crate::config::store::load_selected(c, None, &stored));
             let model = model?;
             if changed_release && !unreadable.is_empty() {
                 return Ok(Some(format!(
@@ -317,7 +323,7 @@ async fn open_after_recovery(
         db.clone(),
         secrets_key.map(Arc::new),
         settings,
-        opts.modules.clone(),
+        modules.clone(),
         clock.clone(),
         Arc::clone(&routes),
     );
@@ -405,7 +411,7 @@ async fn open_after_recovery(
             metrics,
             feeds: Arc::new(crate::feeds::Feeds::with_clock(
                 feed_http,
-                opts.modules.downloads.as_ref().clone(),
+                modules.downloads,
                 opts.transport.clone(),
                 clock,
             )),
@@ -413,9 +419,7 @@ async fn open_after_recovery(
             keys: crate::compiler::keyset::Keys::new(key_sets),
             compiler: Arc::default(),
             lists: crate::lists::Lists::default(),
-            lookups: Arc::new(crate::lookups::Lookups::with_registry(
-                opts.modules.lookups.clone(),
-            )),
+            lookups: Arc::new(crate::lookups::Lookups::with_registry(modules.lookups)),
             dnssec: Arc::new(crate::dnssec::Dnssec::default()),
             browser_extension: Arc::new(crate::web::browser_extension::Builds::new(
                 opts.browser_extension_dir.clone(),

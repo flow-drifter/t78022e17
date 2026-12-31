@@ -53,7 +53,7 @@ mod tests {
     #[test]
     fn ids_match_directories() {
         let r = builtin();
-        let ids: Vec<&str> = r.ids().collect();
+        let ids = r.ids();
         assert_eq!(ids, MODULE_IDS);
         assert_eq!(
             ids,
@@ -66,7 +66,7 @@ mod tests {
             ]
         );
         for id in &ids {
-            assert_eq!(r.get(id).unwrap().id(), *id);
+            assert_eq!(r.get(id).unwrap().id(), id);
         }
         for m in all_modules() {
             assert!(m.config_schema().as_object().is_some(), "{}", m.id());

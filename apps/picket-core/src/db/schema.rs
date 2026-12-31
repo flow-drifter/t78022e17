@@ -27,7 +27,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::Connection;
 
 use super::evidence::{self, HEADER_LEN, SQLITE_HEADER, side_files};
-use super::upgrade::Step;
+use super::upgrade::{Step, Table};
 use super::{DbOptions, open_connection};
 use crate::error::ExitError;
 
@@ -277,11 +277,32 @@ pub struct Schema {
 /// Version 118: `unifi_nat_rules_live` indexes the redirect rules that aren't gone.
 /// Version 119: what UniFi calls a snapshot's site now, beside the id Picket keeps
 /// (`unifi_sites.current_site_id`), and when it last changed (`renamed_at`).
+/// Version 120: the plugins (`plugins`), what they said of each provider's configuration
+/// (`feed_providers.plugin_identity`, `plugin_answer_json`), and the state a provider goes on with after
+/// an edit of its files (`feed_provider_state.state_after_edit_json`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 119,
+    version: 120,
     sql: CORE_SQL,
-    steps: &[],
+    steps: &[Step {
+        version: 119,
+        sql: include_str!("upgrades/core-119.sql"),
+        tables: &[
+            Table {
+                name: "feed_providers",
+                set: &[("plugin_identity", "NULL"), ("plugin_answer_json", "NULL")],
+                dropped: &[],
+            },
+            Table {
+                name: "feed_provider_state",
+                // The next check says it.
+                set: &[("state_after_edit_json", "NULL")],
+                dropped: &[],
+            },
+        ],
+        dropped: &[],
+        data: |_| Ok(()),
+    }],
 };
 
 /// `metrics.db`. Version 3 is the first baseline (1 and 2 were migration steps before it).
@@ -869,7 +890,9 @@ CREATE TABLE forward_zones (
 
 -- Feed providers (providers.md §2): configured instances of download modules. config_json and
 -- trigger_json hold the effective definition; intent_json what the provider sets (#70,
--- config::feed_live), preset_json the feed preset it inherits from.
+-- config::feed_live), preset_json the feed preset it inherits from. For a provider whose module is
+-- a plugin: plugin_answer_json is what the plugin said of config_json (the SDK's
+-- ConfigDescription), and plugin_identity the build that said it (plugins.identity).
 CREATE TABLE feed_providers (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -883,7 +906,19 @@ CREATE TABLE feed_providers (
     trust_store_id TEXT,
     exclude_json TEXT NOT NULL DEFAULT '[]',
     preset_json TEXT,
-    intent_json TEXT
+    intent_json TEXT,
+    plugin_identity TEXT,
+    plugin_answer_json TEXT
+) STRICT;
+
+-- The download modules that aren't part of core but programs of their own (modules::plugins).
+-- identity: which build of the program this is; description_json: what it says of itself (the
+-- SDK's ModuleDescription). A row stays while a provider names the module: it says that the module
+-- is a plugin, whether or not the program is there.
+CREATE TABLE plugins (
+    module TEXT PRIMARY KEY,
+    identity TEXT NOT NULL,
+    description_json TEXT NOT NULL
 ) STRICT;
 
 -- provider_id and file are null for a manual feed (feeds.md §1); a provider's feeds name
@@ -2079,7 +2114,10 @@ CREATE TABLE feed_provider_state (
     nudge_seq INTEGER NOT NULL DEFAULT 0,
     sqs_overflow_seq INTEGER NOT NULL DEFAULT 0,
     sqs_failures INTEGER NOT NULL DEFAULT 0,
-    sqs_retry_at TEXT
+    sqs_retry_at TEXT,
+    -- What replaces state_json at an edit of `files` or `exclude`, if anything does
+    -- (the SDK's `ProviderCheck::state_after_edit`).
+    state_after_edit_json TEXT
 ) STRICT;
 
 -- Pending matched SQS messages persisted atomically before SQS deletion for providers whose
@@ -3170,6 +3208,7 @@ mod tests {
         "lookup_verdicts",
         "manual_files",
         "metric_outbox",
+        "plugins",
         "policy_drops",
         "preset_pending",
         "profile_trials",

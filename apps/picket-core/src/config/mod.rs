@@ -48,7 +48,67 @@ pub use validate::Issue;
 #[derive(Clone, Debug)]
 pub struct Seen(Arc<watch::Sender<u64>>);
 
+/// Most configurations that a save has plugins describe before it is given up.
+const MOST_QUESTIONS: usize = 16;
+
+fn too_many_questions() -> CoreError {
+    CoreError::Unavailable(
+        "the plugin would have to check too many settings for this: change fewer at once".into(),
+    )
+}
+
+/// A change to apply: from the model it finds, or once more after a plugin was asked about it
+/// ([`picket_download::plugin::unasked`]), if the configuration is still at that revision.
+enum Attempt<F> {
+    First(F),
+    Again(Op, i64),
+}
+
+/// What a save had plugins describe. Refusals count for that save alone, however it ends: a refusal may
+/// have been the plugin's bad moment.
+struct Asked<'a> {
+    registry: &'a picket_download::Registry,
+    questions: Vec<picket_download::plugin::Question>,
+}
+
+impl<'a> Asked<'a> {
+    fn new(registry: &'a picket_download::Registry) -> Self {
+        Self {
+            registry,
+            questions: Vec::new(),
+        }
+    }
+
+    fn has_room(&self, more: &[picket_download::plugin::Question]) -> bool {
+        self.questions.len().saturating_add(more.len()) <= MOST_QUESTIONS
+    }
+
+    async fn ask(&mut self, questions: Vec<picket_download::plugin::Question>) {
+        let from = self.questions.len();
+        self.questions.extend(questions);
+        self.registry
+            .ask(self.questions.get(from..).unwrap_or_default())
+            .await;
+    }
+}
+
+impl Drop for Asked<'_> {
+    fn drop(&mut self) {
+        for q in &self.questions {
+            if let Some(plugin) = self.registry.plugin(&q.module) {
+                plugin.forget_refusal(&q.config);
+            }
+        }
+    }
+}
+
+enum Tried<T, F, R> {
+    Done(T),
+    Ask(Vec<picket_download::plugin::Question>, Attempt<F>, R),
+}
+
 /// A change [`ConfigStore::preview`] runs.
+#[derive(Clone)]
 pub enum Proposed {
     Entity(EntityKind, Op),
     /// A settings patch, as `PUT settings` takes it.
@@ -546,69 +606,121 @@ impl ConfigStore {
         edit: impl FnOnce(&Model) -> CoreResult<Option<Op>> + Send + 'static,
         read: impl FnOnce(&rusqlite::Transaction<'_>, &Outcome) -> CoreResult<T> + Send + 'static,
     ) -> CoreResult<Option<(Outcome, T)>> {
-        let p = self.publisher();
-        let modules = self.modules.clone();
-        let clock = self.clock.clone();
-        let edge_key_locks = self.edge_key_locks.clone();
-        let check = self.change_check.clone();
-        self.db
-            .write(move |c| {
-                let tx = c.transaction()?;
-                // The model on both sides of the change, for what it sets in motion
-                // (`edges::effects`).
-                let before = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
-                let Some(op) = edit(&before)? else {
-                    return Ok(None);
-                };
-                let edge_key_lock = if kind == EntityKind::Edge {
-                    match &op {
-                        Op::Update(id, _) | Op::Delete(id) => Some(edge_key_locks.get(id)),
-                        Op::Create(_) => None,
+        let mut attempt = (Attempt::First(edit), read);
+        let mut asked = Asked::new(&self.modules.downloads);
+        loop {
+            let (change, read) = attempt;
+            let p = self.publisher();
+            let modules = self.modules.clone();
+            let clock = self.clock.clone();
+            let edge_key_locks = self.edge_key_locks.clone();
+            let check = self.change_check.clone();
+            let actor = actor.clone();
+            let tried = self
+                .db
+                .write(move |c| {
+                    let tx = c.transaction()?;
+                    // The model on both sides of the change, for what it sets in motion
+                    // (`edges::effects`).
+                    let before = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
+                    let revision = store::revision(&tx)?;
+                    let op = match change {
+                        Attempt::First(edit) => match edit(&before)? {
+                            Some(op) => op,
+                            None => return Ok(Tried::Done(None)),
+                        },
+                        Attempt::Again(op, from) if from == revision => op,
+                        Attempt::Again(..) => {
+                            return Err(CoreError::ConflictCode(
+                                "plugin_changed",
+                                "the configuration changed while the plugin was asked: save again".into(),
+                            ));
+                        }
+                    };
+                    let edge_key_lock = if kind == EntityKind::Edge {
+                        match &op {
+                            Op::Update(id, _) | Op::Delete(id) => Some(edge_key_locks.get(id)),
+                            Op::Create(_) => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let edge_key_guard = edge_key_lock
+                        .as_ref()
+                        .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner));
+                    let (applied, unasked) = picket_download::plugin::unasked(|| {
+                        store::apply_selected(&tx, clock.now(), kind, op.clone(), &actor, opts, &modules)
+                    });
+                    // Any other change leaves the providers' configurations alone.
+                    if kind == EntityKind::FeedProvider && !unasked.is_empty() {
+                        return Ok(Tried::Ask(unasked, Attempt::Again(op, revision), read));
                     }
-                } else {
-                    None
-                };
-                let edge_key_guard = edge_key_lock
-                    .as_ref()
-                    .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner));
-                let mut out = store::apply_selected(&tx, clock.now(), kind, op, &actor, opts, &modules)?;
-                let after = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
-                run_check(&check, &tx, &before, &after)?;
-                let read = read(&tx, &out)?;
-                tx.commit()?;
-                drop(edge_key_guard);
-                p.publish(c, None);
-                out.models = Some(std::sync::Arc::new((before, after)));
-                Ok::<_, CoreError>(Some((out, read)))
-            })
-            .await
+                    let mut out = applied?;
+                    let after = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
+                    run_check(&check, &tx, &before, &after)?;
+                    let read = read(&tx, &out)?;
+                    tx.commit()?;
+                    drop(edge_key_guard);
+                    p.publish(c, None);
+                    out.models = Some(std::sync::Arc::new((before, after)));
+                    Ok::<_, CoreError>(Tried::Done(Some((out, read))))
+                })
+                .await;
+            match tried {
+                Ok(Tried::Ask(questions, again, read)) if asked.has_room(&questions) => {
+                    asked.ask(questions).await;
+                    attempt = (again, read);
+                }
+                Ok(Tried::Ask(..)) => return Err(too_many_questions()),
+                Ok(Tried::Done(out)) => return Ok(out),
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Runs a proposed change in a transaction that is rolled back, for a query preview: the
     /// model after it, or the refusal a write would get. Nothing is changed or published.
     pub async fn preview(&self, proposed: Proposed, opts: store::SaveOpts) -> CoreResult<Model> {
-        let modules = self.modules.clone();
-        let clock = self.clock.clone();
-        let check = self.change_check.clone();
-        self.db
-            .write(move |c| {
-                let tx = c.transaction()?;
-                let before = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
-                let (now, actor) = (clock.now(), Actor::ui(None));
-                match proposed {
-                    Proposed::Entity(kind, op) => {
-                        store::apply_selected(&tx, now, kind, op, &actor, opts, &modules)?;
+        let mut asked = Asked::new(&self.modules.downloads);
+        loop {
+            let modules = self.modules.clone();
+            let clock = self.clock.clone();
+            let check = self.change_check.clone();
+            let proposed = proposed.clone();
+            let tried = self
+                .db
+                .write(move |c| {
+                    let tx = c.transaction()?;
+                    let before = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
+                    let (now, actor) = (clock.now(), Actor::ui(None));
+                    let (applied, unasked) = picket_download::plugin::unasked(|| match proposed {
+                        Proposed::Entity(kind, op) => {
+                            store::apply_selected(&tx, now, kind, op, &actor, opts, &modules).map(|_| ())
+                        }
+                        Proposed::Settings(patch) => {
+                            store::apply_settings_from(&tx, now, &patch, &actor, false, None, &modules)
+                                .map(|_| ())
+                        }
+                    });
+                    if !unasked.is_empty() {
+                        return Ok(Err(unasked));
                     }
-                    Proposed::Settings(patch) => {
-                        store::apply_settings_from(&tx, now, &patch, &actor, false, None, &modules)?;
-                    }
+                    applied?;
+                    // Dropped, so rolled back.
+                    let after = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
+                    run_check(&check, &tx, &before, &after)?;
+                    Ok::<_, CoreError>(Ok(after))
+                })
+                .await;
+            match tried {
+                Ok(Err(questions)) if asked.has_room(&questions) => {
+                    asked.ask(questions).await;
                 }
-                // Dropped, so rolled back.
-                let after = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
-                run_check(&check, &tx, &before, &after)?;
-                Ok(after)
-            })
-            .await
+                Ok(Err(_)) => return Err(too_many_questions()),
+                Ok(Ok(after)) => return Ok(after),
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Runs `f` in a config transaction and publishes the change (feeds core adds or removes

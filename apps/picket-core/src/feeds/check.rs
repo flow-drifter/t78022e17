@@ -628,11 +628,17 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
     if !pdef.enabled {
         return Ok(());
     }
-    let module = state
-        .feeds
-        .registry()
-        .get(&pdef.module)
+    let modules = state.config.modules.as_of_now();
+    let module = modules
+        .downloads
+        .runnable(&pdef.module)
         .ok_or_else(|| anyhow!("{:?} is not a download module", pdef.module))?;
+    let Ok(module) = module else {
+        // Its plugin went after this check was started: nothing is recorded, and what asked for the
+        // check stays.
+        state.feeds.want_now(provider, cause);
+        return Ok(());
+    };
     // Before the time it vouches for.
     let (last_step, wrong_after) = (state.clock.last_step().0, state.clock.wrong_after());
     let now = state.clock.now();
@@ -782,7 +788,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
         pstate.last_ok_at,
         generations.route,
         provider_store.clone(),
-        true,
+        Some(module.pause_scope(&pdef.config)),
     )
     .await;
     let (ctx, cfg, redactor) = match prepared {
@@ -810,6 +816,8 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                 &befores,
                 &mut held,
                 Finish {
+                    modules,
+                    module,
                     cause,
                     now,
                     enabled,
@@ -857,10 +865,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
     let state_in = pstate.state.clone();
     let m = module.clone();
     let key = format!("feed:{}", pdef.module);
-    let (s2, scope) = (
-        state.clone(),
-        state.feeds.registry().pause_scope(&pdef.module, &pdef.config),
-    );
+    let (s2, scope) = (state.clone(), module.pause_scope(&pdef.config));
     let own = check_deadline(checks.len());
     let room_left = room(state);
     let of_check = bounds.clone();
@@ -958,7 +963,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
     release.lane_done();
     let Some(joined) = joined else {
         tracing::info!(provider = %provider, "the feed provider was edited, disabled or deleted during the check; the check ended");
-        let scope = state.feeds.registry().pause_scope(&pdef.module, &pdef.config);
+        let scope = module.pause_scope(&pdef.config);
         keep_pause(state, &scope).await;
         return Ok(());
     };
@@ -1036,6 +1041,8 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
         &befores,
         &mut held,
         Finish {
+            modules,
+            module,
             cause,
             now,
             enabled,
@@ -1115,6 +1122,9 @@ struct Fetched {
 
 /// What [`finish`] stores.
 struct Finish {
+    /// Those the check began with, whatever the registry has by now, and the provider's.
+    modules: crate::modules::Catalogues,
+    module: std::sync::Arc<dyn DownloadModule>,
     cause: Cause,
     now: Timestamp,
     /// The feeds that were on when the check began.
@@ -1149,6 +1159,8 @@ async fn finish(
     fin: Finish,
 ) -> Result<()> {
     let Finish {
+        modules,
+        module,
         cause,
         now,
         enabled,
@@ -1184,7 +1196,11 @@ async fn finish(
         None => (outcome, None),
     };
     let mut fetched: Vec<Fetched> = fetched.into_iter().collect();
-    let gens = Gens {
+    let mut gens = Gens {
+        modules,
+        module,
+        forget_listing: false,
+        state_after_edit: None,
         enabled,
         provider_gen,
         list_gen,
@@ -1314,6 +1330,8 @@ async fn finish(
                 l.files.retain(|f| !f.trim().is_empty());
                 l
             });
+            gens.forget_listing = pc.forget_listing;
+            gens.state_after_edit = pc.state_after_edit;
             (Some(pc.state), listing, results)
         }
     };
@@ -1339,6 +1357,11 @@ async fn finish(
 
 /// What a check read of its provider, for the transactions that store it.
 struct Gens {
+    modules: crate::modules::Catalogues,
+    module: std::sync::Arc<dyn DownloadModule>,
+    /// [`ProviderCheck::forget_listing`] and [`ProviderCheck::state_after_edit`].
+    forget_listing: bool,
+    state_after_edit: Option<Value>,
     enabled: BTreeSet<String>,
     provider_gen: Option<i64>,
     list_gen: Option<i64>,
@@ -1383,6 +1406,10 @@ async fn finish_feeds(
     let provider = pdef.id.clone();
     let now_done = state.clock.now();
     let Gens {
+        modules,
+        module,
+        forget_listing,
+        state_after_edit,
         mut enabled,
         provider_gen,
         list_gen,
@@ -1409,7 +1436,7 @@ async fn finish_feeds(
     // A rate limit or server cooldown anywhere pauses the provider's scope (providers.md §2):
     // the latest deadline, kept whole however long past an hour, held to `MAX_COOLDOWN` from now
     // (not from the check's start, which would cut a long cooldown received later short).
-    let scope = state.feeds.registry().pause_scope(&pdef.module, &pdef.config);
+    let scope = module.pause_scope(&pdef.config);
     let max = picket_api::time::saturating_add(now_done, crate::modules::download::dates::MAX_COOLDOWN);
     let pause = whole
         .as_ref()
@@ -1465,18 +1492,16 @@ async fn finish_feeds(
             .threshold(crate::alerts::delayed::FEED_PROVIDER_DOWN)
     };
     let has_globs = pdef.has_globs();
-    let module = state.feeds.registry().get(&pdef.module);
-    let receives_sqs_messages = module.as_ref().is_some_and(|m| m.receives_sqs_messages());
-    let retain_listing = pstate_new
-        .as_ref()
-        .is_none_or(|new_state| module.as_ref().is_none_or(|m| m.retain_listing(new_state)));
-    let singleton = module.as_ref().and_then(|m| m.fixed_file_for(&pdef.config));
+    let receives_sqs_messages = module.receives_sqs_messages();
+    let retain_listing = !forget_listing;
+    let singleton = module.fixed_file_for(&pdef.config);
     // Auto-probe newly matched files (or retry-due ones without a format) for entries that omit
     // `format`, using either the fresh listing or the cached stored listing so
     // unchanged repositories and >50-file batches never stall discovery.
     let mut probed_detected = false;
     let mut cap = (state.settings().feeds.max_per_provider as usize).min(50);
-    if let Some(m) = module.as_ref().filter(|_| !fetched.is_empty()) {
+    if !fetched.is_empty() {
+        let m = &module;
         let undetected = |f: &&Fetched| {
             let template = super::select::selects(pdef, m.as_ref(), &f.file);
             template.is_some_and(|t| !super::select::has_format(t.as_ref()))
@@ -1491,15 +1516,14 @@ async fn finish_feeds(
         }
     }
     let whole_failed = whole.is_some();
-    if let Some(m) = &module
-        && !whole_failed
-        && super::select::entries(pdef, m.as_ref())
+    if !whole_failed
+        && super::select::entries(pdef, module.as_ref())
             .iter()
             .any(|(_, t)| t.as_ref().and_then(|t| t.get("format")).is_none())
     {
         let effective_listing = match &listing {
             Some(l) => Some(l.clone()),
-            None if retain_listing && m.can_list(&pdef.config) => {
+            None if retain_listing && module.can_list(&pdef.config) => {
                 let pid_l = provider.clone();
                 state
                     .db
@@ -1510,7 +1534,7 @@ async fn finish_feeds(
             }
             None => None,
         };
-        if let Some(sel) = super::select::selected(pdef, m.as_ref(), effective_listing.as_ref()) {
+        if let Some(sel) = super::select::selected(pdef, module.as_ref(), effective_listing.as_ref()) {
             let existing_files: BTreeSet<String> = state
                 .feeds
                 .provider_feeds(&provider)
@@ -1567,7 +1591,7 @@ async fn finish_feeds(
             let retry_probe = retry_probe.into_iter().map(|(_, file)| file);
             let to_probe: Vec<String> = fresh_probe.into_iter().chain(retry_probe).take(cap).collect();
             if !to_probe.is_empty() {
-                match probe(state, pdef, &to_probe, provider_gen, Some(&bounds)).await {
+                match probe(state, pdef, &module, &to_probe, provider_gen, Some(&bounds)).await {
                     Ok(probes) => {
                         probed_detected |= probes.iter().any(|(p, _)| p.outcome == "detected");
                         fetched.extend(probes.into_iter().filter_map(|(_, f)| f));
@@ -1593,12 +1617,12 @@ async fn finish_feeds(
         .threshold(crate::alerts::delayed::FEED_FILES_FAILING);
     let (pdef2, module2) = (pdef.clone(), module.clone());
     let pstate_json = pstate_new.as_ref().map(Value::to_string);
+    let after_edit_json = state_after_edit.as_ref().map(Value::to_string);
     let alerts = state.alerts.clone();
     let p = provider.clone();
     let pname = pdef.name.clone();
     let scope2 = scope.clone();
     let incomplete2 = incomplete.clone();
-    let modules = state.config.modules.clone();
     let clock = state.clock.clone();
     let commit_alerts = alerts.clone();
     let stored = state
@@ -1625,8 +1649,8 @@ async fn finish_feeds(
                 )?;
                 if let Some(s) = pstate_json.as_ref().filter(|_| selection_ok) {
                     tx.execute(
-                        "UPDATE feed_provider_state SET state_json = ?2 WHERE provider_id = ?1",
-                        rusqlite::params![p, s],
+                        "UPDATE feed_provider_state SET state_json = ?2, state_after_edit_json = ?3 WHERE provider_id = ?1",
+                        rusqlite::params![p, s, after_edit_json],
                     )?;
                 }
                 // Whether a listing finished, as `applied` may be the stored one's.
@@ -1640,7 +1664,7 @@ async fn finish_feeds(
                         &p,
                         listing,
                         retain_listing,
-                        singleton,
+                        singleton.as_deref(),
                     )? {
                         Some(a) => {
                             listed = true;
@@ -1700,7 +1724,7 @@ async fn finish_feeds(
                     alerts.refresh_open_in(tx, &spec, &mut ch)?;
                 }
                 if selection_ok {
-                    let spec = files_failing_spec(tx, &pdef2, module2.as_deref(), files_delay)?;
+                    let spec = files_failing_spec(tx, &pdef2, module2.as_ref(), files_delay)?;
                     let key = format!("feed_files_failing:{p}");
                     match spec {
                         Some(spec) if crate::alerts::Alerts::is_open_in(tx, &key)? => {
@@ -2087,10 +2111,9 @@ const MAX_FAILING_FILES: usize = 10;
 fn files_failing_spec(
     tx: &rusqlite::Transaction<'_>,
     pdef: &FeedProviderDef,
-    module: Option<&dyn crate::modules::download::DownloadModule>,
+    m: &dyn DownloadModule,
     delay: Duration,
 ) -> Result<Option<RaiseSpec>> {
-    let Some(m) = module else { return Ok(None) };
     let formats = store::load_provider_file_formats(tx, &pdef.id)?;
     if formats.values().all(|f| f.error.is_none()) {
         return Ok(None);
@@ -2289,7 +2312,13 @@ pub async fn probe_files(
     files: &[String],
     expected_source_gen: Option<i64>,
 ) -> Result<Vec<FileFormatProbe>> {
-    let probes = probe(state, pdef, files, expected_source_gen, None).await?;
+    let module = state
+        .feeds
+        .registry()
+        .runnable(&pdef.module)
+        .ok_or_else(|| anyhow!("{:?} is not a download module", pdef.module))?
+        .map_err(anyhow::Error::msg)?;
+    let probes = probe(state, pdef, &module, files, expected_source_gen, None).await?;
     Ok(probes.into_iter().map(|(p, _)| p).collect())
 }
 
@@ -2298,6 +2327,7 @@ pub async fn probe_files(
 async fn probe(
     state: &SharedState,
     pdef: &FeedProviderDef,
+    module: &std::sync::Arc<dyn DownloadModule>,
     files: &[String],
     expected_source_gen: Option<i64>,
     check: Option<&Bounds>,
@@ -2306,13 +2336,9 @@ async fn probe(
         return Ok(Vec::new());
     }
     let keep = check.is_some();
-    let module = state
-        .feeds
-        .registry()
-        .get(&pdef.module)
-        .ok_or_else(|| anyhow!("{:?} is not a download module", pdef.module))?;
+    let module = module.clone();
     let probed_by = module.clone();
-    let scope = state.feeds.registry().pause_scope(&pdef.module, &pdef.config);
+    let scope = module.pause_scope(&pdef.config);
     if let Some(until) = state.feeds.paused_until(&scope) {
         anyhow::bail!("provider is rate-limited until {}", crate::util::ts(&until));
     }
@@ -2343,7 +2369,7 @@ async fn probe(
         pstate.last_ok_at,
         route_gen,
         provider_store.clone(),
-        true,
+        Some(scope.clone()),
     )
     .await?;
     // Archive members and probe outcomes are consumed once per filename. Keep the
@@ -2694,7 +2720,7 @@ pub(super) async fn prepare(
     last_ok: Option<Timestamp>,
     revision: super::proxy::RouteRevision,
     provider_store: std::sync::Arc<dyn crate::modules::download::store::Store>,
-    cooldown_gate: bool,
+    cooldown_scope: Option<String>,
 ) -> Result<(Ctx, Value, picket_lookup::secrets::Redactor)> {
     let settings = state.settings();
     let http = state
@@ -2736,14 +2762,13 @@ pub(super) async fn prepare(
     .with_clock(state.clock.clone())
     .with_room(room(state))
     .with_store(provider_store);
-    if !cooldown_gate {
+    let Some(scope) = cooldown_scope else {
         // A maintenance task: a cooldown it meets leaves the provider's checks alone.
         return Ok((ctx, r.config, r.redactor));
-    }
+    };
     // Every request of the check asks for a pause of the provider's scope that started
     // meanwhile (a sibling's rate limit), not only the check's start; a cooldown the module
     // meets pauses the scope at once, in memory (the check's end stores it).
-    let scope = state.feeds.registry().pause_scope(&pdef.module, &pdef.config);
     let (s2, scope2) = (state.clone(), scope.clone());
     let (s3, scope3) = (state.clone(), scope);
     let gate = crate::modules::download::ctx::CooldownGate {
@@ -3541,6 +3566,8 @@ pub async fn choose_ks(state: &SharedState) {
                 .values()
                 .filter_map(|p| p.def.clone())
                 .filter(|d| d.enabled && matches!(d.trigger, Trigger::Dynamic { .. }))
+                // One that waits for its plugin stays as it is.
+                .filter(|d| state.feeds.registry().waiting(&d.module).is_none())
                 .collect()
         })
         .unwrap_or_default();

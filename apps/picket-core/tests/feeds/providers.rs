@@ -4211,7 +4211,7 @@ async fn core_can_start_and_repair_a_legacy_provider_credential() {
         let mut db = rusqlite::Connection::open(dir.path().join("core.db")).unwrap();
         let tx = db.transaction().unwrap();
         let def = serde_json::from_value(json!({"id":"legacy","name":"Legacy","enabled":false,"module":"http","config":{"url":"https://lists.example/data","headers":{"X-Key":"legacy-value"}}})).unwrap();
-        picket_core::config::store::write_feed_provider(&tx, &def).unwrap();
+        picket_core::config::store::write_feed_provider(&tx, &Default::default(), &def).unwrap();
         tx.commit().unwrap();
     }
     let c = common::start_core_in(dir, init, Default::default()).await;

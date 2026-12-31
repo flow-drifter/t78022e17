@@ -54,9 +54,9 @@ fuzz_target!(|data: &[u8]| {
     };
     let modules = builtin();
     for id in modules.ids() {
-        if let Ok(n) = modules.normalize(id, &v) {
+        if let Ok(n) = modules.normalize(&id, &v) {
             assert!(
-                modules.normalize(id, &n.config).is_ok(),
+                modules.normalize(&id, &n.config).is_ok(),
                 "{id}: the stored form is refused"
             );
         }

@@ -24,6 +24,7 @@ impl ProviderCheck {
                 whole: false,
                 adds: true,
             }),
+            ..Self::default()
         };
         (check, download)
     }

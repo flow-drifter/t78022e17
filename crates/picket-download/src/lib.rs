@@ -11,53 +11,109 @@
 )]
 
 pub mod client;
+pub mod plugin;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use serde_json::Value;
 
 pub use picket_provider_sdk::download::*;
+pub use plugin::{Plugin, Runner};
 
-/// The download modules by id.
-#[derive(Clone)]
+/// The download modules by id: those this build links and the plugins, which may change while the
+/// host runs. All of the host shares one. A module taken from it stays usable, so a check ends with
+/// the module it began with.
 pub struct Registry {
-    modules: BTreeMap<&'static str, Arc<dyn DownloadModule>>,
+    built_in: BTreeMap<String, Arc<dyn DownloadModule>>,
+    plugins: RwLock<BTreeMap<String, Arc<Plugin>>>,
+}
+
+/// A registry of its own with the same modules.
+impl Clone for Registry {
+    fn clone(&self) -> Self {
+        Self {
+            built_in: self.built_in.clone(),
+            plugins: RwLock::new(self.plugins().clone()),
+        }
+    }
 }
 
 impl std::fmt::Debug for Registry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.modules.keys()).finish()
+        f.debug_list().entries(self.ids()).finish()
     }
 }
 
 impl Registry {
     pub fn empty() -> Self {
         Self {
-            modules: BTreeMap::new(),
+            built_in: BTreeMap::new(),
+            plugins: RwLock::default(),
         }
     }
 
     pub fn register(&mut self, module: Arc<dyn DownloadModule>) -> Result<(), String> {
-        let id = module.id();
-        picket_provider_sdk::check_module_id(id)?;
-        if self.modules.contains_key(id) {
+        let id = module.id().to_owned();
+        picket_provider_sdk::check_module_id(&id)?;
+        if self.get(&id).is_some() {
             return Err(format!("duplicate download module {id:?}"));
         }
-        self.modules.insert(id, module);
+        self.built_in.insert(id, module);
         Ok(())
+    }
+
+    fn plugins(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<String, Arc<Plugin>>> {
+        self.plugins.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Puts `plugin` in the place of the one with its id, if there is one.
+    pub fn set_plugin(&self, plugin: Arc<Plugin>) -> Result<(), String> {
+        let id = plugin.id().to_owned();
+        picket_provider_sdk::check_module_id(&id)?;
+        if self.built_in.contains_key(&id) {
+            return Err(format!("{id:?} is a built-in module"));
+        }
+        let mut plugins = self.plugins.write().unwrap_or_else(PoisonError::into_inner);
+        plugins.insert(id, plugin);
+        Ok(())
+    }
+
+    /// The plugin that is the module `id`; `None` for a built-in module too.
+    pub fn plugin(&self, id: &str) -> Option<Arc<Plugin>> {
+        self.plugins().get(id).cloned()
+    }
+
+    /// Has the plugins answer `questions` ([`plugin::unasked`]).
+    pub async fn ask(&self, questions: &[plugin::Question]) {
+        for q in questions {
+            if let Some(p) = self.plugin(&q.module) {
+                p.describe(&q.config).await;
+            }
+        }
+    }
+
+    /// Why the module `id` can't run now: it is a plugin that isn't there or doesn't work.
+    pub fn waiting(&self, id: &str) -> Option<String> {
+        self.plugin(id)?.waiting().map(str::to_owned)
+    }
+
+    /// The module `id` for a call that runs it, or why it can't run now ([`Self::waiting`]).
+    pub fn runnable(&self, id: &str) -> Option<Result<Arc<dyn DownloadModule>, String>> {
+        if let Some(plugin) = self.plugin(id) {
+            return Some(match plugin.waiting() {
+                Some(why) => Err(why.to_owned()),
+                None => Ok(plugin),
+            });
+        }
+        self.get(id).map(Ok)
     }
 
     pub fn normalize(&self, id: &str, cfg: &Value) -> Result<Normalized, String> {
         self.get(id)
-            .ok_or_else(|| {
-                format!(
-                    "{id:?} is not a download module ({})",
-                    self.ids().collect::<Vec<_>>().join(", ")
-                )
-            })?
+            .ok_or_else(|| format!("{id:?} is not a download module ({})", self.ids().join(", ")))?
             .normalize_config(cfg)
     }
 
@@ -70,12 +126,22 @@ impl Registry {
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<dyn DownloadModule>> {
-        self.modules.get(id).cloned()
+        match self.plugin(id) {
+            Some(p) => Some(p),
+            None => self.built_in.get(id).cloned(),
+        }
     }
 
     /// Module ids, sorted.
-    pub fn ids(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.modules.keys().copied()
+    pub fn ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .built_in
+            .keys()
+            .chain(self.plugins().keys())
+            .cloned()
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 }
 
@@ -123,6 +189,6 @@ mod tests {
         }
         assert!(r.register(Arc::new(Named("third_party_2"))).is_ok());
         assert!(r.register(Arc::new(Named("third_party_2"))).is_err());
-        assert_eq!(r.ids().collect::<Vec<_>>(), ["third_party_2"]);
+        assert_eq!(r.ids(), ["third_party_2"]);
     }
 }

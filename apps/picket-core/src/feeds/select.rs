@@ -120,8 +120,8 @@ fn template(p: &FeedProviderDef, m: &dyn DownloadModule, file: &str) -> Option<O
 /// The one file `p` has ([`DownloadModule::fixed_file_for`]) when it is selected without a format.
 pub(super) fn undetected_fixed_file(p: &FeedProviderDef, m: &dyn DownloadModule) -> Option<String> {
     let file = m.fixed_file_for(&p.config)?;
-    let template = selects(p, m, file)?;
-    (!has_format(template.as_ref())).then(|| file.to_owned())
+    let template = selects(p, m, &file)?;
+    (!has_format(template.as_ref())).then_some(file)
 }
 
 /// When the first explicit selection replaces the defaults, preserve the defaults that
@@ -150,7 +150,7 @@ pub(super) fn defaults_in_use(model: &Model, p: &FeedProviderDef, m: &dyn Downlo
 /// path even when its selections are globs. Other listing-capable modules must list first.
 fn files_without_listing(p: &FeedProviderDef, m: &dyn DownloadModule) -> Option<Vec<String>> {
     if m.can_list(&p.config) {
-        return m.fixed_file_for(&p.config).map(|file| vec![file.to_owned()]);
+        return m.fixed_file_for(&p.config).map(|file| vec![file]);
     }
     let mut seen = BTreeSet::new();
     Some(
@@ -304,7 +304,7 @@ pub fn new_feed_identity(
     file: &str,
     taken: &dyn Fn(&str) -> bool,
 ) -> Option<(String, String)> {
-    if m.fixed_file_for(&p.config) == Some(file) {
+    if m.fixed_file_for(&p.config).as_deref() == Some(file) {
         let name = if p.name.trim().is_empty() {
             p.id.clone()
         } else {
@@ -679,6 +679,11 @@ fn apply_selection(
     let Some(m) = model.modules.downloads.as_ref().get(&p.module) else {
         return Ok(Applied::default());
     };
+    // What a plugin selects by itself is known for this configuration only.
+    let plugin = model.modules.downloads.plugin(&p.module);
+    if plugin.is_some_and(|m| m.described(&p.config).is_none()) {
+        return Ok(Applied::default());
+    }
     let stored;
     let listing = match listing {
         Some(l) => Some(l),

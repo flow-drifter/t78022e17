@@ -40,14 +40,19 @@ async fn provider_resolved(
     // running the last definition it resolved: that is what `effective` shows.
     // What core runs when it keeps the last definition (as a load decides it): that is what
     // `effective` shows, and why, where no preset problem says it already.
-    if let Err(why) = feed_live::running_provider_definition(&m.modules, p) {
+    let running = feed_live::running_provider_definition(&m.modules, p);
+    if running.is_err() || m.modules.downloads.plugin(&p.module).is_some() {
+        let running = running.as_ref().unwrap_or(p);
         v.effective = crate::config::store::for_ui(
             EntityKind::FeedProvider,
-            serde_json::to_value(p).unwrap_or_default(),
+            serde_json::to_value(running).unwrap_or_default(),
         );
-        if v.preset_problem.is_none() && p.preset.is_some() {
-            v.preset_problem = Some(why);
-        }
+    }
+    if let Err(why) = running
+        && v.preset_problem.is_none()
+        && p.preset.is_some()
+    {
+        v.preset_problem = Some(why);
     }
     v.revision = Some(layers::revision_hex(feed_live::provider_revision(p)));
     Ok(Json(v))

@@ -1063,25 +1063,22 @@ fn api_answers() {
 /// finish, unless the whole listing kept is for the head the walk failed at.
 #[test]
 fn a_selection_edit_ends_a_failed_walks_wait_unless_the_listing_is_for_that_head() {
-    let m = Module;
     let at = Timestamp::now();
-    let state = |listed: Option<&str>, failed: Option<&str>| {
-        serde_json::to_value(ProviderState {
+    let after_edit = |listed: Option<&str>, failed: Option<&str>| {
+        ProviderState {
             listed_head: listed.map(str::to_string),
             walk_failed: failed.map(|h| WalkFailed { head: h.into(), at }),
             ..Default::default()
-        })
-        .unwrap()
+        }
+        .after_edit()
     };
-    let cleared = m
-        .state_for_selection_edit(&state(Some("a"), Some("b")))
-        .expect("the wait ends");
+    let cleared = after_edit(Some("a"), Some("b")).expect("the wait ends");
     let s: ProviderState = serde_json::from_value(cleared).unwrap();
     assert_eq!(s.listed_head.as_deref(), Some("a"), "the listing's head is kept");
     assert!(s.walk_failed.is_none());
-    assert!(m.state_for_selection_edit(&state(Some("b"), Some("b"))).is_none());
-    assert!(m.state_for_selection_edit(&state(Some("a"), None)).is_none());
-    assert!(m.state_for_selection_edit(&state(None, Some("b"))).is_some());
+    assert!(after_edit(Some("b"), Some("b")).is_none());
+    assert!(after_edit(Some("a"), None).is_none());
+    assert!(after_edit(None, Some("b")).is_some());
 }
 
 /// A file a complete tree doesn't hold costs no API request again until the head moves.

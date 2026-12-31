@@ -186,7 +186,7 @@ impl Provider {
     fn add(&self, check: &ProviderCheck, fresh: bool, files: &mut Files) -> Files {
         // A source of one file lists none, so a pattern selects it by its fixed name.
         let fixed = self.module.fixed_file_for(&self.stored);
-        let fixed = fixed.filter(|_| fresh && check.listing.is_none());
+        let fixed = fixed.as_deref().filter(|_| fresh && check.listing.is_none());
         let listed = check.listing.iter().flat_map(|l| &l.files).map(String::as_str);
         let changed = check.files.iter();
         let changed = changed.filter(|(_, r)| matches!(r, Ok(CheckOutcome::Changed { .. })));
@@ -249,7 +249,7 @@ fn selected(
 }
 
 fn ids(runner: &Runner) -> String {
-    runner.modules.downloads.ids().collect::<Vec<_>>().join(", ")
+    runner.modules.downloads.ids().join(", ")
 }
 
 /// The files to check and the patterns that select more from the module's listing: `files` as
@@ -275,7 +275,7 @@ fn files_of(m: &dyn DownloadModule, stored: &Value, files: &[FileSpec]) -> Resul
             })
             .collect::<Result<_>>()?
     } else if let Some(fixed) = m.fixed_file_for(stored) {
-        vec![(fixed.to_owned(), false, None)]
+        vec![(fixed, false, None)]
     } else {
         m.default_files_for(stored)
             .into_iter()

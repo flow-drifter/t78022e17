@@ -82,8 +82,7 @@ impl DownloadModule for Renewing {
         }
         Ok(ProviderCheck {
             state: json!({}),
-            files: vec![],
-            listing: None,
+            ..Default::default()
         })
     }
     async fn maintain(&self, ctx: &Ctx, cfg: &Value, task: &str) -> anyhow::Result<()> {

@@ -542,10 +542,6 @@ impl DownloadModule for Module {
         Err(one_file())
     }
 
-    fn retain_listing(&self, provider_state: &Value) -> bool {
-        provider_state["archive"]["multi"].as_bool() != Some(false) && provider_state["singleton"] != true
-    }
-
     fn default_files(&self) -> Vec<(String, Value)> {
         // Its format is detected from the file.
         vec![(FILE.to_string(), serde_json::json!({}))]
@@ -558,8 +554,8 @@ impl DownloadModule for Module {
         )
     }
 
-    fn fixed_file_for(&self, cfg: &Value) -> Option<&'static str> {
-        if cfg["archive"] == "tar" { None } else { Some(FILE) }
+    fn fixed_file_for(&self, cfg: &Value) -> Option<String> {
+        (cfg["archive"] != "tar").then(|| FILE.to_owned())
     }
 
     fn default_files_for(&self, cfg: &Value) -> Vec<(String, Value)> {
@@ -667,7 +663,7 @@ impl DownloadModule for Module {
                 let result = self.outcome(ctx, full, None, &prev, "full").await;
                 plain_result(feeds, result, true)
             };
-            if previous.multi && !self.retain_listing(&result.state) {
+            if previous.multi && result.forget_listing {
                 // Apply the singleton selection once. Core clears the old browsable
                 // listing with this same generation-checked write.
                 result.listing = Some(Listing {
@@ -717,7 +713,7 @@ fn plain_result(
         } else {
             serde_json::json!({})
         },
-        listing: None,
+        forget_listing: confirmed,
         files: feeds
             .iter()
             .map(|f| {
@@ -734,6 +730,7 @@ fn plain_result(
                 (f.file.clone(), out)
             })
             .collect(),
+        ..Default::default()
     }
 }
 
