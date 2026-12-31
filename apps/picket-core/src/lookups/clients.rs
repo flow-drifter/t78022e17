@@ -1078,6 +1078,44 @@ mod tests {
         assert_eq!(seen[1].all("user-agent"), ["lookup-agent/1"]);
     }
 
+    /// An answer may have as many bytes as the request allows, and not one more.
+    #[tokio::test]
+    async fn http_reads_an_answer_up_to_the_requests_limit() {
+        use picket_provider_sdk::testkit::{Reply, ReplyBody, TestServer};
+        let srv = TestServer::start(&["lookup.example"], |s| {
+            let mut reply = Reply::ok("0123456789");
+            if s.path == "/in-parts" {
+                reply.body = ReplyBody::Slow {
+                    chunk: "01234".into(),
+                    count: 2,
+                    delay: Duration::ZERO,
+                };
+            }
+            reply
+        })
+        .await;
+        let h = CoreHttp::new(&picket_download::testkit::http_options(&srv)).unwrap();
+        let read = async |path: &str, max_body| {
+            let url = url::Url::parse(&format!("https://lookup.example/{path}")).unwrap();
+            h.send(HttpRequest {
+                request: Request::new(http::Method::GET, url),
+                timeout: Duration::from_secs(5),
+                max_body,
+            })
+            .await
+            .map(|r| r.body.to_vec())
+        };
+        assert_eq!(read("whole", 10).await.unwrap(), b"0123456789");
+        assert_eq!(read("in-parts", 10).await.unwrap(), b"0123401234");
+        for (path, max) in [("whole", 9), ("whole", 3), ("in-parts", 9)] {
+            let r = read(path, max).await;
+            assert!(
+                matches!(r, Err(HttpError::TooLarge(m)) if m == max as u64),
+                "{r:?}"
+            );
+        }
+    }
+
     /// L9 (README §2 "Settings reach their user"; core.md §11): a provider's existing HTTP client
     /// follows core's current options: after a change, its next request connects where the new
     /// options say (here a host override standing in for a new `resolver`).
