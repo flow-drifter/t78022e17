@@ -444,18 +444,19 @@ async fn a_preset_can_be_installed_with_the_plugin() {
     let srv = server().await;
     let c = start(options(&srv, true)).await;
     c.upload("versions_as_http", "99.0.0").await;
-    let (status, body) = c
+    let (status, done) = c
         .send(Method::POST, "/feed-presets/firehol-level1", json!({}))
         .await;
-    assert!(status.is_success(), "{status} {body}");
+    assert!(status.is_success(), "{status} {done}");
     let presets = c.get("/feed-presets").await;
     let mut presets = presets.as_array().unwrap().iter();
     let installed = presets.find(|p| p["id"] == "firehol-level1").unwrap();
     assert_eq!(installed["installed"], true, "{installed}");
-    let feeds = c.state.feeds.provider_feeds("firehol");
+    let feed = &done["feeds"][0];
+    assert!(feed.is_string(), "{done}");
     let bundle = c.get("/bundles/block-common").await;
     let mut members = bundle["feeds"].as_array().unwrap().iter();
-    assert!(members.any(|m| m["feed"] == feeds[0].id), "{bundle}");
+    assert!(members.any(|m| m["feed"] == *feed), "{bundle}");
 }
 
 /// More providers than answers that a plugin keeps for a moment.
