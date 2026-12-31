@@ -12,6 +12,7 @@
 
 pub mod client;
 pub mod plugin;
+pub mod process;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
 

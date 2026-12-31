@@ -11,21 +11,25 @@ workspace = true
 
 [dependencies]
 # the module contract: DownloadModule, Ctx, staging, Req/Resp
-picket-provider-sdk.workspace = true
+picket-provider-sdk = { workspace = true, features = ["plugin"] }
 anyhow.workspace = true
 async-trait.workspace = true
+bytes.workspace = true
 futures-util.workspace = true
 hickory-resolver.workspace = true
 http.workspace = true
 picket-api = { workspace = true, features = ["roots"] }
 picket-proxy = { workspace = true, features = ["http-client"] }
 reqwest.workspace = true
+rustix = { workspace = true, features = ["process"] }
 rustls.workspace = true
 rustls-pki-types.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["net", "io-util", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
 tower = { workspace = true, features = ["filter"] }
 url.workspace = true
 # the mTLS relay transport (#327): hyper's pooled client over the relay's TLS session
@@ -36,7 +40,6 @@ tokio-rustls.workspace = true
 aws-credential-types = { workspace = true, optional = true }
 aws-sigv4 = { workspace = true, optional = true }
 jiff = { workspace = true, optional = true }
-tokio-util = { workspace = true, optional = true }
 
 [features]
 # `testkit::http_options`: the host client against the SDK's test server; `TestRelay`; `SqsTestQueue`.
@@ -46,9 +49,6 @@ testkit = [
     "dep:aws-credential-types",
     "dep:aws-sigv4",
     "dep:jiff",
-    "dep:tokio-util",
-    "tokio/sync",
-    "tokio/macros",
 ]
 
 [dev-dependencies]
@@ -56,11 +56,9 @@ testkit = [
 aws-credential-types.workspace = true
 aws-sigv4.workspace = true
 jiff.workspace = true
-tokio-util.workspace = true
 picket-provider-sdk = { workspace = true, features = ["testkit"] }
 picket-proxy = { workspace = true, features = ["http-client", "testkit"] }
 picket-api = { workspace = true, features = ["testkit"] }
 base64.workspace = true
-bytes.workspace = true
 rcgen.workspace = true
 tokio = { workspace = true, features = ["macros", "test-util"] }

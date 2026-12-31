@@ -8,6 +8,7 @@ members = [
     "crates/picket-provider-sdk",
     "crates/picket-download",
     "crates/picket-git",
+    "crates/picket-plugin-tests",
     "crates/picket-lookup",
     "providers/download/alphamountain_threat_1000",
     "providers/download/emerging_threats",
