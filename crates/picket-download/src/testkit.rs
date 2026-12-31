@@ -37,6 +37,8 @@ pub struct SqsPayloadTestState {
     pub seen: Mutex<Vec<Option<SqsDelivery>>>,
     pub fail_once: AtomicBool,
     pub hold_next: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    /// Like `hold_next`, once the lists are staged.
+    pub hold_staged: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     pub version: Mutex<u32>,
 }
 
@@ -51,6 +53,25 @@ pub struct SqsPayloadTestModule {
 impl SqsPayloadTestModule {
     pub fn new(id: &'static str, shared: Arc<SqsPayloadTestState>) -> Self {
         Self { id, shared }
+    }
+}
+
+/// Says that the check is there, and waits until it may go on, if a test wants that.
+async fn held(
+    ctx: &Ctx,
+    gate: &Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+) -> Result<(), CheckError> {
+    let gate = gate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let Some((entered, release)) = gate else {
+        return Ok(());
+    };
+    entered.send(()).ok();
+    tokio::select! {
+        _ = release => Ok(()),
+        () = ctx.cancel.cancelled() => Err(CheckError::Failed(anyhow::anyhow!("cancelled"))),
     }
 }
 
@@ -107,21 +128,7 @@ impl DownloadModule for SqsPayloadTestModule {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(delivery.clone());
-        let gate = self
-            .shared
-            .hold_next
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some((entered, release)) = gate {
-            entered.send(()).ok();
-            tokio::select! {
-                _ = release => {}
-                () = ctx.cancel.cancelled() => {
-                    return Err(CheckError::Failed(anyhow::anyhow!("cancelled")));
-                }
-            }
-        }
+        held(ctx, &self.shared.hold_next).await?;
         let fail = self.shared.fail_once.swap(false, Ordering::AcqRel);
         let ver = {
             let mut g = self
@@ -181,6 +188,7 @@ impl DownloadModule for SqsPayloadTestModule {
                 files.push((fc.file.clone(), Ok(CheckOutcome::unchanged(0, "conditional"))));
             }
         }
+        held(ctx, &self.shared.hold_staged).await?;
         Ok(ProviderCheck {
             state: json!({"v": ver}),
             files,
