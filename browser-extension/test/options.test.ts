@@ -5,12 +5,12 @@ import { DETECTION_ON, DETECTION_ON_AFTER_RESTART, DETECTION_PERMISSIONS } from 
 import fake, { BASE, resetFakeBrowser } from './fake-browser';
 import { $, background, loadPage, state } from './page-kit';
 
-function env(grant = true, detectionNeedsRestart = false) {
+function env(grant = true, firefox = true) {
   return {
     requestPermissions: vi.fn(async () => grant),
     removePermissions: vi.fn(async () => true),
     copy: vi.fn(async () => undefined),
-    detectionNeedsRestart,
+    firefox,
   } satisfies OptionsEnv;
 }
 
@@ -171,6 +171,37 @@ describe('setup', () => {
   });
 });
 
+describe("the browser's own steps", () => {
+  /** What the page shows, once its settings are read. */
+  async function shown(base: string): Promise<string> {
+    fake.runtime.getURL = (p) => `${base}${p}`;
+    background({ getState: () => state() });
+    startOptions();
+    await vi.waitFor(() => {
+      expect($('rest').hidden).toBe(false);
+    });
+    for (const el of document.querySelectorAll('[hidden]')) {
+      el.remove();
+    }
+    return document.body.textContent.replace(/\s+/g, ' ');
+  }
+
+  it('shows only those for Brave in Brave', async () => {
+    const text = await shown('chrome-extension://id/');
+    expect(text).toContain("Picket serves this extension's Brave build");
+    expect(text).toContain('brave://settings/shields/filters');
+    expect(text).not.toMatch(/Firefox|uBlock/);
+  });
+
+  it('shows only those for Firefox in Firefox', async () => {
+    const text = await shown('moz-extension://id/');
+    expect(text).toContain("Picket serves this extension's Firefox build");
+    expect(text).toContain('In Firefox, import it under Settings');
+    expect(text).toContain("In uBlock Origin's dashboard");
+    expect(text).not.toMatch(/Brave/i);
+  });
+});
+
 describe('blocked sub-resource detection', () => {
   it("requests webRequest and <all_urls> within the user's action, and reflects the answer", async () => {
     background({ getState: () => state({ detection: false }) });
@@ -187,13 +218,13 @@ describe('blocked sub-resource detection', () => {
   });
 
   it('says when detection starts: at once on Firefox, after a restart on Brave', async () => {
-    for (const [restart, text] of [
-      [false, DETECTION_ON],
-      [true, DETECTION_ON_AFTER_RESTART],
+    for (const [firefox, text] of [
+      [true, DETECTION_ON],
+      [false, DETECTION_ON_AFTER_RESTART],
     ] as const) {
       loadPage('options');
       background({ getState: () => state({ detection: false }) });
-      startOptions(env(true, restart));
+      startOptions(env(true, firefox));
       const box = $<HTMLInputElement>('detection');
       box.checked = true;
       box.dispatchEvent(new Event('change'));
@@ -435,7 +466,7 @@ describe('browser lists', () => {
     expect(listUrl('not_covered_by_dns', '../etc', base).ok).toBe(false);
     expect(listUrl('not_covered_by_dns', '.hidden', base).ok).toBe(false);
     expect(listUrl('all', '', base).ok).toBe(false);
-    expect(listUrl('all', 'kids', '').ok).toBe(false);
+    expect(listUrl('all', 'kids', '')).toEqual({ ok: false, reason: 'Enter the Downloads address.' });
   });
 
   it('shows the URL as the fields change and copies it', async () => {
@@ -457,7 +488,7 @@ describe('browser lists', () => {
     kind.value = 'not_covered_by_dns';
     kind.dispatchEvent(new Event('change'));
     expect($<HTMLInputElement>('list-url').value).toBe('https://core.home.arpa:8444/lists/profiles/kids.txt');
-    expect($('list-kind-hint').textContent).toContain('behind core');
+    expect($('list-kind-hint').textContent).toContain('behind Picket');
     kind.value = 'all';
     kind.dispatchEvent(new Event('change'));
     $('copy-url').click();

@@ -143,9 +143,9 @@ export async function startBlockPage(env: BlockPageEnv = defaultEnv()): Promise<
     // 403: bypass off or a limit hit; only an admin can help (browser-extension.md §3).
     choose.hidden = true;
     retry.hidden = true;
-    showStatus(`${describeError(e)} Ask an admin${coreUrl === null ? '.' : ', or open core’s UI.'}`, 'error');
+    showStatus(`${describeError(e)} Ask an admin${coreUrl === null ? '.' : ', or open the Picket Console.'}`, 'error');
     if (coreUrl !== null) {
-      setText(core, 'Open core UI');
+      setText(core, 'Open Picket Console');
     }
   };
 

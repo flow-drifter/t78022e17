@@ -146,7 +146,7 @@ describe('the block page', () => {
     });
   });
 
-  it('on 403 offers only "Ask an admin / open core UI"', async () => {
+  it('on 403 offers only "Ask an admin / open the Picket Console"', async () => {
     background({
       getState: () => state(),
       createAllows: () => ({ ok: false, error: { kind: 'forbidden', status: 403, code: 'forbidden', message: 'self-service temporary allows are disabled in a governing profile' } }),
@@ -160,7 +160,7 @@ describe('the block page', () => {
     expect(status()).toContain('self-service temporary allows are disabled');
     expect($('choose').hidden).toBe(true);
     expect($('retry').hidden).toBe(true);
-    expect($('core').textContent).toBe('Open core UI');
+    expect($('core').textContent).toBe('Open Picket Console');
     $('core').click();
     expect(e.openTab).toHaveBeenCalledWith('https://core.home.arpa:8443/');
   });

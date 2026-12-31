@@ -18,19 +18,15 @@ export interface OptionsEnv {
   requestPermissions(p: Permissions): Promise<boolean>;
   removePermissions(p: Permissions): Promise<boolean>;
   copy(text: string): Promise<void>;
-  /**
-   * Brave (Chromium) passes webRequest events to the extension for access granted at run time
-   * only from the browser's next start (seen in the browser tests: none until a restart, an
-   * extension reload doesn't help); Firefox at once.
-   */
-  detectionNeedsRestart: boolean;
+  /** The page runs in Firefox, else in Brave (Chromium). */
+  firefox: boolean;
 }
 
 const defaultEnv = (): OptionsEnv => ({
   requestPermissions: (p) => browser.permissions.request(p as Parameters<typeof browser.permissions.request>[0]),
   removePermissions: (p) => browser.permissions.remove(p as Parameters<typeof browser.permissions.remove>[0]),
   copy: (text) => navigator.clipboard.writeText(text),
-  detectionNeedsRestart: browser.runtime.getURL('').startsWith('chrome-extension:'),
+  firefox: browser.runtime.getURL('').startsWith('moz-extension:'),
 });
 
 /**
@@ -46,7 +42,7 @@ export const LIST_HINTS: Record<ListKind, string> = {
   all:
     "Every browser rule of the profile, so it protects as far as its rules go wherever this browser resolves and however far an edge is behind. Names Picket blocks only by DNS aren't in it: away from Picket's DNS, they aren't blocked.",
   not_covered_by_dns:
-    "Leaves out the rules for hosts Picket's DNS already blocks, so it relies on DNS for them: only while this browser resolves through an edge that applies the profile's current policy. While an edge is behind core, or once this browser resolves elsewhere, a rule left out here blocks nothing.",
+    "Leaves out the rules for hosts Picket's DNS already blocks, so it relies on DNS for them: only while this browser resolves through an edge that applies the profile's current policy. While an edge is behind Picket, or once this browser resolves elsewhere, a rule left out here blocks nothing.",
   bundle: "One bundle's browser rules, for a profile that doesn't publish browser lists.",
 };
 
@@ -78,7 +74,7 @@ export function listUrl(kind: ListKind, rawId: string, rawBase: string): UrlChec
     return base;
   }
   if (base.url === null) {
-    return { ok: false, reason: "Enter core's address." };
+    return { ok: false, reason: "Enter the Downloads address." };
   }
   const origin = new URL(base.url).origin;
   const all = kind === 'all' ? '-all' : '';
@@ -108,6 +104,10 @@ export function startOptions(env: OptionsEnv = defaultEnv()): void {
   const updateNone = byId('update-none', HTMLElement);
   const updateRow = byId('update-link-row', HTMLElement);
   const updateLink = byId('update-link', HTMLAnchorElement);
+
+  for (const el of document.querySelectorAll<HTMLElement>('[data-browser]')) {
+    el.hidden = el.dataset.browser !== (env.firefox ? 'firefox' : 'brave');
+  }
 
   const show = (el: HTMLElement, text: string, kind: 'info' | 'error' | 'ok' = 'info'): void => {
     el.hidden = text.length === 0;
@@ -157,7 +157,10 @@ export function startOptions(env: OptionsEnv = defaultEnv()): void {
 
   const showDetectionAnswer = (granted: boolean): void => {
     detection.checked = granted;
-    const on = env.detectionNeedsRestart ? DETECTION_ON_AFTER_RESTART : DETECTION_ON;
+    // Brave (Chromium) passes webRequest events to the extension for access granted at run time
+    // only from the browser's next start (seen in the browser tests: none until a restart, an
+    // extension reload doesn't help); Firefox at once.
+    const on = env.firefox ? DETECTION_ON : DETECTION_ON_AFTER_RESTART;
     show(detectionStatus, granted ? on : 'Not turned on: the permission was not granted.', granted ? 'ok' : 'error');
   };
 

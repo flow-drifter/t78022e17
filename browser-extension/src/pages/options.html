@@ -22,7 +22,7 @@
           <input id="edge-url" type="url" placeholder="https://dns.home.arpa:9853" autocomplete="off" spellcheck="false" required />
           <p class="hint">In Picket, open Browser integration and copy the Edge API URL. Leave off <code>/dns-query</code>.</p>
 
-          <label for="core-url">Core UI URL (optional)</label>
+          <label for="core-url">Picket Console URL (optional)</label>
           <input id="core-url" type="url" placeholder="https://picket.home.arpa:8443" autocomplete="off" spellcheck="false" />
           <p class="hint">Opened by "Allow permanently…"; nothing is ever sent to it.</p>
 
@@ -32,8 +32,11 @@
         </form>
         <output id="settings-status" class="status" aria-live="polite" hidden></output>
         <p class="hint">
-          This browser must trust the LAN CA root: download it from core's UI. In Firefox, import it under
-          Settings → Privacy &amp; Security → Certificates → View Certificates → Authorities.
+          This browser must trust the LAN CA root: download it from the Picket Console.
+          <span data-browser="firefox" hidden>
+            In Firefox, import it under Settings → Privacy &amp; Security → Certificates → View Certificates →
+            Authorities.
+          </span>
         </p>
       </section>
 
@@ -42,10 +45,11 @@
         <section>
           <h2>Updates</h2>
           <p>
-            Core serves this extension's Brave and Firefox builds for its release, with their SHA-256 sums
-            and install steps. To update, install the newer build the same way as the first.
+            Picket serves this extension's
+            <span data-browser="brave" hidden>Brave</span><span data-browser="firefox" hidden>Firefox</span>
+            build for its release, with its SHA-256 sum and install steps. To update, install the newer build the same way as the first.
           </p>
-          <p id="update-none" class="hint" hidden>Enter core's UI URL above to link to them.</p>
+          <p id="update-none" class="hint" hidden>Enter the Picket Console URL above to link to them.</p>
           <p id="update-link-row" hidden>
             <a id="update-link" target="_blank" rel="noopener noreferrer">Open Browser integration in Picket</a>
           </p>
@@ -90,14 +94,14 @@
             <button type="button" id="copy-url" class="secondary">Copy</button>
           </div>
           <output id="list-status" class="status" aria-live="polite" hidden></output>
-          <h3>Brave</h3>
-          <p>
+          <h3 data-browser="brave" hidden>Brave</h3>
+          <p data-browser="brave" hidden>
             Open <code>brave://settings/shields/filters</code>, choose <em>Add custom filter list</em> and paste the
             URL. Brave's built-in lists stay on; a subscribed list's network exceptions cancel built-in
             blocks, but its site-specific cosmetic exceptions don't.
           </p>
-          <h3>Firefox</h3>
-          <p>
+          <h3 data-browser="firefox" hidden>Firefox</h3>
+          <p data-browser="firefox" hidden>
             In uBlock Origin's dashboard, open <em>Filter lists</em>, tick <em>Import…</em> under
             <em>Custom</em>, paste the URL and press <em>Apply changes</em>. All of uBlock Origin's lists share one
             engine, so every exception applies to every list.
