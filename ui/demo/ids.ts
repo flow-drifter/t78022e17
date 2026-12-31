@@ -34,7 +34,7 @@ export function random(seed: string, length: number): string {
   let out = "";
   let i = 0;
   while (out.length < length) {
-    for (const c of `${seed}:${i++}`) h = Math.imul(h ^ c.charCodeAt(0), 16777619);
+    for (const c of `${seed}:${i++}`) h = Math.imul(h ^ (c.codePointAt(0) ?? 0), 16777619);
     out += (h >>> 0).toString(16).padStart(8, "0");
   }
   return out.slice(0, length);

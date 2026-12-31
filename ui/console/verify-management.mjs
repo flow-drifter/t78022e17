@@ -59,7 +59,8 @@ try {
   };
   const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
   const currentId = () => new URL(page.url()).hash.split("/")[1];
-  const save = async (label = "Apply Changes", id) => {
+  const save = async (action, id) => {
+    const label = action ?? "Apply Changes";
     await btn(label);
     if (await at(".inline-footer [role=alert]").count()) throw new Error(await at(".inline-footer [role=alert]").innerText());
     await at(".inline-footer").waitFor({ state: "hidden" });
