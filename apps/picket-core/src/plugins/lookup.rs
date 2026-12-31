@@ -16,6 +16,7 @@ use super::switch::{By, Changed, Named, Said, Setting, journal, refused, setting
 use crate::config::model::{LookupProviderDef, Model};
 use crate::config::{Actor, EntityKind, live, validate};
 use crate::error::{CoreError, CoreResult};
+use crate::modules::Catalogues;
 use crate::modules::lookup_plugins::{asked, row_of};
 use crate::modules::plugins::{removed, switched_off};
 use crate::state::SharedState;
@@ -174,7 +175,8 @@ pub async fn plan(
                 });
             }
             Err(reason) => {
-                plan.edited.push(with_its_own(p, &settings(&p.config, &next)));
+                let kept = settings(&p.config, &next);
+                plan.edited.push(with_its_own(&new_one, &new, p, &kept).await);
                 plan.kept.push(Said {
                     provider: named(p),
                     reason,
@@ -187,19 +189,34 @@ pub async fn plan(
 }
 
 /// `p` with the values that it keeps set by itself. Otherwise its next save would take the defaults that the build
-/// refuses, whatever it changes.
-fn with_its_own(p: &LookupProviderDef, kept: &[Setting]) -> LookupProviderDef {
-    let mut stored = live::stored_of(p);
-    if let Some(stored) = stored.as_object_mut() {
-        let config = stored.entry("config").or_insert_with(|| json!({}));
-        for setting in kept.iter().filter(|s| !s.old.is_null()) {
-            config[&setting.key] = setting.old.clone();
+/// refuses, whatever it changes. A setting that it doesn't have is null then, unless the build refuses that too.
+async fn with_its_own(
+    plugin: &Plugin,
+    modules: &Catalogues,
+    p: &LookupProviderDef,
+    kept: &[Setting],
+) -> LookupProviderDef {
+    let with = |missing: bool| {
+        let mut stored = live::stored_of(p);
+        if let Some(stored) = stored.as_object_mut() {
+            let config = stored.entry("config").or_insert_with(|| json!({}));
+            for setting in kept {
+                if missing || p.config.get(&setting.key).is_some() {
+                    config[&setting.key] = setting.old.clone();
+                }
+            }
         }
-    }
-    LookupProviderDef {
-        stored: Some(stored),
-        ..p.clone()
-    }
+        LookupProviderDef {
+            stored: Some(stored),
+            ..p.clone()
+        }
+    };
+    let all = with(true);
+    let taken = match live::resolve_definition(modules, &all) {
+        Ok(next) => answer(plugin, &next.config).await.is_ok(),
+        Err(_) => false,
+    };
+    if taken { all } else { with(false) }
 }
 
 /// Puts the build behind `runner` in the place of what runs the module now.
