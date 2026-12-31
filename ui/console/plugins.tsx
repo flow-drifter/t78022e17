@@ -410,7 +410,7 @@ export function PluginUploadForm({
       cancel={cancel}
       apply={submit}
     >
-      <div className="plugin-step" ref={heading} tabIndex={-1} aria-label={stepTitles[step.at]} role="group">
+      <section className="plugin-step" ref={heading} tabIndex={-1} aria-label={stepTitles[step.at]}>
         <Section title={stepTitles[step.at]}>
           {step.at === "choose" && (
             <ChooseFile
@@ -443,7 +443,7 @@ export function PluginUploadForm({
             <ProviderEffects summary={step.summary} />
           </Section>
         )}
-      </div>
+      </section>
     </InlineEdit>
   );
 }
@@ -509,7 +509,7 @@ export function PluginPanels({
   tab,
   setTab,
   go,
-  upload,
+  renderUpload,
   remove,
 }: Readonly<{
   plugin: PluginView;
@@ -520,7 +520,7 @@ export function PluginPanels({
   setTab: SelectTab;
   go: Go;
   /** The form of an upload that replaces this plugin. */
-  upload: (close: () => void) => ReactNode;
+  renderUpload: (close: () => void) => ReactNode;
   remove: (password: string, providers: string[]) => Promise<void>;
 }>) {
   const { module, version, waiting, providers, last_error: failed } = plugin;
@@ -546,7 +546,7 @@ export function PluginPanels({
               )}
               <QuickActions>
                 {uploadsAllowed ? (
-                  <ReplacePlugin module={module}>{upload}</ReplacePlugin>
+                  <ReplacePlugin module={module}>{renderUpload}</ReplacePlugin>
                 ) : (
                   <UnavailableAction reason={OFF}>
                     <RefreshCw /> Replace
@@ -597,12 +597,14 @@ export function PluginPanels({
   );
 }
 
+/** What scrolls has to be in a keyboard's reach. Not every browser sees to that. */
+const SCROLLS = { tabIndex: 0 };
+
 /** The last lines that a plugin wrote, the newest at the end. */
 export function PluginLogLines({ module, lines }: Readonly<{ module: string; lines: readonly string[] }>) {
   if (lines.length === 0) return <p>It wrote nothing since Picket started.</p>;
   return (
-    // It scrolls, so a keyboard has to reach it.
-    <pre className="plugin-log" tabIndex={0} role="log" aria-label={`Log of ${escapeControl(module)}`}>
+    <pre className="plugin-log" {...SCROLLS} role="log" aria-label={`Log of ${escapeControl(module)}`}>
       {lines.map(escapeControl).join("\n")}
     </pre>
   );

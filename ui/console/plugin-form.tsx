@@ -85,7 +85,7 @@ type ControlProps = Readonly<{
   edited: boolean;
   /** Names the message of what is wrong, for a text control. */
   errorId: string | undefined;
-  secret: SecretPicker;
+  renderSecret: SecretPicker;
   onChange: (raw: PluginRaw) => void;
 }>;
 
@@ -116,7 +116,7 @@ function TextControl({ field, label, raw, edited, errorId, onChange }: ControlPr
 }
 
 function PluginControl(props: ControlProps) {
-  const { field, label, raw, edited, secret, onChange } = props;
+  const { field, label, raw, edited, renderSecret, onChange } = props;
   switch (field.kind) {
     case "choice":
       return <Choice label={label} value={raw as string} inherited="Choose…" options={choiceOptions(field)} edited={edited} onChange={onChange} />;
@@ -134,7 +134,7 @@ function PluginControl(props: ControlProps) {
     case "map":
       return <MapControl label={label} value={raw as readonly MapRow[]} onChange={onChange} />;
     case "secret":
-      return <>{secret({ label, value: raw as string, optional: !field.required, onChange })}</>;
+      return <>{renderSecret({ label, value: raw as string, optional: !field.required, onChange })}</>;
     default:
       return <TextControl {...props} />;
   }
@@ -159,7 +159,7 @@ export interface PluginSettingsProps {
   fromPreset?: (key: string) => boolean;
   draft: PluginDraft;
   errors: Record<string, string>;
-  secret: SecretPicker;
+  renderSecret: SecretPicker;
   onChange: (next: PluginDraft) => void;
 }
 
@@ -211,7 +211,7 @@ function SettingFrame({
 }
 
 function PluginSetting({ described, form }: Readonly<{ described: PluginField; form: PluginSettingsProps }>) {
-  const { config, stored, draft, errors, secret, onChange } = form;
+  const { config, stored, draft, errors, renderSecret, onChange } = form;
   const id = useId();
   const { key } = described;
   const origin = originOf(described, form);
@@ -243,7 +243,7 @@ function PluginSetting({ described, form }: Readonly<{ described: PluginField; f
       {field.kind === "switch" ? (
         <Toggle label={label} help={help} value={raw === true} edited={edited} onChange={change} />
       ) : (
-        <PluginControl field={field} label={label} raw={raw} edited={edited} errorId={errorId} secret={secret} onChange={change} />
+        <PluginControl field={field} label={label} raw={raw} edited={edited} errorId={errorId} renderSecret={renderSecret} onChange={change} />
       )}
       {/* Its description says which JSON it takes, so it stays in sight. */}
       {field.kind === "json" && help && <small>{help}</small>}

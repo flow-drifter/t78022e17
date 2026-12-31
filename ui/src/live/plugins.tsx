@@ -234,7 +234,7 @@ export function LivePluginInspector({
           tab={tab}
           setTab={setTab}
           go={go}
-          upload={(close) => <UploadForm maxSize={query.data?.max_size ?? 0} replacing={module} go={go} installed={close} close={close} />}
+          renderUpload={(close) => <UploadForm maxSize={query.data?.max_size ?? 0} replacing={module} go={go} installed={close} close={close} />}
           remove={remove}
         />
       );

@@ -59,7 +59,9 @@ function isLower(version: string, than: string) {
 
 /** What the file's name says that it is. */
 function named(file: File) {
-  const [, name = "", version = "1.0.0"] = /^(.*?)(?:[-_ ]v?(\d+\.\d+\.\d+).*)?$/.exec(file.name.replace(/\.(bin|exe|txt)$/i, "")) ?? [];
+  const base = file.name.replace(/\.(bin|exe|txt)$/i, "");
+  const found = /[-_ ]v?(\d+\.\d+\.\d+)/.exec(base);
+  const [name, version = "1.0.0"] = found ? [base.slice(0, found.index), found[1]] : [base];
   return { module: name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "").slice(0, 40) || "my_plugin", version };
 }
 
@@ -130,7 +132,9 @@ export function demoPlugins(now: number, uploadsAllowed: boolean, providersOf: (
       logs.set(module, [`INFO ${module}: started, version ${version}`]);
       return summary;
     },
-    drop: (id: string) => void uploads.delete(id),
+    drop: (id: string) => {
+      uploads.delete(id);
+    },
     remove(password: string, module: string) {
       if (password === "wrong") throw new Error("the password is wrong");
       logs.delete(module);
