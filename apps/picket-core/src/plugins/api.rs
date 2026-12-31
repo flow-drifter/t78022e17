@@ -216,6 +216,7 @@ pub struct UploadQuery {
 
 async fn put_file(
     State(s): State<SharedState>,
+    peer: Peer,
     who: Who,
     ApiPath(id): ApiPath<String>,
     ApiQuery(q): ApiQuery<UploadQuery>,
@@ -241,9 +242,9 @@ async fn put_file(
         }
         Err(_) => return Err(stalled()),
     };
-    // The next step runs the file. The sending took its time: the session and the permit have to count now.
-    super::held(&s, &id, &who.key, |_| ())?;
-    Ok(Json(super::inspect(&s, &id, &who.key, file, q.file_name).await?))
+    Ok(Json(
+        super::inspect(&s, &id, &who.key, &actor(peer), file, q.file_name).await?,
+    ))
 }
 
 fn stalled() -> ApiError {
