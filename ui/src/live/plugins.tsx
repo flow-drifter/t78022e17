@@ -224,6 +224,14 @@ export function LivePluginInspector({
     go("plugins");
   }
 
+  async function lookBack() {
+    try {
+      return await lookPluginGoBack(module);
+    } catch (e) {
+      throw new Error(uploads.describe(e), { cause: e });
+    }
+  }
+
   function content() {
     if (plugin) {
       return (
@@ -237,7 +245,7 @@ export function LivePluginInspector({
           go={go}
           renderUpload={(close) => <UploadForm maxSize={query.data?.max_size ?? 0} replacing={module} go={go} installed={close} close={close} />}
           remove={remove}
-          lookBack={() => lookPluginGoBack(module).catch((e: unknown) => Promise.reject(new Error(uploads.describe(e), { cause: e })))}
+          lookBack={lookBack}
         />
       );
     }
