@@ -53,6 +53,15 @@ export const dropPluginUpload = (id: string) =>
 export const lookPluginGoBack = (module: string) =>
   unwrap(client.GET("/api/ui/v1/plugins/{module}/built-in", { params: { path: { module } } }));
 
+export const lookPluginSwitchOn = (module: string) =>
+  unwrap(client.POST("/api/ui/v1/plugins/{module}/on/look", { params: { path: { module } } }));
+
+export const switchPluginOff = (module: string, providers: string[], secretsTo: Record<string, string>) =>
+  unwrap(client.POST("/api/ui/v1/plugins/{module}/off", { params: { path: { module } }, body: { providers, secrets_to: secretsTo } }));
+
+export const switchPluginOn = (module: string, build: string, secretsTo: Record<string, string>) =>
+  unwrap(client.POST("/api/ui/v1/plugins/{module}/on", { params: { path: { module } }, body: { build, secrets_to: secretsTo } }));
+
 export function useRemovePlugin(module: string) {
   const qc = useQueryClient();
   return useMutation({

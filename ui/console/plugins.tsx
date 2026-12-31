@@ -1,17 +1,18 @@
 // What both consoles show of plugins: the upload in its steps and a plugin's panel.
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Puzzle, RefreshCw, ScrollText, Trash2, Undo2 } from "lucide-react";
-import type { PluginGoBack, PluginSummary, PluginView } from "../src/api/types";
+import { Power, Puzzle, RefreshCw, ScrollText, Trash2, Undo2 } from "lucide-react";
+import type { PluginGoBack, PluginSwitchOn, PluginSummary, PluginView } from "../src/api/types";
 import { formatBytes } from "../src/lib/format";
 import { pluginComponent } from "../src/lib/log-components";
 import { nameAsLabel } from "../src/lib/plugin-config";
-import { settingText, tooLargeText, whyWaiting } from "../src/lib/plugins";
+import { saysMore, settingText, tooLargeText, whyWaiting } from "../src/lib/plugins";
 import { escapeControl } from "../src/lib/text";
 import { CreatePanel } from "../src/live/create-panel";
 import { Field } from "../src/live/field";
 import {
   Action,
   FactList,
+  HeaderLink,
   Identity,
   InlineEdit,
   LinkRow,
@@ -22,7 +23,7 @@ import {
   State,
 } from "./primitives";
 import { FirstOf } from "./more";
-import { fmt, type Go, type SelectTab } from "./routes";
+import { fmt, type Go, type LinkProps, type SelectTab } from "./routes";
 import { RelatedList } from "./table";
 import { timestamp } from "./time";
 
@@ -36,7 +37,8 @@ export interface PluginUploads {
   describe: (error: unknown) => string;
 }
 
-export function PluginState({ plugin }: Readonly<{ plugin: Pick<PluginView, "waiting" | "set_aside"> }>) {
+export function PluginState({ plugin }: Readonly<{ plugin: Pick<PluginView, "waiting" | "off" | "set_aside"> }>) {
+  if (plugin.off) return <State>Switched off</State>;
   if (plugin.set_aside) return <State tone="amber">Built-in version runs</State>;
   return plugin.waiting ? <State tone="amber">Waiting</State> : <State tone="green">Running</State>;
 }
@@ -112,10 +114,11 @@ function SecretsMove({ moved }: Readonly<{ moved: readonly Moved[] }>) {
   );
 }
 
-type Effect = "back" | PluginSummary["kind"];
+type Effect = "back" | "off" | PluginSummary["kind"];
 
 const NEW_SETTINGS: Record<Effect, string> = {
   back: "It is checked again with:",
+  off: "The plugin’s defaults changed. With this version it has:",
   download: "The plugin’s defaults changed. It is checked again at once, with:",
   lookup: "The plugin’s defaults changed. New lookups use:",
 };
@@ -136,8 +139,8 @@ function NewSettings({ settings, effect }: Readonly<Pick<Changed, "settings"> & 
 }
 
 /** What happens to the providers of the module, those that change first. `kept` and `kind` are missing on the way back to the built-in module. */
-function ProviderEffects({ summary }: Readonly<{ summary: Pick<PluginSummary, "providers" | "changed" | "moved"> & Partial<Pick<PluginSummary, "kept" | "kind">> }>) {
-  const { kind, providers, changed, moved, kept } = summary;
+function ProviderEffects({ summary }: Readonly<{ summary: Pick<PluginSummary, "providers" | "changed" | "moved"> & Partial<Pick<PluginSummary, "kept" | "kind" | "stays_off">> }>) {
+  const { kind = "back", providers, changed, moved, kept, stays_off: off } = summary;
   if (providers.length === 0) return <p>No provider uses it yet.</p>;
   const effects = providers.map((provider) => ({
     ...provider,
@@ -161,7 +164,7 @@ function ProviderEffects({ summary }: Readonly<{ summary: Pick<PluginSummary, "p
                     Reads from {host(move.to)} instead of {host(move.from)}.
                   </p>
                 )}
-                {change && <NewSettings settings={change.settings} effect={kind ?? "back"} />}
+                {change && <NewSettings settings={change.settings} effect={off ? "off" : kind} />}
                 {keeps && <p>Keeps its settings. The plugin refuses its new defaults for it: {escapeControl(keeps.reason)}</p>}
               </li>
             ))}
@@ -206,6 +209,11 @@ function SummaryView({ summary, replacing }: Readonly<{ summary: PluginSummary; 
           <p>
             Version {escapeControl(summary.version)} would replace version {escapeControl(summary.replaces ?? summary.built_in ?? "")}.
           </p>
+        </Note>
+      )}
+      {summary.stays_off && (
+        <Note title="The plugin stays switched off">
+          <p>It runs when somebody switches it on.</p>
         </Note>
       )}
       <SecretsMove moved={summary.moved} />
@@ -451,45 +459,65 @@ function RemovePlugin({
         submit="Remove"
         apply={() => remove(providers.map((p) => p.id))}
       >
-        {providers.length > 0 ? (
-          <>
-            <div>
-              <ProviderNames providers={providers} />
-            </div>
-            <p>
-              {providers.length === 1 ? "It waits" : "They wait"} until the plugin is uploaded again. The settings stay, and{" "}
-              {kind === "lookup" ? "new names aren’t looked up until then" : "the feeds keep their last version"}.
-            </p>
-          </>
-        ) : (
-          <p>No provider uses this plugin.</p>
-        )}
+        <ProvidersWait providers={providers} kind={kind} until="the plugin is uploaded again" />
       </Action>
     </div>
+  );
+}
+
+/** What a dialog asks Core as it opens, and only the answer to the last opening. */
+function useAskedOnOpen<T>(ask: () => Promise<T>) {
+  const [answer, setAnswer] = useState<T | Error>();
+  const asked = useRef(0);
+  function onOpenChange(open: boolean) {
+    setAnswer(undefined);
+    const now = ++asked.current;
+    if (!open) return;
+    const tell = (next: T | Error) => {
+      if (asked.current === now) setAnswer(next);
+    };
+    ask().then(tell, (e: unknown) => tell(e instanceof Error ? e : new Error(String(e))));
+  }
+  /** What the person was told can have changed when Core refuses, so it is asked again. */
+  const orAskAgain = (change: Promise<void>) =>
+    change.catch((e: unknown) => {
+      onOpenChange(true);
+      throw e;
+    });
+  return { look: answer instanceof Error ? undefined : answer, answer, onOpenChange, orAskAgain };
+}
+
+function AskedState({ answer }: Readonly<{ answer: unknown }>) {
+  if (!answer) return <output>Checking the providers…</output>;
+  return answer instanceof Error && <Note severity="warning" title="Could not check the providers">{answer.message}</Note>;
+}
+
+type Effects = Pick<PluginGoBack, "providers" | "changed" | "moved"> & { kept?: PluginSummary["kept"] };
+
+/** Whose secrets go to which other host, as the dialog says it. */
+const movesTold = (look: Effects | undefined): Record<string, string> =>
+  Object.fromEntries((look?.moved ?? []).filter((p) => p.secrets.length > 0).map((p) => [p.id, p.to]));
+
+/** Without `kind` it is a way back to the built-in module. */
+function EffectsNote({ look, kind }: Readonly<{ look: Effects; kind?: PluginView["kind"] }>) {
+  const none = look.changed.length + look.moved.length + (look.kept?.length ?? 0) === 0;
+  return (
+    <>
+      <SecretsMove moved={look.moved} />
+      {!none && <ProviderEffects summary={{ ...look, kind }} />}
+    </>
   );
 }
 
 /** Back to the module that Picket has itself. It says what that changes, and whether it can. */
 function GoBackToBuiltIn({
   module,
+  runs,
   lookBack,
   remove,
-}: Readonly<{ module: string; lookBack: () => Promise<PluginGoBack>; remove: (secretsTo: Record<string, string>) => Promise<void> }>) {
-  const [effect, setEffect] = useState<PluginGoBack | Error>();
-  const asked = useRef(0);
-  const look = effect instanceof Error ? undefined : effect;
+}: Readonly<{ module: string; /** The built-in version runs already. */ runs: boolean; lookBack: () => Promise<PluginGoBack>; remove: (secretsTo: Record<string, string>) => Promise<void> }>) {
+  const { look, answer, onOpenChange, orAskAgain } = useAskedOnOpen(lookBack);
   const refused = look?.refused[0];
-
-  function opened(open: boolean) {
-    setEffect(undefined);
-    const now = ++asked.current;
-    if (!open) return;
-    const tell = (next: PluginGoBack | Error) => {
-      if (asked.current === now) setEffect(next);
-    };
-    lookBack().then(tell, (e: unknown) => tell(e instanceof Error ? e : new Error(String(e))));
-  }
-
   return (
     <div className="delete-row">
       <Action
@@ -500,16 +528,18 @@ function GoBackToBuiltIn({
         title="Go back to the built-in version?"
         submit="Go back"
         submitDisabled={!look || refused !== undefined}
-        onOpenChange={opened}
-        // Those of which the note below tells.
-        apply={() => remove(Object.fromEntries((look?.moved ?? []).filter((p) => p.secrets.length > 0).map((p) => [p.id, p.to])))}
+        onOpenChange={onOpenChange}
+        apply={() => orAskAgain(remove(movesTold(look)))}
       >
-        <p>
-          Picket&rsquo;s own {module}{look && <>, version {escapeControl(look.version)},</>} takes the place of this plugin. The
-          plugin is removed. The feeds and their lists stay, and the next check is a full one.
-        </p>
-        {!effect && <output>Checking the providers…</output>}
-        {effect instanceof Error && <Note severity="warning" title="Could not check the providers">{effect.message}</Note>}
+        {runs ? (
+          <p>The plugin is removed, with its file. Picket&rsquo;s own {module} goes on running.</p>
+        ) : (
+          <p>
+            Picket&rsquo;s own {module}{look && <>, version {escapeControl(look.version)},</>} takes the place of this plugin. The
+            plugin is removed. The feeds and their lists stay, and the next check is a full one.
+          </p>
+        )}
+        <AskedState answer={answer} />
         {refused && (
           <Note severity="warning" title="The built-in version refuses a provider">
             <p>
@@ -517,20 +547,175 @@ function GoBackToBuiltIn({
             </p>
           </Note>
         )}
-        {look && !refused && (
-          <>
-            <SecretsMove moved={look.moved} />
-            {(look.changed.length > 0 || look.moved.length > 0) && <ProviderEffects summary={look} />}
-          </>
-        )}
+        {look && !refused && <EffectsNote look={look} />}
       </Action>
     </div>
   );
 }
 
+/** What providers without their plugin do. */
+function ProvidersWait({ providers, kind, until }: Readonly<{ providers: readonly Named[]; kind: PluginView["kind"]; until: string }>) {
+  if (providers.length === 0) return <p>No provider uses this plugin.</p>;
+  return (
+    <>
+      <div>
+        <ProviderNames providers={providers} />
+      </div>
+      <p>
+        {providers.length === 1 ? "It waits" : "They wait"} until {until}. The settings stay, and{" "}
+        {kind === "lookup" ? "new names aren’t looked up until then" : "the feeds keep their last version"}.
+      </p>
+    </>
+  );
+}
+
+const ids = (providers: readonly Named[]) => providers.map((p) => p.id);
+
+/** What switching off does where a built-in module can stand in, as Core says it. */
+function OffInPlace({ plugin, look }: Readonly<{ plugin: PluginView; look: PluginGoBack }>) {
+  const refused = look.refused[0];
+  if (refused) {
+    return (
+      <>
+        <Note severity="warning" title="The built-in version can't run instead">
+          <p>
+            It refuses the settings of {escapeControl(refused.name)}: {escapeControl(refused.reason)}.
+          </p>
+        </Note>
+        <ProvidersWait providers={look.providers} kind={plugin.kind} until="the plugin is switched on" />
+      </>
+    );
+  }
+  return (
+    <>
+      <p>
+        Picket&rsquo;s own {plugin.module}, version {escapeControl(look.version)}, runs instead. The feeds and their lists stay, and the
+        next check is a full one.
+      </p>
+      <EffectsNote look={look} />
+    </>
+  );
+}
+
+/** Of a plugin that is off, while neither of the two runs: the built-in version, once it takes the settings. */
+function RunBuiltIn({ plugin, lookBack, off }: Readonly<{ plugin: PluginView; lookBack: () => Promise<PluginGoBack>; off: PluginSwitch["off"] }>) {
+  const { look, answer, onOpenChange, orAskAgain } = useAskedOnOpen(lookBack);
+  return (
+    <Action
+      icon={<Undo2 />}
+      label="Run the built-in version"
+      title="Run the built-in version?"
+      submit="Run"
+      submitDisabled={!look || look.refused.length > 0}
+      onOpenChange={onOpenChange}
+      apply={() => orAskAgain(off([], movesTold(look)))}
+    >
+      <p>The plugin stays switched off.</p>
+      <AskedState answer={answer} />
+      {look && <OffInPlace plugin={plugin} look={look} />}
+    </Action>
+  );
+}
+
+/** Off and on. It is one button, so that the focus stays on it when it changes. */
+function PowerSwitch({ plugin, name, lookBack, power }: Readonly<{ plugin: PluginView; name: string; lookBack: () => Promise<PluginGoBack>; power: PluginSwitch }>) {
+  const back = useAskedOnOpen(lookBack);
+  const on = useAskedOnOpen(power.lookOn);
+  if (plugin.off) {
+    const refused = on.look?.refused[0];
+    return (
+      <Action
+        icon={<Power />}
+        label="Switch on"
+        title={`Switch ${name} on?`}
+        submit="Switch on"
+        submitDisabled={!on.look || refused !== undefined}
+        onOpenChange={on.onOpenChange}
+        apply={() => on.orAskAgain(power.on(on.look?.build ?? "", movesTold(on.look)))}
+      >
+        <p>The plugin{on.look && <>, version {escapeControl(on.look.version)},</>} runs again for its providers.</p>
+        <AskedState answer={on.answer} />
+        {refused && (
+          <Note severity="warning" title="The plugin refuses a provider">
+            <p>
+              {escapeControl(refused.name)}: {escapeControl(refused.reason)}. It stays off.
+            </p>
+          </Note>
+        )}
+        {on.look && !refused && <EffectsNote look={on.look} kind={plugin.kind} />}
+      </Action>
+    );
+  }
+  const inPlace = plugin.built_in !== null;
+  // Those who wait: none, if the built-in version runs instead.
+  const waits = !inPlace || back.look?.refused.length ? (back.look ?? plugin).providers : [];
+  const off = () => power.off(ids(waits), waits.length > 0 ? {} : movesTold(back.look));
+  return (
+    <Action
+      icon={<Power />}
+      label="Switch off"
+      title={`Switch ${name} off?`}
+      submit="Switch off"
+      submitDisabled={inPlace && !back.look}
+      onOpenChange={inPlace ? back.onOpenChange : undefined}
+      apply={() => (inPlace ? back.orAskAgain(off()) : off())}
+    >
+      <p>The plugin doesn&rsquo;t run until somebody switches it on again. Its file stays.</p>
+      {!inPlace && <ProvidersWait providers={plugin.providers} kind={plugin.kind} until="the plugin is switched on" />}
+      {inPlace && <AskedState answer={back.answer} />}
+      {inPlace && back.look && <OffInPlace plugin={plugin} look={back.look} />}
+    </Action>
+  );
+}
+
+/** Switching a plugin off and on. `off` takes the providers that the person was told would wait. */
+export interface PluginSwitch {
+  off: (providers: string[], secretsTo: Record<string, string>) => Promise<void>;
+  /** `build` is the one that `lookOn` told of. */
+  on: (build: string, secretsTo: Record<string, string>) => Promise<void>;
+  lookOn: () => Promise<PluginSwitchOn>;
+}
+
+/** On the page of a provider: why it waits. One that somebody switched off is no fault. */
+export function WaitsForPlugin({
+  reason,
+  plugin,
+  lookup = false,
+  link,
+}: Readonly<{ reason: string; plugin: { module?: string; name?: string | null; off?: boolean } | undefined; lookup?: boolean; link: LinkProps }>) {
+  const off = plugin?.off ?? false;
+  const back = off ? "switched on" : "back";
+  return (
+    <Note
+      severity={off ? undefined : "warning"}
+      title={off ? "Its plugin is switched off" : "Waiting for its plugin"}
+      action={<HeaderLink label="Open plugin" link={link} />}
+    >
+      {saysMore(reason, plugin ?? {}) && <p>{whyWaiting(reason, plugin)}</p>}
+      <p>
+        {lookup
+          ? `New names aren’t looked up until the plugin is ${back}.`
+          : `The feeds keep their last version. They are updated again when the plugin is ${back}.`}
+      </p>
+    </Note>
+  );
+}
+
+/** Why it doesn't run, on its own page. */
+function OffNote({ plugin }: Readonly<{ plugin: PluginView }>) {
+  const { waiting, built_in: builtIn, providers, kind } = plugin;
+  return (
+    <Note title="This plugin is switched off">
+      {!waiting && builtIn && <p>Picket&rsquo;s own version, {escapeControl(builtIn)}, runs instead.</p>}
+      {waiting && saysMore(waiting, plugin) && <p>{whyWaiting(waiting, plugin)}</p>}
+      {waiting && providers.length > 0 && <p>Its providers wait, and {kind === "lookup" ? "new names aren’t looked up" : "their feeds keep their last version"}.</p>}
+    </Note>
+  );
+}
+
 /** Which of the two runs, for a plugin with the name of a built-in module. */
 function BuiltInNote({ plugin }: Readonly<{ plugin: PluginView }>) {
-  if (!plugin.built_in) return null;
+  if (!plugin.built_in || plugin.off) return null;
   return plugin.set_aside ? (
     <Note severity="warning" title="The built-in version runs">
       <p>The plugin&rsquo;s file couldn&rsquo;t be read when Picket started, or the plugin can&rsquo;t take its place back. The alert about it says why.</p>
@@ -571,6 +756,7 @@ export function PluginPanels({
   renderUpload,
   remove,
   lookBack,
+  power,
 }: Readonly<{
   plugin: PluginView;
   performance: ReactNode;
@@ -582,6 +768,7 @@ export function PluginPanels({
   remove: (providers: string[], secretsTo?: Record<string, string>) => Promise<void>;
   /** What going back to the built-in module does, for a plugin with the name of one. */
   lookBack: () => Promise<PluginGoBack>;
+  power: PluginSwitch;
 }>) {
   const { module, version, waiting, providers, kind, process } = plugin;
   const lookup = kind === "lookup";
@@ -600,7 +787,8 @@ export function PluginPanels({
                 <span> · Version {escapeControl(version)}</span>
               </Identity>
               <BuiltInNote plugin={plugin} />
-              {waiting && (
+              {plugin.off && <OffNote plugin={plugin} />}
+              {waiting && !plugin.off && (
                 <Note severity="warning" title="This plugin can't run">
                   <p>{whyWaiting(waiting, { ...plugin, own: true })}</p>
                   {providers.length > 0 && <p>Its providers wait, and {lookup ? "new names aren’t looked up" : "their feeds keep their last version"}.</p>}
@@ -608,6 +796,8 @@ export function PluginPanels({
               )}
               <QuickActions>
                 <ReplacePlugin name={name}>{renderUpload}</ReplacePlugin>
+                {!plugin.removed && <PowerSwitch plugin={plugin} name={name} lookBack={lookBack} power={power} />}
+                {plugin.off && waiting && plugin.built_in && <RunBuiltIn plugin={plugin} lookBack={lookBack} off={power.off} />}
                 <a className="action secondary" {...go.link("diagnostics", "core", undefined, undefined, undefined, { component: pluginComponent(module) })}>
                   <ScrollText /> Plugin logs
                 </a>
@@ -625,7 +815,7 @@ export function PluginPanels({
           ),
         },
         // Core runs the built-in version itself then.
-        ...(plugin.set_aside ? [] : [{ label: "Performance" as const, content: performance }]),
+        ...(plugin.set_aside || (plugin.off && plugin.built_in && !waiting) ? [] : [{ label: "Performance" as const, content: performance }]),
         {
           label: "Settings",
           content: (
@@ -641,7 +831,7 @@ export function PluginPanels({
                 />
               </Section>
               {plugin.built_in ? (
-                <GoBackToBuiltIn module={module} lookBack={lookBack} remove={(secretsTo) => remove([], secretsTo)} />
+                <GoBackToBuiltIn module={module} runs={plugin.off && !waiting} lookBack={lookBack} remove={(secretsTo) => remove([], secretsTo)} />
               ) : (
                 !plugin.removed && <RemovePlugin name={name} kind={kind} providers={providers} remove={remove} />
               )}

@@ -39,7 +39,8 @@ import type {
 } from "@/api/types";
 import { LOOKUP_PROVIDER_LAYERS, overIntent, sameJson } from "@/features/lists/inherit";
 import { generateEntityId } from "@/lib/ids";
-import { hasOwnLookupForm, moduleLabel, whyWaiting } from "@/lib/plugins";
+import { hasOwnLookupForm, moduleLabel } from "@/lib/plugins";
+import { WaitsForPlugin } from "../../console/plugins";
 import { label, SELF_TEST_RESULT } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
@@ -1316,12 +1317,15 @@ function collectProviderHealthMeta(summary: LookupProviderStatusSummary): { key:
   return metaParts;
 }
 
+const WaitingState = ({ off }: Readonly<{ off: boolean }>) =>
+  off ? <State>Plugin switched off</State> : <State tone="amber">Waiting for plugin</State>;
+
 function renderProviderHealthCell(
   summary: LookupProviderStatusSummary | undefined,
   statusPending: boolean,
-  waiting: boolean,
+  module: LookupModuleInfo | undefined,
 ): ReactNode {
-  if (waiting) return <State tone="amber">Waiting for plugin</State>;
+  if (module?.waiting) return <WaitingState off={module.off} />;
   if (!summary) {
     return statusPending ? <Loading layout="text">Checking…</Loading> : <State tone="gray">Unknown</State>;
   }
@@ -1476,7 +1480,7 @@ export function LiveLookupsPage({
               icon={Radar}
               name={escapeControl(p.name || id)}
             >
-              <td>{renderProviderHealthCell(summary, statusesQuery.isPending, Boolean(module?.waiting))}</td>
+              <td>{renderProviderHealthCell(summary, statusesQuery.isPending, module)}</td>
               <td className="col-secondary">{renderProviderSelfTestCell(summary, statusesQuery.isPending)}</td>
               <td className="col-secondary">{renderProviderActivityCell(summary, statusesQuery.isPending)}</td>
               <td className="col-secondary">{escapeControl(moduleLabel(p.module ?? "—", module?.plugin, module?.name))}</td>
@@ -1536,7 +1540,7 @@ function LookupIdentity({
         ) : (
           <span>{escapeControl(moduleLabel(provider.module ?? "—", false, module?.name))}</span>
         )}
-        {module?.waiting && <> · <State tone="amber">Waiting for plugin</State></>}
+        {module?.waiting && <> · <WaitingState off={module.off} /></>}
         {status && !module?.waiting && (
           <>
             {" · "}
@@ -1546,10 +1550,7 @@ function LookupIdentity({
         {statusPending && <> · <Loading layout="text">Loading provider state…</Loading></>}
       </Identity>
       {module?.waiting && (
-        <Note severity="warning" title="Waiting for its plugin" action={<HeaderLink label="Open plugin" link={pluginLink} />}>
-          <p>{whyWaiting(module.waiting, { module: module.id, name: module.name })}</p>
-          <p>New names aren’t looked up until the plugin is back.</p>
-        </Note>
+        <WaitsForPlugin reason={module.waiting} plugin={{ module: module.id, name: module.name, off: module.off }} lookup link={pluginLink} />
       )}
     </>
   );

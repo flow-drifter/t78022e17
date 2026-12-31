@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Puzzle, Upload } from "lucide-react";
-import { whyWaiting } from "@/lib/plugins";
+import { saysMore, whyWaiting } from "@/lib/plugins";
 import { ApiError } from "@/api/errors";
 import { useMetricsRange } from "@/api/queries/metrics";
 import {
@@ -10,7 +10,10 @@ import {
   installPlugin,
   invalidatePlugins,
   lookPluginGoBack,
+  lookPluginSwitchOn,
   sendPluginFile,
+  switchPluginOff,
+  switchPluginOn,
   usePlugins,
   useRemovePlugin,
 } from "@/api/queries/plugins";
@@ -166,7 +169,7 @@ export function LivePluginsPage({
           <td className="col-secondary">{escapeControl(p.version)}</td>
           <td>
             <PluginState plugin={p} />
-            {p.waiting && <div className="under">{whyWaiting(p.waiting, { ...p, own: true })}</div>}
+            {p.waiting && saysMore(p.waiting, p) && <div className="under">{whyWaiting(p.waiting, { ...p, own: true })}</div>}
           </td>
           <td className="col-secondary"><NamesCell names={p.providers.map((used) => escapeControl(used.name))} none="None" /></td>
           <td>{relativeTime(p.uploaded_at, undefined, { inline: true })}</td>
@@ -213,6 +216,15 @@ function LivePluginPerformance({
   );
 }
 
+/** Says in words what was refused, for a dialog. */
+async function told<T>(asked: Promise<T>): Promise<T> {
+  try {
+    return await asked;
+  } catch (e) {
+    throw new Error(uploads.describe(e), { cause: e });
+  }
+}
+
 export function LivePluginInspector({
   module,
   tab,
@@ -231,6 +243,7 @@ export function LivePluginInspector({
   onRangeChange: (next: TimeSpan) => void;
 }>) {
   const { notify } = useLiveSession();
+  const qc = useQueryClient();
   const query = usePlugins();
   const removal = useRemovePlugin(module);
   // The panel stays while the list is read again without the plugin that was removed here.
@@ -250,12 +263,12 @@ export function LivePluginInspector({
     go.list();
   }
 
-  async function lookBack() {
-    try {
-      return await lookPluginGoBack(module);
-    } catch (e) {
-      throw new Error(uploads.describe(e), { cause: e });
-    }
+  const lookBack = () => told(lookPluginGoBack(module));
+
+  /** Also after a refusal: another provider may use it by now, or somebody else switched it. */
+  async function switched(asked: Promise<unknown>, to: string) {
+    await told(asked.finally(() => invalidatePlugins(qc)));
+    notify(`Switched ${escapeControl(plugin?.name ?? module)} ${to}`);
   }
 
   function content() {
@@ -270,6 +283,11 @@ export function LivePluginInspector({
           renderUpload={(close) => <UploadForm maxSize={query.data?.max_size ?? 0} replacing={module} go={go} installed={close} close={close} />}
           remove={remove}
           lookBack={lookBack}
+          power={{
+            off: (providers, secretsTo) => switched(switchPluginOff(module, providers, secretsTo), "off"),
+            on: (build, secretsTo) => switched(switchPluginOn(module, build, secretsTo), "on"),
+            lookOn: () => told(lookPluginSwitchOn(module)),
+          }}
         />
       );
     }

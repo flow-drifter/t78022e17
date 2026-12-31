@@ -12768,6 +12768,10 @@
               "null"
             ]
           },
+          "off": {
+            "description": "Somebody switched the plugin off; `waiting` says so.",
+            "type": "boolean"
+          },
           "plugin": {
             "description": "A program of its own that Core runs. Its providers are asked after the answer only.",
             "type": "boolean"
@@ -12790,7 +12794,8 @@
           "id",
           "config_schema",
           "presets",
-          "plugin"
+          "plugin",
+          "off"
         ],
         "type": "object"
       },
@@ -15516,6 +15521,10 @@
               "null"
             ]
           },
+          "off": {
+            "description": "Somebody switched the plugin off. The built-in module of its name runs, or `waiting` says so.",
+            "type": "boolean"
+          },
           "plugin": {
             "description": "True for a plugin: a module that isn't part of core but a program of its own.",
             "type": "boolean"
@@ -15533,6 +15542,7 @@
           "plugin",
           "built_in",
           "extra_settings",
+          "off",
           "lists_files",
           "default_feed",
           "formats",
@@ -17399,6 +17409,10 @@
               "null"
             ]
           },
+          "off": {
+            "description": "Somebody switched it off. The built-in module of its name runs, or its providers wait.",
+            "type": "boolean"
+          },
           "process": {
             "anyOf": [
               {
@@ -17451,6 +17465,7 @@
           "size",
           "uploaded_at",
           "set_aside",
+          "off",
           "removed",
           "providers"
         ],
@@ -20898,11 +20913,11 @@
       },
       "Removal": {
         "additionalProperties": false,
-        "description": "What a removal takes.",
+        "description": "What a removal takes, and switching a plugin off.",
         "properties": {
           "providers": {
             "default": [],
-            "description": "The ids of the providers that the person was told of: they wait from then on. Another one that uses\nthe plugin stops the removal. Not needed if the module is built in too.",
+            "description": "The ids of the providers that the person was told of: they wait from then on. Another one that uses\nthe plugin stops the removal. Not needed if the built-in module of its name runs then.",
             "items": {
               "type": "string"
             },
@@ -25047,6 +25062,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "stays_off": {
+            "description": "The plugin of this module is switched off, and this one stays off until somebody switches it on.",
+            "type": "boolean"
+          },
           "version": {
             "type": "string"
           }
@@ -25058,6 +25077,7 @@
           "file_name",
           "size",
           "already_installed",
+          "stays_off",
           "older",
           "providers",
           "changed",
@@ -25134,6 +25154,86 @@
           "top_blocked",
           "temporary_allows",
           "devices"
+        ],
+        "type": "object"
+      },
+      "SwitchOn": {
+        "description": "What switching a plugin on would do.",
+        "properties": {
+          "build": {
+            "description": "Which build was asked: switching on takes it, so that no other one runs.",
+            "type": "string"
+          },
+          "changed": {
+            "description": "Those that get other settings, as its defaults differ.",
+            "items": {
+              "$ref": "#/components/schemas/Changed"
+            },
+            "type": "array"
+          },
+          "kept": {
+            "description": "Those that keep their settings, although its defaults differ, and why.",
+            "items": {
+              "$ref": "#/components/schemas/Said"
+            },
+            "type": "array"
+          },
+          "moved": {
+            "description": "Those that read from another host then. What `secrets` names can go there.",
+            "items": {
+              "$ref": "#/components/schemas/Moved"
+            },
+            "type": "array"
+          },
+          "providers": {
+            "description": "The providers that use the module.",
+            "items": {
+              "$ref": "#/components/schemas/Named"
+            },
+            "type": "array"
+          },
+          "refused": {
+            "description": "Those whose settings it refuses: as long as there is one, it stays off.",
+            "items": {
+              "$ref": "#/components/schemas/Said"
+            },
+            "type": "array"
+          },
+          "version": {
+            "description": "The plugin's version.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "build",
+          "version",
+          "providers",
+          "changed",
+          "moved",
+          "kept",
+          "refused"
+        ],
+        "type": "object"
+      },
+      "SwitchingOn": {
+        "additionalProperties": false,
+        "description": "What switching a plugin on takes.",
+        "properties": {
+          "build": {
+            "description": "The `build` that Core named with what switching on does.",
+            "type": "string"
+          },
+          "secrets_to": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "The providers whose secrets go to another host then, by id, and that host, as the person was told. Any\nother move stops it.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "build"
         ],
         "type": "object"
       },
@@ -39231,6 +39331,231 @@
           }
         },
         "summary": "What going back to the built-in module of this name does",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
+    "/api/ui/v1/plugins/{module}/off": {
+      "post": {
+        "operationId": "switchPluginOff",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "module",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Removal"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`in_use`: the providers would wait, and `providers` doesn't name one of them. `configuration_changed`: the secrets of a provider would go to another host than `secrets_to` says. `conflict`: it is off already, and the built-in module still can't run instead. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Switch a plugin off. Its file and the settings stay. If the module is built in too and takes the settings, that one runs instead; else the providers wait",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
+    "/api/ui/v1/plugins/{module}/on": {
+      "post": {
+        "operationId": "switchPluginOn",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "module",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SwitchingOn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`plugin_unusable`: its file can't run, and why. `plugin_refuses`: it refuses the settings of a provider. `configuration_changed`: the secrets of a provider would go to another host than `secrets_to` says, or the configuration kept changing. `plugin_changed`: another build was uploaded since. `conflict`: it is on already. Else it stays off. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Switch a plugin on, as if its file was uploaded again",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
+    "/api/ui/v1/plugins/{module}/on/look": {
+      "post": {
+        "operationId": "lookPluginSwitchOn",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "module",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwitchOn"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`plugin_unusable`: its file can't run, and why. `conflict`: it is on already. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "What switching a plugin on does. Core starts it and asks it about each provider",
         "tags": [
           "feeds"
         ]

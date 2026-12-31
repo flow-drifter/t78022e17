@@ -55,7 +55,8 @@ import { FEED_FORMATS, formatOptionKeys, moduleFormats } from "@/lib/feed-format
 import { parseTime, timeOrder } from "@/lib/format";
 import { pickKeys } from "@/lib/merge";
 import { pluginFields, untouchedSwitches } from "@/lib/plugin-config";
-import { formSchema, moduleChoices, moduleLabel, startConfig, whyWaiting } from "@/lib/plugins";
+import { WaitsForPlugin } from "../../console/plugins";
+import { formSchema, moduleChoices, moduleLabel, startConfig } from "@/lib/plugins";
 import { generateEntityId } from "@/lib/ids";
 import { BARE_IPS, CHECK_TRIGGER, DOMAINS_AS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -633,10 +634,11 @@ function providerStatusBadge(
   status: ProviderStatus | undefined,
   readState: StatusReadState,
   progress?: ProviderCheckProgress | null,
+  pluginOff?: boolean,
 ): { label: ReactNode; tone: string } {
   if (provider.enabled === false) return { label: "Disabled", tone: "gray" };
   if (status?.checking || progress?.state === "checking") return { label: "Checking", tone: "blue" };
-  if (status?.waiting) return { label: "Waiting for plugin", tone: "amber" };
+  if (status?.waiting) return pluginOff ? { label: "Plugin switched off", tone: "gray" } : { label: "Waiting for plugin", tone: "amber" };
   if (status?.failing_since) return { label: "Failing", tone: "red" };
   if (status?.paused_until) return { label: "Paused", tone: "amber" };
   if (!status) {
@@ -1127,7 +1129,7 @@ export function LiveProvidersPage({
       {visible.map((p) => {
         const id = p.id ?? "";
         const st = statuses.get(id);
-        const badge = providerStatusBadge(p, st, listStatusState);
+        const badge = providerStatusBadge(p, st, listStatusState, undefined, modules.get(p.module ?? "")?.off);
         const pendingCount = st?.pending_review ?? 0;
         const skippedCount = skippedTotal(st?.skipped);
         return (
@@ -1349,9 +1351,9 @@ function statusPlaceholder(readState: StatusReadState): ReactNode {
   return readState === "loading" ? <Loading layout="text">Loading…</Loading> : "Unavailable";
 }
 
-function whyUncheckable(provider: FeedProviderDef, status: ProviderStatus | undefined): string | undefined {
+function whyUncheckable(provider: FeedProviderDef, status: ProviderStatus | undefined, pluginOff: boolean | undefined): string | undefined {
   if (provider.enabled === false) return "Enable this provider in Settings to check it.";
-  if (status?.waiting) return "This provider can be checked when its plugin is back.";
+  if (status?.waiting) return `This provider can be checked when its plugin is ${pluginOff ? "switched on" : "back"}.`;
   return undefined;
 }
 
@@ -1379,7 +1381,8 @@ function ProviderOverviewTab({
 
   const { statusQuery } = check;
   const readState = statusReadState(statusQuery.isPending, statusQuery.isError);
-  const badge = providerStatusBadge(provider, status, readState, check.progress);
+  const module = useDownloadModules().data?.find((m) => m.id === provider.module);
+  const badge = providerStatusBadge(provider, status, readState, check.progress, module?.off);
   const ownedFeeds = (feedsQuery.data ?? []).filter((f) => f.provider === provider.id);
   const feedPage = useListPage(ownedFeeds, "feeds");
   const feedCount = feedsQuery.data
@@ -1391,8 +1394,7 @@ function ProviderOverviewTab({
   const hitLimitCount = skippedLimitTotal(skipped);
   const reopenedCount = pendingReview.filter((p) => p.reopened).length;
   const missingStatusText = statusPlaceholder(readState);
-  const uncheckable = whyUncheckable(provider, status);
-  const module = useDownloadModules().data?.find((m) => m.id === provider.module);
+  const uncheckable = whyUncheckable(provider, status, module?.off);
   const moduleText = escapeControl(moduleLabel(provider.module ?? "—", module?.plugin, module?.name));
   const pluginLink = go.link("plugins", provider.module ?? "");
 
@@ -1417,10 +1419,7 @@ function ProviderOverviewTab({
       )}
 
       {status?.waiting && (
-        <Note severity="warning" title="Waiting for its plugin" action={<HeaderLink label="Open plugin" link={pluginLink} />}>
-          <p>{whyWaiting(status.waiting, { module: provider.module, name: module?.name })}</p>
-          <p>The feeds keep their last version. They are updated again when the plugin is back.</p>
-        </Note>
+        <WaitsForPlugin reason={status.waiting} plugin={{ module: provider.module, name: module?.name, off: module?.off }} link={pluginLink} />
       )}
 
       {check.error && (

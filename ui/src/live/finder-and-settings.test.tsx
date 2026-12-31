@@ -1127,7 +1127,7 @@ describe("live Finder resource names and page aliases", () => {
 it("finds a plugin and its lookup providers by the plugin's name and by its module", () => {
   const plugins = [{
     module: "faulty_lookup", name: "Office reputation", kind: "lookup" as const, version: "1.0.0", file_name: "x", size: 1, uploaded_at: "2026-12-30T10:00:00Z",
-    waiting: null, removed: false, built_in: null, set_aside: false, providers: [], last_error: null,
+    waiting: null, off: false, removed: false, built_in: null, set_aside: false, providers: [], last_error: null,
   }];
   const lookups = [{ id: "asked", name: "Asked", module: "faulty_lookup" }];
   const lookupModules = [{ id: "faulty_lookup", name: "Office reputation" }];

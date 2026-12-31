@@ -17,7 +17,7 @@ const plugin = (more: Partial<PluginView> = {}): PluginView => ({
   file_name: "example_list-1.4.0",
   size: 9_437_184,
   uploaded_at: "2026-12-30T10:00:00Z",
-  waiting: null, removed: false, built_in: null, set_aside: false,
+  waiting: null, off: false, removed: false, built_in: null, set_aside: false,
   providers: [{ id: "threats", name: "Example threats" }],
   ...more,
 });
@@ -31,6 +31,7 @@ const summary = (more: Partial<PluginSummary> = {}): PluginSummary => ({
   replaces: "1.4.0",
   built_in: null,
   already_installed: false,
+  stays_off: false,
   older: false,
   providers: [],
   changed: [],
@@ -209,6 +210,185 @@ describe("a plugin's name", () => {
     await sendFile(panel);
     await (await begun(uploads)).answer();
     expect(await within(panel).findByRole("region", { name: "Check before you install" })).toHaveTextContent("PluginGitHubModuleexample_list");
+  });
+});
+
+describe("switching a plugin off and on", () => {
+  const goBack = (more: object = {}) => ({ version: "1.0.5", providers: plugin().providers, changed: [], moved: [], refused: [], ...more });
+  const body = (calls: Call[]) => calls[0]?.body;
+  async function open(label: string, title: string) {
+    fireEvent.click(await screen.findByRole("button", { name: label }));
+    return screen.findByRole("dialog", { name: title });
+  }
+  const confirm = (dialog: HTMLElement, label: string) => fireEvent.click(within(dialog).getByRole("button", { name: label }));
+
+  it("names the providers that wait, and switches off", async () => {
+    let items = [plugin()];
+    const off = () => {
+      items = [plugin({ off: true, waiting: 'the plugin "example_list" is switched off' })];
+      return reply(204, undefined);
+    };
+    const { made } = setUp({ routes: [{ path: "/plugins", body: () => ({ max_size: 1, items }) }, { method: "POST", path: "/plugins/example_list/off", body: off }] });
+    renderLive("/plugins/example_list");
+    const dialog = await open("Switch off", "Switch example_list off?");
+    expect(dialog).toHaveTextContent("Example threatsIt waits until the plugin is switched on. The settings stay, and the feeds keep their last version.");
+    confirm(dialog, "Switch off");
+    expect(await screen.findByText("This plugin is switched off")).toBeInTheDocument();
+    expect(body(made("POST", "/plugins/example_list/off"))).toEqual({ providers: ["threats"], secrets_to: {} });
+    expect(screen.queryByText("This plugin can't run")).toBeNull();
+    expect(screen.getByRole("row", { name: /example_list/ })).toHaveTextContent("Switched off");
+    expect(screen.queryByText(/is switched off\.$/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Switch off" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Switch on" })).toBeEnabled();
+  });
+
+  it("says that the built-in version runs instead, and to which host secrets go then", async () => {
+    const moved = [{ id: "threats", name: "Example threats", from: "cdn.example", to: "lists.example", secrets: ["key"] }];
+    const { made } = setUp({
+      items: [plugin({ built_in: "1.0.5" })],
+      routes: [
+        { path: "/plugins/example_list/built-in", body: goBack({ moved }) },
+        { method: "POST", path: "/plugins/example_list/off", status: 204 },
+      ],
+    });
+    renderLive("/plugins/example_list");
+    const dialog = await open("Switch off", "Switch example_list off?");
+    expect(await within(dialog).findByText("Secrets would go to another host")).toBeInTheDocument();
+    expect(dialog).toHaveTextContent("Picket’s own example_list, version 1.0.5, runs instead.");
+    confirm(dialog, "Switch off");
+    await waitFor(() => expect(body(made("POST", "/plugins/example_list/off"))).toEqual({ providers: [], secrets_to: { threats: "lists.example" } }));
+  });
+
+  it("says before the click that the providers wait if the built-in version refuses one", async () => {
+    const refused = [{ id: "threats", name: "Example threats", reason: "strict: not known" }];
+    const { made } = setUp({
+      items: [plugin({ built_in: "1.0.5" })],
+      routes: [
+        { path: "/plugins/example_list/built-in", body: goBack({ refused }) },
+        { method: "POST", path: "/plugins/example_list/off", status: 204 },
+      ],
+    });
+    renderLive("/plugins/example_list");
+    const dialog = await open("Switch off", "Switch example_list off?");
+    expect(await within(dialog).findByText("The built-in version can't run instead")).toBeInTheDocument();
+    expect(dialog).toHaveTextContent("It refuses the settings of Example threats: strict: not known.");
+    expect(dialog).toHaveTextContent("It waits until the plugin is switched on.");
+    confirm(dialog, "Switch off");
+    await waitFor(() => expect(body(made("POST", "/plugins/example_list/off"))).toEqual({ providers: ["threats"], secrets_to: {} }));
+  });
+
+  it("asks again after a refusal, and the next try says what is true then", async () => {
+    let host = "lists.example";
+    const moved = () => [{ id: "threats", name: "Example threats", from: "cdn.example", to: host, secrets: ["key"] }];
+    const { made } = setUp({
+      items: [plugin({ built_in: "1.0.5" })],
+      routes: [
+        { path: "/plugins/example_list/built-in", body: () => goBack({ moved: moved() }) },
+        {
+          method: "POST",
+          path: "/plugins/example_list/off",
+          body: () => {
+            if (host === "other.example") return reply(204, undefined);
+            host = "other.example";
+            return refusal(409, "configuration_changed", '"Example threats" would send its secrets to other.example now: look at it again');
+          },
+        },
+      ],
+    });
+    renderLive("/plugins/example_list");
+    const dialog = await open("Switch off", "Switch example_list off?");
+    await within(dialog).findByText("Secrets would go to another host");
+    confirm(dialog, "Switch off");
+    await waitFor(() => expect(within(dialog).getByText("other.example", { selector: "strong" })).toBeInTheDocument());
+    confirm(dialog, "Switch off");
+    await waitFor(() => expect(made("POST", "/plugins/example_list/off")).toHaveLength(2));
+    expect(made("POST", "/plugins/example_list/off")[1]?.body).toEqual({ providers: [], secrets_to: { threats: "other.example" } });
+  });
+
+  it("runs the built-in version once it takes the settings, and removes a plugin that is off", async () => {
+    const waiting = 'the plugin "example_list" is switched off. Picket\'s own version can\'t take its place: it refuses the settings of "Example threats": strict: not known';
+    let items = [plugin({ built_in: "1.0.5", off: true, waiting })];
+    const { made } = setUp({
+      routes: [
+        { path: "/plugins", body: () => ({ max_size: 1, items }) },
+        { path: "/plugins/example_list/built-in", body: goBack() },
+        {
+          method: "POST",
+          path: "/plugins/example_list/off",
+          body: () => {
+            items = [plugin({ built_in: "1.0.5", off: true })];
+            return reply(204, undefined);
+          },
+        },
+      ],
+    });
+    renderLive("/plugins/example_list");
+    expect((await screen.findAllByText(/can't take its place: it refuses the settings/)).length).toBeGreaterThan(0);
+    const dialog = await open("Run the built-in version", "Run the built-in version?");
+    await within(dialog).findByText(/runs instead\./);
+    confirm(dialog, "Run");
+    expect(await screen.findByText("Picket’s own version, 1.0.5, runs instead.")).toBeInTheDocument();
+    expect(made("POST", "/plugins/example_list/off")[0]?.body).toEqual({ providers: [], secrets_to: {} });
+    expect(screen.queryByRole("button", { name: "Run the built-in version" })).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    const back = await open("Go back to the built-in version", "Go back to the built-in version?");
+    expect(back).toHaveTextContent("The plugin is removed, with its file. Picket’s own example_list goes on running.");
+  });
+
+  it("shows what changes, and switches on", async () => {
+    const changed = [{ id: "threats", name: "Example threats", settings: [{ key: "part", old: "a", new: "b" }] }];
+    const { made } = setUp({
+      items: [plugin({ built_in: "1.0.5", off: true })],
+      routes: [
+        { method: "POST", path: "/plugins/example_list/on/look", body: { ...goBack({ changed }), build: "b1", version: "1.4.0", kept: [] } },
+        { method: "POST", path: "/plugins/example_list/on", status: 204 },
+      ],
+    });
+    renderLive("/plugins/example_list");
+    expect(await screen.findByText("Picket’s own version, 1.0.5, runs instead.")).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: "Performance" })).toBeNull();
+    const dialog = await open("Switch on", "Switch example_list on?");
+    expect(await within(dialog).findByText("Part: a → b")).toBeInTheDocument();
+    confirm(dialog, "Switch on");
+    await waitFor(() => expect(body(made("POST", "/plugins/example_list/on"))).toEqual({ build: "b1", secrets_to: {} }));
+  });
+
+  it("can't be switched on while it refuses a provider", async () => {
+    const refused = [{ id: "threats", name: "Example threats", reason: "url: not allowed" }];
+    setUp({
+      items: [plugin({ off: true, waiting: 'the plugin "example_list" is switched off' })],
+      routes: [{ method: "POST", path: "/plugins/example_list/on/look", body: { ...goBack({ refused }), build: "b1", kept: [] } }],
+    });
+    renderLive("/plugins/example_list");
+    const dialog = await open("Switch on", "Switch example_list on?");
+    expect(await within(dialog).findByText("The plugin refuses a provider")).toBeInTheDocument();
+    expect(dialog).toHaveTextContent("Example threats: url: not allowed. It stays off.");
+    expect(within(dialog).getByRole("button", { name: "Switch on" })).toBeDisabled();
+  });
+
+  it("says why Core refused, and that an upload stays off", async () => {
+    const { uploads } = setUp({
+      routes: [
+        { method: "POST", path: "/plugins/example_list/off", body: () => refusal(409, "in_use", 'the provider "Late list" uses the plugin too: look at it again') },
+        {
+          method: "PUT",
+          path: "/plugin-uploads/up1",
+          body: summary({ stays_off: true, providers: plugin().providers, changed: [{ id: "threats", name: "Example threats", settings: [{ key: "part", old: "a", new: "b" }] }] }),
+        },
+      ],
+    });
+    const page = renderLive("/plugins/example_list");
+    const dialog = await open("Switch off", "Switch example_list off?");
+    confirm(dialog, "Switch off");
+    expect(await within(dialog).findByText(/Late list/)).toBeInTheDocument();
+    page.unmount();
+    renderLive("/new/plugins");
+    const panel = await uploadPanel();
+    await sendFile(panel);
+    await (await begun(uploads)).answer();
+    expect(await within(panel).findByText("The plugin stays switched off")).toBeInTheDocument();
+    // Nothing checks it now.
+    expect(panel).toHaveTextContent("With this version it has:Part: a → b");
   });
 });
 

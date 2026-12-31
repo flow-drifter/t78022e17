@@ -69,6 +69,10 @@ export function whyWaiting(reason: string, plugin?: { module?: string; name?: st
   return escapeControl(`${why.charAt(0).toUpperCase()}${why.slice(1)}.`);
 }
 
+/** Whether Core's reason says more than that the plugin is off, which the console says by itself. */
+export const saysMore = (reason: string, { module, off }: { module?: string; off?: boolean }) =>
+  !off || reason !== `the plugin "${module ?? ""}" is switched off`;
+
 const LONGEST = 200;
 
 /** A setting's value as text. A secret is only named. */

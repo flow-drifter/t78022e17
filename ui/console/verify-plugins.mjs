@@ -154,6 +154,26 @@ try {
   await row(page, "github").waitFor({ state: "detached" });
   await page.close();
 
+  // Off and on again: the providers wait without an alert, or Picket's own version runs.
+  const power = await start("plugins/example_list");
+  await button(power, "Switch off").click();
+  const switchOff = power.getByRole("dialog", { name: "Switch Example list off?" });
+  assert.match(await switchOff.innerText(), /Example threats[^]*until the plugin is switched on/);
+  await switchOff.getByRole("button", { name: "Switch off", exact: true }).click();
+  await panelOf(power).getByText("This plugin is switched off").waitFor();
+  // The button is another one now, and has the focus still.
+  await power.locator("button:focus", { hasText: "Switch on" }).waitFor();
+  await row(power, "Example list").filter({ hasText: "Switched off" }).waitFor();
+  await panelOf(power).getByRole("link", { name: "Example threats" }).click();
+  await panelOf(power).getByText("Its plugin is switched off").waitFor();
+  await power.goto(base + "#alerts");
+  assert.equal(await row(power, "Plugin Example list can't run").filter({ hasText: "Open" }).count(), 0);
+  await power.goto(base + "#plugins/example_list");
+  await button(power, "Switch on").press("Enter");
+  await power.getByRole("dialog").getByRole("button", { name: "Switch on", exact: true }).click();
+  await row(power, "Example list").filter({ hasText: "Running" }).waitFor();
+  await power.close();
+
   // A lookup plugin: its process, its provider, a new provider, and where profiles offer them.
   const lookups = await start("plugins/name_reputation");
   assert.match(await panelOf(lookups).innerText(), /Process[^]*Running[^]*22\.0 MiB[^]*1 since Picket started/i);

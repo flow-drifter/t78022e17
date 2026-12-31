@@ -1,4 +1,4 @@
-import { whyWaiting } from "@/lib/plugins";
+import { saysMore, whyWaiting } from "@/lib/plugins";
 import { required } from "../demo/required";
 import { timestamp, relativeTime } from "./time";
 import { bundlesOf, feedState, FEED_STATE } from "../src/features/feeds/state";
@@ -686,10 +686,11 @@ function pluginsTable(data: Data): Table {
       ["Providers", 160, 3],
       ["Uploaded", 100, 4, true],
     ],
-    filters: ["Running", "Waiting"],
+    filters: ["Running", "Waiting", "Switched off"],
     groups: [],
     rows: data.plugins.map((p) => {
-      const status = p.waiting ? "Waiting" : "Running";
+      const running = p.waiting ? "Waiting" : "Running";
+      const status = p.off ? "Switched off" : running;
       const providers = p.providers.map((used) => used.name);
       return {
         id: p.id,
@@ -698,7 +699,7 @@ function pluginsTable(data: Data): Table {
         cells: [
           nameCell(p.name, <icons.plugins />),
           cell(p.version),
-          cell(status, <><PluginState plugin={p} />{p.waiting && <small className="under plugin-reason">{whyWaiting(p.waiting, { ...p, own: true })}</small>}</>),
+          cell(status, <><PluginState plugin={p} />{p.waiting && saysMore(p.waiting, p) && <small className="under plugin-reason">{whyWaiting(p.waiting, { ...p, own: true })}</small>}</>),
           cell(firstNames(providers, { shown: 2 }) || "None", <NamesCell names={providers} none="None" />),
           timeCell(p.uploaded_at, relativeTime(p.uploaded_at, undefined, { inline: true })),
         ],

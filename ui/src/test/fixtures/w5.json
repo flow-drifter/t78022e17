@@ -152,6 +152,7 @@
  "/lookup-modules": [
   {
    "id": "dns",
+   "off": false,
    "plugin": false,
    "config_schema": {
     "$defs": {
@@ -615,6 +616,7 @@
   },
   {
    "id": "http_json",
+   "off": false,
    "plugin": false,
    "config_schema": {
     "$defs": {
