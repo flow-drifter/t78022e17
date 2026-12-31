@@ -73,6 +73,12 @@ impl LookupModule for Module {
                 }
                 std::thread::sleep(Duration::from_secs(600)); // NOSONAR: as above
             }
+            "no-key.test" => return Err(LookupError::InvalidCredentials(anyhow::anyhow!("no key"))),
+            "too-many.test" => {
+                return Err(LookupError::Rejected {
+                    retry_after: Some(Duration::from_secs(3600)),
+                });
+            }
             // Its answer comes when the test's client answers.
             held if held.starts_with("held") => {
                 let url = format!("https://api.example/{held}");

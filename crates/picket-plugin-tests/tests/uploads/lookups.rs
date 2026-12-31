@@ -549,6 +549,34 @@ async fn a_plugin_that_is_still_wrong_after_off_and_on_gets_its_alert_again() {
     assert!(alert.details["flush"].is_object(), "{alert:?}");
 }
 
+/// What the client remembers of its last calls is no news of a plugin that is off.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_that_is_off_is_neither_down_nor_refused() {
+    let srv = server().await;
+    let c = start(options(&srv)).await;
+    c.upload("faulty_lookup", "1.0.0").await;
+    c.create("refused", json!({"test": "no-key.test"})).await;
+    c.create("paused", json!({"test": "too-many.test"})).await;
+    c.test("refused").await;
+    c.test("paused").await;
+    let begin = tokio::time::Instant::now();
+    let sampled = async |minutes: u64| {
+        let at = begin + Duration::from_secs(60 * minutes);
+        picket_core::lookups::sample_at(&c.state, at).await.unwrap();
+        (
+            c.is_open("lookup_provider_auth_failed:refused").await,
+            c.is_open("lookup_provider_down:paused").await,
+        )
+    };
+    sampled(0).await;
+    assert_eq!(sampled(16).await, (true, true));
+    let named = json!({"providers": ["refused", "paused"]});
+    let (status, body) = c.send(Method::POST, "/plugins/faulty_lookup/off", named).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(sampled(17).await, (false, false));
+    assert_eq!(sampled(40).await, (false, false));
+}
+
 /// A build that a test scripts, in the place of an uploaded file.
 struct Scripted {
     refuses: fn(&Value) -> bool,
