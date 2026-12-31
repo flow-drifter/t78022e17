@@ -34,7 +34,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "1.0.3"
+version = "1.0.4"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -83,7 +83,7 @@ picket-proxy = { path = "crates/picket-proxy" }
 picket-wire = { path = "crates/picket-wire" }
 picket-rules = { path = "crates/picket-rules" }
 picket-bundle = { path = "crates/picket-bundle" }
-picket-provider-sdk = { path = "crates/picket-provider-sdk", version = "1.0.3" }
+picket-provider-sdk = { path = "crates/picket-provider-sdk", version = "1.0.4" }
 picket-download = { path = "crates/picket-download" }
 picket-download-alphamountain = { path = "providers/download/alphamountain_threat_1000" }
 picket-download-emerging-threats = { path = "providers/download/emerging_threats" }
