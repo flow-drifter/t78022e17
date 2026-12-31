@@ -1,3 +1,4 @@
+import { PARTNER_THREATS } from "../demo/ids";
 // Regression tests for issue #1018:
 // - FeedSettings validating imports against the final draft format_options (including Include subdomains)
 //   for existing and new feeds, while preserving provider and MISP type checks and leaving state intact on rejection.
@@ -127,7 +128,7 @@ describe("New feed ownership", () => {
     const feed = { id: "extra", name: "Another feed", provider: "hagezi", format: "adblock" } as const;
     expect(() => demo.createFeed({ ...feed, file: "  adblock/light.txt  " })).toThrow(/already uses/);
     expect(() => demo.createFeed({ ...feed, file: "  " })).toThrow(/file/);
-    expect(() => demo.createFeed({ ...feed, provider: "partner-threats" })).toThrow(/file/);
+    expect(() => demo.createFeed({ ...feed, provider: PARTNER_THREATS })).toThrow(/file/);
     expect(demo.read().feeds.some((f) => f.id === feed.id)).toBe(false);
   });
 
@@ -353,7 +354,7 @@ describe("FeedSettings draft validation for imports", () => {
 describe("Feed policy change limit precision", () => {
   it("keeps input, Hold over summary, and persisted ratio in agreement for 0.000000001% before and after reopening", () => {
     const demo = session();
-    const { unmount } = render(<ExistingFeedHarness demo={demo} feedId="hagezi-pro" />);
+    const { unmount } = render(<ExistingFeedHarness demo={demo} feedId="hagezi-adblock-pro" />);
 
     const limitInput = screen.getByLabelText<HTMLInputElement>("Change limit (%)");
     expect(limitInput.value).toBe("50");
@@ -366,22 +367,22 @@ describe("Feed policy change limit precision", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    expect(demo.feedSettings("hagezi-pro").update_gates?.max_change_ratio).toBe(1e-11);
-    expect(demo.read().feeds.find((f) => f.id === "hagezi-pro")?.update_gates?.max_change_ratio).toBe(1e-11);
+    expect(demo.feedSettings("hagezi-adblock-pro").update_gates?.max_change_ratio).toBe(1e-11);
+    expect(demo.read().feeds.find((f) => f.id === "hagezi-adblock-pro")?.update_gates?.max_change_ratio).toBe(1e-11);
 
     // Reopen the feed settings and verify input, summary, and persisted ratio still agree.
     unmount();
-    render(<ExistingFeedHarness demo={demo} feedId="hagezi-pro" />);
+    render(<ExistingFeedHarness demo={demo} feedId="hagezi-adblock-pro" />);
     const reopenedInput = screen.getByLabelText<HTMLInputElement>("Change limit (%)");
     expect(reopenedInput.value).toBe("1e-9");
     expect(reopenedInput.valueAsNumber).toBe(1e-9);
     expect(screen.getByText("Hold over 1e-9%")).toBeInTheDocument();
-    expect(demo.feedSettings("hagezi-pro").update_gates?.max_change_ratio).toBe(1e-11);
+    expect(demo.feedSettings("hagezi-adblock-pro").update_gates?.max_change_ratio).toBe(1e-11);
   });
 
   it("preserves intermediate decimal zeros while typing percentages character by character", () => {
     const demo = session();
-    render(<ExistingFeedHarness demo={demo} feedId="hagezi-pro" />);
+    render(<ExistingFeedHarness demo={demo} feedId="hagezi-adblock-pro" />);
     const limitInput = screen.getByLabelText<HTMLInputElement>("Change limit (%)");
 
     for (const [steps, expectedRatio] of [
@@ -394,13 +395,13 @@ describe("Feed policy change limit precision", () => {
         expect(limitInput.value).toBe(value);
       }
       fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-      expect(demo.feedSettings("hagezi-pro").update_gates?.max_change_ratio).toBe(expectedRatio);
+      expect(demo.feedSettings("hagezi-adblock-pro").update_gates?.max_change_ratio).toBe(expectedRatio);
     }
   });
 
   it("avoids floating-point drift on decimal percentages and keeps underflow consistent with zero", () => {
     const demo = session();
-    const { unmount } = render(<ExistingFeedHarness demo={demo} feedId="hagezi-pro" />);
+    const { unmount } = render(<ExistingFeedHarness demo={demo} feedId="hagezi-adblock-pro" />);
     const limitInput = screen.getByLabelText<HTMLInputElement>("Change limit (%)");
 
     for (const [percent, ratio] of [
@@ -413,7 +414,7 @@ describe("Feed policy change limit precision", () => {
       expect(limitInput.value).toBe(percent);
       expect(screen.getByText(`Hold over ${percent}%`)).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-      expect(demo.feedSettings("hagezi-pro").update_gates?.max_change_ratio).toBe(ratio);
+      expect(demo.feedSettings("hagezi-adblock-pro").update_gates?.max_change_ratio).toBe(ratio);
     }
 
     // Even when a subnormal input underflows to 0 as a ratio, display, summary, and persisted ratio all agree on 0.
@@ -421,10 +422,10 @@ describe("Feed policy change limit precision", () => {
     expect(limitInput.value).toBe("0");
     expect(screen.getByText("Hold over 0%")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-    expect(demo.feedSettings("hagezi-pro").update_gates?.max_change_ratio).toBe(0);
+    expect(demo.feedSettings("hagezi-adblock-pro").update_gates?.max_change_ratio).toBe(0);
 
     unmount();
-    render(<ExistingFeedHarness demo={demo} feedId="hagezi-pro" />);
+    render(<ExistingFeedHarness demo={demo} feedId="hagezi-adblock-pro" />);
     expect(screen.getByLabelText<HTMLInputElement>("Change limit (%)").value).toBe("0");
     expect(screen.getByText("Hold over 0%")).toBeInTheDocument();
   });

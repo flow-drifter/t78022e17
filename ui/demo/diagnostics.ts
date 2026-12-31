@@ -1,3 +1,4 @@
+import { EDGE_CABIN, EDGE_HOME, EXAMPLE_THREATS } from "./ids";
 // System → Diagnostics: core's own lines and each edge's, for the page's filters, Follow and Load
 // older. Some lines are fixed moments that agree with what the rest of the demo shows (the checks
 // that failed, the port that can't open); others repeat, so a narrow window has lines too. An
@@ -24,21 +25,21 @@ const KEPT_MS = 24 * 60 * MIN;
 const SEVERITIES: Severity[] = ["trace", "debug", "info", "warn", "error"];
 
 const CORE: Written[] = [
-  { every: 180, severity: "info", plugin: EXAMPLE, text: "18204 entries, 12 new, 3 gone provider=example-threats" },
-  { every: 180, severity: "info", plugin: EXAMPLE, text: "checking https://lists.example/threats provider=example-threats" },
-  { ago: 1_100, severity: "warn", plugin: EXAMPLE, text: "a call failed: https://lists.example/threats: the server answered 503 provider=example-threats" },
+  { every: 180, severity: "info", plugin: EXAMPLE, text: `18204 entries, 12 new, 3 gone provider=${EXAMPLE_THREATS}` },
+  { every: 180, severity: "info", plugin: EXAMPLE, text: `checking https://lists.example/threats provider=${EXAMPLE_THREATS}` },
+  { ago: 1_100, severity: "warn", plugin: EXAMPLE, text: `a call failed: https://lists.example/threats: the server answered 503 provider=${EXAMPLE_THREATS}` },
   { every: 240, severity: "info", plugin: REPUTATION, text: "asked the service about 64 names in 4 batches" },
-  { every: 10, severity: "debug", target: "picket_core::edges::publish", text: "edge manifest unchanged edge=e-home" },
+  { every: 10, severity: "debug", target: "picket_core::edges::publish", text: `edge manifest unchanged edge=${EDGE_HOME}` },
   { every: 35, severity: "debug", target: "picket_core::feeds::check", text: "feed provider check provider=hagezi cause=trigger feeds=6" },
   { every: 47, severity: "info", target: "picket_core::feeds::sqs", text: "SQS messages queue=lists messages=1 providers=1" },
   { every: 360, severity: "info", target: "picket_core::retention", text: "log partition deleted (retention)" },
-  { ago: 120, severity: "warn", target: "picket_core::feeds::ingest", text: `feed run held feed=hagezi-pro run=12 gate=change_ratio added=${HELD_CHANGE.added} removed=${HELD_CHANGE.removed}` },
-  { ago: 192, severity: "warn", target: "picket_core::edges::hub", text: "edge session ended edge=e-cabin error=connection timed out" },
+  { ago: 120, severity: "warn", target: "picket_core::feeds::ingest", text: `feed run held feed=hagezi-adblock-pro run=12 gate=change_ratio added=${HELD_CHANGE.added} removed=${HELD_CHANGE.removed}` },
+  { ago: 192, severity: "warn", target: "picket_core::edges::hub", text: `edge session ended edge=${EDGE_CABIN} error=connection timed out` },
   { ago: 267, severity: "warn", target: "picket_core::feeds::check", text: "feed provider check failed provider=hagezi error=gitlab: 503 Service Unavailable" },
-  { ago: 300, severity: "info", target: "picket_core::edges::publish", text: "edge manifest published edge=e-home" },
+  { ago: 300, severity: "info", target: "picket_core::edges::publish", text: `edge manifest published edge=${EDGE_HOME}` },
   { ago: 302, severity: "warn", target: "picket_core::feeds::check", text: "feed provider check failed provider=hagezi error=gitlab: 503 Service Unavailable" },
   { ago: 420, severity: "error", target: "picket_core::metrics::outbox", text: "cannot store core metrics error=database is locked; they are kept and written again" },
-  { ago: 1_560, severity: "info", target: "picket_core::feeds::ingest", text: "feed run stored feed=hagezi-light run=11 added=310 removed=120" },
+  { ago: 1_560, severity: "info", target: "picket_core::feeds::ingest", text: "feed run stored feed=hagezi-adblock-light run=11 added=310 removed=120" },
   { ago: 2_880, severity: "info", target: "picket_core::run", text: `edge release registered version=${RELEASE} arches=["aarch64", "x86_64"]` },
 ];
 
@@ -66,7 +67,7 @@ const edgeLines = (version = RELEASE): Record<Process, Written[]> => ({
 
 /** What one edge writes beside that. */
 const OWN: Record<string, Written[]> = {
-  "e-home": [
+  [EDGE_HOME]: [
     { every: 10, since: 47, severity: "warn", text: "listener doh ([::]:9853): address already in use; trying again" },
     { ago: 47, severity: "error", text: "listener doh ([::]:9853) could not be opened: address already in use" },
   ],

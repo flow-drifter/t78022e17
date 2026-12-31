@@ -44,7 +44,7 @@ describe("the open record when the demo data changes", () => {
   });
 
   it("stays when it is the same alert, or the same data loaded again", () => {
-    const held = basic.alerts.find((a) => a.dedupe_key === "feed_held:hagezi-pro")!;
+    const held = basic.alerts.find((a) => a.dedupe_key === "feed_held:hagezi-adblock-pro")!;
     expect(keepsRecord("alerts", held.id, basic, full)).toBe(true);
     expect(keepsRecord("alerts", held.id, full, basic)).toBe(true);
     const again = session("full").read();

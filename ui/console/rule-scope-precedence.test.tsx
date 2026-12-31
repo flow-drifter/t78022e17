@@ -1,3 +1,4 @@
+import { KIDS_BUNDLE, KIDS_SOCIAL, KIDS_VIDEO, LOCAL_IDS } from "../demo/ids";
 // Regression tests for effective DNS rule scope, domain validation, decisive Explain
 // attribution, rewrite precedence in Block actions, and live destination checks on alerts.
 import "@testing-library/jest-dom/vitest";
@@ -48,21 +49,21 @@ afterEach(() => {
 describe("safety checks DNS participation on both sides", () => {
   it("excludes IP-only block memberships from DNS comparisons while preserving unassigned and other DNS block bundles", () => {
     const feeds: FeedDef[] = [
-      { id: "local-ids", name: "Local IDS rules", category: "security", enabled: true, format: "suricata" },
-      { id: "hagezi-fake", name: "HaGeZi Fake", category: "security", enabled: true, format: "adblock", provider: "hagezi" },
+      { id: LOCAL_IDS, name: "Local IDS rules", category: "security", enabled: true, format: "suricata" },
+      { id: "hagezi-adblock-fake", name: "HaGeZi Fake", category: "security", enabled: true, format: "adblock", provider: "hagezi" },
       { id: "allow-provider", name: "Provider allow", category: "mixed", enabled: true, format: "adblock", provider: "partner" },
       { id: "manual-warn", name: "Manual warn", category: "mixed", enabled: true, format: "adblock" },
     ];
     const rules = [
-      { feed: "local-ids", name: "malware.example", does: "block" },
-      { feed: "hagezi-fake", name: "time.apple.com", does: "block" },
+      { feed: LOCAL_IDS, name: "malware.example", does: "block" },
+      { feed: "hagezi-adblock-fake", name: "time.apple.com", does: "block" },
       { feed: "allow-provider", name: "malware.example", does: "allow" },
       { feed: "manual-warn", name: "malware.example", does: "block" },
       { feed: "manual-warn", name: "time.apple.com", does: "block" },
     ];
     const profiles: ProfileDef[] = [
       { id: "default", block: ["block-common"], allow: ["allow-common"] },
-      { id: "kids", block: ["block-common", "block-kids"], allow: ["allow-common"] },
+      { id: "kids", block: ["block-common", KIDS_BUNDLE], allow: ["allow-common"] },
     ];
 
     // Local IDS switched to IP-only in Common blocks (and in Common IDS): exclude its DNS rule
@@ -70,41 +71,41 @@ describe("safety checks DNS participation on both sides", () => {
     const ipOnlyBundles: BundleDef[] = [
       { id: "warn-common", purpose: "reference", feeds: [{ feed: "manual-warn" }] },
       { id: "allow-common", purpose: "allow", feeds: [{ feed: "allow-provider" }] },
-      { id: "ids-common", purpose: "ids", feeds: [{ feed: "local-ids" }] },
-      { id: "block-common", purpose: "block", feeds: [{ feed: "local-ids", rule_types: ["ip"] }] },
-      { id: "block-kids", purpose: "block", feeds: [] },
+      { id: "ids-common", purpose: "ids", feeds: [{ feed: LOCAL_IDS }] },
+      { id: "block-common", purpose: "block", feeds: [{ feed: LOCAL_IDS, rule_types: ["ip"] }] },
+      { id: KIDS_BUNDLE, purpose: "block", feeds: [] },
     ];
     const ipOnlyOverlaps = sampleOverlaps(feeds, ipOnlyBundles, profiles, rules, defaultSafety);
-    expect(ipOnlyOverlaps.has("safety_finding:warn-common:local-ids")).toBe(false);
+    expect(ipOnlyOverlaps.has(`safety_finding:warn-common:${LOCAL_IDS}`)).toBe(false);
     expect(ipOnlyOverlaps.has("allow_override:allow-common:block-common")).toBe(false);
     // Unassigned security feed remains checked against warn-common.
-    expect(ipOnlyOverlaps.get("safety_finding:warn-common:hagezi-fake")).toEqual([
-      expect.objectContaining({ feed: "hagezi-fake", by_bundle: "warn-common", bundle: undefined, value: "time.apple.com" }),
+    expect(ipOnlyOverlaps.get("safety_finding:warn-common:hagezi-adblock-fake")).toEqual([
+      expect.objectContaining({ feed: "hagezi-adblock-fake", by_bundle: "warn-common", bundle: undefined, value: "time.apple.com" }),
     ]);
 
-    // When Local IDS is IP-only in block-common AND participates in DNS in block-kids,
-    // exclude block-common but keep DNS comparisons for block-kids.
+    // When Local IDS is IP-only in block-common AND participates in DNS in the Kids bundle,
+    // exclude block-common but keep DNS comparisons for the Kids bundle.
     const mixedBundles: BundleDef[] = [
       { id: "warn-common", purpose: "reference", feeds: [{ feed: "manual-warn" }] },
       { id: "allow-common", purpose: "allow", feeds: [{ feed: "allow-provider" }] },
-      { id: "ids-common", purpose: "ids", feeds: [{ feed: "local-ids" }] },
-      { id: "block-common", purpose: "block", feeds: [{ feed: "local-ids", rule_types: ["ip"] }] },
-      { id: "block-kids", purpose: "block", feeds: [{ feed: "local-ids", rule_types: ["dns"] }] },
+      { id: "ids-common", purpose: "ids", feeds: [{ feed: LOCAL_IDS }] },
+      { id: "block-common", purpose: "block", feeds: [{ feed: LOCAL_IDS, rule_types: ["ip"] }] },
+      { id: KIDS_BUNDLE, purpose: "block", feeds: [{ feed: LOCAL_IDS, rule_types: ["dns"] }] },
     ];
     const mixedOverlaps = sampleOverlaps(feeds, mixedBundles, profiles, rules, defaultSafety);
-    expect(mixedOverlaps.get("safety_finding:warn-common:local-ids")).toEqual([
-      expect.objectContaining({ feed: "local-ids", by_bundle: "warn-common", bundle: "block-kids", value: "malware.example" }),
+    expect(mixedOverlaps.get(`safety_finding:warn-common:${LOCAL_IDS}`)).toEqual([
+      expect.objectContaining({ feed: LOCAL_IDS, by_bundle: "warn-common", bundle: KIDS_BUNDLE, value: "malware.example" }),
     ]);
     expect(mixedOverlaps.has("allow_override:allow-common:block-common")).toBe(false);
-    expect(mixedOverlaps.get("allow_override:allow-common:block-kids")).toEqual([
-      expect.objectContaining({ feed: "local-ids", by_bundle: "allow-common", bundle: "block-kids", value: "malware.example" }),
+    expect(mixedOverlaps.get(`allow_override:allow-common:${KIDS_BUNDLE}`)).toEqual([
+      expect.objectContaining({ feed: LOCAL_IDS, by_bundle: "allow-common", bundle: KIDS_BUNDLE, value: "malware.example" }),
     ]);
 
     // Reference side switched to IP-only excludes DNS rules from the reference comparison too.
     const ipOnlyReference: BundleDef[] = [
       { id: "warn-common", purpose: "reference", feeds: [{ feed: "manual-warn", rule_types: ["ip"] }] },
       { id: "allow-common", purpose: "allow", feeds: [{ feed: "allow-provider", rule_types: ["ip"] }] },
-      { id: "block-common", purpose: "block", feeds: [{ feed: "local-ids", rule_types: ["dns", "ip"] }] },
+      { id: "block-common", purpose: "block", feeds: [{ feed: LOCAL_IDS, rule_types: ["dns", "ip"] }] },
     ];
     const refExcluded = sampleOverlaps(feeds, ipOnlyReference, profiles, rules, defaultSafety);
     expect(refExcluded.size).toBe(0);
@@ -115,12 +116,12 @@ describe("safety checks DNS participation on both sides", () => {
       ipOnlyBundles,
       profiles,
       [
-        { feed: "hagezi-fake", name: "time.apple.com", does: "block" },
+        { feed: "hagezi-adblock-fake", name: "time.apple.com", does: "block" },
         { feed: "manual-warn", name: "time.apple.com", does: "allow" },
       ],
       defaultSafety,
     );
-    expect(refAllowOnly.has("safety_finding:warn-common:hagezi-fake")).toBe(false);
+    expect(refAllowOnly.has("safety_finding:warn-common:hagezi-adblock-fake")).toBe(false);
 
     // Feed with DNS storage mode set to drop is excluded even when unassigned.
     const droppedDnsFeed: FeedDef = {
@@ -144,26 +145,26 @@ describe("safety checks DNS participation on both sides", () => {
     const demo = session();
     demo.addRule("manual-warn", "||malware.example^");
     let data = demo.read();
-    const initialAlert = data.alerts.find((a) => a.dedupe_key === "safety_finding:warn-common:local-ids");
+    const initialAlert = data.alerts.find((a) => a.dedupe_key === `safety_finding:warn-common:${LOCAL_IDS}`);
     expect(initialAlert?.state).toBe("open");
     expect(initialAlert?.overlaps?.[0]?.bundle).toBe("block-common");
 
     const common = data.bundles.find((b) => b.id === "block-common")!;
     demo.editBundle("block-common", common.name, {
-      feeds: (common.feeds ?? []).map((m) => (m.feed === "local-ids" ? { ...m, rule_types: ["ip"] } : m)),
+      feeds: (common.feeds ?? []).map((m) => (m.feed === LOCAL_IDS ? { ...m, rule_types: ["ip"] } : m)),
     });
     data = demo.read();
-    expect(data.alerts.find((a) => a.dedupe_key === "safety_finding:warn-common:local-ids")?.state).toBe("resolved");
-    expect(data.alerts.find((a) => a.dedupe_key === "safety_finding:warn-common:hagezi-fake")?.state).toBe("open");
+    expect(data.alerts.find((a) => a.dedupe_key === `safety_finding:warn-common:${LOCAL_IDS}`)?.state).toBe("resolved");
+    expect(data.alerts.find((a) => a.dedupe_key === "safety_finding:warn-common:hagezi-adblock-fake")?.state).toBe("open");
 
-    const kids = data.bundles.find((b) => b.id === "block-kids")!;
-    demo.editBundle("block-kids", kids.name, {
-      feeds: [...(kids.feeds ?? []), { feed: "local-ids", rule_types: ["dns"] }],
+    const kids = data.bundles.find((b) => b.id === KIDS_BUNDLE)!;
+    demo.editBundle(KIDS_BUNDLE, kids.name, {
+      feeds: [...(kids.feeds ?? []), { feed: LOCAL_IDS, rule_types: ["dns"] }],
     });
     data = demo.read();
-    const reopened = data.alerts.find((a) => a.dedupe_key === "safety_finding:warn-common:local-ids");
+    const reopened = data.alerts.find((a) => a.dedupe_key === `safety_finding:warn-common:${LOCAL_IDS}`);
     expect(reopened?.state).toBe("open");
-    expect(reopened?.overlaps?.[0]?.bundle).toBe("block-kids");
+    expect(reopened?.overlaps?.[0]?.bundle).toBe(KIDS_BUNDLE);
   });
 });
 
@@ -250,7 +251,7 @@ describe("shared domain validation and decisive Explain handling in details.tsx"
     const demo = session();
     const data = demo.read();
     const common = data.bundles.find((b) => b.id === "block-common")!;
-    const kids = data.bundles.find((b) => b.id === "block-kids")!;
+    const kids = data.bundles.find((b) => b.id === KIDS_BUNDLE)!;
 
     // The exception in Manual block lifts nothing of HaGeZi Light (docs/decisions/0310-feed-local-exceptions.md).
     const rawExplain = demo.explain("block-common", { qname: "cdn.tracker.example.com", qtype: "A" });
@@ -290,7 +291,7 @@ describe("shared domain validation and decisive Explain handling in details.tsx"
       { purpose: "allow" },
       {
         outcome: "none",
-        matches: [{ feed: "hagezi-light", rule: "||blocked.example^", line: 1, role: "overridden" }],
+        matches: [{ feed: "hagezi-adblock-light", rule: "||blocked.example^", line: 1, role: "overridden" }],
       },
       data.feeds,
     );
@@ -302,7 +303,7 @@ describe("shared domain validation and decisive Explain handling in details.tsx"
       { purpose: "block" },
       {
         outcome: "block",
-        matches: [{ feed: "hagezi-light", rule: "||ads.example.net^", line: 1, role: "overridden" }],
+        matches: [{ feed: "hagezi-adblock-light", rule: "||ads.example.net^", line: 1, role: "overridden" }],
       },
       data.feeds,
     );
@@ -325,7 +326,7 @@ describe("shared domain validation and decisive Explain handling in details.tsx"
       { purpose: "block" },
       {
         outcome: { rewrite: { rcode: "NXDOMAIN" } },
-        matches: [{ feed: "kids-video", rule: "||search.example.com^$dnsrewrite=NXDOMAIN", line: 1, role: "decisive" }],
+        matches: [{ feed: KIDS_VIDEO, rule: "||search.example.com^$dnsrewrite=NXDOMAIN", line: 1, role: "decisive" }],
       },
       data.feeds,
     );
@@ -341,13 +342,13 @@ describe("rewrite precedence in query Block action", () => {
     const rewriteLog = data.queries.find((q) => q.profile === "kids" && q.qname === "search.example.com" && q.decision === "rewrite")!;
     expect(rewriteLog).toBeDefined();
 
-    // In default Kids order (block-common then block-kids), only manual feeds in block-common
-    // precede the block-kids rewrite; kids-video and kids-social are excluded.
+    // In default Kids order (block-common then the Kids bundle), only manual feeds in block-common
+    // precede the the Kids bundle rewrite; Video sites and Social networks are excluded.
     const resolved = resolvePermanentRuleDestinations(demo, data, "block", "search.example.com", rewriteLog);
     expect(resolved.choices.map((c) => c.feed.id)).toEqual(["manual-block", "canaries"]);
-    expect(resolved.overridden.map((c) => c.feed.id)).toEqual(expect.arrayContaining(["kids-video", "kids-social"]));
-    expect(resolved.rewrite?.bundleId).toBe("block-kids");
-    expect(resolved.rewrite?.feedId).toBe("kids-video");
+    expect(resolved.overridden.map((c) => c.feed.id)).toEqual(expect.arrayContaining([KIDS_VIDEO, KIDS_SOCIAL]));
+    expect(resolved.rewrite?.bundleId).toBe(KIDS_BUNDLE);
+    expect(resolved.rewrite?.feedId).toBe(KIDS_VIDEO);
 
     const changed = vi.fn();
     render(<QueryActions log={rewriteLog} ctx={makeCtx(demo, data, changed)} />);
@@ -368,13 +369,13 @@ describe("rewrite precedence in query Block action", () => {
     expect(changed).toHaveBeenCalledWith("Rule added to Manual block");
     expect(demo.read().rules.some((r) => r.feed === "manual-block" && r.text === "||search.example.com^")).toBe(true);
     // The new block rule in Common blocks now wins before Kids: video and social,
-    // and destinations inside block-kids remain excluded because the rewrite still wins there.
+    // and destinations inside the Kids bundle remain excluded because the rewrite still wins there.
     expect(demo.explain("block-common", { qname: "search.example.com", qtype: "A" }).outcome).toBe("block");
     demo.editFeed("canaries", { enabled: false });
     const afterAdd = demo.read();
     const resolvedAfter = resolvePermanentRuleDestinations(demo, afterAdd, "block", "search.example.com", rewriteLog);
     expect(resolvedAfter.choices.map((c) => c.feed.id)).toEqual(["manual-block"]);
-    expect(resolvedAfter.overridden.map((c) => c.feed.id)).toEqual(expect.arrayContaining(["kids-video", "kids-social"]));
+    expect(resolvedAfter.overridden.map((c) => c.feed.id)).toEqual(expect.arrayContaining([KIDS_VIDEO, KIDS_SOCIAL]));
     cleanup();
     render(<QueryActions log={rewriteLog} ctx={makeCtx(demo, afterAdd, changed)} />);
     expect(screen.getByRole("button", { name: "Rule added" })).toHaveAttribute("aria-disabled", "true");
@@ -382,7 +383,7 @@ describe("rewrite precedence in query Block action", () => {
 
   it("explains when the existing rewrite needs editing if no manual destination precedes it", () => {
     const demo = session();
-    // Disable both manual feeds in Common blocks so only kids-video and kids-social (inside block-kids) cover Kids.
+    // Disable both manual feeds in Common blocks so only Video sites and Social networks (inside the Kids bundle) cover Kids.
     demo.editFeed("manual-block", { enabled: false });
     demo.editFeed("canaries", { enabled: false });
     const data = demo.read();
@@ -390,7 +391,7 @@ describe("rewrite precedence in query Block action", () => {
 
     const resolved = resolvePermanentRuleDestinations(demo, data, "block", "search.example.com", rewriteLog);
     expect(resolved.choices).toEqual([]);
-    expect(resolved.overridden.map((c) => c.feed.id)).toEqual(expect.arrayContaining(["kids-video", "kids-social"]));
+    expect(resolved.overridden.map((c) => c.feed.id)).toEqual(expect.arrayContaining([KIDS_VIDEO, KIDS_SOCIAL]));
     expect(resolved.rewrite?.feedName).toBe("Video sites");
 
     const changed = vi.fn();
@@ -406,8 +407,8 @@ describe("rewrite precedence in query Block action", () => {
     expect(changed).not.toHaveBeenCalled();
 
     // When no manual feed covers Kids at all, fall back to the missing-feed explanation.
-    demo.editFeed("kids-video", { enabled: false });
-    demo.editFeed("kids-social", { enabled: false });
+    demo.editFeed(KIDS_VIDEO, { enabled: false });
+    demo.editFeed(KIDS_SOCIAL, { enabled: false });
     const noFeedsData = demo.read();
     cleanup();
     render(<QueryActions log={rewriteLog} ctx={makeCtx(demo, noFeedsData, changed)} />);
@@ -434,14 +435,14 @@ describe("rewrite precedence in query Block action", () => {
     );
     expect(bypassedResolved.choices.map((c) => c.feed.id)).toEqual(["canaries"]);
     expect(bypassedResolved.overridden.map((c) => c.feed.id)).toEqual(
-      expect.arrayContaining(["manual-block", "kids-video", "kids-social"]),
+      expect.arrayContaining(["manual-block", KIDS_VIDEO, KIDS_SOCIAL]),
     );
 
-    // Open Block while block-common precedes block-kids, then reorder Kids before submitting.
+    // Open Block while block-common precedes the Kids bundle, then reorder Kids before submitting.
     const changed = vi.fn();
     render(<QueryActions log={rewriteLog} ctx={makeCtx(demo, data, changed)} />);
     fireEvent.click(screen.getByRole("button", { name: "Block" }));
-    demo.editProfile("kids", { block: ["block-kids", "block-common"] });
+    demo.editProfile("kids", { block: [KIDS_BUNDLE, "block-common"] });
     fireEvent.click(screen.getByRole("button", { name: "Add block rule" }));
     expect(screen.getByRole("alert")).toHaveTextContent(/rewrite rule in Video sites.*now takes precedence/i);
     expect(changed).not.toHaveBeenCalled();
@@ -590,7 +591,7 @@ describe.each(["basic", "full"] as const)("a bundle without rules in the %s data
     const demo = start();
     demo.createFeed({ id: "empty", name: "Empty", format: "adblock", enabled: true });
     demo.createBundle({ id: "from-empty", name: "From empty", purpose: "block", feeds: [{ feed: "empty" }] });
-    demo.createBundle({ id: "no-ip", name: "No IP rules", purpose: "block", feeds: [{ feed: "kids-video", rule_types: ["ip"] }] });
+    demo.createBundle({ id: "no-ip", name: "No IP rules", purpose: "block", feeds: [{ feed: KIDS_VIDEO, rule_types: ["ip"] }] });
     vi.setSystemTime(sampleTime + BUILD_MS);
     for (const id of ["from-empty", "no-ip"]) {
       expect(show(demo, id)).toMatchObject({ keys: 0, build: { building: false } });

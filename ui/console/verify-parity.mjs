@@ -92,7 +92,7 @@ try {
   assert.notEqual(await at(".edge-metric .under").innerText(), median);
   console.log("Gateway performance, traffic scope and offline periods passed");
 
-  await open("feeds/hagezi-tif/records");
+  await open("feeds/hagezi-adblock-tif/records");
   const rule = at(".records .record-info-trigger").first();
   const popup = at(".record-info");
   await at(".records .rule-text").first().hover();
@@ -120,7 +120,7 @@ try {
   } finally {
     await phone.close();
   }
-  await open("feeds/hagezi-pro");
+  await open("feeds/hagezi-adblock-pro");
   await at("summary").filter({ hasText: "Recent updates" }).click();
   assert.match(await at(".check-history").innerText(), /Held[\s\S]*Accepted/);
   await open("alerts/102/evidence");

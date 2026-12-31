@@ -1,3 +1,4 @@
+import { MISP_EVENTS, PARTNER_THREATS } from "./ids";
 // The demo's stand-in for what the Lists pages read and write beyond bundles: six
 // feed providers covering all bundled download modules (GitLab, GitHub, HTTP, Emerging
 // Threats Open, alphaMountain, and MISP) with their checks and file listing, new feeds waiting for a review,
@@ -83,7 +84,7 @@ function listsOf(s: DemoState): Lists {
     providers: [
       { ...template, id: "hagezi", name: "HaGeZi", module: "gitlab", preset: { id: "hagezi" }, enabled: true, config: { base_url: "https://gitlab.com", project: "hagezi/mirror", folder: "dns-blocklists" }, files: [{ match: "adblock/*.txt", feed: { format: "adblock" } }], exclude: ["adblock/legacy-*.txt", "adblock/doh.txt", "adblock/gambling.txt"] },
       { ...template, id: "oisd-big", name: "OISD big", module: "github", preset: { id: "oisd-big" }, enabled: true, config: { owner: "sjhgvr", repo: "oisd", branch: "main" }, files: [{ match: "abp_big.txt", feed: { format: "adblock" } }], exclude: [], trigger: { kind: "cron", cron: "17 */6 * * *", min_interval: "2m" } } as FeedProviderDef,
-      { ...template, id: "partner-threats", name: "Partner threat list", module: "http", enabled: true, config: { url: "https://lists.partner.example/threats.txt" }, files: [{ match: "response", feed: { category: "security", format: "adblock" } }], exclude: [], trigger: { kind: "sqs", queue: "lists", match: [{ path: "$.list", is: '== "threats"' }], min_interval: "2m", backstop: "1h" } } as FeedProviderDef,
+      { ...template, id: PARTNER_THREATS, name: "Partner threat list", module: "http", enabled: true, config: { url: "https://lists.partner.example/threats.txt" }, files: [{ match: "response", feed: { category: "security", format: "adblock" } }], exclude: [], trigger: { kind: "sqs", queue: "lists", match: [{ path: "$.list", is: '== "threats"' }], min_interval: "2m", backstop: "1h" } } as FeedProviderDef,
       {
         ...template,
         id: "emerging-threats",
@@ -136,7 +137,7 @@ function listsOf(s: DemoState): Lists {
       } as FeedProviderDef,
       {
         ...template,
-        id: "misp-events",
+        id: MISP_EVENTS,
         name: "MISP threat events",
         module: "misp",
         enabled: true,
@@ -161,7 +162,7 @@ function listsOf(s: DemoState): Lists {
         "docs/sources/overview.md",
       ],
       "emerging-threats": ET_OPEN_LISTING,
-      "misp-events": MISP_LISTING,
+      [MISP_EVENTS]: MISP_LISTING,
       "oisd-big": ["abp_big.txt"],
     },
     intents: {},
@@ -338,7 +339,7 @@ function listing(s: DemoState, l: Lists, p: FeedProviderDef, q: URLSearchParams)
 /** A seeded feed's status and updates: HaGeZi Pro has an update held by the change limit, until an admin accepts or discards it. */
 export function feedStatus(s: DemoState, f: FeedDef, now: number) {
   const template = (s.fixtures["/feeds/manual-block/status"] ?? {}) as Record<string, unknown> & { latest_run?: Record<string, unknown> };
-  const held = f.id === "hagezi-pro";
+  const held = f.id === "hagezi-adblock-pro";
   const baseTotal = baseProviderTotals(s, f);
   const total = { browser: baseTotal.browser ?? 0, dns: baseTotal.dns ?? 0, ip: baseTotal.ip ?? 0 };
   const day = checksOf(f.provider, now).filter((c) => Date.parse(c.t) >= now - 24 * HOUR);
@@ -568,7 +569,7 @@ function acceptHeldUpdate(s: DemoState, f: FeedDef, feedId: string, req: DemoReq
 function listsResolveHeldUpdate(s: DemoState, req: DemoRequest): Answer {
   const { seg, now, publish } = req;
   const f = s.feeds.find((x) => x.id === seg[1]);
-  if (f?.id !== "hagezi-pro" || seg[3] !== "12") return notFound("update");
+  if (f?.id !== "hagezi-adblock-pro" || seg[3] !== "12") return notFound("update");
   if (seg[4] === "accept") return acceptHeldUpdate(s, f, f.id, req);
   const done = s.ended[f.id];
   if (done?.how === "accepted") return { status: 409, body: { error: { code: "conflict", message: "update 12 no longer waits" } } };

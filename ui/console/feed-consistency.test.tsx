@@ -1,3 +1,4 @@
+import { COMMUNITY_IDS, PARTNER_THREATS } from "../demo/ids";
 // Regression tests for issue #1016:
 // - Provider Suricata and MISP imports increment totals once without double counting, including on identical reimports.
 // - Bundle rebuilds after provider rule imports keep feed status, accepted revisions, and compiled DNS totals aligned.
@@ -105,14 +106,14 @@ describe("provider files and checks", () => {
     const demo = session();
     const file = "adblock/ultimate.txt";
     const before = demo.read().providers.find((p) => p.id === "hagezi")!.values.omit!;
-    if (route === "inspector") demo.remove("feeds", "hagezi-ultimate");
+    if (route === "inspector") demo.remove("feeds", "hagezi-adblock-ultimate");
     else demo.updateFiles("hagezi", [file], "remove", new Map());
     demo.checkProvider("hagezi");
     vi.advanceTimersByTime(2100);
     const data = demo.read();
     const item = data.providers.find((p) => p.id === "hagezi")!;
     expect(item.values.omit).toEqual([...before, file]);
-    expect(data.feeds.some((f) => f.id === "hagezi-ultimate")).toBe(false);
+    expect(data.feeds.some((f) => f.id === "hagezi-adblock-ultimate")).toBe(false);
     render(<ProviderFiles item={item} ctx={makeCtx({ demo, data })} editing={false} />);
     fireEvent.change(screen.getByLabelText("Search files"), { target: { value: file } });
     expect(screen.getByText("Ignored")).toBeInTheDocument();
@@ -126,7 +127,7 @@ describe("provider files and checks", () => {
     });
     try {
       expect(() => {
-        if (route === "inspector") demo.remove("feeds", "hagezi-ultimate");
+        if (route === "inspector") demo.remove("feeds", "hagezi-adblock-ultimate");
         else demo.updateFiles("hagezi", ["adblock/ultimate.txt"], "remove", new Map());
       }).toThrow("Deletion refused");
     } finally {
@@ -134,7 +135,7 @@ describe("provider files and checks", () => {
     }
     const data = demo.read();
     expect(data.providers.find((p) => p.id === "hagezi")!.values.omit).toEqual(before);
-    expect(data.feeds.some((f) => f.id === "hagezi-ultimate")).toBe(true);
+    expect(data.feeds.some((f) => f.id === "hagezi-adblock-ultimate")).toBe(true);
   });
 
   it("retains the only refresh deadline when a check finishes between render and the effect", () => {
@@ -143,9 +144,9 @@ describe("provider files and checks", () => {
     vi.advanceTimersByTime(24 * 3_600_000);
     expect(demo.nextChange(demo.read().readAt)).toBeUndefined();
     const started = Date.now();
-    demo.checkProvider("partner-threats");
+    demo.checkProvider(PARTNER_THREATS);
     const data = demo.read();
-    const item = data.providers.find((p) => p.id === "partner-threats")!;
+    const item = data.providers.find((p) => p.id === PARTNER_THREATS)!;
     const { rerender } = render(<ProviderOverview item={item} ctx={makeCtx({ demo, data })} />);
     expect(screen.getByRole("button", { name: "Checking…" })).toBeDisabled();
     vi.advanceTimersByTime(2001);
@@ -180,8 +181,8 @@ describe("provider import totals and bundle rebuild consistency", () => {
   it("increments Suricata and MISP provider totals by exactly one on import and zero on identical reimport", () => {
     const demo = session();
 
-    // 1. Seeded Suricata provider feed (community-ids: 1 DNS, 1 IP, 1 HTTP source rule).
-    const beforeIds = demo.read().feeds.find((f) => f.id === "community-ids")!;
+    // 1. Seeded Suricata provider feed (Community IDS rules: 1 DNS, 1 IP, 1 HTTP source rule).
+    const beforeIds = demo.read().feeds.find((f) => f.id === COMMUNITY_IDS)!;
     expect(beforeIds.status.totals).toEqual({ dns: 1, ip: 1, browser: 0 });
     expect(beforeIds.idsRules).toBe(3);
     expect(beforeIds.status.original_signatures).toBe(3);
@@ -191,9 +192,9 @@ describe("provider import totals and bundle rebuild consistency", () => {
       'alert dns any any -> any any (dns.query; content:"added.example"; endswith; sid:20099;)',
     ]);
     const parsedIds = parseList(suricataExport, "suricata", beforeIds);
-    expect(demo.importRules("community-ids", parsedIds, false)).toBe(1);
+    expect(demo.importRules(COMMUNITY_IDS, parsedIds, false)).toBe(1);
 
-    const afterIds = demo.read().feeds.find((f) => f.id === "community-ids")!;
+    const afterIds = demo.read().feeds.find((f) => f.id === COMMUNITY_IDS)!;
     expect(afterIds.status.totals).toEqual({ dns: 2, ip: 1, browser: 0 });
     expect(afterIds.idsRules).toBe(4);
     expect(afterIds.status.original_signatures).toBe(4);
@@ -201,8 +202,8 @@ describe("provider import totals and bundle rebuild consistency", () => {
     expect(afterIds.status.latest_run?.total).toEqual({ dns: 2, ip: 1, browser: 0 });
 
     // Identical reimport must not increment totals or create another run.
-    expect(demo.importRules("community-ids", parseList(suricataExport, "suricata", afterIds), false)).toBe(0);
-    const reimportedIds = demo.read().feeds.find((f) => f.id === "community-ids")!;
+    expect(demo.importRules(COMMUNITY_IDS, parseList(suricataExport, "suricata", afterIds), false)).toBe(0);
+    const reimportedIds = demo.read().feeds.find((f) => f.id === COMMUNITY_IDS)!;
     expect(reimportedIds.status.totals).toEqual({ dns: 2, ip: 1, browser: 0 });
     expect(reimportedIds.idsRules).toBe(4);
     expect(reimportedIds.status.latest_run?.id).toBe(12);
@@ -229,11 +230,11 @@ describe("provider import totals and bundle rebuild consistency", () => {
     expect(reimportedMisp.status.totals).toEqual({ dns: 1, ip: 0, browser: 0 });
     expect(reimportedMisp.status.latest_run?.id).toBe(12);
 
-    // 3. Importing into hagezi-fake increments totals without clearing its rejected download state.
-    const beforeFake = demo.read().feeds.find((f) => f.id === "hagezi-fake")!;
+    // 3. Importing into hagezi-adblock-fake increments totals without clearing its rejected download state.
+    const beforeFake = demo.read().feeds.find((f) => f.id === "hagezi-adblock-fake")!;
     const fakeExport = picketJsonExport("adblock", ["||imported-fake.example^"]);
-    expect(demo.importRules("hagezi-fake", parseList(fakeExport, "adblock", beforeFake), false)).toBe(1);
-    const afterFake = demo.read().feeds.find((f) => f.id === "hagezi-fake")!;
+    expect(demo.importRules("hagezi-adblock-fake", parseList(fakeExport, "adblock", beforeFake), false)).toBe(1);
+    const afterFake = demo.read().feeds.find((f) => f.id === "hagezi-adblock-fake")!;
     expect(afterFake.status.totals.dns).toBe(184_001);
     expect(afterFake.status.failures).toBe(1);
     expect(afterFake.status.latest_run?.status).toBe("rejected");
@@ -247,20 +248,20 @@ describe("provider import totals and bundle rebuild consistency", () => {
 
     const demo = session();
     const initial = demo.read();
-    const initialFeed = initial.feeds.find((f) => f.id === "hagezi-light")!;
+    const initialFeed = initial.feeds.find((f) => f.id === "hagezi-adblock-light")!;
     const initialBundle = initial.bundles.find((b) => b.id === "block-common")!;
     expect(initialFeed.status.totals).toEqual({ dns: 184_000, ip: 0, browser: 0 });
     expect(initialFeed.status.latest_run?.id).toBe(11);
-    expect(initialBundle.build.feed_runs["hagezi-light"]).toBe(11);
+    expect(initialBundle.build.feed_runs["hagezi-adblock-light"]).toBe(11);
     const initialKeys = initialBundle.keys;
 
-    // Import one new DNS entry into hagezi-light.
+    // Import one new DNS entry into hagezi-adblock-light.
     const exportOne = picketJsonExport("adblock", ["||imported-one.example^"]);
-    expect(demo.importRules("hagezi-light", parseList(exportOne, "adblock", initialFeed), false)).toBe(1);
+    expect(demo.importRules("hagezi-adblock-light", parseList(exportOne, "adblock", initialFeed), false)).toBe(1);
 
     // While the triggered build is in flight, feed status already shows the new accepted run and total.
     const midBuild = demo.read();
-    const feedAfterOne = midBuild.feeds.find((f) => f.id === "hagezi-light")!;
+    const feedAfterOne = midBuild.feeds.find((f) => f.id === "hagezi-adblock-light")!;
     const bundleMid = midBuild.bundles.find((b) => b.id === "block-common")!;
     expect(feedAfterOne.status.totals).toEqual({ dns: 184_001, ip: 0, browser: 0 });
     expect(feedAfterOne.status.latest_run?.id).toBe(12);
@@ -274,7 +275,7 @@ describe("provider import totals and bundle rebuild consistency", () => {
     const bundleAfterBuild = afterBuild.bundles.find((b) => b.id === "block-common")!;
     expect(bundleAfterBuild.build.building).toBe(false);
     expect(bundleAfterBuild.behind).toBe(false);
-    expect(bundleAfterBuild.build.feed_runs["hagezi-light"]).toBe(12);
+    expect(bundleAfterBuild.build.feed_runs["hagezi-adblock-light"]).toBe(12);
     expect(bundleAfterBuild.keys).toBe(initialKeys + 1);
 
     // A repeated manual rebuild must preserve the updated provider count and accepted revision.
@@ -284,7 +285,7 @@ describe("provider import totals and bundle rebuild consistency", () => {
     const bundleAfterSecondBuild = afterSecondBuild.bundles.find((b) => b.id === "block-common")!;
     expect(bundleAfterSecondBuild.build.building).toBe(false);
     expect(bundleAfterSecondBuild.behind).toBe(false);
-    expect(bundleAfterSecondBuild.build.feed_runs["hagezi-light"]).toBe(12);
+    expect(bundleAfterSecondBuild.build.feed_runs["hagezi-adblock-light"]).toBe(12);
     expect(bundleAfterSecondBuild.keys).toBe(initialKeys + 1);
 
     // Importing a second DNS rule plus IP and browser rules increments compiled DNS keys by only +1.
@@ -293,39 +294,39 @@ describe("provider import totals and bundle rebuild consistency", () => {
       "192.0.2.0/24",
       "example.org##.promo-banner",
     ]);
-    expect(demo.importRules("hagezi-light", parseList(exportMixed, "adblock", feedAfterOne), false)).toBe(3);
+    expect(demo.importRules("hagezi-adblock-light", parseList(exportMixed, "adblock", feedAfterOne), false)).toBe(3);
     vi.setSystemTime(start + 3 * BUILD_MS);
     const afterMixed = demo.read();
-    const feedAfterMixed = afterMixed.feeds.find((f) => f.id === "hagezi-light")!;
+    const feedAfterMixed = afterMixed.feeds.find((f) => f.id === "hagezi-adblock-light")!;
     const bundleAfterMixed = afterMixed.bundles.find((b) => b.id === "block-common")!;
     expect(feedAfterMixed.status.totals).toEqual({ dns: 184_002, ip: 1, browser: 1 });
     expect(feedAfterMixed.status.latest_run?.id).toBe(13);
-    expect(bundleAfterMixed.build.feed_runs["hagezi-light"]).toBe(13);
+    expect(bundleAfterMixed.build.feed_runs["hagezi-adblock-light"]).toBe(13);
     expect(bundleAfterMixed.keys).toBe(initialKeys + 2);
 
-    // Provider import on a feed with a held update (hagezi-pro, held run 12) avoids run-id collision
+    // Provider import on a feed with a held update (hagezi-adblock-pro, held run 12) avoids run-id collision
     // and stays consistent before and after accepting the held update.
-    const proBefore = afterMixed.feeds.find((f) => f.id === "hagezi-pro")!;
+    const proBefore = afterMixed.feeds.find((f) => f.id === "hagezi-adblock-pro")!;
     const proExport = picketJsonExport("adblock", ["||pro-extra.example^"]);
-    expect(demo.importRules("hagezi-pro", parseList(proExport, "adblock", proBefore), false)).toBe(1);
+    expect(demo.importRules("hagezi-adblock-pro", parseList(proExport, "adblock", proBefore), false)).toBe(1);
     vi.setSystemTime(start + 4 * BUILD_MS);
     const afterProImport = demo.read();
-    const proImported = afterProImport.feeds.find((f) => f.id === "hagezi-pro")!;
+    const proImported = afterProImport.feeds.find((f) => f.id === "hagezi-adblock-pro")!;
     const bundleAfterProImport = afterProImport.bundles.find((b) => b.id === "block-common")!;
     expect(proImported.status.totals.dns).toBe(184_001);
     expect(proImported.status.latest_run?.id).toBe(13);
     expect(proImported.status.pending_update?.in_use?.run).toBe(13);
-    expect(bundleAfterProImport.build.feed_runs["hagezi-pro"]).toBe(13);
+    expect(bundleAfterProImport.build.feed_runs["hagezi-adblock-pro"]).toBe(13);
     expect(bundleAfterProImport.keys).toBe(initialKeys + 3);
 
     demo.decideUpdate(proImported, "accept");
     vi.setSystemTime(start + 5 * BUILD_MS);
     const afterProAccept = demo.read();
-    const proAccepted = afterProAccept.feeds.find((f) => f.id === "hagezi-pro")!;
+    const proAccepted = afterProAccept.feeds.find((f) => f.id === "hagezi-adblock-pro")!;
     const bundleAfterProAccept = afterProAccept.bundles.find((b) => b.id === "block-common")!;
     expect(proAccepted.status.totals.dns).toBe(73_990);
     expect(proAccepted.status.latest_run?.id).toBe(14);
-    expect(bundleAfterProAccept.build.feed_runs["hagezi-pro"]).toBe(14);
+    expect(bundleAfterProAccept.build.feed_runs["hagezi-adblock-pro"]).toBe(14);
     expect(bundleAfterProAccept.keys).toBe(initialKeys + 2 - 184_000 + 73_990);
 
     // Suricata provider feed inside a block bundle uses its actual DNS rule count, not 184,000.
@@ -333,24 +334,24 @@ describe("provider import totals and bundle rebuild consistency", () => {
       id: "block-suricata-test",
       name: "Suricata block test",
       purpose: "block",
-      feeds: [{ feed: "community-ids" }],
+      feeds: [{ feed: COMMUNITY_IDS }],
     });
     vi.setSystemTime(start + 6 * BUILD_MS);
     const idsBundleInitial = demo.read().bundles.find((b) => b.id === "block-suricata-test")!;
     expect(idsBundleInitial.keys).toBe(1);
-    expect(idsBundleInitial.build.feed_runs["community-ids"]).toBe(11);
+    expect(idsBundleInitial.build.feed_runs[COMMUNITY_IDS]).toBe(11);
 
-    const communityFeed = demo.read().feeds.find((f) => f.id === "community-ids")!;
+    const communityFeed = demo.read().feeds.find((f) => f.id === COMMUNITY_IDS)!;
     const idsImport = picketJsonExport("suricata", [
       'alert dns any any -> any any (dns.query; content:"built-ids.example"; endswith; sid:20100;)',
     ]);
-    expect(demo.importRules("community-ids", parseList(idsImport, "suricata", communityFeed), false)).toBe(1);
+    expect(demo.importRules(COMMUNITY_IDS, parseList(idsImport, "suricata", communityFeed), false)).toBe(1);
     vi.setSystemTime(start + 7 * BUILD_MS);
     demo.rebuild("block-suricata-test");
     vi.setSystemTime(start + 8 * BUILD_MS);
     const idsBundleRebuilt = demo.read().bundles.find((b) => b.id === "block-suricata-test")!;
     expect(idsBundleRebuilt.keys).toBe(2);
-    expect(idsBundleRebuilt.build.feed_runs["community-ids"]).toBe(12);
+    expect(idsBundleRebuilt.build.feed_runs[COMMUNITY_IDS]).toBe(12);
     expect(idsBundleRebuilt.behind).toBe(false);
   });
 });
@@ -358,11 +359,11 @@ describe("provider import totals and bundle rebuild consistency", () => {
 describe("FeedRecords actual record kinds and placeholder filters", () => {
   it("labels imported browser and IP rules by actual kind even inside the DNS index range and keeps filter counts exact", () => {
     const demo = session();
-    const light = demo.read().feeds.find((f) => f.id === "hagezi-light")!;
+    const light = demo.read().feeds.find((f) => f.id === "hagezi-adblock-light")!;
     const mixed = picketJsonExport("adblock", ["example.org##.imported-ad", "192.0.2.0/24"]);
-    expect(demo.importRules("hagezi-light", parseList(mixed, "adblock", light), false)).toBe(2);
+    expect(demo.importRules("hagezi-adblock-light", parseList(mixed, "adblock", light), false)).toBe(2);
 
-    render(<FeedRecordsHarness demo={demo} feedId="hagezi-light" withDetails />);
+    render(<FeedRecordsHarness demo={demo} feedId="hagezi-adblock-light" withDetails />);
 
     // Verify Records by type totals agree with the feed status.
     const countsSummary = screen.getByText("Records by type").closest("details")!;
@@ -400,20 +401,20 @@ describe("FeedRecords actual record kinds and placeholder filters", () => {
     expect(within(table).queryByText("192.0.2.0/24")).not.toBeInTheDocument();
   });
 
-  it("combines imported rows with remaining placeholders accurately for partner-threats", () => {
+  it(`combines imported rows with remaining placeholders accurately for ${PARTNER_THREATS}`, () => {
     const demo = session();
-    const partner = demo.read().feeds.find((f) => f.id === "partner-threats")!;
+    const partner = demo.read().feeds.find((f) => f.id === PARTNER_THREATS)!;
     expect(partner.status.totals).toEqual({ dns: 184_000, ip: 0, browser: 120 });
 
     const mixed = picketJsonExport("adblock", ["example.org##.partner-custom", "198.51.100.0/24"]);
-    expect(demo.importRules("partner-threats", parseList(mixed, "adblock", partner), false)).toBe(2);
+    expect(demo.importRules(PARTNER_THREATS, parseList(mixed, "adblock", partner), false)).toBe(2);
 
-    render(<FeedRecordsHarness demo={demo} feedId="partner-threats" />);
+    render(<FeedRecordsHarness demo={demo} feedId={PARTNER_THREATS} />);
     const table = screen.getByRole("table", { name: "Feed records" });
     const rowByText = (text: string) => within(table).getByText(text).closest("tr")!;
     expect(within(rowByText("example.org##.partner-custom")).getByText("Browser")).toBeInTheDocument();
     expect(within(rowByText("198.51.100.0/24")).getByText("IP")).toBeInTheDocument();
-    expect(within(rowByText("||partner-threats-3.example^")).getByText("DNS")).toBeInTheDocument();
+    expect(within(rowByText("||partner-threat-list-3.example^")).getByText("DNS")).toBeInTheDocument();
     expect(screen.getByText(/Showing 1–50 of 184,122 records/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Filter records" }));
@@ -557,11 +558,11 @@ describe("Feeds collection status labels", () => {
 
     // Inject an updating feed and a rejected-without-failures feed to exercise every FEED_STATE branch.
     const updatingFeed = {
-      ...data.feeds.find((f) => f.id === "hagezi-light")!,
+      ...data.feeds.find((f) => f.id === "hagezi-adblock-light")!,
       id: "updating-feed",
       name: "Updating feed",
       status: {
-        ...data.feeds.find((f) => f.id === "hagezi-light")!.status,
+        ...data.feeds.find((f) => f.id === "hagezi-adblock-light")!.status,
         busy: true,
         failures: 0,
         pending_update: null,
@@ -569,16 +570,16 @@ describe("Feeds collection status labels", () => {
       },
     };
     const rejectedFeed = {
-      ...data.feeds.find((f) => f.id === "hagezi-light")!,
+      ...data.feeds.find((f) => f.id === "hagezi-adblock-light")!,
       id: "rejected-feed",
       name: "Rejected feed",
       status: {
-        ...data.feeds.find((f) => f.id === "hagezi-light")!.status,
+        ...data.feeds.find((f) => f.id === "hagezi-adblock-light")!.status,
         busy: false,
         failures: 0,
         manual_retry_at: null,
         pending_update: {
-          ...data.feeds.find((f) => f.id === "hagezi-pro")!.status.pending_update!,
+          ...data.feeds.find((f) => f.id === "hagezi-adblock-pro")!.status.pending_update!,
           status: "rejected" as const,
         },
       },

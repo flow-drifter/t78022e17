@@ -1,3 +1,4 @@
+import { COMMUNITY_IDS, LOCAL_IDS, PARTNER_THREATS } from "../demo/ids.ts";
 import assert from "node:assert/strict";
 import { chromium, firefox } from "playwright-core";
 
@@ -155,13 +156,13 @@ try {
   assert.doesNotMatch(await panel.innerText(), /Connection changes/);
   await button("Cancel");
 
-  await show("feeds/hagezi-pro");
+  await show("feeds/hagezi-adblock-pro");
   await followLink("Open alert");
   await button("Resolve");
-  await show("feeds/hagezi-pro");
+  await show("feeds/hagezi-adblock-pro");
   await followLink("Open alert");
   assert.match(await panel.innerText(), /Review held update.*110,790/s);
-  await show("feeds/hagezi-pro/settings");
+  await show("feeds/hagezi-adblock-pro/settings");
   await expand("Update thresholds");
   assert.equal(await field("Change limit (%)").inputValue(), "50");
   await field("Help for Change limit (%)").hover();
@@ -201,14 +202,14 @@ try {
   assert.ok(await panel.locator(".check-history li").count() > 0);
   assert.doesNotMatch(await panel.innerText(), /Accept update/);
   await button("Resolve");
-  await show("feeds/hagezi-fake");
+  await show("feeds/hagezi-adblock-fake");
   assert.match(await panel.innerText(), /Update rejected/);
   assert.doesNotMatch(await panel.innerText(), /Open alert|Update held|Accept update/);
-  await show("feeds/hagezi-pro/settings");
+  await show("feeds/hagezi-adblock-pro/settings");
   assert.equal(await field("Change limit (%)").inputValue(), "12.5");
   assert.equal(await field("Expire missing Browser rules after").inputValue(), "2d");
   assert.equal(await field("Confirmation delay").inputValue(), "2h");
-  await show("feeds/community-ids/settings");
+  await show(`feeds/${COMMUNITY_IDS}/settings`);
   const switchSpacing = () => panel.locator(".name-card .switch").evaluate((toggle) => {
     const rect = toggle.getBoundingClientRect();
     const card = toggle.closest(".name-card").getBoundingClientRect();
@@ -226,19 +227,19 @@ try {
   await select("DNS rules", "Ignore");
   await select("IP rules", "Ignore");
   await save();
-  await show("feeds/local-ids");
-  await show("feeds/community-ids/settings");
+  await show(`feeds/${LOCAL_IDS}`);
+  await show(`feeds/${COMMUNITY_IDS}/settings`);
   await expand("Rule handling");
   assert.match(await panel.innerText(), /DNS rules.*Ignore.*IP rules.*Ignore.*Suricata .*Aggregate/s);
   assert.equal(await field("Expire missing Suricata (IDS) rules after").inputValue(), "14d");
   await select(signatures, "Ignore");
   await save();
-  await show("feeds/local-ids");
-  await show("feeds/community-ids/settings");
+  await show(`feeds/${LOCAL_IDS}`);
+  await show(`feeds/${COMMUNITY_IDS}/settings`);
   await expand("Rule handling");
   assert.equal(await field(signatures).innerText(), "Ignore");
   assert.equal(await field("Expire missing Suricata (IDS) rules after").count(), 0);
-  await show("feeds/local-ids/settings");
+  await show(`feeds/${LOCAL_IDS}/settings`);
   assert.match(await panel.innerText(), /Suricata .IDS.*Keep originals/s);
   assert.doesNotMatch(await panel.innerText(), /Rule handling|Update thresholds/);
 
@@ -264,16 +265,16 @@ try {
   await followLink("Open alert");
   assert.match(await panel.innerText(), /Partner threat list: every check is failing/);
   const providerAlert = p.url();
-  await panel.locator('a[href="#providers/partner-threats"]').click();
+  await panel.locator(`a[href="#providers/${PARTNER_THREATS}"]`).click();
   await followLink("Open alert");
   assert.equal(p.url(), providerAlert);
-  await panel.locator('a[href="#providers/partner-threats"]').click();
+  await panel.locator(`a[href="#providers/${PARTNER_THREATS}"]`).click();
   await button("Check now");
   await panel.getByText("Successful", { exact: true }).first().waitFor({ timeout: 6500 });
   await p.goto(providerAlert);
   await panel.getByText("Cleared automatically", { exact: true }).waitFor();
   assert.match(await panel.innerText(), /Download timed out/);
-  await show("feeds/partner-threats");
+  await show(`feeds/${PARTNER_THREATS}`);
   assert.doesNotMatch(await panel.innerText(), /Download failed|Open alert/);
   await show(lookup);
   assert.equal(await field("Clean lifetime").inputValue(), "4h");
@@ -285,7 +286,7 @@ try {
   assert.equal(await field("Block lifetime").inputValue(), "1d");
   await button("Cancel");
   await p.setViewportSize({ width: 320, height: 650 });
-  for (const route of [home + "/settings", "groups/quad9/settings", "feeds/hagezi-pro/settings", "feeds/community-ids/settings", lookup]) {
+  for (const route of [home + "/settings", "groups/quad9/settings", "feeds/hagezi-adblock-pro/settings", `feeds/${COMMUNITY_IDS}/settings`, lookup]) {
     await show(route);
     if (route.startsWith("feeds/")) assert.deepEqual(await switchSpacing(), [12, 16, 16]);
     await panel.locator("details.settings-group").evaluateAll((els) => els.forEach((e) => { e.open = true; }));

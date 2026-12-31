@@ -1,3 +1,4 @@
+import { EDGE_HOME, EDGE_OFFICE } from "../demo/ids";
 import { ListOrdered } from "lucide-react";
 import { canonicalIp } from "../src/features/network/addresses";
 import { OrderButtons } from "./actions";
@@ -46,8 +47,8 @@ function observation(v: Values, ip: string) {
 }
 
 function missingFamilyForSource(source: string) {
-  if (source === "e-home") return "IPv6";
-  if (source === "e-office") return "IPv4";
+  if (source === EDGE_HOME) return "IPv6";
+  if (source === EDGE_OFFICE) return "IPv4";
   return undefined;
 }
 
@@ -86,7 +87,7 @@ function sourceFor(ctx: DetailProps) {
       const ipv6 = ip.includes(":");
       if (wanAddresses.has(ip) && missing === (ipv6 ? "IPv6" : "IPv4"))
         return { state: "Skipped", reason: `No ${missing} route from this gateway.` };
-      const expectedSource = ipv6 ? "core" : "e-home";
+      const expectedSource = ipv6 ? "core" : EDGE_HOME;
       const sample = source === expectedSource ? observation(v, ip) : undefined;
       if (!sample) return { state: "No data" };
       const errorNoun = sample[1] === 1 ? "error" : "errors";

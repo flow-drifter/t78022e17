@@ -1,3 +1,4 @@
+import { KIDS_SOCIAL, SOCIAL_TRIAL } from "./ids";
 // The demo's stand-in for what the profile and trial pages read and write (DESIGN §10): profiles
 // created, replaced and deleted with the refusals core makes, and the trials their saves start and end.
 // A trial counts from when it starts and never looks back, as in core.
@@ -16,8 +17,8 @@ const HOUR = 3_600_000;
 
 /** Names the demo's social-network feed lists that devices outside the Kids profile ask for. */
 const SOCIAL: Record<string, { feed: string; rule: string; line: number }> = {
-  "music.example.fm": { feed: "kids-social", rule: "||music.example.fm^", line: 21 },
-  "photos.example.cloud": { feed: "kids-social", rule: "||photos.example.cloud^", line: 33 },
+  "music.example.fm": { feed: KIDS_SOCIAL, rule: "||music.example.fm^", line: 21 },
+  "photos.example.cloud": { feed: KIDS_SOCIAL, rule: "||photos.example.cloud^", line: 33 },
 };
 
 interface Trial {
@@ -42,7 +43,7 @@ function protectOf(s: DemoState): Protect {
   // The Kids profile asks a lookup provider before answering.
   if (kids) kids.lookup_providers = [{ provider: "q9", timing: "before_answer", include_bundles: [], exclude_bundles: [] }];
   const made: Protect = {
-    trials: [{ profile: "default", bundle: "block-social-trial", from: t - 22 * HOUR, to: null }],
+    trials: [{ profile: "default", bundle: SOCIAL_TRIAL, from: t - 22 * HOUR, to: null }],
   };
   states.set(s, made);
   return made;

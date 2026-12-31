@@ -84,7 +84,7 @@ try {
     await page.locator(".matches button").first().click();
     await page.getByLabel("Search everywhere").fill("hagezi pro");
     const target = page.locator(".matches a").first();
-    assert.equal(await target.getAttribute("href"), "#feeds/hagezi-pro/settings/change-limit");
+    assert.equal(await target.getAttribute("href"), "#feeds/hagezi-adblock-pro/settings/change-limit");
     await page.keyboard.press("Enter");
     await checkFocus('input[id$="limit"]');
     const limit = page.locator('input[id$="limit"]:focus');

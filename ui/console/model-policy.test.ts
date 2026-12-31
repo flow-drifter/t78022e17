@@ -1,3 +1,4 @@
+import { EDGE_HOME, EDGE_OFFICE } from "../demo/ids";
 // Redesigned console model defaults, feed imports/exports, safety rules, DNS group validation,
 // proxy/SQS connection checks, and MAC handling.
 import { describe, expect, it } from "vitest";
@@ -244,11 +245,11 @@ describe("safety checks, DNS group validation, connections, and presets", () => 
     const { alerts, queries, edges } = session().read();
     const alert = (kind: string) => alerts.find((a) => a.kind === kind)!;
     const details = (kind: string) => alert(kind).details as Record<string, unknown>;
-    expect(alert("edge_activation_failed").dedupe_key).toBe(`edge_activation_failed:e-home:config:${(details("edge_activation_failed").target as { config: string }).config}`);
+    expect(alert("edge_activation_failed").dedupe_key).toBe(`edge_activation_failed:${EDGE_HOME}:config:${(details("edge_activation_failed").target as { config: string }).config}`);
     expect(details("network_cleanup_failed").marker).toMatch(/^[0-9a-f]{16}$/);
     const refused = details("temporary_allow_refused");
     expect(queries.find((q) => q.id === refused.record)).toMatchObject({ qname: refused.name, device: refused.device, profile: refused.profile });
-    expect(details("wire_mismatch").release).toBe(edges.find((e) => e.id === "e-office")?.edgeVersion);
+    expect(details("wire_mismatch").release).toBe(edges.find((e) => e.id === EDGE_OFFICE)?.edgeVersion);
     // One alert for each new feed.
     expect(alerts.filter((a) => a.kind === "feed_added" && a.feed && a.state === "open")).toHaveLength(4);
   });
@@ -281,9 +282,9 @@ describe("safety checks, DNS group validation, connections, and presets", () => 
     expect(() =>
       validateConnection("proxies", "p1", { address: "192.0.2.10:443", protocol: "HTTP", access: "user:pass", core: "Yes", reach: "No gateways" }, data),
     ).toThrow(/HTTP usernames cannot contain colons/);
-    expect(proxyAllows({ core: "Yes", reach: "Selected gateways", reachableEdges: ["e-home"] }, "core")).toBe(true);
-    expect(proxyAllows({ core: "No", reach: "Selected gateways", reachableEdges: ["e-home"] }, "e-home")).toBe(true);
-    expect(proxyAllows({ core: "No", reach: "Selected gateways", reachableEdges: ["e-home"] }, "e-office")).toBe(false);
+    expect(proxyAllows({ core: "Yes", reach: "Selected gateways", reachableEdges: [EDGE_HOME] }, "core")).toBe(true);
+    expect(proxyAllows({ core: "No", reach: "Selected gateways", reachableEdges: [EDGE_HOME] }, EDGE_HOME)).toBe(true);
+    expect(proxyAllows({ core: "No", reach: "Selected gateways", reachableEdges: [EDGE_HOME] }, EDGE_OFFICE)).toBe(false);
 
     expect(supportsPresets("providers")).toBe(true);
     expect(supportsPresets("proxies")).toBe(false);

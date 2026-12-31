@@ -102,7 +102,7 @@ describe("a provider's glob", () => {
   it("keeps a deleted feed out of the next provider listing", () => {
     const { request } = demo();
     const file = "adblock/ultimate.txt";
-    expect(request("DELETE", "/feeds/hagezi-ultimate").status).toBe(200);
+    expect(request("DELETE", "/feeds/hagezi-adblock-ultimate").status).toBe(200);
     const listing = request<{ items: unknown[] }>("GET", "/feed-providers/hagezi/listing?q=" + file);
     expect(listing.body.items).toEqual([
       { file, selected: false, excluded: true, excluded_by: [file], feed: null, detect_candidates: [], previews: [] },

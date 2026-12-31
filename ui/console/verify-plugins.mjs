@@ -1,3 +1,4 @@
+import { EXAMPLE_THREATS } from "../demo/ids.ts";
 // Uploads, replaces and removes a plugin, and adds a provider with it.
 import assert from "node:assert/strict";
 import { chromium, firefox } from "playwright-core";
@@ -186,7 +187,7 @@ try {
   for (const width of [320, 390]) {
     const phone = await start("plugins", { viewport: { width, height: 740 }, ...(process.argv.includes("--firefox") ? {} : { isMobile: true }), hasTouch: true });
     await inside(phone);
-    for (const route of ["plugins/office_lists", "plugins/example_list/settings", "new/plugins", "providers/example-threats/settings", "plugins/name_reputation", "lookups/name-reputation/settings"]) {
+    for (const route of ["plugins/office_lists", "plugins/example_list/settings", "new/plugins", `providers/${EXAMPLE_THREATS}/settings`, "plugins/name_reputation", "lookups/name-reputation/settings"]) {
       await phone.goto(base + "#" + route);
       await panelOf(phone).waitFor();
       await inside(phone);

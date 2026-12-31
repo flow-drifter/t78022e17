@@ -1,3 +1,4 @@
+import { EDGE_HOME, EDGE_OFFICE } from "./ids";
 // Demo API keyset pagination: prepending or deleting rows mid-pagination keeps cursors stable
 // without duplicating or skipping rows (matching picket-core's keyset cursors).
 import { describe, expect, it } from "vitest";
@@ -28,10 +29,10 @@ describe("demo keyset pagination stability", () => {
       seq,
       id: Buffer.from([template.ts, edge, boot, String(seq)].join("\t")).toString("base64url"),
     });
-    const older = row("e-home", "b-demo", 9);
-    const newer = row("e-home", "b-demo", 10);
-    const otherBoot = row("e-home", "b-next", 1);
-    const otherEdge = row("e-office", "b-demo", 1);
+    const older = row(EDGE_HOME, "b-demo", 9);
+    const newer = row(EDGE_HOME, "b-demo", 10);
+    const otherBoot = row(EDGE_HOME, "b-next", 1);
+    const otherEdge = row(EDGE_OFFICE, "b-demo", 1);
     state.logs = [older, otherEdge, newer, otherBoot];
 
     const page = (cursor?: string) => logs(cursor ? { limit: "3", cursor } : { limit: "3" });

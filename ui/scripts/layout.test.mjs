@@ -412,7 +412,7 @@ function buildDefaultLiveFixtures(populated) {
   };
 
   const feedStatus = {
-    feed: "hagezi-pro",
+    feed: "hagezi-adblock-pro",
     name: "HaGeZi Pro",
     enabled: true,
     manual: false,
@@ -461,7 +461,7 @@ function buildDefaultLiveFixtures(populated) {
     last_check: nowMinus10,
     last_ok: nowMinus90,
     next_check: nowPlus50,
-    feeds: ["hagezi-pro"],
+    feeds: ["hagezi-adblock-pro"],
     lists_files: true,
     listing_incomplete: false,
     pending_review: 0,
@@ -506,7 +506,7 @@ function buildDefaultLiveFixtures(populated) {
       },
     ],
     bundles: [
-      { id: "core-block", name: "Core Blocklist", purpose: "block", feeds: [{ feed: "hagezi-pro" }] },
+      { id: "core-block", name: "Core Blocklist", purpose: "block", feeds: [{ feed: "hagezi-adblock-pro" }] },
     ],
     bundleStatuses: [
       {
@@ -616,7 +616,7 @@ function buildDefaultLiveFixtures(populated) {
           decisive: [1, "core-block"],
           matches: [
             {
-              feed: "hagezi-pro",
+              feed: "hagezi-adblock-pro",
               text: "||tracker.analytics.example^",
               line: 12,
               format: "adblock",
@@ -640,7 +640,7 @@ function buildDefaultLiveFixtures(populated) {
     },
     feeds: [
       {
-        id: "hagezi-pro",
+        id: "hagezi-adblock-pro",
         name: "HaGeZi Pro",
         format: "adblock",
         category: "security",
@@ -651,9 +651,9 @@ function buildDefaultLiveFixtures(populated) {
     ],
     feedStatuses: [feedStatus],
     feedSummaries: {
-      "hagezi-pro": [
+      "hagezi-adblock-pro": [
         {
-          feed_id: "hagezi-pro",
+          feed_id: "hagezi-adblock-pro",
           day: nowMinus32.slice(0, 10),
           active_total: 1200,
           active_signatures: 0,
@@ -1967,7 +1967,7 @@ async function verifyLiveFeedPhoneFlow(page, width, { timeout } = {}) {
   await inspector.locator(".state", { hasText: "Checks failing" }).first().waitFor(waitOpts);
   await inspector.getByText("Exact domains", { exact: true }).waitFor(waitOpts);
   await inspector.locator("time").first().waitFor(waitOpts);
-  assert.deepEqual(await layoutBoundsViolations(page), [], `live /feeds/hagezi-pro at ${width}px`);
+  assert.deepEqual(await layoutBoundsViolations(page), [], `live /feeds/hagezi-adblock-pro at ${width}px`);
   await inspector.getByRole("button", { name: "Close details" }).tap();
   await inspector.waitFor({ state: "detached" });
 }
@@ -3016,7 +3016,7 @@ test("live ui/dist populated phone layouts and touch controls fit 320px and 390p
     assert.ok(live.requests.includes(`GET /logs/${LIVE_QUERY_ID}`), `expected GET /logs/${LIVE_QUERY_ID} at ${width}px`);
     assert.ok(live.requests.includes("GET /feeds"), `expected GET /feeds at ${width}px`);
     assert.ok(live.requests.includes("GET /feed-status"), `expected GET /feed-status at ${width}px`);
-    assert.ok(live.requests.includes("GET /feeds/hagezi-pro/status"), `expected GET /feeds/hagezi-pro/status at ${width}px`);
+    assert.ok(live.requests.includes("GET /feeds/hagezi-adblock-pro/status"), `expected GET /feeds/hagezi-adblock-pro/status at ${width}px`);
     assert.ok(live.requests.includes("GET /feed-providers"), `expected GET /feed-providers at ${width}px`);
     assert.ok(live.requests.includes("GET /feed-provider-status"), `expected GET /feed-provider-status at ${width}px`);
     assert.ok(live.requests.includes("GET /feed-providers/gh-lists/checks"), `expected GET /feed-providers/gh-lists/checks at ${width}px`);
@@ -3945,7 +3945,7 @@ test("demo global search (Ctrl+K) focuses linked settings, excludes manual feeds
   await page.locator(".matches button", { hasText: "Change limit" }).first().click();
   assert.equal(await page.locator(".matches a", { hasText: "Manual" }).count(), 0);
   await page.locator(".matches a", { hasText: "HaGeZi Pro" }).first().click();
-  await page.waitForFunction(() => location.hash === "#feeds/hagezi-pro/settings/change-limit");
+  await page.waitForFunction(() => location.hash === "#feeds/hagezi-adblock-pro/settings/change-limit");
   await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Change limit (%)");
 
   assert.deepEqual(errors, []);
@@ -4749,7 +4749,7 @@ test("collapsed feed settings open from the card edges or keyboard", async (t) =
       max_parse_error_ratio: 0.05, reject_drop_min_entries: 100,
     };
     await installLiveCoreStub(page, { startSignedIn: true, fixtures });
-    await page.goto(liveURL + "/feeds/hagezi-pro/settings");
+    await page.goto(liveURL + "/feeds/hagezi-adblock-pro/settings");
     const groups = ["Rule handling", "Update thresholds"].map((title) => {
       const card = page.locator("details").filter({ has: page.locator("summary", { hasText: title }) });
       return { title, card, summary: card.locator("summary") };
@@ -4792,13 +4792,13 @@ async function openFeedHistory(page) {
   const fixtures = buildDefaultLiveFixtures(true);
   fixtures.feedStatuses[0].last_change = run.updated_at;
   await installLiveCoreStub(page, { startSignedIn: true, fixtures });
-  await page.route("**/api/ui/v1/feeds/hagezi-pro/runs?*", (route) =>
+  await page.route("**/api/ui/v1/feeds/hagezi-adblock-pro/runs?*", (route) =>
     route.fulfill({ json: { items: [run], next_cursor: null } }),
   );
-  await page.route("**/api/ui/v1/feeds/hagezi-pro/runs/52", (route) =>
+  await page.route("**/api/ui/v1/feeds/hagezi-adblock-pro/runs/52", (route) =>
     route.fulfill({ json: { run, policy_drops: [] } }),
   );
-  await page.goto(liveURL + "/feeds/hagezi-pro/history");
+  await page.goto(liveURL + "/feeds/hagezi-adblock-pro/history");
 }
 
 test("timestamp hints let users select and copy either time without opening the row", async (t) => {
@@ -4889,7 +4889,7 @@ async function installRecordTableFixtures(page) {
   };
   const blockBundle = {
     ...base.bundles[0],
-    feeds: [{ feed: "hagezi-pro" }, { feed: "manual-block" }],
+    feeds: [{ feed: "hagezi-adblock-pro" }, { feed: "manual-block" }],
   };
   const refBundle = {
     id: "ref-safe",
@@ -4932,7 +4932,7 @@ async function installRecordTableFixtures(page) {
       selected: false,
       excluded: false,
       excluded_by: [],
-      feed: i === 0 ? "hagezi-pro" : null,
+      feed: i === 0 ? "hagezi-adblock-pro" : null,
       no_feed: null,
       detected_format: "hosts",
       detect_outcome: "detected",
@@ -5200,7 +5200,7 @@ test("demo record tables and independent scroll containers keep sticky headers a
       await page.emulateMedia({ colorScheme: theme });
       const tag = `demo/${cfg.name}/${theme}`;
 
-      await page.goto(demoURL + "#feeds/hagezi-light/records");
+      await page.goto(demoURL + "#feeds/hagezi-adblock-light/records");
       await page.locator(`html[data-theme="${theme}"]`).waitFor();
       await assertRecordTableHeaderAndScroll(page, { tableName: "Feed records", expectTools: true, label: `${tag} Feed records` });
 

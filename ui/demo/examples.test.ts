@@ -1,3 +1,4 @@
+import { EDGE_HOME } from "./ids";
 // The demo has something to show on each page: a device's activity, a query's timings and lookups,
 // and charts whose lines say what they are.
 import { describe, expect, it } from "vitest";
@@ -51,7 +52,7 @@ describe("the demo's example data", () => {
       expect(name.endsWith("." + domain), a.title).toBe(true);
       // Core has no device to group unrecorded answers by, and names what was asked for.
       const shown = unrecorded_answers ? name : domain;
-      expect(a.dedupe_key.endsWith(unrecorded_answers ? ":unrecorded:" + shown : `:e-home/mac:${device}:${shown}`), a.title).toBe(true);
+      expect(a.dedupe_key.endsWith(unrecorded_answers ? ":unrecorded:" + shown : `:${EDGE_HOME}/mac:${device}:${shown}`), a.title).toBe(true);
       expect(a.title).toContain(" " + shown);
     }
   });
@@ -87,7 +88,7 @@ describe("the demo's example data", () => {
     const { get } = demo();
     const split = { "fw.entries": "set", "fw.max": "set", convergence_lag_s: "kind", activations_failed: "kind", fw_drift: "kind", fw_servfail: "cause", host_swap_used: "backing", host_swap_size: "backing", "disk.ssd_dir.parts": "part" };
     const ofCore = { core_host_swap_used: "backing", core_host_swap_size: "backing", store_bytes: "part", log_dropped: "reason", "logs.dropped": "reason", wire_mismatch: "kind", dnssec_results: "outcome", dnssec_coverage: "class", retro_hits: "feed" };
-    for (const [series, scope] of [[split, "&edge=e-home"], [ofCore, ""]] as const)
+    for (const [series, scope] of [[split, `&edge=${EDGE_HOME}`], [ofCore, ""]] as const)
       for (const [name, label] of Object.entries(series)) {
         const lines = get<{ series: { labels: Record<string, string> }[] }>(`/metrics?series=${name}&window=24h${scope}`).series;
         expect(lines, name).not.toEqual([]);

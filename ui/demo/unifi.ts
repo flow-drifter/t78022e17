@@ -1,3 +1,4 @@
+import { EDGE_CABIN, EDGE_HOME, EDGE_OFFICE } from "./ids";
 import { required } from "./required";
 // Simulated controllers, one per connected edge. All writes stay in
 // this demo instance.
@@ -15,9 +16,9 @@ import { getEdgeDns } from "./system";
 // Reserved profile ID representing an explicit refusal of default DNS while keeping the
 // network's DNS redirect in effect (mapped to UniFi group/tag `Picket:Default:none`).
 export const NO_DEFAULT = "none";
-const home = "e-home";
-const office = "e-office";
-const cabin = "e-cabin";
+const home = EDGE_HOME;
+const office = EDGE_OFFICE;
+const cabin = EDGE_CABIN;
 /** Each edge's controller has one site. */
 const sites: Record<string, { id: string; name: string }> = {
   [home]: { id: "home", name: "Home" },

@@ -1,3 +1,4 @@
+import { EDGE_CABIN, EDGE_HOME } from "../demo/ids";
 // Component tests for redesigned console views: Browser integration, Backup, LAN CA,
 // System status, TimePicker, draft discard prompts, and revealSetting focus handling.
 import { useRef, useState, type ComponentProps } from "react";
@@ -718,7 +719,7 @@ describe("chart ranges, status windows, and queue labels", () => {
     const s1 = b1 / 1000;
     const s2 = b2 / 1000;
     const range: TimeSpan = { from: b0, to: b3 };
-    const edgeId = "e-cabin";
+    const edgeId = EDGE_CABIN;
     const perfChart = makeChart(900, b0, b3, [
       { name: "cache_hits", labels: {}, edge: edgeId, points: [[s0, 80], [s1, 10], [s2, 95]] },
       { name: "cache_misses", labels: {}, edge: edgeId, points: [[s0, 20], [s1, 90], [s2, 5]] },
@@ -881,7 +882,7 @@ describe("chart ranges, status windows, and queue labels", () => {
     const b2 = Date.parse("2026-12-19T08:30:00Z");
     const b3 = Date.parse("2026-12-19T08:45:00Z");
     const range: TimeSpan = { from: b0, to: b3 };
-    const edgeId = "e-home";
+    const edgeId = EDGE_HOME;
     const chart = makeChart(900, b0, b3, [
       { name: "cache_hits", labels: {}, edge: edgeId, points: [[b0 / 1000, 75], [b1 / 1000, 0], [b2 / 1000, null]] },
       { name: "cache_misses", labels: {}, edge: edgeId, points: [[b0 / 1000, 25], [b1 / 1000, 0], [b2 / 1000, null]] },
@@ -1014,7 +1015,7 @@ describe("chart ranges, status windows, and queue labels", () => {
     cleanup();
 
     // Once it is deleted, the others' readings are complete.
-    demo.removeEdge("e-cabin");
+    demo.removeEdge(EDGE_CABIN);
     render(<SystemStatus demo={demo} data={demo.read()} range={preset(24)} onRangeChange={() => {}} />);
     expect(screen.getByText("Query log delivery").closest("summary")).toHaveTextContent("No losses in 24h");
   });
@@ -1027,7 +1028,7 @@ describe("chart ranges, status windows, and queue labels", () => {
 
     const demo = session();
     // Cabin is offline, which is a gap of its own.
-    demo.removeEdge("e-cabin");
+    demo.removeEdge(EDGE_CABIN);
     const data = demo.read();
     const observedRanges: (TimeSpan | undefined)[] = [];
     const baseSystemStatus = demo.systemStatus.bind(demo);
@@ -1260,7 +1261,7 @@ describe("chart ranges, status windows, and queue labels", () => {
     cleanup();
 
     // EdgePerformanceView renders the blue container memory limit when isolating "Picket Edge".
-    const edgeId = "e-home";
+    const edgeId = EDGE_HOME;
     const edgeChart = makeChart(900, b0, b2, [
       { name: "host_cpu_busy_ratio", labels: {}, edge: edgeId, points: [[b0 / 1000, 0.2], [b1 / 1000, 0.25]] },
       { name: "host_cpu_count", labels: {}, edge: edgeId, points: [[b0 / 1000, 2], [b1 / 1000, 2]] },
@@ -1363,7 +1364,7 @@ describe("chart ranges, status windows, and queue labels", () => {
 
   it("keeps Picket Edge CPU and memory visible across disabled, recovering, zero-reading, and missing-router-total helper scenarios", () => {
     const mib = 1024 * 1024;
-    const edgeId = "e-home";
+    const edgeId = EDGE_HOME;
     const stepS = 60;
     const t0 = Date.parse("2026-12-19T08:00:00Z");
     const ts = (i: number) => t0 / 1000 + i * stepS;

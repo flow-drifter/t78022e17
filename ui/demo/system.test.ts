@@ -1,3 +1,4 @@
+import { EDGE_CABIN } from "./ids";
 import { describe, expect, it } from "vitest";
 import type { StatusView } from "../src/api/schema";
 import core from "../src/test/fixtures/core.json";
@@ -89,7 +90,7 @@ describe("the demo Queues endpoints", () => {
   it("emits null for incomplete trailing offline edge buckets and admits exact end boundaries across cache, latency and resource metrics", () => {
     const now = Date.parse("2026-12-19T10:00:00Z");
     const state = seed({ ...wave5, ...core }, now);
-    const cabin = state.edges.find((e) => e.def.id === "e-cabin")!;
+    const cabin = state.edges.find((e) => e.def.id === EDGE_CABIN)!;
     const from = "2026-12-18T10:00:00.000Z";
     const to = "2026-12-19T10:00:00.000Z";
     const bucket0830 = Date.parse("2026-12-19T08:30:00Z") / 1000;
@@ -103,7 +104,7 @@ describe("the demo Queues endpoints", () => {
         state,
         "GET",
         "/metrics",
-        new URLSearchParams({ edge: "e-cabin", from, to, series: seriesNames }),
+        new URLSearchParams({ edge: EDGE_CABIN, from, to, series: seriesNames }),
         undefined,
         now,
       );
