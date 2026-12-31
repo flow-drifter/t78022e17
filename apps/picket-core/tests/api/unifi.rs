@@ -5433,7 +5433,7 @@ async fn another_console_or_other_trust_needs_the_networks_confirmed() {
         assert_eq!(alerts.len(), 1, "another {what}: {alerts:?}");
         let title = |a: &[Value]| a[0]["title"].as_str().unwrap().to_owned();
         assert!(
-            title(&alerts).contains("LAN have no profile, so DNS is refused there; LAN have no"),
+            title(&alerts).contains("LAN has no profile, so DNS is refused there; LAN has no"),
             "{alerts:?}"
         );
         // It is the console of the new generation, whose networks can be confirmed.
@@ -5453,7 +5453,7 @@ async fn another_console_or_other_trust_needs_the_networks_confirmed() {
         let alerts = lost().await;
         assert!(!title(&alerts).contains("DNS is refused"), "{alerts:?}");
         assert!(
-            title(&alerts).contains("LAN have no destination access"),
+            title(&alerts).contains("LAN has no destination access"),
             "{alerts:?}"
         );
         assert!(
@@ -6752,6 +6752,9 @@ async fn rules_an_uninstall_proved_gone_are_forgotten() {
     };
     let before = alert().await;
     assert_ne!(before, "resolved");
+    let (_, open) = get(&c, "/alerts?kind=network_cleanup_failed").await;
+    let steps = open["items"][0]["details"]["steps"][1].as_str().unwrap();
+    assert!(steps.contains("on network LAN in UniFi"), "{open}");
 
     let tell_of = async |edge: &FakeEdge, site: &str, rules: Value| {
         let r = edge

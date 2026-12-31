@@ -99,7 +99,8 @@ use super::types::{
     option_name,
 };
 use crate::alerts::{Changes as AlertChanges, RaiseSpec, Severity};
-use crate::config::model::{FeedDef, FeedFormat, FormatOptions, Mode};
+use crate::config::model::{EntityKind, FeedDef, FeedFormat, FormatOptions, Mode};
+use crate::config::refs::name_of;
 use crate::modules::download::LastRun;
 use crate::scheduler::{BoxFuture, HeavyJob, Step};
 use crate::state::SharedState;
@@ -2030,10 +2031,13 @@ impl IngestJob {
                 true => "Picket reads this feed's lines differently since it was last applied",
                 false => "The feed's settings read its lines differently since it was last applied",
             };
+            let model = self.state.config.model().await?;
+            let named = |id: &String| name_of(&model, EntityKind::Bundle, id).unwrap_or_else(|| id.clone());
+            let bundles: Vec<String> = changes.scope.bundles.iter().map(named).collect();
             run.outcome = Some(Outcome::Held(format!(
                 "{why}, and {} of the changes would let more through or skip more lookups ({})",
                 changes.widened,
-                changes.scope.bundles.join(", "),
+                bundles.join(", "),
             )));
         }
         run.parse.replay = Some(changes);
@@ -2378,6 +2382,7 @@ impl IngestJob {
             }
         }
         let replaying = replayed.is_some();
+        let hold_begins = replaying || run.held_since.is_none();
         let set_up_for = run.def.clone();
         let scope = run.scope.take();
         let source_applied = applied && source_run;
@@ -2980,8 +2985,14 @@ impl IngestJob {
             crate::compiler::warn::unassigned_feed_updated(&crate::compiler::BuildCx::of(&state), &self.feed)
                 .await;
         }
-        tracing::info!(feed = %self.feed, run = event_run, status = status.as_str(), kind = kind.as_str(),
-            added = added.total(), removed = removed.total(), "feed run stored");
+        let (added_total, removed_total) = (added.total(), removed.total());
+        if status == RunStatus::Held && hold_begins {
+            tracing::warn!(feed = %self.feed, run = event_run, status = status.as_str(), kind = kind.as_str(),
+                added = added_total, removed = removed_total, "feed run stored");
+        } else {
+            tracing::info!(feed = %self.feed, run = event_run, status = status.as_str(), kind = kind.as_str(),
+                added = added_total, removed = removed_total, "feed run stored");
+        }
         super::metrics::run_stored(
             &state,
             &self.feed,

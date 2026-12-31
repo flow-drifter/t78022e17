@@ -411,7 +411,7 @@ async fn a_glob_that_lets_more_through_waits_for_approval() {
     put_bundle(&c, "early", "allow", &["first", "other"]).await;
     put_bundle(&c, "late", "allow", &["second"]).await;
     put_bundle(&c, "stops", "block", &["blocked"]).await;
-    let skips = json!({"id": "skips", "name": "skips", "purpose": "lookup_scope",
+    let skips = json!({"id": "skips", "name": "Never looked up", "purpose": "lookup_scope",
                        "feeds": [{"feed": "skipped", "rule_types": ["dns"]}]});
     common::bundles::put_entity(&c, "bundles", "skips", skips).await;
     let lookup = json!({"id": "lp", "name": "lp", "module": "http_json", "recheck": {"enabled": false},
@@ -436,6 +436,13 @@ async fn a_glob_that_lets_more_through_waits_for_approval() {
             (&json!("held"), &json!("parser_scope")),
             "{held}"
         );
+        let named = if bundle == "skips" {
+            "Never looked up"
+        } else {
+            bundle
+        };
+        let reason = held["error"].as_str().unwrap();
+        assert!(reason.ends_with(&format!("({named})")), "{held}");
         let sample = &held["parse"]["replay"]["widened_samples"][0];
         assert_eq!(sample["line"], "ad*.bigmir.net", "{held}");
         common::settled(&c).await;
