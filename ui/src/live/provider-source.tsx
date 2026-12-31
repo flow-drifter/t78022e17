@@ -2,15 +2,16 @@ import type { ReactNode } from "react";
 import { useSecrets } from "@/api/queries/core";
 import { useEntities } from "@/api/queries/entities";
 import { useDownloadModules } from "@/api/queries/lists";
-import type { FeedProviderDef, ProxyDef, ResolvedView, SecretView } from "@/api/types";
+import type { FeedProviderDef, ModuleInfo, ProxyDef, ResolvedView, SecretView } from "@/api/types";
+import builtInSettings from "@/lib/built-in-settings.json";
 import { deepEqual, merge3, pickKeys } from "@/lib/merge";
-import { describesItself, formSchema } from "@/lib/plugins";
+import { describesItself, formSchema, settingText } from "@/lib/plugins";
 import { applyPluginEdits, knownEdits, pluginConfigErrors, type PluginEdits } from "@/lib/plugin-config";
 import { LITERAL_HEADERS, schemedSecretOf } from "@/lib/secret-refs";
 import { ARCHIVE_FORMATS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { PluginSettings, WaitingInPlace, WaitingSettings } from "../../console/plugin-form";
-import { Choice, HeaderLink, InheritedField, MultiChoice, Note, Toggle, type Dependency, Section } from "../../console/primitives";
+import { Choice, FactList, HeaderLink, InheritedField, MultiChoice, Note, Toggle, type Dependency, Section } from "../../console/primitives";
 import type { LinkProps } from "../../console/routes";
 import { CredentialSelect, pluginSecretPicker } from "./credential-select";
 import { FIELD_HELP } from "./field-help";
@@ -62,6 +63,17 @@ export const SHOWN_WITHOUT_VALUE: Readonly<Record<string, Readonly<Record<string
   alphamountain_threat_1000: { min_risk_score: 7 },
   misp: { types: MISP_ATTRIBUTE_TYPES },
 };
+
+/**
+ * The settings in `stored` that neither the plugin `info` describes nor the built-in module in whose place it is has.
+ * No other form shows them, and the built-in module refuses them.
+ */
+function unknownToBoth(info: ModuleInfo | undefined, stored: Record<string, unknown>): [string, unknown][] {
+  if (!info?.plugin || !info.built_in) return [];
+  const described = asRecord(asRecord(info.config_schema).properties);
+  const builtIn = (builtInSettings as Record<string, readonly string[]>)[info.id] ?? [];
+  return Object.entries(stored).filter(([key]) => !Object.hasOwn(described, key) && !builtIn.includes(key));
+}
 
 const CREDENTIAL_CONFIG_KEYS = new Set(["token", "headers"]);
 const SECRET_REF_FRAGMENT = /\$\{secret:[^}]*\}/;
@@ -781,6 +793,7 @@ export function ProviderSource({
   const pluginModule = info && describesItself(info) ? info : undefined;
   // A plugin in the place of a built-in module has that one's fields, and below them those that only it has.
   const extra = info?.plugin && info.built_in ? info.extra_settings : [];
+  const unknown = unknownToBoth(info, inheritance?.storedConfig ?? {}).filter(([key]) => !draft.resetConfig?.includes(key));
   const openPlugin = pluginLink && <HeaderLink label="Open plugin" link={pluginLink} />;
   const proxies = useEntities("proxies");
   const stores = useEntities("trust-stores");
@@ -965,6 +978,24 @@ export function ProviderSource({
             schema={formSchema(info)}
             removable
             inheritance={inheritance && { ...inheritance, storedConfig: pickKeys(inheritance.storedConfig, extra) }}
+          />
+        </Section>
+      )}
+      {unknown.length > 0 && (
+        <Section title="Settings that this plugin doesn't describe">
+          <p>Picket&rsquo;s own version doesn&rsquo;t know them either. While one of them is set, you can&rsquo;t go back to it.</p>
+          <FactList
+            rows={unknown.map(([key, value]) => ({
+              label: escapeControl(key),
+              value: (
+                <>
+                  {settingText(value)}{" "}
+                  <button type="button" className="text-link" aria-label={`Remove ${escapeControl(key)}`} onClick={() => resetConfigKey(key)}>
+                    Remove
+                  </button>
+                </>
+              ),
+            }))}
           />
         </Section>
       )}

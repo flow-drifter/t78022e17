@@ -141,6 +141,7 @@ jobs:
               # picket-core's openapi.rs unit test fails while the UI's copy of the API document
               # differs from the code's (#145).
               - ui/src/api/openapi.json
+              - ui/src/lib/built-in-settings.json
               - scripts/check-provider-workspace.sh
               - scripts/ci-rust-tests.sh
               - scripts/install-ci-tool.sh

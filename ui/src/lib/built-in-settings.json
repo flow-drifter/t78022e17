@@ -1,0 +1,38 @@
+{
+  "alphamountain_threat_1000": [
+    "min_risk_score",
+    "url"
+  ],
+  "emerging_threats": [
+    "archive_limits",
+    "base_url",
+    "suricata_version"
+  ],
+  "github": [
+    "branch",
+    "owner",
+    "repo",
+    "token"
+  ],
+  "gitlab": [
+    "base_url",
+    "branch",
+    "folder",
+    "project",
+    "token"
+  ],
+  "http": [
+    "archive",
+    "archive_limits",
+    "date_line_regex",
+    "headers",
+    "url"
+  ],
+  "misp": [
+    "headers",
+    "published_only",
+    "to_ids_only",
+    "types",
+    "url"
+  ]
+}
