@@ -461,7 +461,7 @@ pub fn routes() -> Routes {
             )
             .no_content()
             .err("404", ENDED)
-            .err("409", "`plugin_refuses`: it refuses the settings of a provider that changed since. `configuration_changed`: the configuration kept changing, or the secrets of a provider would go to another host now, which the answer to the file didn't say. Nothing changed."),
+            .err("409", "`plugin_refuses`: it refuses the settings of a provider that changed since. `configuration_changed`: the configuration kept changing, or the secrets of a provider would go to another host now, which the answer to the file didn't say. `plugin_changed`: `stays_off` in the answer to the file isn't so any more. Nothing changed."),
             install,
         )
         .route(

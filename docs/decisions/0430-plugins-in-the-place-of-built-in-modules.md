@@ -31,7 +31,8 @@ differ: no notice says so, as somebody chose it, and only a person ends it.
   who agrees. If it refuses a provider, it stays off. It counts as uploaded on the release that Core has then.
 - **An upload while it is off** installs the new file and leaves it off. The summary says so. Providers that wait get the
   settings that the new build gives them at once, as with any upload. While the built-in module runs, they keep their own until
-  the plugin is switched on.
+  the plugin is switched on. If somebody switched the plugin off or on, or removed it, between the summary and the
+  installation, Core refuses the installation (`plugin_changed`), as whoever confirms it was told something else.
 
 A check or lookup under way ends with the program it began with, as at a replacement.
 
