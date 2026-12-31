@@ -12,8 +12,9 @@
 //! the test-only `insert` is held for the registry's lifetime, as before.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, Weak};
 
+use crate::plugin::Plugin;
 use crate::secrets;
 use crate::{LookupModule, Preset};
 
@@ -82,15 +83,25 @@ impl Slot {
     }
 }
 
-/// Lookup modules by id. Clones share their slots, and so their live instances.
-#[derive(Clone)]
+/// Lookup modules by id. Clones share their slots, and so their live instances, but not the plugins, which may
+/// change while the program runs: a clone keeps those of its moment.
 pub struct Registry {
-    modules: BTreeMap<&'static str, Arc<Slot>>,
+    modules: BTreeMap<String, Arc<Slot>>,
+    plugins: RwLock<BTreeMap<String, Arc<Plugin>>>,
+}
+
+impl Clone for Registry {
+    fn clone(&self) -> Self {
+        Self {
+            modules: self.modules.clone(),
+            plugins: RwLock::new(self.plugins().clone()),
+        }
+    }
 }
 
 impl std::fmt::Debug for Registry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.modules.keys()).finish()
+        f.debug_list().entries(self.ids()).finish()
     }
 }
 
@@ -99,14 +110,45 @@ impl Registry {
     pub fn empty() -> Self {
         Self {
             modules: BTreeMap::new(),
+            plugins: RwLock::default(),
         }
+    }
+
+    fn plugins(&self) -> RwLockReadGuard<'_, BTreeMap<String, Arc<Plugin>>> {
+        self.plugins.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Puts `plugin` in the place of the one with its id, if there is one.
+    pub fn set_plugin(&self, plugin: Arc<Plugin>) -> Result<(), String> {
+        let id = plugin.id().to_owned();
+        if self.modules.contains_key(&id) {
+            return Err(format!("{id:?} is the name of a built-in lookup module"));
+        }
+        let mut plugins = self.plugins.write().unwrap_or_else(PoisonError::into_inner);
+        plugins.insert(id, plugin);
+        Ok(())
+    }
+
+    pub fn remove_plugin(&self, id: &str) {
+        let mut plugins = self.plugins.write().unwrap_or_else(PoisonError::into_inner);
+        plugins.remove(id);
+    }
+
+    /// The plugin that is the module `id`; `None` for a built-in module too.
+    pub fn plugin(&self, id: &str) -> Option<Arc<Plugin>> {
+        self.plugins().get(id).cloned()
+    }
+
+    /// Why the module `id` can't run now: it is a plugin that isn't there or doesn't work.
+    pub fn waiting(&self, id: &str) -> Option<String> {
+        self.plugin(id)?.waiting().map(str::to_owned)
     }
 
     /// Adds or replaces a module held for the registry's lifetime (tests, or a side that wraps
     /// a module).
     #[cfg(any(test, feature = "testkit"))]
     pub fn insert(&mut self, module: Arc<dyn LookupModule>) {
-        let id = module.id();
+        let id = module.id().to_owned();
         self.put(id, Source::Fixed(module), Self::any_config());
     }
 
@@ -126,9 +168,9 @@ impl Registry {
     /// Registers `M` under its own id. It is built with `M::default()` when first needed, and stored
     /// configs are checked by its `validate`. Both here and for a check, an instance is made and dropped.
     pub fn register_module<M: LookupModule + Default + 'static>(&mut self) -> Result<(), String> {
-        let id = M::default().id();
-        check_module_id(id)?;
-        if self.contains(id) {
+        let id = M::default().id().to_owned();
+        check_module_id(&id)?;
+        if self.contains(&id) {
             return Err(format!("duplicate lookup module {id:?}"));
         }
         self.put(id, Source::Make(Arc::new(|| Arc::new(M::default()))), |cfg| {
@@ -137,9 +179,9 @@ impl Registry {
         Ok(())
     }
 
-    fn put(&mut self, id: &'static str, source: Source, validate: ConfigValidator) {
+    fn put(&mut self, id: impl Into<String>, source: Source, validate: ConfigValidator) {
         self.modules.insert(
-            id,
+            id.into(),
             Arc::new(Slot {
                 validate,
                 source,
@@ -150,12 +192,13 @@ impl Registry {
 
     /// The module, built if no one holds it now.
     pub fn get(&self, id: &str) -> Option<Arc<dyn LookupModule>> {
-        self.modules.get(id).map(|s| s.get())
+        let built_in = self.modules.get(id).map(|s| s.get());
+        built_in.or_else(|| self.plugin(id).map(|p| p as Arc<dyn LookupModule>))
     }
 
     /// Whether `id` is a known module (builds nothing).
     pub fn contains(&self, id: &str) -> bool {
-        self.modules.contains_key(id)
+        self.modules.contains_key(id) || self.plugins().contains_key(id)
     }
 
     /// Whether an instance of `id` exists now (always for one added with the test-only `insert`).
@@ -164,8 +207,11 @@ impl Registry {
     }
 
     /// Module ids, sorted.
-    pub fn ids(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.modules.keys().copied()
+    pub fn ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.modules.keys().cloned().collect();
+        ids.extend(self.plugins().keys().cloned());
+        ids.sort();
+        ids
     }
 
     /// The module's presets (empty for an unknown module).
@@ -178,11 +224,17 @@ impl Registry {
     /// module's validator with placeholder values in their place. A module added with the
     /// test-only `insert` is only checked for its references.
     pub fn validate_config(&self, id: &str, cfg: &serde_json::Value) -> Result<(), ConfigError> {
-        let slot = self
-            .modules
-            .get(id)
-            .ok_or_else(|| ConfigError::UnknownModule(id.to_owned()))?;
-        (slot.validate)(&secrets::with_placeholders(cfg)?).map_err(ConfigError::Invalid)
+        let validate = match self.modules.get(id) {
+            Some(slot) => slot.validate,
+            None => {
+                let plugin = self.plugin(id);
+                let plugin = plugin.ok_or_else(|| ConfigError::UnknownModule(id.to_owned()))?;
+                return plugin
+                    .validate(&secrets::with_placeholders(cfg)?)
+                    .map_err(ConfigError::Invalid);
+            }
+        };
+        validate(&secrets::with_placeholders(cfg)?).map_err(ConfigError::Invalid)
     }
 }
 
@@ -244,7 +296,7 @@ mod tests {
         }
         r.register_module::<ThirdParty>().unwrap();
         assert!(r.register_module::<ThirdParty>().is_err(), "a duplicate id");
-        assert_eq!(r.ids().collect::<Vec<_>>(), ["third_party_2"]);
+        assert_eq!(r.ids(), ["third_party_2"]);
         assert!(!r.is_live("third_party_2"), "built when first needed");
         let (one, two) = (r.get("third_party_2").unwrap(), r.get("third_party_2").unwrap());
         assert!(Arc::ptr_eq(&one, &two), "shared while in use");

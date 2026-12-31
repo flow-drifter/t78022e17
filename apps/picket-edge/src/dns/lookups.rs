@@ -362,7 +362,7 @@ impl Lookups {
     }
 
     pub fn module_ids(&self) -> Vec<String> {
-        self.registry.ids().map(str::to_owned).collect()
+        self.registry.ids()
     }
 
     pub fn check_availability(&self, config: &EdgeConfig) -> Result<(), Reason> {
