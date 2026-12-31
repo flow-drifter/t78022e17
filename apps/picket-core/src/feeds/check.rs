@@ -886,7 +886,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             return LaneOut::Paused(u);
         }
         // Not before: a check that waits for its slot can't be what ends core.
-        match store::check_begins(&s2, p2, cause).await {
+        match store::check_begins(&s2, p2, cause, list_gen).await {
             Ok(true) => {}
             Ok(false) => return LaneOut::NotBegun(Ok(())),
             Err(e) => return LaneOut::NotBegun(Err(e)),

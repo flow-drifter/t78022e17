@@ -78,7 +78,7 @@ impl Handler for LookupProvider {
     }
 
     fn write(tx: &Transaction<'_>, m: &Model, id: &str) -> Result<()> {
-        write_provider(tx, &m.lookup_providers[id])
+        write_provider(tx, &m.modules, &m.lookup_providers[id])
     }
 
     fn persist(
@@ -90,7 +90,7 @@ impl Handler for LookupProvider {
         set_off: &mut Vec<SetOff>,
     ) -> Result<()> {
         let p = &after.lookup_providers[id];
-        write_provider(tx, p)?;
+        write_provider(tx, &after.modules, p)?;
         if let Some(old) = before.lookup_providers.get(id) {
             let kept = &p.settings.scope.qtypes;
             if old.settings.scope.qtypes.iter().any(|t| !kept.contains(t)) {

@@ -278,7 +278,7 @@ pub struct Schema {
 /// Version 119: what UniFi calls a snapshot's site now, beside the id Picket keeps
 /// (`unifi_sites.current_site_id`), and when it last changed (`renamed_at`).
 /// Version 120: the plugins (`plugins`), what they said of each provider's configuration
-/// (`feed_providers.plugin_identity`, `plugin_answer_json`), and the state a provider goes on with after
+/// (`feed_providers.plugin_identity`, `plugin_answer_json`, and the same in `lookup_providers`), and the state a provider goes on with after
 /// an edit of its files (`feed_provider_state.state_after_edit_json`). HaGeZi's `github` providers become
 /// `gitlab` ones.
 pub const CORE: Schema = Schema {
@@ -291,6 +291,11 @@ pub const CORE: Schema = Schema {
         tables: &[
             Table {
                 name: "feed_providers",
+                set: &[("plugin_identity", "NULL"), ("plugin_answer_json", "NULL")],
+                dropped: &[],
+            },
+            Table {
+                name: "lookup_providers",
                 set: &[("plugin_identity", "NULL"), ("plugin_answer_json", "NULL")],
                 dropped: &[],
             },
@@ -912,12 +917,12 @@ CREATE TABLE feed_providers (
     plugin_answer_json TEXT
 ) STRICT;
 
--- The download modules that aren't part of core but programs of their own (modules::plugins).
+-- The modules that aren't part of core but programs of their own (modules::plugins).
 -- identity: which build of the program this is; description_json: what it says of itself (the
--- SDK's ModuleDescription). A row stays while a provider names the module: it says that the module
+-- SDK's ModuleDescription, or lookup::ModuleDescription). A row stays while a provider names the module: it says that the module
 -- is a plugin, whether or not the program is there.
 -- The program is the file plugins/<identity>, the BLAKE3 of its content (modules::programs). kind:
--- 'download'. protocol: the one it was built for. core_release: the release it was uploaded on.
+-- 'download' or 'lookup'. protocol: the one it was built for. core_release: the release it was uploaded on.
 -- removed: somebody removed the program, and providers still name the module.
 CREATE TABLE plugins (
     module TEXT PRIMARY KEY,
@@ -1018,7 +1023,11 @@ CREATE TABLE lookup_providers (
     -- Its effective routes (#66): the proxy its HTTP requests tunnel through, and the upstream
     -- group its host names resolve through when direct; NULL for direct and inherited.
     proxy_id TEXT,
-    dns_group_id TEXT
+    dns_group_id TEXT,
+    -- As for feed_providers: what the plugin said of config_json with placeholders for its secrets (the SDK's
+    -- lookup::ConfigDescription), and the build that said it. NULL for a built-in module.
+    plugin_identity TEXT,
+    plugin_answer_json TEXT
 ) STRICT;
 
 -- value_enc: AES-256-GCM-SIV when secrets.key exists, else the plain value with a marker

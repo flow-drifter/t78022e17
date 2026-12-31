@@ -1,5 +1,5 @@
-//! What core keeps of plugins, the download modules that are programs of their own
-//! ([`picket_download::plugin`], docs/decisions/0380-modules-that-can-be-missing.md).
+//! What core keeps of plugins, the modules that are programs of their own. This is the part for download
+//! modules ([`picket_download::plugin`]; the other is [`super::lookup_plugins`], docs/decisions/0380-modules-that-can-be-missing.md).
 //!
 //! A row of `plugins` makes a module name a plugin's, whether or not the program is there. Each
 //! provider's row has what the plugin said of the provider's configuration, and which build said it. So
@@ -16,20 +16,33 @@ use serde_json::{Value, json};
 
 use super::Catalogues;
 use super::built_in::{self, Decision, Later};
-use super::programs::{Fault, Programs};
+use super::programs::{Fault, Installed, Programs};
 use crate::config::feed_live;
 use crate::config::model::{FeedProviderDef, Model};
 use crate::config::validate::{Issue, Severity};
 use crate::error::{CoreError, CoreResult};
 
+/// Which providers a plugin is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// Feed providers.
+    Download,
+    /// Lookup providers.
+    Lookup,
+}
+
 /// A plugin as `core.db` has it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     pub module: String,
+    pub kind: Kind,
     /// The BLAKE3 of the program's file.
     pub identity: String,
-    /// `None` when it is damaged.
+    /// Of a download module; `None` when it is damaged.
     pub description: Option<ModuleDescription>,
+    /// The same of a lookup module.
+    pub lookup: Option<picket_lookup::plugin::ModuleDescription>,
     pub version: String,
     pub protocol: u32,
     /// The name of the file that was uploaded.
@@ -43,14 +56,21 @@ pub struct Row {
 pub fn rows(conn: &Connection) -> Result<Vec<Row>> {
     let mut st = conn.prepare(
         "SELECT module, identity, description_json, version, protocol, file_name, size, uploaded_at,
-            core_release, removed FROM plugins ORDER BY module",
+            core_release, removed, kind FROM plugins ORDER BY module",
     )?;
     let rows = st.query_map([], |r| {
         let module: String = r.get(0)?;
         let description = serde_json::from_slice::<ModuleDescription>(&bytes(r, 2)?)
             .ok()
             .filter(|d| plugin::check_module(d).is_ok() && d.id == module);
+        let kind = match r.get_ref(10)?.as_str()? {
+            "lookup" => Kind::Lookup,
+            _ => Kind::Download,
+        };
         Ok(Row {
+            lookup: super::lookup_plugins::description(&module, &bytes(r, 2)?)
+                .filter(|_| kind == Kind::Lookup),
+            kind,
             module,
             identity: r.get(1)?,
             description,
@@ -89,6 +109,15 @@ pub fn stored(
     let mut decisions = Vec::new();
     for row in rows(conn)? {
         let (module, identity) = (&row.module, &row.identity);
+        if row.kind == Kind::Lookup {
+            let runner = find(&row, programs).map(|p| p as Arc<dyn picket_lookup::plugin::Runner>);
+            let runner = runner.map_err(|fault| fault.why);
+            let plugin = super::lookup_plugins::stand_in(conn, module, identity, row.lookup.clone(), runner)?;
+            if let Err(error) = out.lookups.set_plugin(Arc::new(plugin)) {
+                tracing::warn!(module, error, "a stored plugin is left out");
+            }
+            continue;
+        }
         let formats = row.description.as_ref().map_or(&[][..], |d| &d.formats);
         let (answers, whole) = answers(conn, module, identity, formats)?;
         let program = find(&row, programs);
@@ -100,11 +129,9 @@ pub fn stored(
         let runner = match program {
             Ok(_) if row.description.is_none() || !whole => {
                 tracing::warn!(module, "what core stored of a plugin is damaged");
-                Err(format!(
-                    "what core stored of the plugin {module:?} is damaged: upload it again"
-                ))
+                Err(damaged(module))
             }
-            program => program.map_err(|fault| fault.why),
+            program => program.map(|p| p as Arc<dyn Runner>).map_err(|fault| fault.why),
         };
         let described = row.description.clone().unwrap_or_else(|| undescribed(module));
         let mut plugin = Plugin::new(identity.clone(), described, answers, runner);
@@ -124,7 +151,12 @@ pub fn stored(
     Ok((out, decisions))
 }
 
-fn find(row: &Row, programs: Option<&Programs>) -> Result<Arc<dyn Runner>, Fault> {
+/// Why the providers of a plugin wait whose rows can't be read.
+pub fn damaged(module: &str) -> String {
+    format!("what core stored of the plugin {module:?} is damaged: upload it again")
+}
+
+fn find(row: &Row, programs: Option<&Programs>) -> Result<Arc<Installed>, Fault> {
     let module = &row.module;
     if row.removed {
         return Err(Fault::lasting(removed(module)));

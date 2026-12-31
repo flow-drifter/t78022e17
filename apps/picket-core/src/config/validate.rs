@@ -293,26 +293,36 @@ fn literal_credential_rule(o: &mut Out, entity: &str, id: &str, field: &str, cfg
     }
 }
 
-/// A feed provider's setting that its module marks as a secret, holding one in clear: in what it runs with,
+/// A provider's setting that its module's `schema` marks as a secret, holding one in clear: in what it runs with,
 /// or in what is stored of its own.
-fn marked_credential_rule(m: &Model, o: &mut Out, p: &super::model::FeedProviderDef) {
-    let Some(module) = m.modules.downloads.get(&p.module) else {
-        return;
-    };
-    let schema = module.config_schema().to_value();
-    let own = super::feed_live::stored_of_provider(p);
-    let clear = [Some(&p.config), own.get("config")]
+fn marked_credential_rule(
+    o: &mut Out,
+    entity: &'static str,
+    id: &str,
+    schema: &serde_json::Value,
+    configs: [Option<&serde_json::Value>; 2],
+) {
+    let clear = configs
         .into_iter()
         .flatten()
-        .find_map(|c| super::credentials::find_marked_literal(&schema, c));
+        .find_map(|c| super::credentials::find_marked_literal(schema, c));
     if let Some(path) = clear {
         o.err(
-            "feed_provider",
-            &p.id,
+            entity,
+            id,
             Some(&format!("config.{path}")),
             "literal_credential",
             format!("config.{path} is a secret: store it as one and write ${{secret:name}} there"),
         );
+    }
+}
+
+fn marked_feed_credential_rule(m: &Model, o: &mut Out, p: &super::model::FeedProviderDef) {
+    if let Some(module) = m.modules.downloads.get(&p.module) {
+        let own = super::feed_live::stored_of_provider(p);
+        let configs = [Some(&p.config), own.get("config")];
+        let schema = module.config_schema().to_value();
+        marked_credential_rule(o, "feed_provider", &p.id, &schema, configs);
     }
 }
 
@@ -377,12 +387,12 @@ pub fn credential_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
         EntityKind::FeedProvider => {
             if let Some(p) = m.feed_providers.get(id) {
                 literal_credential_rule(&mut o, "feed_provider", id, "config", &p.config);
-                marked_credential_rule(m, &mut o, p);
+                marked_feed_credential_rule(m, &mut o, p);
             }
         }
         EntityKind::LookupProvider => {
             if let Some(p) = m.lookup_providers.get(id) {
-                provider_credential_rules(&mut o, id, p);
+                provider_credential_rules(m, &mut o, id, p);
             }
         }
         EntityKind::Edge
@@ -402,7 +412,15 @@ pub fn credential_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
 }
 
 /// A lookup provider's config and its preset's parameters (they build the config).
-fn provider_credential_rules(o: &mut Out, id: &str, p: &super::model::LookupProviderDef) {
+fn provider_credential_rules(m: &Model, o: &mut Out, id: &str, p: &super::model::LookupProviderDef) {
+    // The built-in modules mark nothing. Theirs isn't built for each check of the model.
+    if let Some(plugin) = m.modules.lookups.plugin(&p.module) {
+        use picket_lookup::LookupModule as _;
+        let own = super::live::stored_of(p);
+        let configs = [Some(&p.config), own.get("config")];
+        let schema = plugin.config_schema().to_value();
+        marked_credential_rule(o, "lookup_provider", id, &schema, configs);
+    }
     literal_credential_rule(o, "lookup_provider", id, "config", &p.config);
     if let Some(preset) = &p.preset {
         literal_credential_rule(o, "lookup_provider", id, "preset", preset);
@@ -1419,6 +1437,24 @@ fn profile_rules(m: &Model, o: &mut Out) {
                     Some("lookup_providers"),
                     "unknown_provider",
                     format!("no lookup provider {:?}", a.provider),
+                );
+            }
+            let plugin = m
+                .lookup_providers
+                .get(&a.provider)
+                .filter(|p| m.modules.lookups.plugin(&p.module).is_some());
+            if let Some(p) = plugin
+                && a.timing == LookupTiming::BeforeAnswer
+            {
+                o.err(
+                    e,
+                    id,
+                    Some("lookup_providers"),
+                    "plugin_before_answer",
+                    format!(
+                        "the lookup provider {:?} uses the plugin {:?}, which runs beside Core and not on the gateway: it can only be asked after the answer",
+                        p.name, p.module
+                    ),
                 );
             }
             for (field, list) in [
@@ -2772,7 +2808,7 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
             );
         }
         literal_credential_rule(o, e, id, "config", &p.config);
-        marked_credential_rule(m, o, p);
+        marked_feed_credential_rule(m, o, p);
         // The feed preset it inherits from (#70): one this release ships, of its module.
         if module.is_some()
             && let Err(why) = super::feed_live::preset_layer(&p.module, p.preset.as_ref())
@@ -3451,7 +3487,7 @@ fn provider_rules(m: &Model, o: &mut Out) {
                 format!(
                     "{:?} is not a lookup module ({})",
                     p.module,
-                    registry.ids().collect::<Vec<_>>().join(", ")
+                    registry.ids().join(", ")
                 ),
             );
         }
@@ -3464,7 +3500,7 @@ fn provider_rules(m: &Model, o: &mut Out) {
                 "config must be a JSON object (≤ 64 KiB)".into(),
             );
         }
-        provider_credential_rules(o, id, p);
+        provider_credential_rules(m, o, id, p);
         if let Some(ts) = &p.trust_store {
             trust_store_ref(m, o, e, id, ts);
             if p.module == picket_lookup_dns::ID {
@@ -3568,13 +3604,13 @@ fn provider_rules(m: &Model, o: &mut Out) {
             && let Some(runs) = &runs
             && let Err(err) = registry.validate_config(&p.module, runs)
         {
-            o.err(
-                e,
-                id,
-                Some("config"),
-                "bad_config",
-                crate::util::sanitize_for_message(&err.to_string(), 400),
-            );
+            let msg = crate::util::sanitize_for_message(&err.to_string(), 400);
+            if registry.waiting(&p.module).is_some() {
+                // What was stored of its plugin is damaged. The provider waits, and core goes on.
+                o.warn(e, id, Some("config"), "module_waiting", msg);
+            } else {
+                o.err(e, id, Some("config"), "bad_config", msg);
+            }
         }
         if !picket_api::ids::is_id64(&p.cache_generation) {
             o.err(

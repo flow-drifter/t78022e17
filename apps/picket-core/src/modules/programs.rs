@@ -4,7 +4,7 @@
 //! A row of the table `plugins` names its file. Files that no row names are an upload that ended early,
 //! or a plugin that was replaced: they go at the start, or once the last check that runs one has ended.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,8 +12,11 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use anyhow::{Context, Result};
 use jiff::Timestamp;
+use picket_download::process::lookups::{LookupProgram, Status};
 use picket_download::process::{PROTOCOL, Program};
 use picket_download::{ChangeTime, CheckError, ConfigDescription, Ctx, FileCheck, ProviderCheck, Runner};
+use picket_lookup::plugin::Runner as LookupRunner;
+use picket_lookup::{Answer, LookupCtx, LookupError};
 use picket_provider_sdk::secrets::redact_resolved;
 use serde_json::Value;
 
@@ -28,6 +31,8 @@ type Running = Arc<Mutex<HashMap<String, Weak<Installed>>>>;
 /// A plugin's file that is in its place, and what became of running it.
 pub struct Installed {
     program: Program,
+    /// The process that stays, of a lookup module.
+    lookups: LookupProgram,
     path: PathBuf,
     identity: String,
     clock: Arc<Clock>,
@@ -39,8 +44,13 @@ pub struct Installed {
 
 impl Installed {
     fn new(path: PathBuf, identity: String, clock: Arc<Clock>, running: Running) -> Self {
+        let (file, whole) = (path.clone(), identity.clone());
+        // Refuses to run a file that isn't the one that was uploaded.
+        let program =
+            Program::new(&path).checked_by(move || check_file(&file, &whole).map_err(|fault| fault.why));
         Self {
-            program: Program::new(&path),
+            lookups: LookupProgram::new(program.clone()),
+            program,
             path,
             identity,
             clock,
@@ -52,6 +62,11 @@ impl Installed {
 
     pub fn log(&self) -> Vec<String> {
         self.program.log()
+    }
+
+    /// How the process of a lookup module does.
+    pub fn status(&self) -> Status {
+        self.lookups.status()
     }
 
     /// The last call that failed, and when.
@@ -67,21 +82,16 @@ impl Installed {
         self.retired.store(true, Ordering::Release);
     }
 
-    /// Refuses to run a file that isn't the one that was uploaded.
-    async fn intact(&self) -> Result<(), String> {
-        let (path, identity) = (self.path.clone(), self.identity.clone());
-        tokio::task::spawn_blocking(move || check_file(&path, &identity))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|fault| fault.why)
-    }
-
     fn noted<T, E: std::fmt::Display>(&self, r: Result<T, E>) -> Result<T, E> {
         if let Err(e) = &r {
-            let mut last = self.last_error.lock().unwrap_or_else(PoisonError::into_inner);
-            *last = Some((self.clock.now(), redact_resolved(&e.to_string())));
+            self.note(&e.to_string());
         }
         r
+    }
+
+    fn note(&self, error: &str) {
+        let mut last = self.last_error.lock().unwrap_or_else(PoisonError::into_inner);
+        *last = Some((self.clock.now(), redact_resolved(error)));
     }
 }
 
@@ -111,7 +121,6 @@ impl Drop for Installed {
 #[async_trait::async_trait]
 impl Runner for Installed {
     async fn describe(&self, config: &Value) -> Result<ConfigDescription, String> {
-        self.intact().await?;
         // A refusal is an answer, no failure of the plugin.
         self.program.describe(config).await
     }
@@ -124,23 +133,50 @@ impl Runner for Installed {
         feeds: &[FileCheck],
         select: &[String],
     ) -> Result<ProviderCheck, CheckError> {
-        let r = match self.intact().await {
-            Ok(()) => self.program.check(ctx, config, state, feeds, select).await,
-            Err(why) => Err(CheckError::Failed(anyhow::Error::msg(why))),
-        };
-        self.noted(r)
+        self.noted(self.program.check(ctx, config, state, feeds, select).await)
     }
 
     async fn history(&self, ctx: &Ctx, config: &Value, file: &str) -> Result<Vec<ChangeTime>> {
-        self.intact().await.map_err(anyhow::Error::msg)?;
         let r = self.program.history(ctx, config, file).await;
         self.noted(r)
     }
 
     async fn maintain(&self, ctx: &Ctx, config: &Value, task: &str) -> Result<()> {
-        self.intact().await.map_err(anyhow::Error::msg)?;
         let r = self.program.maintain(ctx, config, task).await;
         self.noted(r)
+    }
+}
+
+#[async_trait::async_trait]
+impl LookupRunner for Installed {
+    async fn describe(&self, config: &Value) -> Result<picket_lookup::plugin::ConfigDescription, String> {
+        self.program.describe_settings(config).await
+    }
+
+    async fn lookup(
+        &self,
+        ctx: &LookupCtx,
+        config: &Value,
+        names: &[&str],
+        batch: bool,
+    ) -> Result<BTreeMap<String, Answer>, LookupError> {
+        let r = self.lookups.lookup(ctx, config, names, batch).await;
+        let (why, asked) = match &r {
+            Err(LookupError::Failed(e) | LookupError::Other(e)) => (e.to_string(), true),
+            Err(LookupError::RouteUnavailable(why)) => (why.clone(), false),
+            // What the provider refuses is no failure of the plugin.
+            _ => return r,
+        };
+        match self.lookups.end_of_log(&why) {
+            Some(log) => self.note(&format!("{why}{log}")),
+            None if asked => self.note(&why),
+            None => {}
+        }
+        r
+    }
+
+    fn failing(&self) -> Option<String> {
+        self.lookups.failing()
     }
 }
 

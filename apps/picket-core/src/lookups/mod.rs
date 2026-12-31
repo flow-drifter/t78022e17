@@ -125,6 +125,23 @@ struct Built {
     build: u64,
     spec: ProviderSpec,
     secrets: BTreeMap<String, String>,
+    /// The plugin that its module was then: another build, or one that can't run now, is another module.
+    plugin: Option<Arc<picket_lookup::plugin::Plugin>>,
+}
+
+impl Built {
+    fn is(
+        &self,
+        spec: &ProviderSpec,
+        secrets: &BTreeMap<String, String>,
+        plugin: Option<&Arc<picket_lookup::plugin::Plugin>>,
+    ) -> bool {
+        self.spec == *spec && self.secrets == *secrets && self.has_plugin(plugin)
+    }
+
+    fn has_plugin(&self, now: Option<&Arc<picket_lookup::plugin::Plugin>>) -> bool {
+        self.plugin.as_ref().map(Arc::as_ptr) == now.map(Arc::as_ptr)
+    }
 }
 
 /// The lookups runtime (module docs).
@@ -429,7 +446,8 @@ impl Lookups {
                 .await?;
         }
         let registry = self.registry.load_full();
-        let mut opts = ClientOptions::new(Role::Core, registry, clients::factory(self.http.clone()));
+        crate::modules::lookup_plugins::stored_now(&registry, &model);
+        let mut opts = ClientOptions::new(Role::Core, registry.clone(), clients::factory(self.http.clone()));
         // Calls wait for a synchronised clock (README §2 Clocks; clients::WallClock).
         self.wall.follow(&state.clock);
         opts.clock = self.wall.clone();
@@ -476,15 +494,19 @@ impl Lookups {
                 if limit_changed {
                     state.scheduler.light.set_limit(&lane_key(id), lane_limit(p));
                 }
+                let plugin = registry.plugin(&p.module);
                 match clients.get_mut(id) {
-                    Some(b) if b.spec == spec && b.secrets == mine => {}
+                    Some(b) if b.is(&spec, &mine, plugin.as_ref()) => {}
                     Some(b) => {
                         let effect = b.client.update(spec.clone(), &mine);
-                        if effect.config_changed && !saved.contains(id) {
+                        // Another build is tested as a saved provider is, and can have another schedule for it.
+                        let changed = effect.config_changed || !b.has_plugin(plugin.as_ref());
+                        if changed && !saved.contains(id) {
                             saved.push(id.clone());
                         }
                         b.spec = spec;
                         b.secrets = mine;
+                        b.plugin = plugin;
                     }
                     None => {
                         let client = LookupClient::new(spec.clone(), &mine, opts.clone());
@@ -495,6 +517,7 @@ impl Lookups {
                                 build: self.builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
                                 spec,
                                 secrets: mine,
+                                plugin,
                             },
                         );
                         if !saved.contains(id) {
@@ -1293,7 +1316,12 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
         let core_paused_until = rt.paused_until.filter(|u| *u > now);
         let core_paused = core_paused || core_paused_until.is_some();
         let paused = core_paused || !edges_paused.is_empty();
-        let down = breaker || paused;
+        // Between its starts a plugin that keeps crashing is asked nothing, so the breaker may never open.
+        let module = model.lookup_providers.get(id).map(|p| p.module.as_str());
+        let failing = module
+            .and_then(|m| state.config.modules.lookups.plugin(m))
+            .and_then(|plugin| plugin.failing());
+        let down = breaker || paused || failing.is_some();
         let core_state_retry = core_retry_mono.and_then(|u| {
             let d = u.saturating_duration_since(tokio::time::Instant::now());
             jiff::SignedDuration::try_from(d).ok().map(|sd| now + sd)
@@ -1385,6 +1413,7 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
                 "refused_on_edges": edges_refused,
                 "paused_until": core_paused_until.map(|t| crate::util::ts(&t)),
                 "retry_at": down_retry_wall.map(|t| crate::util::ts(&t)),
+                "plugin_error": failing,
             }),
         );
         let threshold = state

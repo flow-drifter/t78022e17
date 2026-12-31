@@ -67,14 +67,14 @@ enum Attempt<F> {
 /// What a save had plugins describe. Refusals count for that save alone, however it ends: a refusal may
 /// have been the plugin's bad moment.
 struct Asked<'a> {
-    registry: &'a picket_download::Registry,
+    modules: &'a crate::modules::Catalogues,
     questions: Vec<picket_download::plugin::Question>,
 }
 
 impl<'a> Asked<'a> {
-    fn new(registry: &'a picket_download::Registry) -> Self {
+    fn new(modules: &'a crate::modules::Catalogues) -> Self {
         Self {
-            registry,
+            modules,
             questions: Vec::new(),
         }
     }
@@ -86,16 +86,23 @@ impl<'a> Asked<'a> {
     async fn ask(&mut self, questions: Vec<picket_download::plugin::Question>) {
         let from = self.questions.len();
         self.questions.extend(questions);
-        self.registry
-            .ask(self.questions.get(from..).unwrap_or_default())
-            .await;
+        let new = self.questions.get(from..).unwrap_or_default();
+        self.modules.downloads.ask(new).await;
+        for q in new {
+            if let Some(plugin) = self.modules.lookups.plugin(&q.module) {
+                plugin.describe(&q.config).await;
+            }
+        }
     }
 }
 
 impl Drop for Asked<'_> {
     fn drop(&mut self) {
         for q in &self.questions {
-            if let Some(plugin) = self.registry.plugin(&q.module) {
+            if let Some(plugin) = self.modules.downloads.plugin(&q.module) {
+                plugin.forget_refusal(&q.config);
+            }
+            if let Some(plugin) = self.modules.lookups.plugin(&q.module) {
                 plugin.forget_refusal(&q.config);
             }
         }
@@ -607,7 +614,7 @@ impl ConfigStore {
         read: impl FnOnce(&rusqlite::Transaction<'_>, &Outcome) -> CoreResult<T> + Send + 'static,
     ) -> CoreResult<Option<(Outcome, T)>> {
         let mut attempt = (Attempt::First(edit), read);
-        let mut asked = Asked::new(&self.modules.downloads);
+        let mut asked = Asked::new(&self.modules);
         loop {
             let (change, read) = attempt;
             let p = self.publisher();
@@ -652,7 +659,8 @@ impl ConfigStore {
                         store::apply_selected(&tx, clock.now(), kind, op.clone(), &actor, opts, &modules)
                     });
                     // Any other change leaves the providers' configurations alone.
-                    if kind == EntityKind::FeedProvider && !unasked.is_empty() {
+                    let providers = matches!(kind, EntityKind::FeedProvider | EntityKind::LookupProvider);
+                    if providers && !unasked.is_empty() {
                         return Ok(Tried::Ask(unasked, Attempt::Again(op, revision), read));
                     }
                     let mut out = applied?;
@@ -681,7 +689,7 @@ impl ConfigStore {
     /// Runs a proposed change in a transaction that is rolled back, for a query preview: the
     /// model after it, or the refusal a write would get. Nothing is changed or published.
     pub async fn preview(&self, proposed: Proposed, opts: store::SaveOpts) -> CoreResult<Model> {
-        let mut asked = Asked::new(&self.modules.downloads);
+        let mut asked = Asked::new(&self.modules);
         loop {
             let modules = self.modules.clone();
             let clock = self.clock.clone();

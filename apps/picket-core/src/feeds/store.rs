@@ -486,14 +486,15 @@ impl ProviderState {
 }
 
 /// Stores that a check runs its module from now on, and counts the check before if core didn't survive that one.
-/// Until it has ended its cause stays too: the next start repeats a check that was wanted at once, whatever the
-/// schedule says.
+/// Until it has ended its cause stays too, for the next start to repeat it. But an edit of the selection since `list_gen`
+/// has stored its own cause, for the check after this one.
 /// `false` when core is stopping: the check is over. That is under the same lock as [`forget_open_checks`], or a
 /// start stored after it would stay.
 pub async fn check_begins(
     state: &crate::state::SharedState,
     provider: String,
     cause: super::Cause,
+    list_gen: Option<i64>,
 ) -> anyhow::Result<bool> {
     let s = state.clone();
     let begin = move |c: &mut rusqlite::Connection| {
@@ -501,10 +502,12 @@ pub async fn check_begins(
             return Ok(false);
         }
         let cut_off = s.feeds.cut_off_providers().contains(&provider);
+        let cause = provider_list_current(c, &provider, list_gen)?.then_some(cause.as_str());
         c.execute(
-            "UPDATE feed_provider_state SET check_started_at = ?2, failures = failures + ?3, due_cause = ?4
+            "UPDATE feed_provider_state SET check_started_at = ?2, failures = failures + ?3,
+                due_cause = coalesce(?4, due_cause)
              WHERE provider_id = ?1",
-            params![provider, ts(&s.clock.now()), cut_off, cause.as_str()],
+            params![provider, ts(&s.clock.now()), cut_off, cause],
         )?;
         s.feeds.counted_cut_off(&provider);
         Ok::<_, anyhow::Error>(true)
@@ -520,7 +523,9 @@ pub async fn check_ended(state: &crate::state::SharedState, provider: String) ->
         // before, which core didn't survive.
         if !s.shutdown.is_cancelled() && !s.feeds.cut_off_providers().contains(&provider) {
             c.execute(
-                "UPDATE feed_provider_state SET check_started_at = NULL WHERE provider_id = ?1",
+                "UPDATE feed_provider_state SET check_started_at = NULL,
+                    due_cause = nullif(nullif(due_cause, 'trigger'), 'backstop')
+                 WHERE provider_id = ?1",
                 [&provider],
             )?;
         }

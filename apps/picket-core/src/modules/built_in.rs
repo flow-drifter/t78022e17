@@ -338,8 +338,10 @@ mod tests {
         let why = |version: &str| {
             let row = Row {
                 module: "http".into(),
+                kind: crate::modules::plugins::Kind::Download,
                 identity: String::new(),
                 description: None,
+                lookup: None,
                 version: version.into(),
                 protocol: 1,
                 file_name: String::new(),
