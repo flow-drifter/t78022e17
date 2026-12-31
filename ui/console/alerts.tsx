@@ -739,11 +739,12 @@ function collectRelatedLinkTitles(params: {
   relatedFeeds: Data["feeds"];
   plugin?: string;
   waiting: readonly { id: string }[];
+  waitingPage: "lookups" | "providers";
 }) {
-  const { a, lookup, failedProvider, network, device, profile, recorded, relatedFeeds, plugin, waiting } = params;
+  const { a, lookup, failedProvider, network, device, profile, recorded, relatedFeeds, plugin, waiting, waitingPage } = params;
   const titles: string[] = [];
   if (plugin) titles.push("Plugin");
-  titles.push(...waiting.map(() => "Related feed provider"));
+  titles.push(...waiting.map(() => (waitingPage === "lookups" ? "Related lookup provider" : "Related feed provider")));
   if (lookup) titles.push("Related lookup provider");
   if (failedProvider) titles.push("Related feed provider");
   if (a.edge) titles.push("Affected device");
@@ -798,14 +799,15 @@ function AlertRelatedSection({
   const { data, go } = ctx;
   if (a.overlaps) return <Overlap alert={a} ctx={ctx} />;
   const { plugin, waiting } = pluginAlert(a);
-  const linkTitles = collectRelatedLinkTitles({ a, lookup, failedProvider, network, device, profile, recorded, relatedFeeds, plugin, waiting });
+  const waitingPage = data.plugins.find((p) => p.module === plugin)?.kind === "lookup" ? "lookups" : "providers";
+  const linkTitles = collectRelatedLinkTitles({ a, lookup, failedProvider, network, device, profile, recorded, relatedFeeds, plugin, waiting, waitingPage });
   if (!linkTitles.length) return null;
   const related = { go, showType: linkTitles.length > 1 };
   return (
     <Section title={linkTitles.length === 1 ? linkTitles[0] : "Related items"}>
       {plugin && <LinkRow {...related} page="plugins" id={plugin} label={escapeControl(plugin)} icon={<Puzzle />} />}
       {waiting.map((p) => (
-        <LinkRow key={p.id} {...related} page="providers" id={p.id} label={escapeControl(p.name)} icon={<CloudDownload />} />
+        <LinkRow key={p.id} {...related} page={waitingPage} id={p.id} label={escapeControl(p.name)} icon={waitingPage === "lookups" ? <Globe /> : <CloudDownload />} />
       ))}
       {lookup && <LinkRow {...related} page="lookups" id={lookup.id} label={lookup.name} icon={<Globe />} />}
       {failedProvider && (

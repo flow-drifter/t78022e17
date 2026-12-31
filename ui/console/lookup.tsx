@@ -3,6 +3,8 @@ import { useState } from "react";
 import { Check, Eraser, FlaskConical, Pencil, Plus, X } from "lucide-react";
 import { dnsGroups } from "./dns-groups";
 import { isIpAddress } from "../src/lib/ip";
+import { whyWaiting } from "../src/lib/plugins";
+import { HeaderLink } from "./primitives";
 import { PanelAction, ActionHint, OrderButtons, QuickActions } from "./actions";
 import { AlertLink, FactList, Note, interval, Activity, QueryList, Choice, Section, SettingLabel, TestResult } from "./shared";
 import { ruleId, type DnsRule, type Entry, type Values } from "./catalog";
@@ -81,7 +83,7 @@ export function validateLookup(data: Data, v: Values, rules: DnsRule[]): DnsRule
   const problem = dnsGroups(data).lookupProblem(v);
   if (problem) throw new Error(problem);
   if (v.test && !domain(String(v.test))) throw new Error("Enter a valid self-test name.");
-  if (v.module === "http_json") {
+  if (v.module !== "dns") {
     validateHeader(v);
     return rules;
   }
@@ -296,6 +298,16 @@ export function LookupOverview({ item, ctx }: Readonly<{ item: Entry; ctx: Detai
   const cacheHitRate = totals.requests ? ((100 * totals.hits / totals.requests).toFixed(1) + "%") : "No cache data";
   return (
     <>
+      {item.waiting && (
+        <Note
+          severity="warning"
+          title="Waiting for its plugin"
+          action={<HeaderLink label="Open plugin" link={go.link("plugins", String(item.values.module))} />}
+        >
+          <p>{whyWaiting(item.waiting)}</p>
+          <p>New names aren’t looked up until the plugin is back.</p>
+        </Note>
+      )}
       {retryAt && retryAt > Date.now() && item.values.enabled !== "No" && (
         <Note severity="warning" title="Lookups paused" action={<AlertLink alert={data.alerts.find((a) => a.id === alertId)} go={go} />}>
           Core paused background checks after repeated refusals. It will retry at {timestamp(retryAt)}. Cached verdicts remain available.

@@ -24,7 +24,18 @@ const SCHEMA = {
   required: ["url"],
 };
 
+const LOOKUP_SCHEMA = {
+  type: "object",
+  properties: {
+    server: { type: "string", title: "Server", description: "The https:// address of the service." },
+    key: { type: "string", format: "password", title: "Access key", description: "The key that the service gave you." },
+    minimum_score: { type: "integer", minimum: 1, maximum: 100, default: 80, title: "Lowest score to block", description: "A name with this score or a higher one is blocked." },
+  },
+  required: ["server", "key"],
+};
+
 export const EXAMPLE = "example_list";
+export const REPUTATION = "name_reputation";
 export const OFFICE = "office_lists";
 const LOG = [
   "INFO example_list: started, version 1.4.0",
@@ -44,6 +55,10 @@ function seeded(now: number): Stored[] {
     {
       module: EXAMPLE, kind: "download", version: "1.4.0", file_name: "example_list-1.4.0", size: 9_437_184, uploaded_at: iso(now - 90 * HOUR), waiting: null, removed: false, built_in: null, set_aside: false,
       last_error: { at: iso(now - 26 * HOUR), message: "https://lists.example/threats: the server answered 503" },
+    },
+    {
+      module: REPUTATION, kind: "lookup", version: "2.1.0", file_name: "name_reputation-2.1.0", size: 8_388_608, uploaded_at: iso(now - 200 * HOUR), waiting: null, removed: false, built_in: null, set_aside: false,
+      last_error: null, process: { running: true, crashes: 1, memory: 23_068_672 },
     },
     { module: OFFICE, kind: "download", version: "0.9.2", file_name: "office_lists-0.9.2", size: 7_340_032, uploaded_at: iso(now - 700 * HOUR), waiting: missing(OFFICE), removed: false, built_in: null, set_aside: false, last_error: null },
   ];
@@ -95,20 +110,20 @@ export function demoPlugins(now: number, uploadsAllowed: boolean, providersOf: (
     // Another first number stands for other defaults.
     const changes = old !== undefined && numbers(version)[0] !== numbers(old.version)[0];
     return {
-      module, version, file_name: file.name, size: file.size, replaces: old?.version ?? null, built_in: builtIn(module),
+      module, kind: old?.kind ?? "download", version, file_name: file.name, size: file.size, replaces: old?.version ?? null, built_in: builtIn(module),
       already_installed: old !== undefined && !old.waiting && old.file_name === file.name,
       older: isLower(version, old?.version ?? builtIn(module) ?? version),
       providers,
-      changed: changes ? providers.slice(0, 1).map((p) => ({ ...p, settings: [{ key: "max_age_days", old: 30, new: 14 }, { key: "url", old: "https://lists.example/threats", new: "https://cdn.example/threats" }] })) : [],
-      moved: changes ? providers.slice(0, 1).map((p) => ({ ...p, from: "lists.example", to: "cdn.example", secrets: module === EXAMPLE ? ["partner-key"] : [] })) : [],
-      kept: changes ? providers.slice(1, 2).map((p) => ({ ...p, reason: "region: this list has no entries for asia" })) : [],
+      changed: changes && old.kind === "download" ? providers.slice(0, 1).map((p) => ({ ...p, settings: [{ key: "max_age_days", old: 30, new: 14 }, { key: "url", old: "https://lists.example/threats", new: "https://cdn.example/threats" }] })) : [],
+      moved: changes && old.kind === "download" ? providers.slice(0, 1).map((p) => ({ ...p, from: "lists.example", to: "cdn.example", secrets: module === EXAMPLE ? ["partner-key"] : [] })) : [],
+      kept: changes && old.kind === "download" ? providers.slice(1, 2).map((p) => ({ ...p, reason: "region: this list has no entries for asia" })) : [],
     };
   }
 
   return {
     uploadsAllowed,
     maxSize: MAX_SIZE,
-    schema: SCHEMA,
+    schema: (module: string) => (find(module)?.kind === "lookup" ? LOOKUP_SCHEMA : SCHEMA),
     list: (): PluginView[] => stored.map((p) => ({ ...p, providers: providersOf(p.module) })),
     waiting: (module: string) => find(module)?.waiting ?? null,
     log: (module: string) => logs.get(module) ?? [],
@@ -130,8 +145,9 @@ export function demoPlugins(now: number, uploadsAllowed: boolean, providersOf: (
     install(id: string, at: number) {
       const summary = required(uploads.get(id), "demo upload");
       uploads.delete(id);
-      const { module, version, file_name, size } = summary;
-      const plugin: Stored = { module, kind: "download", version, file_name, size, uploaded_at: iso(at), waiting: null, removed: false, built_in: builtIn(module), set_aside: false, last_error: null };
+      const { module, kind, version, file_name, size } = summary;
+      const process = kind === "lookup" ? { running: false, crashes: 0 } : null;
+      const plugin: Stored = { module, kind, version, file_name, size, uploaded_at: iso(at), waiting: null, removed: false, built_in: builtIn(module), set_aside: false, last_error: null, process };
       stored = [...stored.filter((p) => p.module !== module), plugin].toSorted((a, b) => a.module.localeCompare(b.module));
       logs.set(module, [`INFO ${module}: started, version ${version}`]);
       return summary;
@@ -144,7 +160,7 @@ export function demoPlugins(now: number, uploadsAllowed: boolean, providersOf: (
       if (password === "wrong") throw new Error("the password is wrong");
       logs.delete(module);
       if (builtIn(module) || providersOf(module).length === 0) stored = stored.filter((p) => p.module !== module);
-      else stored = stored.map((p) => (p.module === module ? { ...p, waiting: `the plugin "${module}" was removed`, removed: true, last_error: null } : p));
+      else stored = stored.map((p) => (p.module === module ? { ...p, waiting: `the plugin "${module}" was removed`, removed: true, last_error: null, process: null } : p));
     },
   };
 }

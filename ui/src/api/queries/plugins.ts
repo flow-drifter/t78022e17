@@ -30,7 +30,10 @@ export function usePluginLog(module: string) {
 export function invalidatePlugins(qc: QueryClient) {
   void qc.invalidateQueries({ queryKey: qk.plugins });
   void qc.invalidateQueries({ queryKey: qk.downloadModules });
+  void qc.invalidateQueries({ queryKey: qk.lookupModules });
   void qc.invalidateQueries({ queryKey: qk.config("feed-providers") });
+  void qc.invalidateQueries({ queryKey: qk.config("lookup-providers") });
+  void qc.invalidateQueries({ queryKey: ["lookup-providers"] });
   invalidateProviders(qc);
   invalidateAlerts(qc);
 }

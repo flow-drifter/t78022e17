@@ -11043,6 +11043,21 @@
         ],
         "type": "object"
       },
+      "Kind": {
+        "description": "Which providers a plugin is for.",
+        "oneOf": [
+          {
+            "const": "download",
+            "description": "Feed providers.",
+            "type": "string"
+          },
+          {
+            "const": "lookup",
+            "description": "Lookup providers.",
+            "type": "string"
+          }
+        ]
+      },
       "KnownDevice": {
         "description": "A client or UniFi device an edge's controller lists with an ID.",
         "properties": {
@@ -12699,17 +12714,29 @@
           "id": {
             "type": "string"
           },
+          "plugin": {
+            "description": "A program of its own that Core runs. Its providers are asked after the answer only.",
+            "type": "boolean"
+          },
           "presets": {
             "items": {
               "$ref": "#/components/schemas/LookupPresetInfo"
             },
             "type": "array"
+          },
+          "waiting": {
+            "description": "Why the plugin can't run, and its providers wait: their settings can't be changed. Null while it can.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
           "id",
           "config_schema",
-          "presets"
+          "presets",
+          "plugin"
         ],
         "type": "object"
       },
@@ -17303,8 +17330,7 @@
             "type": "string"
           },
           "kind": {
-            "description": "`download`: feed providers use it.",
-            "type": "string"
+            "$ref": "#/components/schemas/Kind"
           },
           "last_error": {
             "anyOf": [
@@ -17319,6 +17345,17 @@
           },
           "module": {
             "type": "string"
+          },
+          "process": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProcessView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Of a lookup plugin, whose process stays while it is used. Null for a download plugin, which is started for\neach check."
           },
           "providers": {
             "items": {
@@ -18471,6 +18508,35 @@
         },
         "required": [
           "files"
+        ],
+        "type": "object"
+      },
+      "ProcessView": {
+        "properties": {
+          "crashes": {
+            "description": "How often it ended unexpectedly since Core started.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "memory": {
+            "description": "Its own memory in bytes; null while it doesn't run.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "running": {
+            "description": "It ends after 10 minutes without a lookup and starts with the next one.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "running",
+          "crashes"
         ],
         "type": "object"
       },
@@ -24891,6 +24957,9 @@
             },
             "type": "array"
           },
+          "kind": {
+            "$ref": "#/components/schemas/Kind"
+          },
           "module": {
             "type": "string"
           },
@@ -24930,6 +24999,7 @@
         },
         "required": [
           "module",
+          "kind",
           "version",
           "file_name",
           "size",

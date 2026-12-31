@@ -2,7 +2,7 @@
 // Only keys in the draft are explicit. An explicit value may equal its baseline.
 import { ownedOf, viewOf } from "../src/test/net-model";
 import type { ResolvedView } from "../src/api/types";
-import { lookupModules, protocols, isPluginSource, providerModuleFor, yes, type Area, type Values, type Entry, type DnsRule } from "./catalog";
+import { lookupModules, protocols, isPluginLookup, isPluginSource, providerModuleFor, yes, type Area, type Values, type Entry, type DnsRule } from "./catalog";
 import fixtures from "virtual:review-data";
 
 type Preset = { id: string; title: string; provider?: { module: string } };
@@ -69,7 +69,8 @@ function applyLookupLayer(
   fields: FieldWriter,
 ): DnsRule[] {
   const mod = String(v.module || "dns");
-  const view = resolve(`/lookup-modules/${mod}/resolve`, "POST", mod === "dns" ? { preset } : {});
+  // The demo data has no defaults of a plugin's module. Those that every module has are the same.
+  const view = resolve(`/lookup-modules/${isPluginLookup(v) ? "http_json" : mod}/resolve`, "POST", mod === "dns" ? { preset } : {});
   fields(view, {
     category: "category",
     failure: "fail_mode",
@@ -83,6 +84,11 @@ function applyLookupLayer(
   });
   baseline.blockTTL = formatCacheTtl(baseline.blockTTL);
   baseline.cleanTTL = formatCacheTtl(baseline.cleanTTL);
+  if (isPluginLookup(v)) {
+    baseline.dnsGroup = "";
+    sources.dnsGroup = "Picket default";
+    return [];
+  }
   if (mod !== "dns") {
     const schema = lookupModules.find((m) => m.id === mod)?.config_schema as {
       properties: { method: { default: string } };

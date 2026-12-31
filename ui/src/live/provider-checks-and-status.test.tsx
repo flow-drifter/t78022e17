@@ -62,7 +62,7 @@ describe("provider background checks, unread/incomplete status, SQS details, and
     expect(within(panel).getByRole("button", { name: "Check now" })).toHaveAttribute("aria-disabled", "true");
 
     fireEvent.click(within(panel).getByRole("tab", { name: "Settings" }));
-    expect(await screen.findByText("Source settings can't be changed now")).toBeVisible();
+    expect(await screen.findByText("Plugin settings can't be changed now")).toBeVisible();
     expect(screen.getByText("https://lists.example/a")).toBeVisible();
     expect(screen.queryByRole("textbox", { name: "url" })).toBeNull();
     // Its name can still change.

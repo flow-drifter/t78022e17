@@ -1,5 +1,6 @@
 import { useContext, useMemo, useState, type ReactNode } from "react";
 import { Plus, X } from "lucide-react";
+import { useSecrets } from "@/api/queries/core";
 import type {
   BundleDef,
   EdgeView,
@@ -15,12 +16,16 @@ import type {
 import { sameJson } from "@/features/lists/inherit";
 import { scopeRefusal } from "@/features/lookup-providers/policy";
 import { moved } from "@/features/profiles/model";
+import { applyPluginEdits, pluginConfigErrors, untouchedSwitches } from "@/lib/plugin-config";
+import { hasOwnLookupForm, moduleLabel } from "@/lib/plugins";
 import { matchesPattern } from "@/lib/schema";
 import { LOOKUP_FAIL_MODE, options } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
+import { PluginSettings, WaitingSettings, type PluginDraft } from "../../console/plugin-form";
 import {
   Choice,
   ClearErrorContext,
+  HeaderLink,
   InheritedField,
   MultiChoice,
   Note,
@@ -30,6 +35,7 @@ import {
   editMark,
   type Dependency,
 } from "../../console/primitives";
+import type { LinkProps } from "../../console/routes";
 import { Schedule } from "../../console/schedule";
 import {
   PLAIN_DNS_LOOKUP_WARNING,
@@ -39,6 +45,7 @@ import {
   lookupGroupUnavailableReason,
   proxyReachabilityProblem,
 } from "./dns-groups";
+import { pluginSecretPicker } from "./credential-select";
 import { FIELD_HELP } from "./field-help";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
@@ -68,7 +75,8 @@ export interface SelfTestDraft {
 
 export interface LookupIntentDraft {
   name: string;
-  module: "dns" | "http_json";
+  /** `dns`, `http_json` or the module of a plugin. */
+  module: string;
   preset: PresetRef | null;
   trustStore: string | null | undefined;
   stored: Record<string, unknown>;
@@ -76,6 +84,8 @@ export interface LookupIntentDraft {
   rulesDraft?: DnsRuleDraft[];
   headersDraft?: HeaderDraft[];
   selfTestDraft?: SelfTestDraft;
+  /** The edited settings of a plugin's module. */
+  pluginDraft?: PluginDraft;
 }
 
 export interface DnsRuleDraft {
@@ -373,14 +383,13 @@ export function lookupIntentFromResolved(
   resolved: ResolvedView,
 ): LookupIntentDraft {
   const rawStored = asRecord(resolved.stored);
-  const mod = provider.module === "http_json" ? "http_json" : "dns";
   let trustStore: string | null | undefined = provider.trust_store ?? undefined;
   if (Object.hasOwn(rawStored, "trust_store")) {
     trustStore = typeof rawStored.trust_store === "string" ? rawStored.trust_store : null;
   }
   return {
     name: provider.name || provider.id || "",
-    module: mod,
+    module: provider.module ?? "",
     preset: parsePresetRef(rawStored.preset ?? provider.preset),
     trustStore,
     stored: stripManagedKeys(rawStored),
@@ -399,7 +408,8 @@ export function resetIntentPath(draft: LookupIntentDraft, path: readonly string[
   };
 }
 
-export function emptyLookupIntent(module: "dns" | "http_json" = "dns"): LookupIntentDraft {
+/** `schema` describes the settings of a plugin's module. */
+export function emptyLookupIntent(module = "dns", schema?: unknown): LookupIntentDraft {
   if (module === "http_json") {
     return {
       name: "",
@@ -416,6 +426,10 @@ export function emptyLookupIntent(module: "dns" | "http_json" = "dns"): LookupIn
       },
       clearCachedOnSave: false,
     };
+  }
+  if (module !== "dns") {
+    const stored = { config: untouchedSwitches(schema, {}) };
+    return { name: "", module, preset: null, trustStore: undefined, stored, clearCachedOnSave: false };
   }
   return {
     name: "",
@@ -506,6 +520,13 @@ export function buildLookupPayload(id: string, draft: LookupIntentDraft): Lookup
       stored = deleteNested(stored, ["config", "self_test"]);
     }
   }
+  if (draft.pluginDraft !== undefined) {
+    const { edits, reset } = draft.pluginDraft;
+    const kept = Object.entries(asRecord(stored.config)).filter(([key]) => !reset.includes(key));
+    // A save refuses the wrong ones (validateLookupDraft). The view of a draft goes without them.
+    const valid = Object.fromEntries(Object.entries(edits).filter(([, edit]) => !edit.error));
+    stored = { ...stored, config: applyPluginEdits(Object.fromEntries(kept), valid) };
+  }
   const body: Record<string, unknown> = {
     ...stored,
     id,
@@ -513,7 +534,7 @@ export function buildLookupPayload(id: string, draft: LookupIntentDraft): Lookup
     module: draft.module,
     preset: normalizePresetForPayload(draft.preset),
   };
-  if (draft.module === "http_json" && draft.trustStore !== undefined) {
+  if (draft.module !== "dns" && draft.trustStore !== undefined) {
     body.trust_store = draft.trustStore || null;
   }
   return body;
@@ -546,6 +567,9 @@ export interface ValidateLookupOptions {
   requireEdges?: boolean;
   groupsError?: boolean;
   proxiesError?: boolean;
+  /** The description of a plugin's settings. */
+  schema?: unknown;
+  isNew?: boolean;
 }
 
 function displayBadToken(token: string): string {
@@ -779,6 +803,19 @@ function validateHttpDraft(
   validateHttpRoute(draft, effective, options, fields, summaries);
 }
 
+function validatePluginDraft(
+  draft: LookupIntentDraft,
+  effective: Record<string, unknown>,
+  options: ValidateLookupOptions,
+  fields: Record<string, string>,
+  summaries: string[],
+) {
+  const errors = pluginConfigErrors(options.schema, asRecord(draft.stored.config), draft.pluginDraft?.edits ?? {}, options.isNew ?? false);
+  Object.assign(fields, errors);
+  summaries.push(...Object.values(errors));
+  validateHttpRoute(draft, effective, options, fields, summaries);
+}
+
 function validateSelfTestDraft(
   draft: LookupIntentDraft,
   effective: Record<string, unknown>,
@@ -824,7 +861,7 @@ function validatePolicyDraft(
   fields: Record<string, string>,
   summaries: string[],
 ) {
-  validateSelfTestDraft(draft, effective, fields, summaries);
+  if (hasOwnLookupForm(draft.module)) validateSelfTestDraft(draft, effective, fields, summaries);
   validateStoredIntegerBound({
     stored: draft.stored,
     path: ["before_answer_timeout_ms"],
@@ -874,8 +911,10 @@ export function validateLookupDraft(
   }
   if (draft.module === "dns") {
     validateDnsDraft(draft, effective, options, fields, summaries);
-  } else {
+  } else if (draft.module === "http_json") {
     validateHttpDraft(draft, effective, options, fields, summaries);
+  } else {
+    validatePluginDraft(draft, effective, options, fields, summaries);
   }
   validatePolicyDraft(draft, effective, fields, summaries);
 
@@ -894,7 +933,7 @@ function matchHeaderErrorRow(message: string, headers: readonly HeaderDraft[] | 
 
 function routeConfigIssue(
   message: string,
-  module: "dns" | "http_json",
+  module: string,
   headers: readonly HeaderDraft[] | undefined,
   out: Record<string, string>,
 ) {
@@ -947,12 +986,16 @@ function mapSingleLookupField(
   field: string,
   message: string,
   entity: string | undefined,
-  module: "dns" | "http_json",
+  module: string,
   headers: readonly HeaderDraft[] | undefined,
   out: Record<string, string>,
 ) {
   if (entity === "upstream_group" && field === "proxy") {
     addFieldError(out, module === "dns" ? "config.servers.group" : "dns_group", message);
+    return;
+  }
+  if (!hasOwnLookupForm(module)) {
+    addFieldError(out, field, message);
     return;
   }
   if (field === "config") {
@@ -972,7 +1015,7 @@ function mapSingleLookupField(
 
 export function mapLookupWriteErrors(
   feedback: WriteFeedback,
-  module: "dns" | "http_json",
+  module: string,
   headers?: readonly HeaderDraft[],
 ): Record<string, string> {
   const out: Record<string, string> = {};
@@ -1424,37 +1467,20 @@ function HttpHeadersEditor({
 function HttpConfigEditor({
   draft,
   effective,
-  groups,
-  groupsState,
-  upstreams,
-  proxies,
-  proxiesState,
-  edges,
-  requireEdges,
   secrets,
-  trustStores,
   fieldErrors,
   onSetStored,
-  onResetStored,
   onHeadersChange,
-  onTrustStoreChange,
+  children,
 }: Readonly<{
   draft: LookupIntentDraft;
   effective: Record<string, unknown>;
-  groups: UpstreamGroupDef[];
-  groupsState?: LookupChoiceQueryState;
-  upstreams: UpstreamDef[];
-  proxies: ProxyDef[];
-  proxiesState?: LookupChoiceQueryState;
-  edges: EdgeView[];
-  requireEdges: boolean;
   secrets: SecretView[];
-  trustStores: TrustStoreDef[];
   fieldErrors: Record<string, string>;
   onSetStored: (path: readonly string[], value: unknown) => void;
-  onResetStored: (path: readonly string[]) => void;
   onHeadersChange: (headers: HeaderDraft[]) => void;
-  onTrustStoreChange: (trustStore: string | null) => void;
+  /** How the requests go out. */
+  children: ReactNode;
 }>) {
   const method = asString(readEffectiveValue(draft.stored, effective, ["config", "method"])) || "GET";
   const url = asString(readEffectiveValue(draft.stored, effective, ["config", "url"]));
@@ -1463,8 +1489,6 @@ function HttpConfigEditor({
   const verdictPath = asString(readEffectiveValue(draft.stored, effective, ["config", "verdict", "path"]));
   const verdictBlockIf = asString(readEffectiveValue(draft.stored, effective, ["config", "verdict", "block_if"]));
   const verdictCleanIf = asString(readEffectiveValue(draft.stored, effective, ["config", "verdict", "clean_if"]));
-  const proxy = asString(readEffectiveValue(draft.stored, effective, ["proxy"]));
-  const dnsGroup = asString(readEffectiveValue(draft.stored, effective, ["dns_group"]));
 
   const urlError = fieldErrors["config.url"] ?? fieldErrors.url;
   const verdictPathError = fieldErrors["config.verdict.path"];
@@ -1474,30 +1498,6 @@ function HttpConfigEditor({
   const generalConfigError = fieldErrors.config;
 
   const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
-  const dnsGroups = useMemo(
-    () => classifyLiveDnsGroups({ groups, upstreams, proxies, edges }),
-    [groups, upstreams, proxies, edges],
-  );
-  const groupsError = Boolean(groupsState?.isError);
-  const proxiesError = Boolean(proxiesState?.isError);
-  const reachReq = useMemo(
-    () => ({ core: true, edges: requireEdges ? edges : [] }),
-    [requireEdges, edges],
-  );
-  const selectedProxyProblem =
-    proxy && !proxiesError ? proxyReachabilityProblem(proxy, proxies, reachReq) : null;
-  const selectedDirectGroupProblem =
-    !proxy && dnsGroup && !groupsError && !proxiesError
-      ? dnsGroups.unavailable(dnsGroup, { requireEdges })
-      : undefined;
-  const groupOptions = useMemo(
-    () => buildGroupSelectOptions(groups, dnsGroup, "Use default DNS", groupsError),
-    [groups, dnsGroup, groupsError],
-  );
-  const proxyOptions = useMemo(
-    () => buildProxySelectOptions(proxies, proxy, proxiesError),
-    [proxies, proxy, proxiesError],
-  );
 
   return (
     <Section title="HTTP JSON request">
@@ -1564,6 +1564,74 @@ function HttpConfigEditor({
       <FieldError message={verdictError} />
       <FieldError message={generalConfigError} />
 
+      {children}
+      <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
+    </Section>
+  );
+}
+
+/** How a provider's requests go out, where they aren't DNS queries to an upstream group. */
+function LookupRouteFields({
+  draft,
+  effective,
+  groups,
+  groupsState,
+  upstreams,
+  proxies,
+  proxiesState,
+  edges,
+  requireEdges,
+  trustStores,
+  fieldErrors,
+  onSetStored,
+  onResetStored,
+  onTrustStoreChange,
+}: Readonly<{
+  draft: LookupIntentDraft;
+  effective: Record<string, unknown>;
+  groups: UpstreamGroupDef[];
+  groupsState?: LookupChoiceQueryState;
+  upstreams: UpstreamDef[];
+  proxies: ProxyDef[];
+  proxiesState?: LookupChoiceQueryState;
+  edges: EdgeView[];
+  requireEdges: boolean;
+  trustStores: TrustStoreDef[];
+  fieldErrors: Record<string, string>;
+  onSetStored: (path: readonly string[], value: unknown) => void;
+  onResetStored: (path: readonly string[]) => void;
+  onTrustStoreChange: (trustStore: string | null) => void;
+}>) {
+  const proxy = asString(readEffectiveValue(draft.stored, effective, ["proxy"]));
+  const dnsGroup = asString(readEffectiveValue(draft.stored, effective, ["dns_group"]));
+  const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
+  const dnsGroups = useMemo(
+    () => classifyLiveDnsGroups({ groups, upstreams, proxies, edges }),
+    [groups, upstreams, proxies, edges],
+  );
+  const groupsError = Boolean(groupsState?.isError);
+  const proxiesError = Boolean(proxiesState?.isError);
+  const reachReq = useMemo(
+    () => ({ core: true, edges: requireEdges ? edges : [] }),
+    [requireEdges, edges],
+  );
+  const selectedProxyProblem =
+    proxy && !proxiesError ? proxyReachabilityProblem(proxy, proxies, reachReq) : null;
+  const selectedDirectGroupProblem =
+    !proxy && dnsGroup && !groupsError && !proxiesError
+      ? dnsGroups.unavailable(dnsGroup, { requireEdges })
+      : undefined;
+  const groupOptions = useMemo(
+    () => buildGroupSelectOptions(groups, dnsGroup, "Use default DNS", groupsError),
+    [groups, dnsGroup, groupsError],
+  );
+  const proxyOptions = useMemo(
+    () => buildProxySelectOptions(proxies, proxy, proxiesError),
+    [proxies, proxy, proxiesError],
+  );
+
+  return (
+    <>
       <ChoiceLoadErrorNote title="Could not load proxies" state={proxiesState} />
       <InheritedField
         inline
@@ -1646,6 +1714,74 @@ function HttpConfigEditor({
           onChange={(v) => onTrustStoreChange(v || null)}
         />
       </Field>
+      <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
+    </>
+  );
+}
+
+/** The settings of a plugin's module, which the plugin describes. */
+function PluginLookupSection({
+  draft,
+  inherited,
+  isNew,
+  module,
+  modulesState,
+  pluginLink,
+  fieldErrors,
+  onChange,
+  children,
+}: Readonly<{
+  draft: LookupIntentDraft;
+  /** What the settings are without the provider's own. */
+  inherited: Record<string, unknown>;
+  isNew: boolean;
+  /** None: Core doesn't have it. */
+  module: LookupModuleInfo | undefined;
+  modulesState?: LookupChoiceQueryState;
+  pluginLink?: LinkProps;
+  fieldErrors: Record<string, string>;
+  onChange: (next: PluginDraft) => void;
+  /** How the requests go out. */
+  children: ReactNode;
+}>) {
+  const secrets = useSecrets();
+  const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
+  const stored = asRecord(draft.stored.config);
+  const config = { ...inherited, ...stored };
+  if (!module) {
+    return (
+      <Section title="Plugin settings">
+        <ChoiceLoadErrorNote title="Could not load lookup modules" state={modulesState} />
+        {!modulesState?.isError && (
+          <Note severity="warning" title="Module not found">
+            <p>Picket has no module named {escapeControl(draft.module)}. The settings of this provider are kept as they are.</p>
+          </Note>
+        )}
+      </Section>
+    );
+  }
+  return (
+    <Section title="Plugin settings">
+      {module.waiting ? (
+        <WaitingSettings
+          config={config}
+          waiting={module.waiting}
+          action={pluginLink && <HeaderLink label="Open plugin" link={pluginLink} />}
+        />
+      ) : (
+        <PluginSettings
+          key={module.id}
+          schema={module.config_schema}
+          config={config}
+          stored={isNew ? undefined : stored}
+          inherited={inherited}
+          draft={draft.pluginDraft ?? { edits: {}, reset: [] }}
+          errors={fieldErrors}
+          renderSecret={pluginSecretPicker(secrets.data, secrets.isSuccess, setNestedReq)}
+          onChange={onChange}
+        />
+      )}
+      {children}
       <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
     </Section>
   );
@@ -2116,35 +2252,41 @@ function LookupPolicySections({
   const qtypesError = fieldErrors["scope.qtypes"];
   const defaultSource = draft.preset ? "Preset" : "Picket default";
   const edited = (path: readonly string[]) => isEdited(saved, draft, path);
+  // A plugin is asked after the answer only.
+  const beforeAnswer = hasOwnLookupForm(draft.module);
   const resetFor = (path: readonly string[]) => (hasNested(draft.stored, path) ? () => onResetStored(path) : undefined);
 
   return (
     <>
       <Section title="Timeouts & failure handling">
-        <Note title="Before-answer budget">
-          <p>
-            When a profile runs this provider before answering, the effective wait is bounded by the profile’s combined
-            before-answer budget (default 150 ms) as well as this provider’s timeout.
-          </p>
-        </Note>
-        <InheritedField
-          inline
-          label="Before-answer timeout (ms)"
-          help="How long a device waits for this provider before its answer goes out, where a profile asks before answering." reset={resetFor(["before_answer_timeout_ms"])}>
-          <SettingInput
-            aria-label="Before-answer timeout (ms)"
-            aria-invalid={beforeError || timeoutsError ? true : undefined}
-            aria-describedby={beforeError ? "lookup-before-timeout-error" : undefined}
-            type="number"
-            min={BEFORE_TIMEOUT_MIN}
-            max={BEFORE_TIMEOUT_MAX}
-            step={1}
-            value={beforeMs}
-            {...editMark(edited(["before_answer_timeout_ms"]))}
-            onChange={(e) => onSetStored(["before_answer_timeout_ms"], numberValue(e.target.value))}
-          />
-        </InheritedField>
-        <FieldError id="lookup-before-timeout-error" message={beforeError} />
+        {beforeAnswer && (
+          <>
+            <Note title="Before-answer budget">
+              <p>
+                When a profile runs this provider before answering, the effective wait is bounded by the profile’s combined
+                before-answer budget (default 150 ms) as well as this provider’s timeout.
+              </p>
+            </Note>
+            <InheritedField
+              inline
+              label="Before-answer timeout (ms)"
+              help="How long a device waits for this provider before its answer goes out, where a profile asks before answering." reset={resetFor(["before_answer_timeout_ms"])}>
+              <SettingInput
+                aria-label="Before-answer timeout (ms)"
+                aria-invalid={beforeError || timeoutsError ? true : undefined}
+                aria-describedby={beforeError ? "lookup-before-timeout-error" : undefined}
+                type="number"
+                min={BEFORE_TIMEOUT_MIN}
+                max={BEFORE_TIMEOUT_MAX}
+                step={1}
+                value={beforeMs}
+                {...editMark(edited(["before_answer_timeout_ms"]))}
+                onChange={(e) => onSetStored(["before_answer_timeout_ms"], numberValue(e.target.value))}
+              />
+            </InheritedField>
+            <FieldError id="lookup-before-timeout-error" message={beforeError} />
+          </>
+        )}
         <InheritedField
           inline
           label="Background timeout (ms)"
@@ -2166,35 +2308,39 @@ function LookupPolicySections({
         </InheritedField>
         <FieldError id="lookup-after-timeout-error" message={afterError} />
         <FieldError message={timeoutsError} />
-        <InheritedField
-          inline
-          label="On before-answer timeout or error"
-          help="Whether a name goes through or is blocked when the provider gives no verdict in time." reset={resetFor(["fail_mode"])}>
-          <Choice
-            label="Failure mode"
-            value={failMode}
-            edited={edited(["fail_mode"])}
-            options={options(LOOKUP_FAIL_MODE)}
-            onChange={(v) => onSetStored(["fail_mode"], v)}
-          />
-        </InheritedField>
-        <p className="hint">
-          Fail closed blocks before-answer timeouts, errors, and unknown verdicts using the profile’s configured block
-          response, not SERVFAIL.
-        </p>
-        <InheritedField inline label="Retry failed before-answer checks" reset={resetFor(["retries"])}>
-          <Toggle
-            inline
-            label="Retry failed before-answer checks"
-            value={retries}
-            edited={edited(["retries"])}
-            onChange={(v) => onSetStored(["retries"], v)}
-          />
-        </InheritedField>
-        <p className="hint">
-          When a before-answer check fails, Core checks the name again in the background. After-answer checks are
-          retried whatever this says.
-        </p>
+        {beforeAnswer && (
+          <>
+            <InheritedField
+              inline
+              label="On before-answer timeout or error"
+              help="Whether a name goes through or is blocked when the provider gives no verdict in time." reset={resetFor(["fail_mode"])}>
+              <Choice
+                label="Failure mode"
+                value={failMode}
+                edited={edited(["fail_mode"])}
+                options={options(LOOKUP_FAIL_MODE)}
+                onChange={(v) => onSetStored(["fail_mode"], v)}
+              />
+            </InheritedField>
+            <p className="hint">
+              Fail closed blocks before-answer timeouts, errors, and unknown verdicts using the profile’s configured block
+              response, not SERVFAIL.
+            </p>
+            <InheritedField inline label="Retry failed before-answer checks" reset={resetFor(["retries"])}>
+              <Toggle
+                inline
+                label="Retry failed before-answer checks"
+                value={retries}
+                edited={edited(["retries"])}
+                onChange={(v) => onSetStored(["retries"], v)}
+              />
+            </InheritedField>
+            <p className="hint">
+              When a before-answer check fails, Core checks the name again in the background. After-answer checks are
+              retried whatever this says.
+            </p>
+          </>
+        )}
       </Section>
 
       <Section title="Verdict cache lifetimes">
@@ -2332,6 +2478,8 @@ export function LookupFormFields({
   onPatchDraft,
   onTrustStoreChange,
   onClearCachedChange,
+  inherited = {},
+  pluginLink,
 }: Readonly<{
   draft: LookupIntentDraft;
   saved?: LookupIntentDraft;
@@ -2357,13 +2505,17 @@ export function LookupFormFields({
   secrets: SecretView[];
   trustStores: TrustStoreDef[];
   fieldErrors: Record<string, string>;
-  onModuleChange: (mod: "dns" | "http_json") => void;
+  onModuleChange: (mod: string) => void;
   onPresetChange: (next: PresetRef | null, debounce?: boolean) => void;
   onSetStored: (path: readonly string[], value: unknown) => void;
   onResetStored: (path: readonly string[]) => void;
   onPatchDraft: (patch: Partial<LookupIntentDraft>) => void;
   onTrustStoreChange: (trustStore: string | null) => void;
   onClearCachedChange: (clear: boolean) => void;
+  /** What the settings of the module are without the provider's own. */
+  inherited?: Record<string, unknown>;
+  /** Leads to the page of the provider's plugin. */
+  pluginLink?: LinkProps;
 }>) {
   const dnsPresets = modules.find((m) => m.id === "dns")?.presets ?? [];
   const category = asString(readEffectiveValue(draft.stored, effective, ["category"])) || "security";
@@ -2390,18 +2542,41 @@ export function LookupFormFields({
     </InheritedField>
   );
 
+  const routeFields = (
+    <LookupRouteFields
+      draft={draft}
+      effective={effective}
+      groups={groups}
+      groupsState={groupsState}
+      upstreams={upstreams}
+      proxies={proxies}
+      proxiesState={proxiesState}
+      edges={edges}
+      requireEdges={requireEdges}
+      trustStores={trustStores}
+      fieldErrors={fieldErrors}
+      onSetStored={onSetStored}
+      onResetStored={onResetStored}
+      onTrustStoreChange={onTrustStoreChange}
+    />
+  );
+
   return (
     <>
       {isNew && (
-        <Field label="Module" help="How the provider is asked: dns sends a DNS query to a filtering resolver, http_json asks a web service.">
+        <Field label="Module" help="How the provider is asked: dns sends a DNS query to a filtering resolver, http_json asks a web service, and a plugin asks the service that it was made for.">
           <Choice
             label="Module"
             value={draft.module}
             options={[
               { value: "dns", label: "DNS resolver lookup (dns)" },
               { value: "http_json", label: "HTTP JSON API (http_json)" },
+              // One that waits can't check a new provider's settings.
+              ...modules
+                .filter((m) => m.plugin && !m.waiting)
+                .map((m) => ({ value: m.id, label: escapeControl(moduleLabel(m.id, true)) })),
             ]}
-            onChange={(v) => onModuleChange(v as "dns" | "http_json")}
+            onChange={onModuleChange}
           />
         </Field>
       )}
@@ -2415,7 +2590,7 @@ export function LookupFormFields({
         </Section>
       )}
 
-      {draft.module === "dns" ? (
+      {draft.module === "dns" && (
         <DnsLookupSection
           draft={draft}
           effective={effective}
@@ -2434,34 +2609,43 @@ export function LookupFormFields({
           onRulesChange={(rulesDraft) => onPatchDraft({ rulesDraft })}
           onPresetChange={onPresetChange}
         />
-      ) : (
+      )}
+      {draft.module === "http_json" && (
         <HttpConfigEditor
           draft={draft}
           effective={effective}
-          groups={groups}
-          groupsState={groupsState}
-          upstreams={upstreams}
-          proxies={proxies}
-          proxiesState={proxiesState}
-          edges={edges}
-          requireEdges={requireEdges}
           secrets={secrets}
-          trustStores={trustStores}
           fieldErrors={fieldErrors}
           onSetStored={onSetStored}
-          onResetStored={onResetStored}
           onHeadersChange={(headersDraft) => onPatchDraft({ headersDraft })}
-          onTrustStoreChange={onTrustStoreChange}
-        />
+        >
+          {routeFields}
+        </HttpConfigEditor>
+      )}
+      {!hasOwnLookupForm(draft.module) && (
+        <PluginLookupSection
+          draft={draft}
+          inherited={inherited}
+          isNew={isNew}
+          module={modules.find((m) => m.id === draft.module)}
+          modulesState={modulesState}
+          pluginLink={pluginLink}
+          fieldErrors={fieldErrors}
+          onChange={(pluginDraft) => onPatchDraft({ pluginDraft })}
+        >
+          {routeFields}
+        </PluginLookupSection>
       )}
 
-      <SelfTestEditorSection
-        draft={draft}
-        effective={effective}
-        fieldErrors={fieldErrors}
-        onPatchDraft={onPatchDraft}
-        onResetStored={onResetStored}
-      />
+      {hasOwnLookupForm(draft.module) && (
+        <SelfTestEditorSection
+          draft={draft}
+          effective={effective}
+          fieldErrors={fieldErrors}
+          onPatchDraft={onPatchDraft}
+          onResetStored={onResetStored}
+        />
+      )}
 
       <LookupPolicySections
         draft={draft}

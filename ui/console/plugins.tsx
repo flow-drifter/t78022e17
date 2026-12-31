@@ -131,10 +131,18 @@ function SecretsMove({ moved }: Readonly<{ moved: readonly Moved[] }>) {
   );
 }
 
-function NewSettings({ settings, back }: Readonly<Pick<Changed, "settings"> & { back: boolean }>) {
+type Effect = "back" | PluginSummary["kind"];
+
+const NEW_SETTINGS: Record<Effect, string> = {
+  back: "It is checked again with:",
+  download: "The plugin’s defaults changed. It is checked again at once, with:",
+  lookup: "The plugin’s defaults changed. New lookups use:",
+};
+
+function NewSettings({ settings, effect }: Readonly<Pick<Changed, "settings"> & { effect: Effect }>) {
   return (
     <>
-      <p>{back ? "It is checked again with:" : <>The plugin&rsquo;s defaults changed. It is checked again at once, with:</>}</p>
+      <p>{NEW_SETTINGS[effect]}</p>
       <ul className="plugin-settings">
         {settings.map(({ key, old, new: next }) => (
           <li key={key}>
@@ -146,9 +154,9 @@ function NewSettings({ settings, back }: Readonly<Pick<Changed, "settings"> & { 
   );
 }
 
-/** What happens to the providers of the module, those that change first. `kept` is missing on the way back to the built-in module. */
-function ProviderEffects({ summary }: Readonly<{ summary: Pick<PluginSummary, "providers" | "changed" | "moved"> & Partial<Pick<PluginSummary, "kept">> }>) {
-  const { providers, changed, moved, kept } = summary;
+/** What happens to the providers of the module, those that change first. `kept` and `kind` are missing on the way back to the built-in module. */
+function ProviderEffects({ summary }: Readonly<{ summary: Pick<PluginSummary, "providers" | "changed" | "moved"> & Partial<Pick<PluginSummary, "kept" | "kind">> }>) {
+  const { kind, providers, changed, moved, kept } = summary;
   if (providers.length === 0) return <p>No provider uses it yet.</p>;
   const effects = providers.map((provider) => ({
     ...provider,
@@ -167,7 +175,7 @@ function ProviderEffects({ summary }: Readonly<{ summary: Pick<PluginSummary, "p
               Reads from {host(move.to)} instead of {host(move.from)}.
             </p>
           )}
-          {change && <NewSettings settings={change.settings} back={!kept} />}
+          {change && <NewSettings settings={change.settings} effect={kind ?? "back"} />}
           {keeps && <p>Keeps its settings. The plugin refuses its new defaults for it: {escapeControl(keeps.reason)}</p>}
           {!change && !move && !keeps && <p>Stays as it is.</p>}
         </li>
@@ -479,10 +487,11 @@ type Named = PluginView["providers"][number];
 
 function RemovePlugin({
   module,
+  kind,
   providers,
   user,
   remove,
-}: Readonly<{ module: string; providers: readonly Named[]; user: string; remove: (password: string, providers: string[]) => Promise<void> }>) {
+}: Readonly<{ module: string; kind: PluginView["kind"]; providers: readonly Named[]; user: string; remove: (password: string, providers: string[]) => Promise<void> }>) {
   const [password, setPassword] = useState("");
   return (
     <div className="delete-row">
@@ -500,8 +509,8 @@ function RemovePlugin({
         {providers.length > 0 ? (
           <p>
             {providers.length === 1 ? "This provider" : "These providers"} will wait until the plugin is uploaded again:{" "}
-            <strong>{inWords(providers.map((p) => escapeControl(p.name)))}</strong>. The settings stay, and the feeds keep their last
-            version.
+            <strong>{inWords(providers.map((p) => escapeControl(p.name)))}</strong>. The settings stay, and{" "}
+            {kind === "lookup" ? "new names aren’t looked up until then" : "the feeds keep their last version"}.
           </p>
         ) : (
           <p>No provider uses this plugin.</p>
@@ -587,6 +596,27 @@ function BuiltInNote({ plugin }: Readonly<{ plugin: PluginView }>) {
   );
 }
 
+function processState(running: boolean, waiting: boolean): ReactNode {
+  if (running) return <State tone="green">Running</State>;
+  return waiting ? "Not running" : "Idle. It starts with the next lookup.";
+}
+
+/** The process of a lookup plugin, which stays while names are looked up. */
+function ProcessSection({ process, waiting }: Readonly<{ process: NonNullable<PluginView["process"]>; waiting: boolean }>) {
+  const { running, memory, crashes } = process;
+  return (
+    <Section title="Process">
+      <FactList
+        rows={[
+          { label: "State", value: processState(running, waiting) },
+          ...(running && memory != null ? [{ label: "Memory", value: formatBytes(memory) }] : []),
+          { label: "Unexpected ends", value: crashes === 0 ? "None since Picket started" : `${crashes} since Picket started` },
+        ]}
+      />
+    </Section>
+  );
+}
+
 /** A plugin's panel. `log` shows its last lines. */
 export function PluginPanels({
   plugin,
@@ -613,7 +643,8 @@ export function PluginPanels({
   /** What going back to the built-in module does, for a plugin with the name of one. */
   lookBack: () => Promise<PluginGoBack>;
 }>) {
-  const { module, version, waiting, providers, last_error: failed } = plugin;
+  const { module, version, waiting, providers, last_error: failed, kind, process } = plugin;
+  const lookup = kind === "lookup";
   const name = escapeControl(module);
   return (
     <Panels
@@ -632,7 +663,7 @@ export function PluginPanels({
               {waiting && (
                 <Note severity="warning" title="This plugin can't run">
                   <p>{whyWaiting(waiting, module)}</p>
-                  {providers.length > 0 && <p>Its providers wait, and their feeds keep their last version.</p>}
+                  {providers.length > 0 && <p>Its providers wait, and {lookup ? "new names aren’t looked up" : "their feeds keep their last version"}.</p>}
                 </Note>
               )}
               <QuickActions>
@@ -648,10 +679,11 @@ export function PluginPanels({
                 {providers.length === 0 && <p>No provider uses this plugin.</p>}
                 <RelatedList noun="providers">
                   {providers.map((p) => (
-                    <LinkRow key={p.id} go={go} page="providers" id={p.id} label={escapeControl(p.name)} />
+                    <LinkRow key={p.id} go={go} page={lookup ? "lookups" : "providers"} id={p.id} label={escapeControl(p.name)} />
                   ))}
                 </RelatedList>
               </Section>
+              {process && <ProcessSection process={process} waiting={Boolean(waiting)} />}
               <Section title="Last error">
                 {failed ? (
                   <>
@@ -682,7 +714,7 @@ export function PluginPanels({
               {plugin.built_in ? (
                 <GoBackToBuiltIn module={module} user={user} lookBack={lookBack} remove={(password, secretsTo) => remove(password, [], secretsTo)} />
               ) : (
-                !plugin.removed && <RemovePlugin module={module} providers={providers} user={user} remove={remove} />
+                !plugin.removed && <RemovePlugin module={module} kind={kind} providers={providers} user={user} remove={remove} />
               )}
             </>
           ),

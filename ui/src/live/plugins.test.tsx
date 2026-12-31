@@ -23,6 +23,7 @@ const plugin = (more: Partial<PluginView> = {}): PluginView => ({
 
 const summary = (more: Partial<PluginSummary> = {}): PluginSummary => ({
   module: "example_list",
+  kind: "download",
   version: "1.5.0",
   file_name: FILE.name,
   size: FILE.size,
@@ -117,6 +118,41 @@ describe("the page Plugins", () => {
     unmount();
     renderLive("/plugins/other");
     expect(await screen.findByText("Picket has no plugin named other.")).toBeInTheDocument();
+  });
+
+  it("shows the process of a lookup plugin, and leads to its lookup providers", async () => {
+    const lookup = (more: Partial<PluginView>) => plugin({ module: "name_reputation", kind: "lookup", ...more });
+    const waiting = "the plugin \"name_reputation\" can't run: its file is damaged";
+    setUp({
+      items: [
+        lookup({ process: { running: true, crashes: 2, memory: 23_068_672 } }),
+        lookup({ module: "idle_lookup", process: { running: false, crashes: 0, memory: null } }),
+        lookup({ module: "broken_lookup", waiting, process: null }),
+        plugin(),
+      ],
+    });
+    const running = renderLive("/plugins/name_reputation");
+    const section = (await screen.findByRole("heading", { name: "Process" })).closest("section");
+    expect(section).toHaveTextContent("StateRunningMemory22.0 MiBUnexpected ends2 since Picket started");
+    expect(screen.getByRole("link", { name: "Example threats" })).toHaveAttribute("href", "/lookup-providers/threats");
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Remove plugin" }));
+    expect(await screen.findByText(/The settings stay, and new names aren’t looked up until then\./)).toBeInTheDocument();
+    running.unmount();
+
+    const idle = renderLive("/plugins/idle_lookup");
+    expect(await screen.findByText("Idle. It starts with the next lookup.")).toBeInTheDocument();
+    expect(screen.getByText("None since Picket started")).toBeInTheDocument();
+    expect(screen.queryByText("Memory")).toBeNull();
+    idle.unmount();
+
+    const broken = renderLive("/plugins/broken_lookup");
+    expect(await screen.findByText("Its providers wait, and new names aren’t looked up.")).toBeInTheDocument();
+    broken.unmount();
+
+    renderLive("/plugins/example_list");
+    expect(await screen.findByRole("link", { name: "Example threats" })).toHaveAttribute("href", "/feed-providers/threats");
+    expect(screen.queryByRole("heading", { name: "Process" })).toBeNull();
   });
 
   it("says how to switch uploads on while they are off, and still shows and removes plugins", async () => {

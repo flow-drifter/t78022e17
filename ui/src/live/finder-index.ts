@@ -22,6 +22,7 @@ import type {
 import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
 import { formatOptionKeys } from "@/lib/feed-formats";
 import { isIpAddress } from "@/lib/ip";
+import { hasOwnLookupForm } from "@/lib/plugins";
 import { escapeControl } from "@/lib/text";
 import { pageMatchesFinder } from "../../console/finder-input";
 import { deviceKind } from "../../console/art";
@@ -327,16 +328,20 @@ const DEVICE_ASSIGNMENT_SETTINGS: readonly ResourceSettingSpec[] = [
 const LOOKUP_COMMON_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "lookups", field: "Name", aliases: "lookup provider name" },
   { page: "lookups", field: "Category", aliases: "lookup provider category security privacy mixed" },
-  { page: "lookups", field: "Enable self-test", aliases: "lookup provider self test health check" },
-  { page: "lookups", field: "Before-answer timeout (ms)", aliases: "lookup timeout inline sync before answer" },
   { page: "lookups", field: "Background timeout (ms)", aliases: "lookup timeout async after answer background" },
-  { page: "lookups", field: "Failure mode", aliases: "lookup fail mode open closed before answer timeout error" },
-  { page: "lookups", field: "Retry failed before-answer checks", aliases: "lookup retries async background" },
   { page: "lookups", field: "Block verdict lifetime (seconds)", aliases: "lookup cache ttl block" },
   { page: "lookups", field: "Clean verdict lifetime (seconds)", aliases: "lookup cache ttl clean" },
   { page: "lookups", field: "Unknown verdict lifetime (seconds)", aliases: "lookup cache ttl unknown" },
   { page: "lookups", field: "Error cache lifetime (seconds)", aliases: "lookup cache ttl error" },
   { page: "lookups", field: "Query types", aliases: "lookup scope qtypes query types" },
+];
+
+/** A plugin is asked after the answer only, and its self-test comes from its own settings. */
+const LOOKUP_BUILT_IN_SETTINGS: readonly ResourceSettingSpec[] = [
+  { page: "lookups", field: "Enable self-test", aliases: "lookup provider self test health check" },
+  { page: "lookups", field: "Before-answer timeout (ms)", aliases: "lookup timeout inline sync before answer" },
+  { page: "lookups", field: "Failure mode", aliases: "lookup fail mode open closed before answer timeout error" },
+  { page: "lookups", field: "Retry failed before-answer checks", aliases: "lookup retries async background" },
 ];
 
 const LOOKUP_SELFTEST_SETTINGS: readonly ResourceSettingSpec[] = [
@@ -357,6 +362,9 @@ const LOOKUP_HTTP_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "lookups", field: "Verdict JSONPath", aliases: "http lookup verdict path jsonpath" },
   { page: "lookups", field: "Block condition", aliases: "http lookup verdict block if" },
   { page: "lookups", field: "Clean condition", aliases: "http lookup verdict clean if" },
+];
+
+const LOOKUP_ROUTE_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "lookups", field: "Outbound proxy", aliases: "http lookup proxy egress" },
   { page: "lookups", field: "DNS group", aliases: "http lookup direct dns group" },
   { page: "lookups", field: "Trust store", aliases: "http lookup tls trust store ca" },
@@ -391,9 +399,11 @@ const ALL_RESOURCE_SPECS: readonly ResourceSettingSpec[] = [
   ...EDGE_SETTINGS,
   ...DEVICE_ASSIGNMENT_SETTINGS,
   ...LOOKUP_COMMON_SETTINGS,
+  ...LOOKUP_BUILT_IN_SETTINGS,
   ...LOOKUP_SELFTEST_SETTINGS,
   ...LOOKUP_DNS_SETTINGS,
   ...LOOKUP_HTTP_SETTINGS,
+  ...LOOKUP_ROUTE_SETTINGS,
 ];
 
 export const LIVE_INDEXED_SETTINGS = {
@@ -603,10 +613,11 @@ function hasLookupSelfTest(provider: LookupProviderDef): boolean {
 }
 
 function specsForLookupProvider(provider: LookupProviderDef): ResourceSettingSpec[] {
-  const specs: ResourceSettingSpec[] = [...LOOKUP_COMMON_SETTINGS];
+  if (!hasOwnLookupForm(provider.module)) return [...LOOKUP_COMMON_SETTINGS, ...LOOKUP_ROUTE_SETTINGS];
+  const specs: ResourceSettingSpec[] = [...LOOKUP_COMMON_SETTINGS, ...LOOKUP_BUILT_IN_SETTINGS];
   if (hasLookupSelfTest(provider)) specs.push(...LOOKUP_SELFTEST_SETTINGS);
   if (provider.module === "dns") specs.push(...LOOKUP_DNS_SETTINGS);
-  else if (provider.module === "http_json") specs.push(...LOOKUP_HTTP_SETTINGS);
+  else specs.push(...LOOKUP_HTTP_SETTINGS, ...LOOKUP_ROUTE_SETTINGS);
   return specs;
 }
 

@@ -283,4 +283,25 @@ describe("the way from a provider or an alert to the plugin", () => {
     expect(await screen.findByRole("link", { name: /^example_list/ })).toHaveAttribute("href", "/plugins/example_list");
     expect(screen.getByText(fact)).toBeInTheDocument();
   });
+
+  it.each([
+    ["lookup", "Lookup provider", "/lookup-providers/rep"],
+    ["download", "Feed provider", "/feed-providers/rep"],
+  ])("links the providers that wait for a %s plugin to their page", async (kind, meta, href) => {
+    const alert = {
+      id: 7, kind: "plugin_missing", type: "operational", area: areaOfKind("plugin_missing"), severity: "warning", state: "open", title: "Plugin x can't run",
+      details: { module: "x", reason: "its file is damaged", count: 1, providers: [{ id: "rep", name: "Reputation" }] }, count: 1, dedupe_key: "plugin_missing:x",
+      first_seen: "2026-12-31T09:00:00Z", last_seen: "2026-12-31T09:00:00Z", resolved_by_hand: false, edge: null, feed: null, feed_provider: null, bundle: null,
+    };
+    const named = { items: [{ id: "rep", name: "Reputation", module: "x" }], next_cursor: null };
+    mockApi([
+      { path: "/alerts", body: { items: [alert], next_cursor: null } },
+      { path: "/alerts/7", body: { alert, history: [] } },
+      { path: "/plugins", body: { uploads_allowed: true, max_size: 1, items: [{ module: "x", kind, version: "1.0.0", file_name: "x", size: 1, uploaded_at: "2026-12-30T10:00:00Z", removed: false, providers: [] }] } },
+      { path: "/lookup-providers", body: named },
+      { path: "/feed-providers", body: named },
+    ]);
+    renderLive("/alerts/7");
+    expect(await screen.findByRole("link", { name: new RegExp(`Reputation.*${meta}`) })).toHaveAttribute("href", href);
+  });
 });

@@ -6,12 +6,13 @@ import type { FeedProviderDef, ProxyDef, ResolvedView, SecretView } from "@/api/
 import { deepEqual, merge3, pickKeys } from "@/lib/merge";
 import { describesItself, formSchema } from "@/lib/plugins";
 import { applyPluginEdits, pluginConfigErrors, type PluginEdits } from "@/lib/plugin-config";
-import { LITERAL_HEADERS, schemedReference, schemedSecretOf } from "@/lib/secret-refs";
+import { LITERAL_HEADERS, schemedSecretOf } from "@/lib/secret-refs";
 import { ARCHIVE_FORMATS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { PluginSettings, WaitingInPlace, WaitingSettings } from "../../console/plugin-form";
 import { Choice, HeaderLink, InheritedField, MultiChoice, Note, Toggle, type Dependency, Section } from "../../console/primitives";
 import type { LinkProps } from "../../console/routes";
+import { CredentialSelect, pluginSecretPicker } from "./credential-select";
 import { FIELD_HELP } from "./field-help";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
@@ -19,7 +20,6 @@ import { asRecord, asString, generateRuleUuidHex, omitKey } from "./helpers";
 import { ReadErrorNote } from "./read-note";
 import {
   buildCoreProxyOptions,
-  buildSecretOptions,
   buildStoreOptions,
   coreProxyProblem,
   coreProxyUnavailableReason,
@@ -50,13 +50,6 @@ export const MISP_ATTRIBUTE_TYPES = [
   "ip-dst|port",
   "ip-src",
   "ip-src|port",
-] as const;
-
-const AUTH_SCHEME_OPTIONS = [
-  { value: "", label: "Raw (no prefix)" },
-  { value: "Bearer", label: "Bearer" },
-  { value: "Basic", label: "Basic" },
-  { value: "Token", label: "Token" },
 ] as const;
 
 const GITLAB_SERVER = "https://gitlab.com";
@@ -306,88 +299,6 @@ function formatBaselineHint(key: string, value: unknown): string | undefined {
     return parts.some((p) => SECRET_REF_FRAGMENT.test(p)) ? undefined : parts.map(escapeControl).join(", ");
   }
   return undefined;
-}
-
-function schemeOptionsFor(activeScheme: string): { value: string; label: string }[] {
-  const base: { value: string; label: string }[] = AUTH_SCHEME_OPTIONS.map((o) => ({ value: o.value, label: o.label }));
-  if (activeScheme && !base.some((o) => o.value === activeScheme)) {
-    base.push({ value: activeScheme, label: escapeControl(activeScheme) });
-  }
-  return base;
-}
-
-function CredentialSelect({
-  label,
-  schemeLabel,
-  raw,
-  rememberedScheme,
-  optional,
-  original,
-  secrets,
-  secretsConfirmed,
-  onChangeValue,
-  onChangeScheme,
-  onOpenNested,
-}: Readonly<{
-  label: string;
-  schemeLabel?: string;
-  raw: string;
-  rememberedScheme: string;
-  optional: boolean;
-  original?: unknown;
-  secrets: readonly SecretView[] | undefined;
-  secretsConfirmed: boolean;
-  onChangeValue: (value: string, scheme: string) => void;
-  onChangeScheme?: (scheme: string, nextValue: string) => void;
-  onOpenNested?: (request: Dependency) => void;
-}>) {
-  const current = schemedSecretOf(raw);
-  const name = current?.name ?? "";
-  const savedRef = schemedSecretOf(original);
-  const activeScheme = current ? current.scheme : rememberedScheme || savedRef?.scheme || "";
-  const isCompound = Boolean(raw && !current);
-  const options = buildSecretOptions(secrets, [name], optional ? "None" : "Choose a secret", secretsConfirmed);
-  // Compound references can be kept verbatim or replaced, never rendered as text.
-  if (isCompound) options.push({ value: "*", label: "Keep existing reference" });
-
-  function selectSecret(value: string) {
-    if (value === "*") {
-      onChangeValue(raw, activeScheme);
-      return;
-    }
-    if (!value) {
-      onChangeValue("", activeScheme);
-      return;
-    }
-    if (value === savedRef?.name && activeScheme === savedRef.scheme) {
-      onChangeValue(asString(original), activeScheme);
-      return;
-    }
-    onChangeValue(schemedReference(activeScheme, value), activeScheme);
-  }
-
-  return (
-    <>
-      {schemeLabel && !isCompound && onChangeScheme && (
-        <Choice
-          label={schemeLabel}
-          value={activeScheme}
-          options={schemeOptionsFor(activeScheme)}
-          onChange={(nextScheme) => {
-            const nextValue = name ? schemedReference(nextScheme, name) : "";
-            onChangeScheme(nextScheme, nextValue);
-          }}
-        />
-      )}
-      <Choice
-        label={label}
-        value={isCompound ? "*" : name}
-        options={options}
-        create={onOpenNested ? { page: "secrets", open: onOpenNested } : undefined}
-        onChange={selectSecret}
-      />
-    </>
-  );
 }
 
 function resolvedMispBool(
@@ -818,18 +729,7 @@ function PluginSource({
       fromPreset={fromPreset}
       draft={{ edits: draft.plugin ?? {}, reset: draft.resetConfig ?? [] }}
       errors={fieldErrors}
-      renderSecret={({ label, value, optional, onChange: choose }) => (
-        <CredentialSelect
-          label={label}
-          raw={value}
-          rememberedScheme=""
-          optional={optional}
-          secrets={secrets}
-          secretsConfirmed={secretsConfirmed}
-          onChangeValue={choose}
-          onOpenNested={onOpenNested}
-        />
-      )}
+      renderSecret={pluginSecretPicker(secrets, secretsConfirmed, onOpenNested)}
       onChange={({ edits, reset }) => {
         const next: SourceDraft = { ...draft, plugin: edits, resetConfig: reset };
         if (Object.keys(edits).length === 0) delete next.plugin;

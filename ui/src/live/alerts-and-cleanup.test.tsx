@@ -917,6 +917,7 @@ describe("lookup alerts, recovery actions, and provider attribution (#1189)", ()
         refused_on_edges: ["e2"],
         paused_until: "2026-12-19T05:30:00Z",
         retry_at: "2026-12-19T06:00:00Z",
+        plugin_error: "it ended with\u202e exit code 1",
       },
     });
     mockApi(
@@ -930,6 +931,7 @@ describe("lookup alerts, recovery actions, and provider attribution (#1189)", ()
     expect(screen.getByText("Refusing requests")).toBeInTheDocument();
     expect(screen.getByText("Gateways refusing requests").nextElementSibling).toHaveTextContent("Branch gateway");
     expect(screen.getByText("Paused gateways").nextElementSibling).toHaveTextContent("Home gateway");
+    expect(screen.getByText("Plugin error").nextElementSibling).toHaveTextContent(String.raw`it ended with\u{202e} exit code 1`);
     expect(await screen.findByRole("heading", { name: "Current live sender status" })).toBeInTheDocument();
     v2.unmount();
 

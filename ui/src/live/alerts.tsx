@@ -33,6 +33,7 @@ import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
 import { useFlushLookupProvider, useLookupProviderStatus } from "@/api/queries/lookups";
+import { usePlugins } from "@/api/queries/plugins";
 import { useControllerStatus, useKnownDevices, useUnifiNetworks } from "@/api/queries/unifi";
 import type {
   Alert,
@@ -1351,6 +1352,8 @@ function buildLookupOutageRows(
     { label: "Core paused", value: corePaused ? "Paused" : "Active" },
   );
   if (coreRefused) rows.push({ label: "Core requests", value: "Refusing requests" });
+  const pluginError = strField(d, "plugin_error");
+  if (pluginError) rows.push({ label: "Plugin error", value: escapeControl(pluginError) });
   if (pausedUntil) rows.push({ label: "Paused until", value: timestamp(pausedUntil) });
   if (retryAt && retryAt !== pausedUntil) rows.push({ label: "Retry after", value: timestamp(retryAt) });
   if (breakerEdges.length > 0) {
@@ -2244,6 +2247,31 @@ const pluginOf = (alert: Alert) =>
   (asRecord(alert.details).runs === "built_in" ? undefined : recordedIdOf(alert, "built_in_module", "module")) ??
   recordedIdOf(alert, "feed_provider_down", "plugin_in_place_of");
 
+/** The providers of a `plugin_missing` alert. Only the plugin itself says whether they are of feeds or of lookups. */
+function WaitingProviderRows({ alert, go }: Readonly<{ alert: Alert; go: Go }>) {
+  const plugins = usePlugins();
+  const providers = asAlertDetails(alert.details).providers ?? [];
+  if (plugins.isPending) return null;
+  if (!plugins.data) return <p>{providers.map((p) => escapeControl(p.name)).join(", ")}</p>;
+  const kind = plugins.data.items.find((p) => p.module === pluginOf(alert))?.kind;
+  return providers.map((p) =>
+    kind === "lookup" ? (
+      <VerifiedEntityRow key={p.id} kind="lookup-providers" id={p.id} page="lookups" meta="Lookup provider" icon={<Radar size={16} />} go={go} />
+    ) : (
+      // A plugin that isn't listed any more has no providers left.
+      <VerifiedEntityRow
+        key={p.id}
+        kind="feed-providers"
+        id={p.id}
+        page="providers"
+        meta={kind ? "Feed provider" : "Provider"}
+        icon={<FolderGit2 size={16} />}
+        go={go}
+      />
+    ),
+  );
+}
+
 function AlertRelatedItems({
   alert,
   edges,
@@ -2312,18 +2340,7 @@ function AlertRelatedItems({
       {pluginOf(alert) && (
         <LinkRow go={go} page="plugins" id={pluginOf(alert)} label={escapeControl(pluginOf(alert) ?? "")} meta="Plugin" icon={<Puzzle size={16} />} />
       )}
-      {alert.kind === "plugin_missing" &&
-        asAlertDetails(alert.details).providers?.map((p) => (
-          <VerifiedEntityRow
-            key={p.id}
-            kind="feed-providers"
-            id={p.id}
-            page="providers"
-            meta="Feed provider"
-            icon={<FolderGit2 size={16} />}
-            go={go}
-          />
-        ))}
+      {alert.kind === "plugin_missing" && <WaitingProviderRows alert={alert} go={go} />}
       {alert.kind === "feed_added" && alert.feed_provider && (
         <LinkRow
           go={go}

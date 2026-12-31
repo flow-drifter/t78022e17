@@ -1,0 +1,208 @@
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import type { LookupProviderDef } from "@/api/types";
+import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
+import { chooseComboboxOption, emptyProfileSupportRoutes, makeTestProfile, makeTestResolved } from "./profile-test-helpers";
+import { buildFinderResults } from "./finder-index";
+import { renderLive } from "./queries-test-helpers";
+
+const SCHEMA = {
+  type: "object",
+  properties: {
+    server: { type: "string", title: "Server" },
+    key: { type: "string", format: "password", title: "Access key" },
+    minimum_score: { type: "integer", minimum: 1, default: 80, title: "Lowest score" },
+    // Named like the settings of the built-in modules, which it has nothing to do with.
+    self_test: { type: "object", title: "Sample", description: "What to try." },
+  },
+  required: ["server"],
+};
+const REMOVED = 'the plugin "name_reputation" was removed';
+const plugin = (waiting: string | null = null) => ({ id: "name_reputation", plugin: true, waiting, config_schema: SCHEMA, presets: [] });
+const BUILT_IN = [
+  { id: "dns", plugin: false, waiting: null, config_schema: {}, presets: [] },
+  { id: "http_json", plugin: false, waiting: null, config_schema: {}, presets: [] },
+];
+const EMPTY = { items: [], next_cursor: null };
+const DEFAULTS = { category: "security", config: { minimum_score: 80 } };
+const secret = (name: string, display_name: string) => ({ name, display_name, has_value: true, kind: "generic", used_by: [] });
+
+type Provider = LookupProviderDef & { id: string };
+const PROVIDER: Provider = {
+  id: "rep", name: "Reputation", module: "name_reputation", preset: null,
+  config: { server: "https://a.example", key: "${secret:rep-key}", self_test: { name: "" }, old_name: 1 },
+};
+
+function setUp({ modules = [...BUILT_IN, plugin()], provider = PROVIDER, routes = [] }: { modules?: unknown[]; provider?: Provider; routes?: Route[] } = {}) {
+  const effective = { ...DEFAULTS, ...provider, config: { ...DEFAULTS.config, ...(provider.config as object) } };
+  const { calls } = mockApi([
+    ...routes,
+    { path: "/lookup-modules", body: modules },
+    { method: "POST", path: "/lookup-modules/name_reputation/resolve", body: (c: Call) => ({ stored: c.body, effective: DEFAULTS, inherited: DEFAULTS, provenance: {}, chain: [] }) },
+    { path: "/lookup-providers", method: "GET", body: { items: [effective], next_cursor: null } },
+    { path: "/lookup-providers", method: "POST", body: (c: Call) => ({ id: (c.body as Provider).id }) },
+    { path: "/lookup-provider-status", body: EMPTY },
+    { path: "/lookup-providers/rep/resolved", body: { stored: provider, effective, inherited: DEFAULTS, provenance: {}, chain: [], revision: "r1" } },
+    { path: "/lookup-providers/rep", method: "PUT", body: { id: "rep" } },
+    { path: "/secrets", body: { items: [secret("rep-key", "Reputation key"), secret("other-key", "Other key")], next_cursor: null } },
+    ...["/upstream-groups", "/upstreams", "/proxies", "/profiles", "/bundles", "/trust-stores", "/edges"].map((path) => ({ path, body: EMPTY })),
+  ]);
+  return (method: string) => calls.filter((c: Call) => c.method === method && /^\/lookup-providers(\/rep)?$/.test(c.path)).map((c) => c.body as Provider);
+}
+
+const type = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+const save = () => fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+
+describe("a lookup provider of a plugin", () => {
+  it("is created with only what was set", async () => {
+    const sent = setUp({ modules: [...BUILT_IN, plugin(), { ...plugin(REMOVED), id: "gone_plugin" }] });
+    renderLive("/new/lookup-providers");
+    const panel = await screen.findByRole("dialog", { name: "New lookup provider" });
+    fireEvent.click(await within(panel).findByRole("combobox", { name: "Module" }));
+    await screen.findByRole("option", { name: "name_reputation · plugin" });
+    // The one that waits isn't offered.
+    expect(screen.getAllByRole("option")).toHaveLength(3);
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "Escape" });
+    await chooseComboboxOption("Module", "name_reputation · plugin");
+    expect(await within(panel).findByLabelText("Lowest score")).toHaveValue(80);
+    for (const name of ["Verdict rules", "Self-test", "HTTP JSON request", "DNS lookup configuration"]) {
+      expect(within(panel).queryByText(name)).toBeNull();
+    }
+    expect(within(panel).queryByLabelText("Before-answer timeout (ms)")).toBeNull();
+    expect(within(panel).getByRole("combobox", { name: "Outbound proxy" })).toBeInTheDocument();
+    expect(within(panel).getByRole("combobox", { name: "Trust store" })).toBeInTheDocument();
+
+    fireEvent.change(within(panel).getByLabelText("Name"), { target: { value: "New reputation" } });
+    const create = within(panel).getByRole("button", { name: "Create provider" });
+    fireEvent.click(create);
+    await waitFor(() => expect(within(panel).getByLabelText("Server")).toHaveAccessibleDescription("Enter a value for Server."));
+    expect(sent("POST")).toHaveLength(0);
+    fireEvent.change(within(panel).getByLabelText("Server"), { target: { value: "https://b.example" } });
+    await chooseComboboxOption("Access key", "Reputation key");
+    fireEvent.click(create);
+    await waitFor(() => expect(sent("POST")).toHaveLength(1));
+    expect(sent("POST")[0]).toEqual({
+      id: expect.any(String) as string,
+      name: "New reputation",
+      module: "name_reputation",
+      preset: null,
+      config: { server: "https://b.example", key: "${secret:rep-key}" },
+    });
+  });
+
+  it("is edited without anything of the built-in modules, and keeps what its plugin doesn't describe", async () => {
+    const sent = setUp();
+    renderLive("/lookup-providers/rep/settings");
+    expect(await screen.findByLabelText("Server")).toHaveValue("https://a.example");
+    expect(screen.getByText("Settings that this plugin doesn't describe")).toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: "Enable self-test" })).toBeNull();
+    expect(document.body.innerHTML).not.toContain("${secret:");
+    type("Server", "https://b.example");
+    type("Lowest score", "90");
+    type("Background timeout (ms)", "5000");
+    save();
+    await waitFor(() => expect(sent("PUT")).toHaveLength(1));
+    expect(sent("PUT")[0]).toEqual({
+      ...PROVIDER,
+      after_answer_timeout_ms: 5000,
+      config: { ...(PROVIDER.config as object), server: "https://b.example", minimum_score: 90 },
+    });
+  });
+
+  it("goes back to a default without storing it, and refuses a wrong value", async () => {
+    const provider = { ...PROVIDER, config: { server: "https://a.example", minimum_score: 95 } };
+    const sent = setUp({ provider });
+    renderLive("/lookup-providers/rep/settings");
+    expect(await screen.findByLabelText("Lowest score")).toHaveValue(95);
+    type("Lowest score", "0");
+    save();
+    await waitFor(() => expect(screen.getByLabelText("Lowest score")).toHaveAccessibleDescription("Lowest score: enter 1 or more."));
+    expect(sent("PUT")).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Reset Lowest score to default" }));
+    expect(screen.getByLabelText("Lowest score")).toHaveValue(80);
+    save();
+    await waitFor(() => expect(sent("PUT")[0]?.config).toEqual({ server: "https://a.example" }));
+  });
+
+  it("shows what the plugin refuses at the setting it is about", async () => {
+    const issue = { entity: "lookup_provider", id: "rep", field: "config.server", severity: "error", code: "bad_config", message: "this server is unknown" };
+    setUp({ routes: [{ path: "/lookup-providers/rep", method: "PUT", body: () => reply(422, { error: { code: "invalid", message: "refused", issues: [issue] } }) }] });
+    renderLive("/lookup-providers/rep/settings");
+    await screen.findByLabelText("Server");
+    type("Server", "https://b.example");
+    save();
+    await waitFor(() => expect(screen.getByLabelText("Server")).toHaveAccessibleDescription("this server is unknown"));
+  });
+
+  it("shows its settings only while the plugin waits, and saves them unchanged", async () => {
+    const sent = setUp({ modules: [...BUILT_IN, plugin(REMOVED)] });
+    const first = renderLive("/lookup-providers/rep");
+    expect(await screen.findByText("Waiting for its plugin")).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: /Reputation/ })).toHaveTextContent("Waiting for plugin");
+    expect(screen.getByRole("link", { name: "name_reputation · plugin" })).toHaveAttribute("href", "/plugins/name_reputation");
+    first.unmount();
+    renderLive("/lookup-providers/rep/settings");
+    expect(await screen.findByText("Plugin settings can't be changed now")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open plugin" })).toHaveAttribute("href", "/plugins/name_reputation");
+    expect(screen.queryByLabelText("Server")).toBeNull();
+    type("Name", "Renamed");
+    save();
+    await waitFor(() => expect(sent("PUT")).toEqual([{ ...PROVIDER, name: "Renamed" }]));
+  });
+
+  it("isn't taken for a DNS lookup when Picket doesn't have its module", async () => {
+    const sent = setUp({ modules: BUILT_IN });
+    renderLive("/lookup-providers/rep/settings");
+    expect(await screen.findByText("Module not found")).toBeInTheDocument();
+    expect(screen.queryByText("DNS lookup configuration")).toBeNull();
+    type("Name", "Renamed");
+    save();
+    await waitFor(() => expect(sent("PUT")).toEqual([{ ...PROVIDER, name: "Renamed" }]));
+  });
+});
+
+describe("the finder", () => {
+  it("leads to no setting that a plugin's provider doesn't have", () => {
+    const found = (term: string, module: string) => {
+      const lookups = [{ ...PROVIDER, module, config: { self_test: { name: "a.example" } } }];
+      return buildFinderResults(term, { lookups }).some((r) => r.setting?.page === "lookups" && r.setting.field === term);
+    };
+    for (const term of ["Failure mode", "Self-test schedule", "Block condition"]) {
+      expect(found(term, "http_json")).toBe(true);
+      expect(found(term, "name_reputation")).toBe(false);
+    }
+    expect(found("Outbound proxy", "name_reputation")).toBe(true);
+  });
+});
+
+describe("a profile with a lookup provider of a plugin", () => {
+  it("asks it after answering only, and says why", async () => {
+    const profile = makeTestProfile("home", "Home");
+    const { calls } = mockApi([
+      { path: "/lookup-modules", body: [...BUILT_IN, plugin()] },
+      { method: "GET", path: "/lookup-providers", body: { items: [PROVIDER, { id: "q9", name: "Quad9", module: "dns", config: {} }], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [profile], next_cursor: null } },
+      { method: "GET", path: "/profiles/home/resolved", body: makeTestResolved(profile) },
+      { method: "PUT", path: "/profiles/home", body: { id: "home" } },
+      { method: "GET", path: "/upstream-groups", body: { items: [{ id: "cf", name: "Cloudflare", upstreams: [] }], next_cursor: null } },
+      { method: "GET", path: "/bundles", body: EMPTY },
+      ...emptyProfileSupportRoutes("home"),
+    ]);
+    renderLive("/profiles/home/settings");
+    fireEvent.click(await screen.findByRole("combobox", { name: "Lookup providers" }));
+    fireEvent.click(await screen.findByRole("option", { name: "Reputation" }));
+    fireEvent.click(screen.getByRole("option", { name: "Quad9" }));
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "Escape" });
+
+    expect(await screen.findByRole("combobox", { name: "Phase for Reputation" })).toHaveTextContent("After answering");
+    expect(screen.getByRole("combobox", { name: "Phase for Quad9" })).toHaveTextContent("Before answering");
+    expect(screen.getAllByText(/it can only be asked after answering/)).toHaveLength(1);
+    fireEvent.click(screen.getByRole("combobox", { name: "Phase for Reputation" }));
+    expect((await screen.findAllByRole("option")).map((o) => o.textContent)).toEqual(["After answering"]);
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "Escape" });
+    save();
+    await waitFor(() => expect(calls.find((c) => c.method === "PUT")?.body).toMatchObject({
+      lookup_providers: [{ provider: "rep", timing: "after_answer" }, { provider: "q9", timing: "before_answer" }],
+    }));
+  });
+});

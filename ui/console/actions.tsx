@@ -3,7 +3,7 @@ import { Action, ActionHint, InlineEdit, UnavailableAction, useSteadyList, type 
 export { Action, ActionHint, InlineEdit, QuickActions, UnavailableAction } from "./primitives";
 import { useFeedPolicy } from "./feed-policy";
 import { hasDraft } from "./drafts";
-import { creation, demoId, isArea, providerAllowedFormats, providerFixedFile, providerListsFiles, type Area } from "./catalog";
+import { creation, demoId, isArea, isPluginLookup, providerAllowedFormats, providerFixedFile, providerListsFiles, type Area } from "./catalog";
 import type { Duplicable } from "./layers";
 import { DnsAddresses, ProfilePolicy, useProfilePolicy } from "./profile-policy";
 import { icons } from "./icons";
@@ -1351,11 +1351,14 @@ function ProfileRoutingSection({
         <MembershipChoices
           ordered
           title="Before answering"
-          options={data.lookups.filter((l) => !after.includes(l.id))}
+          options={data.lookups.filter((l) => !after.includes(l.id) && !isPluginLookup(l.values))}
           selected={before}
           select={setBefore}
           edited={!cancelNew && changedList(before, savedBefore)}
         />
+        {data.lookups.some((l) => isPluginLookup(l.values)) && (
+          <small>Providers that use a plugin aren’t listed here. Plugins run beside Core and not on the gateway.</small>
+        )}
       </div>
       <div className="field">
         <SettingLabel label="After answering" help="Core checks the name after the device receives its answer. A match can raise an alert, but the reply has already been sent." />

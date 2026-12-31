@@ -158,7 +158,7 @@ export function LivePluginsPage({
       loading="Loading plugins…"
       empty={
         shown.length === 0 &&
-        (needle ? "No plugins match this search." : "No plugins yet. A plugin adds a source of feeds that Picket doesn't have by itself.")
+        (needle ? "No plugins match this search." : "No plugins yet. A plugin adds a source of feeds or a lookup service that Picket doesn't have by itself.")
       }
       count={liveCountText(shown.length, plugins.length, "plugin", "plugins")}
     >
