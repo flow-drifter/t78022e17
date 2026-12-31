@@ -1767,14 +1767,8 @@ function FwAckLateSection({
       <Section
         title="Late firewall confirmations"
         action={
-          <HeaderLink link={go.link(
-              "diagnostics",
-              edgeOnline && edgeId ? diagEdgeRouteId(edgeId) : "core",
-              edgeOnline ? "" : (edgeId ?? ""),
-              undefined,
-              undefined,
-              { ...alertLogRange(alert), ...(edgeOnline ? { process: "helper" } : {}) },
-            )} label="View logs" />
+          // Core writes the line for it, not the gateway.
+          <HeaderLink link={go.link("diagnostics", "core", edgeId ?? "", undefined, undefined, alertLogRange(alert))} label="View logs" />
         }
       >
         <FactList rows={rows} />

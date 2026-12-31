@@ -160,9 +160,11 @@ function logWindow(at: string) {
   return { window: WINDOWS.find((w) => w === "all" || WINDOW_SECONDS[w] > age) ?? "all" };
 }
 
-function alertLogSearch(edge: Data["edges"][number] | undefined, alert: Data["alerts"][number]) {
-  if (edge) return edge.online ? "" : edge.id;
-  return alert.feed_provider || alert.feed || "";
+/** Where the log lines about an alert are: its gateway's own log, or Core's searched for what it is about. */
+function alertLog(edge: Data["edges"][number] | undefined, alert: Data["alerts"][number]): [source: string, search: string] {
+  // Core writes the line for late confirmations.
+  if (edge?.online && alert.kind !== "edge_fw_ack_late") return [diagEdgeRouteId(edge.id), ""];
+  return ["core", edge?.id || alert.feed_provider || alert.feed || ""];
 }
 
 function isRedirectRepairKind(kind: string) {
@@ -204,7 +206,7 @@ function AlertHistory({ alert, ctx, evidence }: Readonly<AlertProps & { evidence
     if (restored) events.splice(-1, 0, { at: restored, change: "repair_verified" });
   }
   const { items, start, pager } = useListPage(events, "events", 6);
-  const logs = ctx.go.link("diagnostics", edge?.online ? diagEdgeRouteId(edge.id) : "core", alertLogSearch(edge, alert), undefined, undefined, logWindow(alert.first_seen));
+  const logs = ctx.go.link("diagnostics", ...alertLog(edge, alert), undefined, undefined, logWindow(alert.first_seen));
   return (
     <Section title="History" action={<a className="text-link" {...logs}>View logs <ArrowUpRight size={14} /></a>}>
       <FactList rows={[
@@ -585,7 +587,7 @@ function AlertSpecificSections({
     case "edge_fw_ack_late":
       return (
         <Section title="Firewall delay" action={edge && (
-          <a className="text-link" {...go.link("diagnostics", diagEdgeRouteId(edge.id), "firewall", undefined, undefined, logWindow(a.first_seen))}>View logs <ArrowUpRight size={14} /></a>
+          <a className="text-link" {...go.link("diagnostics", ...alertLog(edge, a), undefined, undefined, logWindow(a.first_seen))}>View logs <ArrowUpRight size={14} /></a>
         )}>
           <p>{d.observed} late confirmations in {(d.window_s ?? 300) / 60} minutes. DNS replied before the firewall confirmed access. Some devices may have had to retry.</p>
           <p>{firewallDelayMessage(open, a.resolved_by_hand)}</p>

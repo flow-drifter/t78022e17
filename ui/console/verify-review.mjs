@@ -660,8 +660,8 @@ try {
   await inspector.getByText(/8 late confirmations in 5 minutes/).waitFor();
   assert.equal(await incident.count(), 1);
   await followLink("View logs");
-  // Core writes a line for it in its own log, the gateway none.
   await page.getByRole("heading", { name: "Diagnostics", level: 1 }).waitFor();
+  await page.getByText(/firewall confirmations came late/).waitFor();
   await page.goBack();
   await page.clock.pauseAt(started + 359999);
   assert.equal(await inspector.locator(".identity .state").innerText(), "Open");
