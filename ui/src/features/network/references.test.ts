@@ -52,6 +52,8 @@ describe("network references", () => {
 
     expect(lookupGroupOf(lookups[0]!)).toBe("g1");
     expect(lookupGroupOf(lookups[1]!)).toBeNull();
+    // A plugin's setting of that name is its own.
+    expect(lookupGroupOf({ module: "example_lookup", config: { servers: { group: "g1" } } })).toBeNull();
     expect(resolverGroupOf(settings)).toBe("g1");
     expect(resolverGroupOf({ resolver: "system" } as unknown as Settings)).toBeNull();
 
