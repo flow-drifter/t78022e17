@@ -288,47 +288,17 @@ pub const CORE: Schema = Schema {
     name: "core.db",
     version: 121,
     sql: CORE_SQL,
-    steps: &[
-        Step {
-            version: 119,
-            sql: include_str!("upgrades/core-119.sql"),
-            tables: &[
-                Table {
-                    name: "feed_providers",
-                    set: &[("plugin_identity", "NULL"), ("plugin_answer_json", "NULL")],
-                    dropped: &[],
-                },
-                Table {
-                    name: "lookup_providers",
-                    set: &[("plugin_identity", "NULL"), ("plugin_answer_json", "NULL")],
-                    dropped: &[],
-                },
-                Table {
-                    name: "feed_provider_state",
-                    // The next check says the state. The releases before kept the start of a check that has ended.
-                    set: &[
-                        ("state_after_edit_json", "NULL"),
-                        ("check_started_at", "NULL"),
-                        ("cut_offs", "0"),
-                    ],
-                    dropped: &[],
-                },
-            ],
-            dropped: &[],
-            data: super::upgrades::core_119::data,
-        },
-        Step {
-            version: 120,
-            sql: include_str!("upgrades/core-120.sql"),
-            tables: &[Table {
-                name: "lookup_queue",
-                set: &[],
-                dropped: &["waiting_route"],
-            }],
-            dropped: &[],
-            data: |_| Ok(()),
-        },
-    ],
+    steps: &[Step {
+        version: 120,
+        sql: include_str!("upgrades/core-120.sql"),
+        tables: &[Table {
+            name: "lookup_queue",
+            set: &[],
+            dropped: &["waiting_route"],
+        }],
+        dropped: &[],
+        data: |_| Ok(()),
+    }],
 };
 
 /// `metrics.db`. Version 3 is the first baseline (1 and 2 were migration steps before it).

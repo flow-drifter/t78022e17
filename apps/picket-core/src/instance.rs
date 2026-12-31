@@ -600,7 +600,12 @@ pub(crate) fn require_instance(dir: &Path) -> Result<Marker, ExitError> {
 pub fn require_marker(dir: &Path) -> Result<Marker, ExitError> {
     let marker = require_instance(dir)?;
     if let Some(why) = unsupported_release(&marker.confirmed_release) {
-        return Err(ExitError::config(format!("{}: {why}", dir.display())));
+        let next = if picket_version::release_numbers(&marker.confirmed_release).is_some() {
+            format!(". Nothing was changed. Install release {UPGRADE_FLOOR} and start it once, then this one")
+        } else {
+            String::new()
+        };
+        return Err(ExitError::config(format!("{}: {why}{next}", dir.display())));
     }
     Ok(marker)
 }
