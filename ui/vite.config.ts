@@ -71,6 +71,8 @@ export default defineConfig(({ command, mode, isPreview }) => {
       environment: "jsdom",
       globals: false,
       setupFiles: ["./src/test/setup.ts"],
+      // Expected texts hold times of day, also on a machine in another time zone.
+      env: { TZ: "UTC" },
       css: false,
       restoreMocks: true,
       include: ["src/**/*.test.{ts,tsx}", "console/**/*.test.{ts,tsx}", "demo/**/*.test.ts", "dev/**/*.test.ts"],

@@ -9,10 +9,7 @@ use super::*;
 /// skipped; past `max_per_day` dropped; a provider only in `traffic_alerts.lookup_providers` is never re-checked.
 /// Counted in `rechecks{provider, result}` and `recheck_blocks`.
 ///
-/// A deadline is met by any provider call made at or after it, so a re-check that runs late (a
-/// stalled host holding the dispatcher past the next deadline) meets both of a name's deadlines
-/// with one call. Every assertion here holds whether a name's two deadlines get one call or two;
-/// [`a_call_between_two_deadlines_meets_only_the_first`] checks that each delay calls again.
+/// The clock moves only when the test says so: the limit starts anew at midnight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rechecks_run_skip_and_drop() {
     // Block for `turns…` names (whose sync lookup on the edge answered Clean), Clean otherwise.
@@ -33,7 +30,8 @@ async fn rechecks_run_skip_and_drop() {
         })
     });
     // q2 is only in traffic_alerts.lookup_providers: never re-checked.
-    let s = Setup::with(
+    let time = picket_core::clock::ManualTime::starting_at("2026-12-19T12:00:00Z".parse().unwrap());
+    let s = Setup::with_time(
         vec![
             http_json(json!({"recheck": {"enabled": true, "after": ["1s", "2s"], "jitter": "0s", "max_per_day": 3}})),
             http_json(json!({"id": "q2", "name": "Q2", "recheck": {"enabled": true, "after": ["1s"], "jitter": "0s"}})),
@@ -41,17 +39,29 @@ async fn rechecks_run_skip_and_drop() {
         json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}],
                "traffic_alerts": { "lookup_providers": ["q9", "q2"] }}),
         module.clone(),
+        Some(&time),
+        true,
     )
     .await;
+    let query = |name: &str| {
+        let mut r = s.query(name);
+        r["ts"] = json!(ts_at(time.now()));
+        r
+    };
+    // The dispatcher may just have worked out its next wait, so it gets a turn.
+    let later = async |secs: u64| {
+        time.advance(Duration::from_secs(secs));
+        picket_core::lookups::queue::turn(&s.c.state).await.unwrap();
+    };
     let rechecks = |result: &str| counter(&s.c, "rechecks", &[("provider", "q9"), ("result", result)]);
     let at = |v: &Value| picket_api::time::parse(v.as_str().unwrap()).unwrap();
     common::bundles::save(&s.c, "manual-allow", "||allowed.example^\n").await;
     // Two answers of turns.example in one batch, each with the edge's sync answer (Clean: a live
     // entry); the second, a millisecond later, comes while the first's deadlines are pending.
     let g = s.generation("q9");
-    let mut first = s.query("turns.example");
+    let mut first = query("turns.example");
     let answered = at(&first["ts"]);
-    let mut second = s.query("turns.example");
+    let mut second = query("turns.example");
     second["ts"] = json!(ts_at(answered + jiff::SignedDuration::from_millis(1)));
     for r in [&mut first, &mut second] {
         let obtained = r["ts"].clone();
@@ -82,6 +92,10 @@ async fn rechecks_run_skip_and_drop() {
     );
     // The first re-check calls despite the live entry and finds a Block, which replaces the
     // entry; a deadline left after it is skipped: the name has been blocked since.
+    later(1).await;
+    wait_for("the first re-check", 20, || async { rechecks("run") >= 1.0 }).await;
+    s.c.state.lookups.wait_released("q9", "turns.example").await;
+    later(1).await;
     wait_for("the re-checks of turns.example", 20, || async {
         q::<i64>(
             &s.c,
@@ -113,13 +127,17 @@ async fn rechecks_run_skip_and_drop() {
     // Block, in the same batch, after the answer). Each name's deadlines are skipped one by one,
     // or both at once.
     let before = rechecks("skipped");
+    let blocked = ts_at(time.now() + jiff::SignedDuration::from_millis(1));
+    let mut late = s.late("q9", "gone.example", "block", &blocked);
+    late["ts"] = json!(blocked);
     s.post(vec![
-        s.query("allowed.example"),
-        s.query("printer.lan"),
-        s.query("gone.example"),
-        s.late("q9", "gone.example", "block", &now_ts()),
+        query("allowed.example"),
+        query("printer.lan"),
+        query("gone.example"),
+        late,
     ])
     .await;
+    later(2).await;
     wait_for("the skips", 20, || async {
         q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
     })
@@ -128,44 +146,28 @@ async fn rechecks_run_skip_and_drop() {
     assert!((3.0..=6.0).contains(&skips), "{skips} skips");
     assert_eq!(rechecks("run"), 1.0);
     assert_eq!(module.calls(), 1, "skipped re-checks make no call");
-    // max_per_day 3, one used: a Clean name's re-checks run (its last deadline met by a call at or
-    // after it) ...
-    let answer = s.query("other.example");
+    // max_per_day 3, one used: each deadline of a Clean name calls again ...
+    let answer = query("other.example");
     let last = at(&answer["ts"]) + jiff::SignedDuration::from_secs(2);
     s.post(vec![answer]).await;
-    wait_for("the re-checks of other.example", 20, || async {
-        q::<i64>(
-            &s.c,
-            "SELECT count(*) FROM lookup_queue WHERE name = 'other.example'",
-        )
-        .await
-            == 0
-    })
-    .await;
-    s.c.state.lookups.wait_released("q9", "other.example").await;
+    for run in [2.0, 3.0] {
+        later(1).await;
+        wait_for("the re-check of other.example", 20, || async {
+            rechecks("run") >= run
+        })
+        .await;
+        s.c.state.lookups.wait_released("q9", "other.example").await;
+        assert_eq!(rechecks("run"), run);
+    }
     let obtained: String = q(
         &s.c,
         "SELECT obtained_at FROM lookup_verdicts WHERE name = 'other.example'",
     )
     .await;
     assert!(at(&json!(obtained)) >= last, "{obtained} before {last}");
-    if rechecks("run") < 3.0 {
-        // ... one late call met both: another name's first re-check uses the last of the day.
-        s.post(vec![s.query("more.example")]).await;
-        wait_for("the re-checks of more.example", 20, || async {
-            q::<i64>(
-                &s.c,
-                "SELECT count(*) FROM lookup_queue WHERE name = 'more.example'",
-            )
-            .await
-                == 0
-        })
-        .await;
-        s.c.state.lookups.wait_released("q9", "more.example").await;
-    }
-    assert_eq!(rechecks("run"), 3.0);
     // ... and the next name's are dropped.
-    s.post(vec![s.query("third.example")]).await;
+    s.post(vec![query("third.example")]).await;
+    later(2).await;
     wait_for("max_per_day", 20, || async {
         rechecks("dropped") >= 1.0 && q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
     })
@@ -427,7 +429,7 @@ async fn max_per_day_holds_for_concurrent_rechecks() {
     assert_eq!(
         q::<i64>(
             &s.c,
-            "SELECT count FROM lookup_recheck_days WHERE provider_id = 'q9'"
+            "SELECT sum(count) FROM lookup_recheck_days WHERE provider_id = 'q9'"
         )
         .await,
         1
@@ -485,7 +487,7 @@ async fn retry_answer_after_rollback(lose_sync: bool) {
             || async {
                 q::<i64>(
                     &s.c,
-                    "SELECT count FROM lookup_recheck_days WHERE provider_id = 'q9'",
+                    "SELECT sum(count) FROM lookup_recheck_days WHERE provider_id = 'q9'",
                 )
                 .await
                     == 0
@@ -507,7 +509,7 @@ async fn retry_answer_after_rollback(lose_sync: bool) {
     assert_eq!(
         q::<i64>(
             &s.c,
-            "SELECT count FROM lookup_recheck_days WHERE provider_id = 'q9'"
+            "SELECT sum(count) FROM lookup_recheck_days WHERE provider_id = 'q9'"
         )
         .await,
         1
@@ -553,7 +555,7 @@ async fn a_rolled_back_refund_releases_quota_before_the_next_call() {
     assert_eq!(
         q::<i64>(
             &s.c,
-            "SELECT count FROM lookup_recheck_days WHERE provider_id = 'q9'"
+            "SELECT sum(count) FROM lookup_recheck_days WHERE provider_id = 'q9'"
         )
         .await,
         1
@@ -578,7 +580,7 @@ async fn a_rolled_back_refund_releases_quota_before_the_next_call() {
     assert_eq!(
         q::<i64>(
             &s.c,
-            "SELECT count FROM lookup_recheck_days WHERE provider_id = 'q9'"
+            "SELECT sum(count) FROM lookup_recheck_days WHERE provider_id = 'q9'"
         )
         .await,
         1
@@ -633,7 +635,7 @@ async fn max_per_day_gives_back_a_rejected_call() {
     assert_eq!(
         q::<i64>(
             &s.c,
-            "SELECT count FROM lookup_recheck_days WHERE provider_id = 'q9'"
+            "SELECT sum(count) FROM lookup_recheck_days WHERE provider_id = 'q9'"
         )
         .await,
         1,
@@ -673,7 +675,7 @@ async fn every_recheck_call_is_reserved_and_counted() {
     assert_eq!(
         q::<i64>(
             &s.c,
-            "SELECT count FROM lookup_recheck_days WHERE provider_id = 'q9'"
+            "SELECT sum(count) FROM lookup_recheck_days WHERE provider_id = 'q9'"
         )
         .await,
         1,
@@ -708,7 +710,7 @@ async fn every_recheck_call_is_reserved_and_counted() {
     assert_eq!(
         q::<i64>(
             &s.c,
-            "SELECT count FROM lookup_recheck_days WHERE provider_id = 'q9'"
+            "SELECT sum(count) FROM lookup_recheck_days WHERE provider_id = 'q9'"
         )
         .await,
         1,
