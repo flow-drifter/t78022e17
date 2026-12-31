@@ -2183,6 +2183,7 @@ dependencies = [
  "picket-proxy",
  "rcgen",
  "reqwest",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "schemars",
@@ -2192,6 +2193,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tower",
+ "tracing",
  "url",
 ]
 
@@ -2497,6 +2499,35 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "url",
+]
+
+[[package]]
+name = "picket-plugin-tests"
+version = "1.0.4"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "futures-util",
+ "hex",
+ "picket-download",
+ "picket-download-alphamountain",
+ "picket-download-emerging-threats",
+ "picket-download-github",
+ "picket-download-gitlab",
+ "picket-download-http",
+ "picket-download-misp",
+ "picket-provider-run",
+ "picket-provider-sdk",
+ "reference-download",
+ "rustix",
+ "schemars",
+ "serde_json",
+ "sha1 0.11.0",
+ "tempfile",
+ "tokio",
+ "tokio-util",
  "url",
 ]
 

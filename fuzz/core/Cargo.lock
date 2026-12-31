@@ -2111,6 +2111,7 @@ version = "1.0.4"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bytes",
  "futures-util",
  "hickory-resolver",
  "http",
@@ -2120,6 +2121,7 @@ dependencies = [
  "picket-provider-sdk",
  "picket-proxy",
  "reqwest",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "schemars",
@@ -2127,7 +2129,9 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower",
+ "tracing",
  "url",
 ]
 
@@ -2335,6 +2339,7 @@ dependencies = [
  "percent-encoding",
  "rand 0.10.5",
  "regex",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",
@@ -2343,6 +2348,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "tracing-subscriber",
  "url",
 ]
 

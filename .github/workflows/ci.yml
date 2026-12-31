@@ -177,6 +177,7 @@ jobs:
               - scripts/install-ci-tool.sh
               # Core-only dependencies.
               - '!crates/picket-download/**'
+              - '!crates/picket-plugin-tests/**'
               - '!crates/picket-schedule/**'
               - '!packaging/docker/**'
               - '!**/*.{md,rst,adoc}'
