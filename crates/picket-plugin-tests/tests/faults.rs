@@ -385,6 +385,8 @@ async fn the_surroundings() {
         .unwrap()
         .iter()
         .filter_map(Value::as_str)
+        // In a coverage build the plugin's own profiling sets it at its start.
+        .filter(|v| *v != "__LLVM_PROFILE_RT_INIT_ONCE")
         .collect();
     env.sort_unstable();
     assert_eq!(env, ["MALLOC_ARENA_MAX", "TMPDIR"]);
