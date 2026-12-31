@@ -207,8 +207,8 @@ async fn journal_start(
     state
         .db
         .write(move |c| {
-            held(&s, &id, &session, |_| ())?;
             let tx = c.transaction()?;
+            held(&s, &id, &session, |_| ())?;
             switch::journal(&tx, now, &actor, "plugin_upload", &blake3, diff)?;
             tx.commit()?;
             Ok::<_, CoreError>(())
