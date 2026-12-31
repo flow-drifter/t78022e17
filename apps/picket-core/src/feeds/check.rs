@@ -1444,8 +1444,7 @@ async fn finish_feeds(
     let any_file_failed = results
         .iter()
         .any(|r| matches!(r, Err(e) if !matches!(e, CheckError::Missing | CheckError::NothingDownloaded)));
-    let check_had_failure = whole.is_some() || any_file_failed || incomplete.is_some();
-    let clean_completion = !check_had_failure && !keep_nudges;
+    let mut check_had_failure = whole.is_some() || any_file_failed || incomplete.is_some();
     let all_failed = whole.is_some()
         || (!results.is_empty()
             && results
@@ -1903,7 +1902,14 @@ async fn finish_feeds(
                     bytes,
                     method,
                 };
-                on_changed(&fc, c).await?
+                match on_changed(&fc, c).await? {
+                    Ok(submitted) => submitted,
+                    Err(e) => {
+                        check_had_failure = true;
+                        on_failure(&fc, e, false).await?;
+                        false
+                    }
+                }
             }
         };
         if submitted {
@@ -1920,6 +1926,7 @@ async fn finish_feeds(
     // 3. Acknowledge SQS nudges/payloads only after per-file writes have committed.
     // Modules opting into `receives_sqs_messages()` consume their snapshotted payloads only on
     // clean completion; failures retain payloads and record exponential backoff.
+    let clean_completion = !check_had_failure && !keep_nudges;
     let (nudge_pending, nudged_during, sqs_retry_at) = {
         let p = provider.clone();
         state
@@ -2860,7 +2867,8 @@ fn change_times_of(st: &FeedState, blake3: &str, times: &[ChangeTime], now: Time
     }
 }
 
-async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
+/// Whether the file was submitted. The inner error is this feed's alone: there is no room for its file.
+async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<Result<bool, CheckError>> {
     let state = fc.state;
     let feed = fc.feed().to_string();
     let now = fc.now;
@@ -2929,14 +2937,14 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
         if retry {
             state.feeds.recheck_when_free(&feed);
         }
-        return on_unchanged(fc, c.bytes, c.method, times, Some(new_last), seen).await;
+        let submitted = on_unchanged(fc, c.bytes, c.method, times, Some(new_last), seen).await?;
+        return Ok(Ok(submitted));
     }
     settle_bare_ips(fc, &c.file).await?;
     let mut file = match c.file.compressed().await {
         Err(e) if e.kind() == std::io::ErrorKind::StorageFull => {
             let e = anyhow!("cannot compress the list: {e}");
-            on_failure(fc, CheckError::Failed(e), false).await?;
-            return Ok(false);
+            return Ok(Err(CheckError::Failed(e)));
         }
         r => r?,
     };
@@ -3009,7 +3017,7 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
         .await?;
     let Some((blob, ch)) = stored else {
         tracing::info!(feed = %feed, "the feed was deleted or its source changed during the check; nothing was stored");
-        return Ok(false);
+        return Ok(Ok(false));
     };
     state.alerts.announce(ch);
     state.feeds.set_ask(&feed, ask);
@@ -3026,7 +3034,7 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
             source_gen: sgen,
         }),
     );
-    Ok(true)
+    Ok(Ok(true))
 }
 
 /// Stores whether a new feed keeps bare addresses, where its format was given and no probe has seen

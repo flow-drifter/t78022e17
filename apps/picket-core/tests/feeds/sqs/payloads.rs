@@ -384,3 +384,52 @@ async fn sqs_payload_delivery_attributes_failure_backoff_restart_and_full_check_
     assert!(shared.seen.lock().unwrap()[before_backstop].is_none());
     assert!(q.lock().unwrap().bad_auth.is_empty());
 }
+
+/// The module did its part, but the disk has no room for the list by then: the messages stay for the retry.
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_stay_while_their_list_cannot_be_stored() {
+    let (srv, q, _) = servers().await;
+    let time = picket_core::clock::ManualTime::new();
+    let shared = Arc::new(SqsPayloadTestState::default());
+    let mut opts = payload_opts(&srv, &time, Arc::clone(&shared));
+    opts.disk_space = common::test_disk;
+    let c = common::start_core_with(Some(json!({"web": {"tls": "off"}})), opts).await;
+    q.lock().unwrap().db = Some(c.dir.path().join("core.db"));
+    secrets(&c).await;
+    save_config(&c, Method::POST, "/sqs-queues", &queue("q", QUEUE)).await;
+    save_config(
+        &c,
+        Method::POST,
+        "/feed-providers",
+        &json!({
+            "id": "p", "name": "Payload Provider", "module": "sqs_payload_test", "config": {},
+            "files": [{"match": "group-a.txt", "feed": {"format": "plain"}}],
+            "trigger": {"kind": "sqs", "queue": "q", "match": [], "backstop": "1h", "min_interval": "0s"}
+        }),
+    )
+    .await;
+    reloaded(&c).await;
+    let checks = || shared.seen.lock().unwrap().len();
+    wait_until("the first check", || async { checks() == 1 && provider_idle(&c) }).await;
+
+    let (staged_tx, staged_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    *shared.hold_staged.lock().unwrap() = Some((staged_tx, release_rx));
+    q.lock().unwrap().push_body("m1", r#"{"group":"group-a"}"#);
+    wait_signal("the list to be staged", staged_rx).await;
+    common::set_free(c.dir.path(), 0);
+    release_tx.send(()).unwrap();
+    wait_until("the end of the check", || async { provider_idle(&c) }).await;
+    common::set_free(c.dir.path(), 1 << 40);
+    assert_eq!(checks(), 2);
+    assert_eq!(pending_payload_count(&c, "p").await, 1);
+
+    advance_until(&time, Duration::from_secs(10), "the retry", || checks() > 2).await;
+    wait_until("the end of the retry", || async {
+        pending_payload_count(&c, "p").await == 0 && provider_idle(&c)
+    })
+    .await;
+    let seen = shared.seen.lock().unwrap();
+    let retried = seen[2].as_ref().unwrap().complete_messages().unwrap();
+    assert_eq!(retried[0].id, "m1");
+}
