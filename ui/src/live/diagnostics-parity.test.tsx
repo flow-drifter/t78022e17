@@ -312,7 +312,7 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     // 4. Alert inspector links for gateway "core" point to /diagnostics/gateways/core.
     const view4 = renderLive("/alerts/42");
     const alertGwLogs = await screen.findByRole("link", { name: /Gateway logs · Core Gateway/i });
-    expect(alertGwLogs).toHaveAttribute("href", "/diagnostics/gateways/core");
+    expect(alertGwLogs).toHaveAttribute("href", "/diagnostics/gateways/core?window=all");
     view4.unmount();
 
     // 5. Unassigned client inspector restores link to filtered Core logs.
