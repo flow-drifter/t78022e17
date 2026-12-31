@@ -1166,8 +1166,8 @@ fn bundle_delete_recreate_and_trial_cleanup_clear_guardrail_rows() {
     assert_eq!(row_counts(&c, "keep"), (2, 1));
 }
 
-/// A finished check of the old source isn't one that the end of core cut off, which would hold the new
-/// source's first check back after a restart.
+/// A check of the old source that the end of core cut off doesn't hold the new source's first check back
+/// after a restart.
 #[test]
 fn a_new_source_forgets_when_the_old_ones_check_began() {
     let (_dir, mut c) = db();
@@ -1175,8 +1175,7 @@ fn a_new_source_forgets_when_the_old_ones_check_began() {
     let kind = EntityKind::FeedProvider;
     ok(&mut c, kind, Op::Create(provider("https://lists.example/a")));
     c.execute(
-        "UPDATE feed_provider_state SET check_started_at = '2026-01-01T00:00:00Z',
-            last_check_at = '2026-01-01T00:00:01Z' WHERE provider_id = 'p'",
+        "UPDATE feed_provider_state SET check_started_at = '2026-01-01T00:00:00Z' WHERE provider_id = 'p'",
         [],
     )
     .unwrap();
@@ -1185,7 +1184,7 @@ fn a_new_source_forgets_when_the_old_ones_check_began() {
             .unwrap()
             .cut_off()
     };
-    assert_eq!(cut_off(&c), None);
+    assert!(cut_off(&c).is_some());
     ok(
         &mut c,
         kind,

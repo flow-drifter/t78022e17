@@ -257,7 +257,13 @@ pub async fn run(state: SharedState, provider: String, cause: Cause) {
     let p = provider.clone();
     let mut release = Release::new(move || s.feeds.provider_done(&s, &p));
     match run_inner(&state, &provider, cause, &mut release).await {
-        Ok(()) => state.feeds.setup_ok(&provider),
+        Ok(()) => {
+            state.feeds.setup_ok(&provider);
+            if let Err(e) = store::check_ended(&state, provider.clone()).await {
+                tracing::warn!(provider = %provider, error = %format!("{e:#}"), "cannot store that a feed provider check has ended; it is repeated after the next start");
+            }
+        }
+        // What of it is recorded isn't known, so it stays open for a start that comes before the retry.
         Err(e) => {
             // Nothing could be recorded (the database): back off in memory, as the error backoff
             // would (feed-scheduling.md §5).
@@ -880,7 +886,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             return LaneOut::Paused(u);
         }
         // Not before: a check that waits for its slot can't be what ends core.
-        match store::check_begins(&s2, p2).await {
+        match store::check_begins(&s2, p2, cause).await {
             Ok(true) => {}
             Ok(false) => return LaneOut::NotBegun(Ok(())),
             Err(e) => return LaneOut::NotBegun(Err(e)),

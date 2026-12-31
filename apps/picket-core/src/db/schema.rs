@@ -296,8 +296,8 @@ pub const CORE: Schema = Schema {
             },
             Table {
                 name: "feed_provider_state",
-                // The next check says it.
-                set: &[("state_after_edit_json", "NULL")],
+                // The next check says the state. The releases before kept the start of a check that has ended.
+                set: &[("state_after_edit_json", "NULL"), ("check_started_at", "NULL")],
                 dropped: &[],
             },
         ],
