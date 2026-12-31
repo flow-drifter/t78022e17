@@ -113,7 +113,15 @@ fn handler(repo: Arc<Mutex<Repo>>) -> impl Fn(&Seen) -> Reply + Send + Sync + 's
             "api.github.com" => {
                 let rest = s.path.trim_start_matches("/repos/hagezi/dns-blocklists/");
                 if rest == "commits" {
-                    return Reply::ok(serde_json::to_string(&r.commits).unwrap())
+                    // GitHub's defaults where the query names none: the first page, of 30.
+                    let query = s.query.as_deref().unwrap_or_default();
+                    let number = |name: &str, default: usize| {
+                        let named = query.split('&').find_map(|p| p.strip_prefix(name));
+                        named.map_or(default, |n| n.parse().unwrap())
+                    };
+                    let (page, size) = (number("page=", 1), number("per_page=", 30));
+                    let commits: Vec<_> = r.commits.iter().skip((page - 1) * size).take(size).collect();
+                    return Reply::ok(serde_json::to_string(&commits).unwrap())
                         .header("content-type", "application/json");
                 }
                 if let Some(sha) = rest.strip_prefix("git/trees/") {
@@ -907,6 +915,27 @@ async fn history_skips_root_commits() {
     assert_eq!(h.len(), 2, "{h:?}");
     let q = srv.seen()[0].query.clone().unwrap();
     assert!(q.contains("path=adblock%2Ftif.txt"), "{q}");
+}
+
+/// A full page is followed by the next one, each read once, until a page isn't full.
+#[tokio::test]
+async fn history_reads_on_past_a_full_page() {
+    let (srv, repo) = fake().await;
+    let d = Staging::new();
+    let now = Timestamp::now();
+    let t = |h: i64| picket_provider_sdk::time::format_secs(&(now - jiff::SignedDuration::from_hours(h)));
+    let mut commits: Vec<_> = (0..200).map(|i| commit(&format!("r{i}"), &t(1), true)).collect();
+    commits[0] = commit("first", &t(1), false);
+    commits[100] = commit("second", &t(5), false);
+    commits.push(commit("third", &t(9), false));
+    repo.lock().unwrap().commits = commits;
+    let h = Module
+        .history(&ctx(&srv.client(), d.path(), None), &cfg(), "adblock/tif.txt")
+        .await
+        .unwrap();
+    let want = [1, 5, 9].map(|h| ChangeTime::Exact(t(h).parse().unwrap()));
+    assert_eq!(h, want);
+    assert_eq!(srv.seen().len(), 3);
 }
 
 #[tokio::test]
