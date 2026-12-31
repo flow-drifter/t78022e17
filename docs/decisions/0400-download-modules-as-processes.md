@@ -56,7 +56,9 @@ container.
 could end Core over and over. Core stores when a check begins to run its module, not while it
 waits for its turn. If one never ended, its provider waits as after an
 error, one minute and then twice as long each time, up to an hour, without an alert of its own. This holds for every
-module. An orderly stop (a restart, an update, a reboot) takes the mark back: such a check starts again with Core.
+module. An orderly stop (a restart, an update, a reboot) takes the mark back: such a check starts again with Core. The check has
+ended only once its feeds are recorded too. Its cause is stored with the mark, so one that "Check now" started is repeated,
+whatever the schedule says.
 
 **The process group is killed before the process is reaped.** Afterwards its number could belong to another process, and a
 child that the plugin left behind would stay.

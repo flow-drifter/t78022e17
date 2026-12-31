@@ -464,10 +464,11 @@ pub struct ProviderState {
 }
 
 impl ProviderState {
-    /// When a check began to run its module that never ended: core was ended meanwhile, perhaps because of it. A
-    /// check that ends leaves none, nor does an orderly stop ([`forget_open_checks`]).
+    /// When a check began to run its module that never ended: core was ended meanwhile, perhaps because of it. It
+    /// ends once its feeds are recorded too ([`check_ended`]). An orderly stop leaves none
+    /// ([`forget_open_checks`]).
     pub fn cut_off(&self) -> Option<Timestamp> {
-        self.check_started_at.filter(|at| self.last_check_at < Some(*at))
+        self.check_started_at
     }
 
     /// As [`FeedState::at`]. The trigger's next time counted from a check dated ahead is unknown.
@@ -478,7 +479,6 @@ impl ProviderState {
             self.sqs_retry_at = self.sqs_retry_at.map(back);
         }
         self.last_check_at = self.last_check_at.map(|t| t.min(now));
-        // With it, or a check that ended would look cut off.
         self.check_started_at = self.check_started_at.map(|t| t.min(now));
         self.last_ok_at = self.last_ok_at.map(|t| t.min(now));
         self
@@ -486,9 +486,15 @@ impl ProviderState {
 }
 
 /// Stores that a check runs its module from now on, and counts the check before if core didn't survive that one.
+/// Until it has ended its cause stays too: the next start repeats a check that was wanted at once, whatever the
+/// schedule says.
 /// `false` when core is stopping: the check is over. That is under the same lock as [`forget_open_checks`], or a
 /// start stored after it would stay.
-pub async fn check_begins(state: &crate::state::SharedState, provider: String) -> anyhow::Result<bool> {
+pub async fn check_begins(
+    state: &crate::state::SharedState,
+    provider: String,
+    cause: super::Cause,
+) -> anyhow::Result<bool> {
     let s = state.clone();
     let begin = move |c: &mut rusqlite::Connection| {
         if s.shutdown.is_cancelled() {
@@ -496,8 +502,9 @@ pub async fn check_begins(state: &crate::state::SharedState, provider: String) -
         }
         let cut_off = s.feeds.cut_off_providers().contains(&provider);
         c.execute(
-            "UPDATE feed_provider_state SET check_started_at = ?2, failures = failures + ?3 WHERE provider_id = ?1",
-            params![provider, ts(&s.clock.now()), cut_off],
+            "UPDATE feed_provider_state SET check_started_at = ?2, failures = failures + ?3, due_cause = ?4
+             WHERE provider_id = ?1",
+            params![provider, ts(&s.clock.now()), cut_off, cause.as_str()],
         )?;
         s.feeds.counted_cut_off(&provider);
         Ok::<_, anyhow::Error>(true)
@@ -505,16 +512,31 @@ pub async fn check_begins(state: &crate::state::SharedState, provider: String) -
     state.db.write(begin).await
 }
 
-/// For an orderly stop: the checks that it cuts off didn't fail. Those that an earlier end of core cut off, and that
-/// wait for their next try, stay.
+/// The check of `provider` has ended, and all that it found is recorded.
+pub async fn check_ended(state: &crate::state::SharedState, provider: String) -> anyhow::Result<()> {
+    let s = state.clone();
+    let end = move |c: &mut rusqlite::Connection| {
+        // At a stop [`forget_open_checks`] looks after it. And a check that didn't begin leaves the mark of the one
+        // before, which core didn't survive.
+        if !s.shutdown.is_cancelled() && !s.feeds.cut_off_providers().contains(&provider) {
+            c.execute(
+                "UPDATE feed_provider_state SET check_started_at = NULL WHERE provider_id = ?1",
+                [&provider],
+            )?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    state.db.write(end).await
+}
+
+/// For an orderly stop: the checks that it cuts off didn't fail. Those that an earlier end of core cut off, and that wait for their next try, stay.
 pub async fn forget_open_checks(state: &crate::state::SharedState) -> anyhow::Result<usize> {
     let feeds = state.clone();
     let forget = move |c: &mut rusqlite::Connection| {
         let waiting = serde_json::to_string(&feeds.feeds.cut_off_providers())?;
         Ok::<_, anyhow::Error>(c.execute(
             "UPDATE feed_provider_state SET check_started_at = NULL
-             WHERE (last_check_at IS NULL OR check_started_at > last_check_at)
-               AND provider_id NOT IN (SELECT value FROM json_each(?1))",
+             WHERE check_started_at IS NOT NULL AND provider_id NOT IN (SELECT value FROM json_each(?1))",
             [waiting],
         )?)
     };
@@ -776,13 +798,12 @@ pub fn record_provider_check(
     ensure_provider_state(c, provider)?;
     if ok {
         c.execute(
-            "UPDATE feed_provider_state SET last_check_at = ?2, last_ok_at = ?2, check_started_at = NULL
-             WHERE provider_id = ?1",
+            "UPDATE feed_provider_state SET last_check_at = ?2, last_ok_at = ?2 WHERE provider_id = ?1",
             params![provider, ts(&at)],
         )?;
     } else {
         c.execute(
-            "UPDATE feed_provider_state SET last_check_at = ?2, check_started_at = NULL WHERE provider_id = ?1",
+            "UPDATE feed_provider_state SET last_check_at = ?2 WHERE provider_id = ?1",
             params![provider, ts(&at)],
         )?;
     }

@@ -264,18 +264,23 @@ async fn only_an_edit_of_the_source_ends_a_check_and_a_cooldown_outlasts_it() {
     assert_eq!(c.state.db.write(scopes).await.unwrap(), url("slow"));
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    Killed,
+    /// An orderly stop, after which so many checks that an earlier end cut off stay open.
+    Stopped(i64),
+}
+use End::{Killed, Stopped};
+
 /// Starts a core on a copy of `c`'s data directory, as it is now or after an orderly stop.
-async fn again(c: Core, srv: &TestServer, time: &ManualTime, killed: bool) -> Core {
+async fn again(c: Core, srv: &TestServer, time: &ManualTime, end: End) -> Core {
     let dir = tempfile::tempdir().unwrap();
-    if killed {
+    if end == Killed {
         common::snapshot_dir(c.dir.path(), dir.path());
     }
-    // A check that an earlier end of core cut off stays open until the next one.
-    let waiting = i64::from(c.state.feeds.retry_pending("p").is_some());
     c.stop.cancel();
-    if !killed {
-        let open =
-            "SELECT count(*) FROM feed_provider_state WHERE check_started_at > coalesce(last_check_at, '')";
+    if let Stopped(waiting) = end {
+        let open = "SELECT count(*) FROM feed_provider_state WHERE check_started_at IS NOT NULL";
         wait_until("the stop to be stored", || async {
             let read = move |db: &mut rusqlite::Connection| {
                 Ok::<_, anyhow::Error>(db.query_row(open, [], |r| r.get::<_, i64>(0))?)
@@ -301,7 +306,7 @@ async fn a_check_that_core_did_not_survive_waits_before_it_is_tried_again() {
         asked(&srv, "/slow", tries).await;
         // As it is stored.
         let began = Timestamp::from_microsecond(c.state.clock.now().as_microsecond()).unwrap();
-        c = again(c, &srv, &time, true).await;
+        c = again(c, &srv, &time, Killed).await;
         let wait = jiff::SignedDuration::from_mins(minutes);
         assert_eq!(c.state.feeds.retry_pending("p"), Some(began + wait));
         if tries == 1 {
@@ -311,7 +316,7 @@ async fn a_check_that_core_did_not_survive_waits_before_it_is_tried_again() {
                 srv.seen().iter().any(|s| s.query.is_some())
             })
             .await;
-            c = again(c, &srv, &time, false).await;
+            c = again(c, &srv, &time, Stopped(1)).await;
             assert_eq!(c.state.feeds.retry_pending("other"), None);
             // It would keep the module's only slot.
             edit(&c, "other", |p| p["enabled"] = json!(false)).await;
@@ -324,8 +329,11 @@ async fn a_check_that_core_did_not_survive_waits_before_it_is_tried_again() {
     let alert = c.state.alerts.get_by_key("feed_provider_down:p").await;
     assert!(alert.unwrap().is_none());
     edit(&c, "p", |p| p["config"] = json!({"url": url("list")})).await;
-    wait_until("the new source's check", || async { checks(&c, "p").await == 1 }).await;
-    c = again(c, &srv, &time, true).await;
+    wait_until("the new source's check", || async {
+        checks(&c, "p").await == 1 && !c.state.feeds.is_checking("p")
+    })
+    .await;
+    c = again(c, &srv, &time, Killed).await;
     assert_eq!(c.state.feeds.retry_pending("p"), None);
 }
 
@@ -344,13 +352,68 @@ async fn a_check_that_waited_for_its_slot_when_core_was_killed_starts_again_at_o
         wait_until("the wait for the slot", || async { light.depth() > before }).await;
         assert!(c.state.feeds.is_checking(id));
     }
-    let c = again(c, &srv, &time, true).await;
+    let c = again(c, &srv, &time, Killed).await;
     assert!(c.state.feeds.retry_pending("p").is_some());
     for id in ["second", "third"] {
         assert_eq!(c.state.feeds.retry_pending(id), None, "{id}");
     }
     time.advance(Duration::from_secs(60));
     asked(&srv, "/slow", 2).await;
+}
+
+/// A check is recorded for its provider first, and for its feeds afterwards. When core ends in between, the check
+/// is repeated, whatever the schedule says, and after any end but an orderly stop it waits first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_whose_feeds_were_not_recorded_is_repeated() {
+    for end in [Killed, Stopped(0)] {
+        let time = ManualTime::new();
+        let (srv, c) = setup(&time).await;
+        create_feed(&c, feed("p", json!({"url": url("another")}))).await;
+        let checked = async |c: &Core, n: i64| {
+            wait_until("the check", || async {
+                checks(c, "p").await == n && !c.state.feeds.is_checking("p") && !c.state.feeds.is_busy("p")
+            })
+            .await;
+        };
+        checked(&c, 1).await;
+        // Its next time is far away.
+        edit(&c, "p", |p| {
+            p["trigger"] = json!({"kind": "cron", "cron": "0 3 1 1 *"})
+        })
+        .await;
+        // The step for the feed fails, so all is stored as when core ends right before it.
+        let refuse =
+            "CREATE TRIGGER refuse BEFORE INSERT ON feed_checks BEGIN SELECT RAISE(ABORT, 'no'); END";
+        exec(&c, refuse).await;
+        c.state.feeds.clear_last_check("p");
+        let began = Timestamp::from_microsecond(c.state.clock.now().as_microsecond()).unwrap();
+        let r = ui(&c, Method::POST, "/feed-providers/p/check").json(&json!({}));
+        assert!(r.send().await.unwrap().status().is_success());
+        wait_until("the provider's part", || async {
+            recorded(&c, "p").await.0 == 2 && !c.state.feeds.is_checking("p")
+        })
+        .await;
+        exec(&c, "DROP TRIGGER refuse").await;
+
+        let c = again(c, &srv, &time, end).await;
+        let wait = (end == Killed).then(|| began + jiff::SignedDuration::from_mins(1));
+        assert_eq!(c.state.feeds.retry_pending("p"), wait);
+        assert_eq!(checks(&c, "p").await, 1);
+        // The wait, and the provider's shortest interval.
+        time.advance(Duration::from_secs(600));
+        checked(&c, 2).await;
+        assert_eq!(recorded(&c, "p").await, (3, None));
+        // It is over: another start repeats nothing.
+        let c = again(c, &srv, &time, end).await;
+        assert_eq!(c.state.feeds.retry_pending("p"), None);
+        let next = c.state.feeds.next_due("p").unwrap();
+        assert!(next > time.now() + jiff::SignedDuration::from_hours(1), "{next}");
+    }
+}
+
+async fn exec(c: &Core, sql: &'static str) {
+    let run = move |db: &mut rusqlite::Connection| Ok::<_, anyhow::Error>(db.execute_batch(sql)?);
+    c.state.db.write(run).await.unwrap();
 }
 
 /// A check that an orderly stop cuts off didn't fail: it starts again in core's first minute, however often that
@@ -362,7 +425,7 @@ async fn a_check_cut_off_by_an_orderly_stop_starts_again_with_core() {
     create_feed(&c, feed("p", json!({"url": url("slow")}))).await;
     for tries in 1..=3 {
         asked(&srv, "/slow", tries).await;
-        c = again(c, &srv, &time, false).await;
+        c = again(c, &srv, &time, Stopped(0)).await;
         assert_eq!(c.state.feeds.retry_pending("p"), None);
         time.advance(Duration::from_secs(60));
     }
