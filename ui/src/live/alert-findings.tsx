@@ -15,6 +15,7 @@ import { useBundleSafetyFindings, useFeedStatus } from "@/api/queries/lists";
 import type { Alert, AlertKindView, BundleDef, EdgeView, FeedStatus, ProfileDef } from "@/api/types";
 import { ruleFor } from "@/features/bundles/rule";
 import { underZone } from "@/features/check/preview";
+import { WINDOW_SECONDS } from "@/features/diagnostics/search";
 import { stageText } from "@/features/queries/reason";
 import { displayText } from "@/lib/defang";
 import { formatBytes } from "@/lib/format";
@@ -32,7 +33,7 @@ import {
   State,
 } from "../../console/primitives";
 import { CopyValue } from "../../console/copy";
-import { fmt, type Go, type Page } from "../../console/routes";
+import { fmt, type Go, type LiveFilters, type Page } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { Loading } from "./loading";
 import { BundleCancellations, CAUSES } from "./alert-cancellations";
@@ -117,6 +118,22 @@ export function VerifiedEntityRow({
   const name = found?.name || fallbackName;
   const label = !name && query.isPending ? <Loading layout="text">Loading name…</Loading> : escapeControl(name || id);
   return <LinkRow go={go} page={page} id={id} tab={tab} label={label} meta={meta} icon={icon} />;
+}
+
+/** The range that the logs need to reach back to the alert's first time. */
+export function alertLogRange(alert: Alert): LiveFilters | undefined {
+  const age = (Date.now() - Date.parse(alert.first_seen)) / 1000;
+  if (!(age > WINDOW_SECONDS["24h"])) return undefined;
+  return { window: age > WINDOW_SECONDS["72h"] ? "all" : "72h" };
+}
+
+export function AlertLogsLink({ go, alert, search }: Readonly<{ go: Go; alert: Alert; search: string }>) {
+  return (
+    <HeaderLink
+      link={go.link("diagnostics", "core", search, undefined, undefined, alertLogRange(alert))}
+      label="View logs"
+    />
+  );
 }
 
 export function AlertGatewayRow({
@@ -393,7 +410,7 @@ export function FeedHeldAlertSection({
       <Section
         title={sectionTitle}
         action={
-          <HeaderLink link={go.link("diagnostics", "core", feedId ?? "")} label="View logs" />
+          <AlertLogsLink go={go} alert={alert} search={feedId ?? ""} />
         }
       >
         <FactList rows={facts} />
@@ -486,7 +503,7 @@ export function FeedRulesDroppedSection({
       <Section
         title="Rules dropped by feed policy"
         action={
-          <HeaderLink link={go.link("diagnostics", "core", feedId ?? "")} label="View logs" />
+          <AlertLogsLink go={go} alert={alert} search={feedId ?? ""} />
         }
       >
         <FactList rows={facts} />
@@ -544,7 +561,7 @@ export function FeedRedirectAddedSection({
       <Section
         title="Redirect rules added to feed"
         action={
-          <HeaderLink link={go.link("diagnostics", "core", feedId ?? "")} label="View logs" />
+          <AlertLogsLink go={go} alert={alert} search={feedId ?? ""} />
         }
       >
         <FactList rows={facts} />
@@ -637,7 +654,7 @@ export function BroadRuleSection({
       <Section
         title={isAllow ? "Broad allow rule" : "Broad block rule"}
         action={
-          <HeaderLink link={go.link("diagnostics", "core", bundleId || feedId || "")} label="View logs" />
+          <AlertLogsLink go={go} alert={alert} search={bundleId || feedId || ""} />
         }
       >
         <FactList rows={facts} />
@@ -679,7 +696,7 @@ export function UiAuthFailuresSection({
       <Section
         title="Repeated UI sign-in failures"
         action={
-          <HeaderLink link={go.link("diagnostics", "core", ip ?? "")} label="View logs" />
+          <AlertLogsLink go={go} alert={alert} search={ip ?? ""} />
         }
       >
         <FactList rows={facts} />
@@ -730,7 +747,7 @@ export function EdgeKeyMismatchSection({
       <Section
         title="Gateway key mismatch"
         action={
-          <HeaderLink link={go.link("diagnostics", "core", edgeId ?? claimedName ?? "")} label="View logs" />
+          <AlertLogsLink go={go} alert={alert} search={edgeId ?? claimedName ?? ""} />
         }
       >
         <FactList rows={facts} />
@@ -778,7 +795,7 @@ export function UpstreamInvalidSpikeSection({
       <Section
         title="Invalid upstream answers spike"
         action={
-          <HeaderLink link={go.link("diagnostics", "core", edgeId ?? "")} label="View logs" />
+          <AlertLogsLink go={go} alert={alert} search={edgeId ?? ""} />
         }
       >
         <FactList rows={facts} />
@@ -859,7 +876,7 @@ export function TransitionFindingSection({
       <Section
         title={isFalseAllow ? "False allows during activation transition" : "False blocks during activation transition"}
         action={
-          <HeaderLink link={go.link("diagnostics", "core", edgeId ?? "")} label="View logs" />
+          <AlertLogsLink go={go} alert={alert} search={edgeId ?? ""} />
         }
       >
         <FactList rows={facts} />
@@ -975,7 +992,7 @@ export function FeedAddedSection({
       <Section
         title={sectionTitle}
         action={
-          <HeaderLink link={go.link("diagnostics", "core", providerId || feedId || "")} label="View logs" />
+          <AlertLogsLink go={go} alert={alert} search={providerId || feedId || ""} />
         }
       >
         <FactList rows={facts} />
@@ -1043,7 +1060,7 @@ export function BundleBuildFailedSection({
       <Section
         title="Bundle build failure"
         action={
-          <HeaderLink link={go.link("diagnostics", "core", bundleId ?? "")} label="View logs" />
+          <AlertLogsLink go={go} alert={alert} search={bundleId ?? ""} />
         }
       >
         <FactList rows={facts} />
@@ -1158,7 +1175,7 @@ export function SafetyFindingSection({
       <Section
         title={sectionTitle}
         action={
-          <HeaderLink link={go.link("diagnostics", "core", feedId || byBundle || "")} label="View logs" />
+          <AlertLogsLink go={go} alert={alert} search={feedId || byBundle || ""} />
         }
       >
         <FactList rows={facts} />
@@ -1245,7 +1262,7 @@ export function SafetyCheckIncompleteSection({
       <Section
         title="Safety check skipped"
         action={
-          <HeaderLink link={go.link("diagnostics", "core", reference ?? "")} label="View logs" />
+          <AlertLogsLink go={go} alert={alert} search={reference ?? ""} />
         }
       >
         <FactList rows={facts} />
@@ -1485,7 +1502,7 @@ export function BundleGuardrailSection({
       <Section
         title={warning === "patterns_over_budget" ? "Pattern admission" : "Bundle guardrail"}
         action={
-          <HeaderLink link={go.link("diagnostics", "core", bundleId || feedId || "")} label="View logs" />
+          <AlertLogsLink go={go} alert={alert} search={bundleId || feedId || ""} />
         }
       >
         <FactList rows={facts} />

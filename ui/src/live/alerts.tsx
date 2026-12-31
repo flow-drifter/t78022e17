@@ -100,6 +100,8 @@ import {
   UpstreamDisagreesDetailsBlock,
 } from "./alert-dns-trust";
 import {
+  alertLogRange,
+  AlertLogsLink,
   BroadRuleSection,
   BundleBuildFailedSection,
   BundleGuardrailSection,
@@ -172,12 +174,13 @@ export function edgeName(edges: readonly EdgeView[] | undefined, edgeId: string 
 }
 
 function logsLinkArgs(edge: EdgeView | undefined, alert: Alert, fallbackEdgeId?: string): Parameters<Go> {
+  const range = alertLogRange(alert);
   const edgeId = alert.edge ?? fallbackEdgeId ?? undefined;
   if (edgeId) {
-    if (edge?.status?.online) return ["diagnostics", diagEdgeRouteId(edgeId)];
-    return ["diagnostics", "core", edgeId];
+    if (edge?.status?.online) return ["diagnostics", diagEdgeRouteId(edgeId), undefined, undefined, undefined, range];
+    return ["diagnostics", "core", edgeId, undefined, undefined, range];
   }
-  return ["diagnostics", "core", alert.feed_provider || alert.feed || alert.bundle || ""];
+  return ["diagnostics", "core", alert.feed_provider || alert.feed || alert.bundle || "", undefined, undefined, range];
 }
 
 function detailRecord(detail: unknown): Record<string, unknown> | undefined {
@@ -760,6 +763,7 @@ function ActivationFailureSection({
           page="diagnostics"
           id={edgeOnline && edgeId ? diagEdgeRouteId(edgeId) : "core"}
           search={edgeOnline ? "" : (edgeId ?? "")}
+          filters={alertLogRange(alert)}
           label={edgeOnline ? `Gateway logs · ${edgeName(edges, edgeId)}` : "Search Core logs"}
           meta="Diagnostics"
           icon={<ScrollText size={16} />}
@@ -1393,7 +1397,7 @@ function LookupProviderDownSection({
       <Section
         title="Lookup provider outage (recorded when alert fired)"
         action={
-          <HeaderLink link={go.link("diagnostics", "core", providerId ?? "")} label="View logs" />
+          <AlertLogsLink go={go} alert={alert} search={providerId ?? ""} />
         }
       >
         {rows.length > 0 ? (
@@ -1462,7 +1466,7 @@ function LookupProviderAuthFailedSection({
       <Section
         title="Authentication failure (recorded when alert fired)"
         action={
-          <HeaderLink link={go.link("diagnostics", "core", providerId ?? "")} label="View logs" />
+          <AlertLogsLink go={go} alert={alert} search={providerId ?? ""} />
         }
       >
         {rows.length > 0 ? (
@@ -1632,7 +1636,7 @@ function LookupSelfTestFailedSection({
       <Section
         title="Self-test failure (recorded when alert fired)"
         action={
-          <HeaderLink link={go.link("diagnostics", "core", providerId ?? "")} label="View logs" />
+          <AlertLogsLink go={go} alert={alert} search={providerId ?? ""} />
         }
       >
         {rows.length > 0 ? (
@@ -1768,7 +1772,7 @@ function FwAckLateSection({
               edgeOnline ? "" : (edgeId ?? ""),
               undefined,
               undefined,
-              edgeOnline ? { process: "helper" } : undefined,
+              { ...alertLogRange(alert), ...(edgeOnline ? { process: "helper" } : {}) },
             )} label="View logs" />
         }
       >
@@ -1799,7 +1803,7 @@ function FwAckLateSection({
           page="diagnostics"
           id={edgeOnline && edgeId ? diagEdgeRouteId(edgeId) : "core"}
           search={edgeOnline ? "" : (edgeId ?? "")}
-          filters={edgeOnline ? { process: "helper" } : undefined}
+          filters={{ ...alertLogRange(alert), ...(edgeOnline ? { process: "helper" } : {}) }}
           label={edgeOnline ? `Gateway helper logs · ${edgeName(edges, edgeId)}` : "Search Core logs"}
           meta="Diagnostics"
           icon={<ScrollText size={16} />}

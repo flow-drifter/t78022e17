@@ -10,11 +10,12 @@ import type { Alert, AlertKindView, EdgeView } from "@/api/types";
 import { displayText } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
 import { CopyValue } from "../../console/copy";
-import { FactList, type FactRow, HeaderLink, LinkRow, Note, Section } from "../../console/primitives";
+import { FactList, type FactRow, LinkRow, Note, Section } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import {
   AlertGatewayRow,
+  AlertLogsLink,
   boolVal,
   formatAlertEdgeName,
   formatZoneDisplay,
@@ -279,7 +280,7 @@ export function DnssecUnavailableSection({
       <Section
         title="DNSSEC validation stalled"
         action={
-          <HeaderLink link={go.link("diagnostics", "core", group ?? "")} label="View logs" />
+          <AlertLogsLink go={go} alert={alert} search={group ?? ""} />
         }
       >
         <FactList rows={facts} />
@@ -385,7 +386,7 @@ export function CrosscheckPausedSection({
       <Section
         title="Independent DNS checks paused"
         action={
-          <HeaderLink link={go.link("diagnostics", "core", group ?? "")} label="View logs" />
+          <AlertLogsLink go={go} alert={alert} search={group ?? ""} />
         }
       >
         <FactList rows={facts} />
@@ -466,7 +467,7 @@ export function ProxyUnreachableSection({
       <Section
         title={isEdge ? "Gateway cannot reach proxy" : "Core cannot reach proxy"}
         action={
-          <HeaderLink link={go.link("diagnostics", "core", proxyId || edgeId || "")} label="View logs" />
+          <AlertLogsLink go={go} alert={alert} search={proxyId || edgeId || ""} />
         }
       >
         <FactList rows={facts} />
@@ -539,7 +540,7 @@ export function LanCaListenerAlertSection({
       <Section
         title="LAN CA listener certificates"
         action={
-          <HeaderLink link={go.link("diagnostics", "core", edgeId ?? "")} label="View logs" />
+          <AlertLogsLink go={go} alert={alert} search={edgeId ?? ""} />
         }
       >
         <FactList rows={facts} />
@@ -620,7 +621,7 @@ export function TrustStoreExpirySection({
       <Section
         title={isExpired ? "Trust store certificate expired" : "Trust store certificate expires soon"}
         action={
-          <HeaderLink link={go.link("diagnostics", "core", storeId ?? "")} label="View logs" />
+          <AlertLogsLink go={go} alert={alert} search={storeId ?? ""} />
         }
       >
         <FactList rows={facts} />
