@@ -674,6 +674,25 @@ async fn a_flush_during_an_update_stays() {
     assert_eq!(provider["config"]["part"], "new", "{provider}");
 }
 
+/// The answers for the new defaults come on top of those for the settings that are stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_brings_its_defaults_to_many_providers() {
+    let srv = server().await;
+    let c = start(options(&srv)).await;
+    c.scripted("1.0.0", json!({"part": "old"}), takes_all()).await;
+    // Asked about first, and still needed at the end.
+    c.create("a", json!({"part": "own"})).await;
+    for n in 0..40 {
+        c.create(&format!("p{n}"), json!({"n": n})).await;
+    }
+    c.scripted("2.0.0", json!({"part": "new"}), takes_all()).await;
+    let rows = c.lookup_rows().await;
+    assert_eq!(rows.len(), 41);
+    for (id, config, _) in rows.into_iter().filter(|(id, ..)| id != "a") {
+        assert!(config.contains(r#""part":"new""#), "{id}: {config}");
+    }
+}
+
 /// A provider that the new defaults aren't for keeps what it had, and can be saved. That can be no value at all.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_provider_that_keeps_its_settings_can_be_saved() {

@@ -123,6 +123,11 @@ impl Plugin {
         self.answers.tell(config, None, answer);
     }
 
+    /// [`Answers::keep`]
+    pub fn keep(&self, config: &Value) {
+        self.answers.keep(config, |_| config.clone());
+    }
+
     /// Asks again the next time: a refusal may have been the plugin's bad moment.
     pub fn forget_refusal(&self, config: &Value) {
         self.answers.forget_refusal(config);
