@@ -88,9 +88,11 @@ pub enum HttpError {
 ///
 /// Contract: HTTPS (rustls) with HTTP/2 where the server offers it; **no redirect is followed**
 /// (a 3xx comes back as a response, providers.md §5 `http_json`), so credentials never cross a
-/// redirect (README §2 "Secrets"); `timeout` bounds the whole exchange; at most `max_body` body
-/// bytes are read, decoded; response headers are bounded (count and size) by the
-/// implementation; host names are resolved by the side's own resolver.
+/// redirect; `timeout` bounds the whole exchange, finding the host's address included; at most
+/// `max_body` body bytes are read, after decoding the codings the client itself asked for. A body
+/// in another coding may come back as it is, with its `Content-Encoding`. Response headers are
+/// bounded (count and size) by the implementation; host names are resolved by the side's own
+/// resolver.
 #[async_trait::async_trait]
 pub trait HttpClient: Send + Sync {
     async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError>;
