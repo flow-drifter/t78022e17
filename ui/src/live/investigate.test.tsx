@@ -1168,6 +1168,7 @@ describe("live alert evidence, snapshot export, defanging, replay, and correlati
     expect(await screen.findByText("Inspect helper\\u{202e}\\nCheck nftables latency")).toBeInTheDocument();
     expect(screen.getByText(/5 continuous minutes of healthy heartbeats/i)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "View logs" }).getAttribute("href")).toMatch(/^\/diagnostics\/core\?(.*&)?q=e-home(&|$)/);
+    expect(screen.getByRole("link", { name: "View logs" }).getAttribute("href")).toMatch(/[?&]component=gateways(&|$)/);
     const helperLogsLink = screen.getByRole("link", { name: /Gateway helper logs/i });
     expect(helperLogsLink.getAttribute("href")).toContain("process=helper");
   });

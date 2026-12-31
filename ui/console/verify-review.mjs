@@ -662,6 +662,7 @@ try {
   await followLink("View logs");
   await page.getByRole("heading", { name: "Diagnostics", level: 1 }).waitFor();
   await page.getByText(/firewall confirmations came late/).waitFor();
+  assert.match(page.url(), /[?&]component=gateways(&|$)/);
   await page.goBack();
   await page.clock.pauseAt(started + 359999);
   assert.equal(await inspector.locator(".identity .state").innerText(), "Open");
