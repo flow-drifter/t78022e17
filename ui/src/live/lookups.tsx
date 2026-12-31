@@ -1199,7 +1199,7 @@ function NewLookupProviderDialog({
     }
     const createdId = generatedId;
     try {
-      await saveProvider.mutateAsync({ body: buildLookupPayload(createdId, withUntouchedSwitches(edited, schema)) });
+      await saveProvider.mutateAsync({ body: buildLookupPayload(createdId, withUntouchedSwitches(edited, schema, inheritedConfig(preview.view))) });
       notify("Lookup provider created");
       onCreated(createdId);
       onClose();
