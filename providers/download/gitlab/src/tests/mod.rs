@@ -257,6 +257,28 @@ async fn a_folder_with_too_many_files() {
     // Neither the pages nor the file that isn't there again.
     assert_eq!(c.asked(), ["files/l0001.txt/raw", "commits"]);
     assert_eq!(pc.state_after_edit.unwrap().get("walk_failed"), None);
+
+    // A push ends the wait: its folder may have fewer files.
+    c.gitlab.lock().unwrap().commit(2, &files[..3]);
+    let pc3 = c.check(&pc2.state, &[]).await.unwrap();
+    assert_eq!(pc3.listing.unwrap().files.len(), 3);
+}
+
+/// The tree names a file that the server then doesn't give, and the head is still the same: that is an
+/// error, not a file that was deleted.
+#[tokio::test]
+async fn a_file_the_tree_names_is_not_missing() {
+    let c = Case::mirror().await;
+    // The server forgets the commit after its tree, and still names it as the head.
+    c.gitlab.lock().unwrap().push = Some(("/tree", head(1), true));
+    let feeds = [("adblock/tif.txt", None), ("adblock/gone.txt", None)];
+    let pc = c.check(&Value::Null, &feeds).await.unwrap();
+    assert!(
+        matches!(pc.files[0].1, Err(CheckError::Failed(_))),
+        "{:?}",
+        pc.files[0].1
+    );
+    assert!(matches!(pc.files[1].1, Err(CheckError::Missing)));
 }
 
 /// In such a folder a file named in full is still found for its feed, and one that isn't there isn't.
