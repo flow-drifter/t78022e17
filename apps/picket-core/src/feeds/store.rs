@@ -464,6 +464,12 @@ pub struct ProviderState {
 }
 
 impl ProviderState {
+    /// When a check began that never ended: core was ended meanwhile, perhaps because of it. An orderly stop
+    /// leaves none ([`forget_open_checks`]).
+    pub fn cut_off(&self) -> Option<Timestamp> {
+        self.check_started_at.filter(|at| self.last_check_at < Some(*at))
+    }
+
     /// As [`FeedState::at`]. The trigger's next time counted from a check dated ahead is unknown.
     pub fn at(mut self, now: Timestamp) -> Self {
         if let Some(by) = ahead(self.last_check_at, now) {
@@ -472,9 +478,27 @@ impl ProviderState {
             self.sqs_retry_at = self.sqs_retry_at.map(back);
         }
         self.last_check_at = self.last_check_at.map(|t| t.min(now));
+        // With it, or a check that ended would look cut off.
+        self.check_started_at = self.check_started_at.map(|t| t.min(now));
         self.last_ok_at = self.last_ok_at.map(|t| t.min(now));
         self
     }
+}
+
+/// For an orderly stop: the checks that it cuts off didn't fail. Those that an earlier end of core cut off, and that
+/// wait for their next try, stay.
+pub async fn forget_open_checks(state: &crate::state::SharedState) -> anyhow::Result<usize> {
+    let feeds = state.clone();
+    let forget = move |c: &mut rusqlite::Connection| {
+        let waiting = serde_json::to_string(&feeds.feeds.cut_off_providers())?;
+        Ok::<_, anyhow::Error>(c.execute(
+            "UPDATE feed_provider_state SET check_started_at = NULL
+             WHERE (last_check_at IS NULL OR check_started_at > last_check_at)
+               AND provider_id NOT IN (SELECT value FROM json_each(?1))",
+            [waiting],
+        )?)
+    };
+    state.db.write(forget).await
 }
 
 /// A stored listing (`feed_provider_state.listing_json`) without any empty or blank path: no file
