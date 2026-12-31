@@ -650,6 +650,59 @@ mod tests {
         assert!(accepted.is_err(), "nothing connected to the server");
     }
 
+    /// Queries to one server share its transport. An edited proxy is a new route: the transport built on the
+    /// old one isn't used any more. No more than so many are kept.
+    #[tokio::test]
+    async fn a_servers_transport_is_reused_until_its_proxy_is_edited() {
+        let (logs, _rx) = LogProducer::new("b".into(), Arc::default());
+        let pool = super::super::upstream::UpstreamPool::new(
+            crate::metrics::Metrics::new(),
+            crate::conditions::Conditions::new(logs),
+        );
+        let resolver = Resolver::new(
+            super::super::cache::DnsCache::new(Default::default()),
+            Arc::clone(&pool),
+        );
+        let proxied_through = |address: &str| {
+            let mut c = cfg(serde_json::json!({}), &[]);
+            c.proxies = serde_json::from_value(
+                serde_json::json!({"relay": {"protocol": "http", "address": address}}),
+            )
+            .unwrap();
+            pool.configure(&c);
+        };
+        proxied_through("127.0.0.1:3128");
+        let client = EdgeDnsClient::new(Arc::new(UpstreamNames::new(Arc::downgrade(&resolver))));
+        let server = |port: u16, proxy: Option<&str>| DnsServer {
+            transport: picket_api::edge_config::UpstreamProtocol::Dot,
+            ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            port,
+            tls_host: Some("dns.example".into()),
+            trust_store: None,
+            mozilla_roots: true,
+            path: None,
+            proxy: proxy.map(Into::into),
+        };
+        let get = |s: &DnsServer| client.transport(s).unwrap();
+
+        let (direct, relayed) = (server(1, None), server(1, Some("relay")));
+        let (d, r) = (get(&direct), get(&relayed));
+        assert!(!Arc::ptr_eq(&d, &r));
+        assert!(Arc::ptr_eq(&d, &get(&direct)));
+        assert!(Arc::ptr_eq(&r, &get(&relayed)));
+
+        proxied_through("127.0.0.1:3129");
+        let new = get(&relayed);
+        assert!(!Arc::ptr_eq(&r, &new), "still through the old proxy");
+        assert!(Arc::ptr_eq(&new, &get(&relayed)));
+        assert!(Arc::ptr_eq(&d, &get(&direct)));
+
+        for port in 2..100 {
+            get(&server(port, None));
+        }
+        assert_eq!(client.transports.lock().unwrap().len(), MAX_SERVERS);
+    }
+
     #[test]
     fn every_running_total_is_added_and_no_gauge() {
         let earlier = LookupMetrics {
