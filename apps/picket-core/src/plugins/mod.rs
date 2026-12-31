@@ -69,7 +69,12 @@ enum Step {
     File,
     /// The one file of the permit is on its way, or looked at.
     Sending,
-    Ready(StagedFile, Box<Uploaded>),
+    Ready {
+        file: StagedFile,
+        upload: Box<Uploaded>,
+        /// [`Summary::stays_off`], as the person was told.
+        stays_off: bool,
+    },
 }
 
 /// A file that was looked at, by the kind of its module.
@@ -391,7 +396,15 @@ async fn look_at_lookup(
         providers: plan.providers,
         kept: plan.kept,
     };
-    Ok((summary, Step::Ready(file, Box::new(Uploaded::Lookup(upload)))))
+    let upload = Box::new(Uploaded::Lookup(upload));
+    Ok((
+        summary,
+        Step::Ready {
+            file,
+            upload,
+            stays_off,
+        },
+    ))
 }
 
 /// An uploaded file that isn't installed yet: it answers questions about settings only.
@@ -487,7 +500,15 @@ async fn look_at_download(
         providers: plan.providers,
         kept: plan.kept,
     };
-    Ok((summary, Step::Ready(file, Box::new(Uploaded::Download(upload)))))
+    let upload = Box::new(Uploaded::Download(upload));
+    Ok((
+        summary,
+        Step::Ready {
+            file,
+            upload,
+            stays_off,
+        },
+    ))
 }
 
 fn unusable(why: String) -> CoreError {
@@ -501,7 +522,12 @@ pub async fn install(state: &SharedState, id: &str, session: &Key, actor: &Actor
         std::mem::replace(&mut p.step, Step::Sending)
     })?;
     state.plugins.end(id);
-    let Step::Ready(file, upload) = step else {
+    let Step::Ready {
+        file,
+        upload,
+        stays_off,
+    } = step
+    else {
         return Err(CoreError::Conflict("the file wasn't uploaded yet".into()));
     };
     let (module, version, identity) = match upload.as_ref() {
@@ -517,6 +543,17 @@ pub async fn install(state: &SharedState, id: &str, session: &Key, actor: &Actor
     of_the_same_kind(row.as_ref(), module, kind)?;
     // One that is switched off has its file too, also while the built-in module runs.
     let off = row.filter(|r| r.off).map(|r| r.identity);
+    if off.is_some() != stays_off {
+        let how = if stays_off {
+            "isn't switched off any more"
+        } else {
+            "is switched off now"
+        };
+        return Err(CoreError::ConflictCode(
+            "plugin_changed",
+            format!("the plugin {module:?} {how}: upload the file again to see what that changes"),
+        ));
+    }
     let old = running(state, module).map(|(old, _)| old).or(off);
     let (programs, id, new) = (state.plugins.programs.clone(), module.clone(), identity.clone());
     let installed = tokio::task::spawn_blocking(move || programs.adopt(file.path(), &id, &new))

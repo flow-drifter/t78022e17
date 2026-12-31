@@ -732,3 +732,43 @@ async fn a_refused_build_counts_nowhere() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(programs.take_used(&[]), []);
 }
+
+/// Whoever installs an upload was told whether it runs then. Somebody can have changed that meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_runs_or_stays_off_as_somebody_was_told() {
+    let srv = server().await;
+    let c = start(options(&srv)).await;
+    for name in ["example_list", "faulty_lookup"] {
+        let plugin = format!("/plugins/{name}");
+        let off = format!("{plugin}/off");
+        let looked_at = async |stays_off: bool| {
+            let permit = c.permit().await;
+            let (status, summary) = c.put(&permit, program(name, "2.0.0")).await;
+            assert_eq!(status, StatusCode::OK, "{summary}");
+            assert_eq!(summary["stays_off"], stays_off);
+            format!("/plugin-uploads/{permit}/install")
+        };
+        let refused = async |install: &str| {
+            let (status, body) = c.send(Method::POST, install, json!({})).await;
+            assert_eq!(
+                (status, &body["error"]["code"]),
+                (StatusCode::CONFLICT, &json!("plugin_changed")),
+                "{body}"
+            );
+        };
+        c.upload(name, "1.0.0").await;
+        let install = looked_at(false).await;
+        let (status, body) = c.send(Method::POST, &off, json!({})).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        refused(&install).await;
+        let now = c.plugin().await;
+        assert_eq!((&now["version"], &now["off"]), (&json!("1.0.0"), &json!(true)));
+
+        let install = looked_at(true).await;
+        let (status, body) = c.send(Method::DELETE, &plugin, json!({})).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        refused(&install).await;
+        assert_eq!(c.plugin().await, Value::Null);
+        until("the files to go", async || c.files() == (0, 0)).await;
+    }
+}
