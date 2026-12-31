@@ -262,6 +262,7 @@ const EVENT_KEPT: readonly (readonly unknown[])[] = [
   qk.secrets,
   qk.plugins,
   qk.downloadModules,
+  qk.lookupModules,
   ["unifi", "status"],
   ["unifi", "writes"],
   ["unifi", "networks"],
@@ -367,6 +368,7 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       // An uploaded plugin raises an alert, and so does one that can't run.
       inv(qk.plugins);
       inv(qk.downloadModules);
+      inv(qk.lookupModules);
       inv(qk.settings);
       inv(qk.attention);
       inv(["queues"]);

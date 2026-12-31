@@ -58,7 +58,7 @@ export function dnsGroups(data: Routes) {
     }));
   }
   function lookupProblem(v: Values) {
-    if (v.module === "http_json") {
+    if (v.module !== "dns") {
       if (v.proxy) return data.proxies.some((p) => p.id === v.proxy && p.values.core === "Yes")
         ? null : "Select a proxy reachable from Core.";
       return v.dnsGroup && !encrypted.some((g) => g.id === v.dnsGroup)

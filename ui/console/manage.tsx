@@ -43,7 +43,7 @@ import {
 } from "./shared";
 import { SearchChoice } from "./primitives";
 import { FieldError } from "./setting-focus";
-import { catalogPages, fieldName, isPluginSource, LIFETIME_HINT, newKind, ruleId, specs, yes, type Area, type Field, type Entry, type Values } from "./catalog";
+import { catalogPages, fieldName, isPluginLookup, isPluginSource, LIFETIME_HINT, newKind, ruleId, specs, yes, type Area, type Field, type Entry, type Values } from "./catalog";
 import type { DetailProps } from "./inventory";
 
 const providerName = /^[a-z0-9._-]{1,64}$/;
@@ -281,8 +281,9 @@ function applyCatalogFieldUpdate(
     delete next.queue;
   } else if (key === "kind") {
     delete next.value;
-  } else if (key === "module" && value !== "dns") {
-    delete next.preset;
+  } else if (key === "module") {
+    delete next.pluginConfig;
+    if (value !== "dns") delete next.preset;
   } else if (key === "source") {
     applySourceUpdate(next, value);
   } else if (key === "serviceProtocol" || key === "configuration") {
@@ -293,6 +294,12 @@ function applyCatalogFieldUpdate(
     applyTransportUpdate(next, own, baseline, value);
   }
   return next;
+}
+
+/** The plugin's module that a provider uses, or nothing for a built-in one. */
+function pluginModuleOf(page: Area, draft: Values): string {
+  if (page === "lookups") return isPluginLookup(draft) ? String(draft.module) : "";
+  return isPluginSource(draft.source) ? String(draft.source) : "";
 }
 
 function validateHttpJsonLookup(draft: Values) {
@@ -551,9 +558,10 @@ function referenceFieldRows(params: {
 }) {
   const { f, scopedBundles, data, coreProxy, lookupGroups, current } = params;
   if (f.type === "bundles") return scopedBundles;
-  if (f.key === "source") {
+  if (f.key === "source" || f.key === "module") {
+    const kind = f.key === "source" ? "download" : "lookup";
     // A plugin that waits can't check a new provider's settings.
-    const plugins = data.plugins.filter((p) => !p.waiting || p.module === current);
+    const plugins = data.plugins.filter((p) => p.kind === kind && (!p.waiting || p.module === current));
     return [...(f.options ?? []).map((id) => ({ id, name: id })), ...plugins.map((p) => ({ id: p.module, name: moduleLabel(p.module, true) }))];
   }
   if (!f.ref) return (f.options ?? []).map((id) => ({ id, name: id }));
@@ -949,7 +957,7 @@ function validateCatalogPageSave(params: {
     values.operator = values.operator.toLowerCase();
   }
   if (page === "providers") validateProviderSave(values, draft);
-  if (isPluginSource(draft.source)) values.pluginConfig = savedPluginValue(schema, draft.pluginConfig, isNew);
+  if (pluginModuleOf(page, draft)) values.pluginConfig = savedPluginValue(schema, draft.pluginConfig, isNew);
   const rules = validateLookupSave(page, data, { ...baseline, ...values }, customRules, presetRules);
   if (dependency?.coreRequired && draft.core !== "Yes") throw new Error("This proxy must be reachable from Core.");
   validateDnsRoutingSave({ page, id, name, draft, data, dependency });
@@ -1202,7 +1210,7 @@ export function CatalogEditor({
   function save() {
     const { values, rules } = validateCatalogPageSave({
       page, id, name, problem, draft, own, baseline, definitions,
-      includedCount: included.length, customRules, presetRules, data, dependency, schema: demo.plugins.schema, isNew: !item,
+      includedCount: included.length, customRules, presetRules, data, dependency, schema: demo.plugins.schema(pluginModuleOf(page, draft)), isNew: !item,
     });
     const title = name.trim();
     const savedRules = isDns ? rules : undefined;
@@ -1250,7 +1258,7 @@ export function CatalogEditor({
         <DemoPluginSettings
           key={field.key}
           isNew={!item}
-          module={String(draft.source)}
+          module={pluginModuleOf(page, draft)}
           waiting={item?.waiting}
           value={value}
           ctx={ctx}

@@ -5616,6 +5616,11 @@ export type KeptBundle = {
 };
 
 /**
+ * Which providers a plugin is for.
+ */
+export type Kind = 'download' | 'lookup';
+
+/**
  * A client or UniFi device an edge's controller lists with an ID.
  */
 export type KnownDevice = {
@@ -6489,7 +6494,15 @@ export type LookupModuleInfo = {
      */
     config_schema: unknown;
     id: string;
+    /**
+     * A program of its own that Core runs. Its providers are asked after the answer only.
+     */
+    plugin: boolean;
     presets: Array<LookupPresetInfo>;
+    /**
+     * Why the plugin can't run, and its providers wait: their settings can't be changed. Null while it can.
+     */
+    waiting?: string | null;
 };
 
 export type LookupModuleInfoList = Array<LookupModuleInfo>;
@@ -8098,15 +8111,17 @@ export type PluginView = {
      * The name of the file that was uploaded.
      */
     file_name: string;
-    /**
-     * `download`: feed providers use it.
-     */
-    kind: string;
+    kind: Kind;
     /**
      * Its last call that failed since Core started.
      */
     last_error?: LastError | null;
     module: string;
+    /**
+     * Of a lookup plugin, whose process stays while it is used. Null for a download plugin, which is started for
+     * each check.
+     */
+    process?: ProcessView | null;
     providers: Array<Named>;
     /**
      * Its program was removed. It is listed while a provider names the module.
@@ -8536,6 +8551,21 @@ export type ProbeFilesRequest = {
      * if the provider's source changed since that read.
      */
     source_version?: string | null;
+};
+
+export type ProcessView = {
+    /**
+     * How often it ended unexpectedly since Core started.
+     */
+    crashes: number;
+    /**
+     * Its own memory in bytes; null while it doesn't run.
+     */
+    memory?: number | null;
+    /**
+     * It ends after 10 minutes without a lookup and starts with the next one.
+     */
+    running: boolean;
 };
 
 /**
@@ -11499,6 +11529,7 @@ export type Summary = {
      * Those that keep their settings, although its defaults differ, and why.
      */
     kept: Array<Said>;
+    kind: Kind;
     module: string;
     /**
      * Those that read from another host then, also without another setting. What `secrets` names can go
@@ -23558,6 +23589,7 @@ export interface components {
     KChoice: KChoice;
     KChoiceRecord: KChoiceRecord;
     KeptBundle: KeptBundle;
+    Kind: Kind;
     KnownDevice: KnownDevice;
     LaggedEvent: LaggedEvent;
     LancaEvent: LancaEvent;
@@ -23701,6 +23733,7 @@ export interface components {
     Previous: Previous;
     PrivateReverse: PrivateReverse;
     ProbeFilesRequest: ProbeFilesRequest;
+    ProcessView: ProcessView;
     ProfileColour: ProfileColour;
     ProfileDef: ProfileDef;
     ProfileDefPage: ProfileDefPage;

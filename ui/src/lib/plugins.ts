@@ -27,6 +27,9 @@ export function formSchema(module: ModuleInfo | undefined): unknown {
   return describesItself(module) ? module.config_schema : onlySettings(module.config_schema, module.extra_settings);
 }
 
+/** Whether a lookup module has a form of its own here. A plugin describes its settings, and so its self-test. */
+export const hasOwnLookupForm = (module: string | undefined) => module === "dns" || module === "http_json";
+
 export const tooLargeText = (max: number) => `This file is too large. A plugin has at most ${formatBytes(max)}.`;
 
 /**

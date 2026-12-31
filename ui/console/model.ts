@@ -8,7 +8,7 @@ import { acceptsFeed, appendSource, ruleValue, sourceRows, writeSource, parseLis
 import { groupServers, layerFor } from "./layers";
 import { isProfileId } from "../src/lib/ids";
 import { fillCatalog, fillState, truncateTimings } from "../demo/full";
-import { demoPlugins, EXAMPLE, OFFICE } from "../demo/plugins";
+import { demoPlugins, EXAMPLE, OFFICE, REPUTATION } from "../demo/plugins";
 import { lookupsOf as sampleLookups } from "../demo/trace";
 import type { DataSet } from "./data-set";
 import { FieldError } from "./setting-focus";
@@ -1159,7 +1159,10 @@ export function session(dataSet: DataSet = "basic") {
     ({ id, t, ok, duration_ms }) => ({ id, t, ok, duration_ms, cause: "trigger" }),
   ));
   const plugins = demoPlugins(now, dataSet === "basic", (module) =>
-    catalog.providers.filter((p) => p.values.source === module || (!isPluginSource(p.values.source) && providerModuleFor(p.values.source) === module)).map(({ id, name }) => ({ id, name })));
+    [
+      ...catalog.providers.filter((p) => p.values.source === module || (!isPluginSource(p.values.source) && providerModuleFor(p.values.source) === module)),
+      ...catalog.lookups.filter((p) => p.values.module === module),
+    ].map(({ id, name }) => ({ id, name })));
   seedPluginProviders();
   const { samples, hagezi, emergingThreats, misp } = buildProviderListings(api);
   function listing(provider: Entry) {
@@ -1471,15 +1474,18 @@ export function session(dataSet: DataSet = "basic") {
         id: n, t: new Date(now - (n * 35 + (source === OFFICE ? 1440 : 0)) * 60000).toISOString(), ok: true, duration_ms: 1200, cause: "trigger",
       })));
     }
+    const config = { server: "https://reputation.example", key: "${secret:partner-key}" };
+    catalog.lookups.push(entry("name-reputation", "Name reputation", { module: REPUTATION, pluginConfig: JSON.stringify({ config }) }));
     // The full data has an example of each kind of alert already.
     if (dataSet === "basic") raisePluginMissing(OFFICE, new Date(now - 1440 * 60000).toISOString());
   }
   function raisePluginMissing(module: string, at: string) {
-    const waiting = plugins.list().find((p) => p.module === module)?.providers ?? [];
+    const { kind, providers: waiting = [] } = plugins.list().find((p) => p.module === module) ?? {};
     if (waiting.length === 0) return;
+    const noun = kind === "lookup" ? "lookup" : "feed";
     seedWarning(at, {
       kind: "plugin_missing", dedupe_key: "plugin_missing:" + module,
-      title: `Plugin ${module} can't run: ${waiting.length} feed provider${waiting.length === 1 ? " waits" : "s wait"} for it`,
+      title: `Plugin ${module} can't run: ${waiting.length} ${noun} provider${waiting.length === 1 ? " waits" : "s wait"} for it`,
       details: { module, reason: plugins.waiting(module), count: waiting.length, providers: waiting },
     });
   }
@@ -1858,7 +1864,7 @@ export function session(dataSet: DataSet = "basic") {
         managed.find((p) => p.edge === d.edge && p.mac === (d.uplink?.ap_mac || d.uplink?.switch_mac));
       const edge = (id: string) => state.edges.find((e) => e.def.id === id)?.def.name || id;
       const active = (id: string) => status.edges.find((e) => e.edge === id)?.state === "active";
-      const lookups = resolved("lookups");
+      const lookups = resolved("lookups").map((p) => ({ ...p, waiting: plugins.waiting(String(p.values.module)) }));
       return {
         ...catalog,
         readAt,

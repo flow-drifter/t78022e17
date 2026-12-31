@@ -39,6 +39,7 @@ import type {
 } from "@/api/types";
 import { LOOKUP_PROVIDER_LAYERS, overIntent, sameJson } from "@/features/lists/inherit";
 import { generateEntityId } from "@/lib/ids";
+import { hasOwnLookupForm, moduleLabel, whyWaiting } from "@/lib/plugins";
 import { label, SELF_TEST_RESULT } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
@@ -101,6 +102,11 @@ import {
   LiveReferences,
 } from "./references";
 import { isResourceConflict, mapWriteError } from "./write-feedback";
+
+const moduleOf = (modules: readonly LookupModuleInfo[] | undefined, id: string | undefined) => modules?.find((m) => m.id === id);
+
+/** What the settings of the provider's module are without its own. */
+const inheritedConfig = (view: ResolvedView | null) => asRecord(asRecord(view?.inherited).config);
 
 function comparableLookupStored(raw: unknown): Record<string, unknown> {
   // Exclude volatile server-managed fields updated asynchronously by self-tests or cache flushes.
@@ -401,8 +407,13 @@ function buildSelfTestRows(
   return rows;
 }
 
+/** Why there is no self-test to run. The self-test of a plugin comes from its settings. */
+const NO_SELF_TEST = "Set a test domain in Settings first.";
+const NO_PLUGIN_SELF_TEST = "The plugin names no test domain for these settings.";
+
 function SelfTestSection({
   providerId,
+  isPlugin,
   status,
   lastResult,
   testError,
@@ -411,6 +422,7 @@ function SelfTestSection({
   onTest,
 }: Readonly<{
   providerId: string;
+  isPlugin: boolean;
   status: LookupProviderStatus;
   lastResult: SelfTestView | null;
   testError: string;
@@ -427,7 +439,11 @@ function SelfTestSection({
       {configuredName ? (
         <FactList rows={buildSelfTestRows(configuredName, configured, latest)} />
       ) : (
-        <p>No self-test configured for {escapeControl(providerId)}. Set a test domain in Settings to use one.</p>
+        <p>
+          {isPlugin
+            ? NO_PLUGIN_SELF_TEST
+            : `No self-test configured for ${escapeControl(providerId)}. Set a test domain in Settings to use one.`}
+        </p>
       )}
       {testError && (
         <Note
@@ -860,6 +876,7 @@ function LookupSettingsForm({
   bundles,
   secrets,
   trustStores,
+  pluginLink,
 }: Readonly<{
   provider: LookupProviderDef;
   resolved: ResolvedView;
@@ -876,6 +893,7 @@ function LookupSettingsForm({
   bundles: BundleDef[];
   secrets: SecretView[];
   trustStores: TrustStoreDef[];
+  pluginLink: LinkProps;
 }>) {
   const { notify } = useLiveSession();
   const saveProvider = useSaveEntity("lookup-providers");
@@ -939,6 +957,7 @@ function LookupSettingsForm({
       requireEdges,
       groupsError: Boolean(groupsState?.isError),
       proxiesError: Boolean(proxiesState?.isError),
+      schema: moduleOf(modules, draft.module)?.config_schema,
     });
     if (validation) {
       setFieldErrors(validation.fields);
@@ -1049,6 +1068,8 @@ function LookupSettingsForm({
         onPatchDraft={(patch) => mutateDraft((cur) => ({ ...cur, ...patch }))}
         onTrustStoreChange={(trustStore) => mutateDraft((cur) => ({ ...cur, trustStore }))}
         onClearCachedChange={(clearCachedOnSave) => mutateDraft((cur) => ({ ...cur, clearCachedOnSave }))}
+        inherited={inheritedConfig(activeView)}
+        pluginLink={pluginLink}
       />
     </InlineEdit>
   );
@@ -1148,6 +1169,8 @@ function NewLookupProviderDialog({
       requireEdges: false,
       groupsError: Boolean(groupsState?.isError),
       proxiesError: Boolean(proxiesState?.isError),
+      schema: moduleOf(modules, draft.module)?.config_schema,
+      isNew: true,
     });
     if (validation) {
       setFieldErrors(validation.fields);
@@ -1223,7 +1246,10 @@ function NewLookupProviderDialog({
               onModuleChange={(mod) => {
                 preview.cancel(true);
                 clearErrors();
-                const next: LookupIntentDraft = { ...emptyLookupIntent(mod), name: draft.name };
+                const next: LookupIntentDraft = {
+                  ...emptyLookupIntent(mod, moduleOf(modules, mod)?.config_schema),
+                  name: draft.name,
+                };
                 setDraft(next);
                 scheduleForDraft(next);
               }}
@@ -1247,6 +1273,7 @@ function NewLookupProviderDialog({
                 setDraft((prev) => ({ ...prev, trustStore }));
               }}
               onClearCachedChange={() => {}}
+              inherited={inheritedConfig(preview.view)}
             />
           </Section>
         </InlineEdit>
@@ -1292,7 +1319,9 @@ function collectProviderHealthMeta(summary: LookupProviderStatusSummary): { key:
 function renderProviderHealthCell(
   summary: LookupProviderStatusSummary | undefined,
   statusPending: boolean,
+  waiting: boolean,
 ): ReactNode {
+  if (waiting) return <State tone="amber">Waiting for plugin</State>;
   if (!summary) {
     return statusPending ? <Loading layout="text">Checking…</Loading> : <State tone="gray">Unknown</State>;
   }
@@ -1440,6 +1469,7 @@ export function LiveLookupsPage({
           const id = p.id ?? "";
           const presetId = asString(asRecord(p.preset).id);
           const summary = statusByProvider.get(id);
+          const module = moduleOf(modulesQuery.data, p.module);
           return (
             <ListRow
               key={id}
@@ -1450,10 +1480,10 @@ export function LiveLookupsPage({
               icon={Radar}
               name={escapeControl(p.name || id)}
             >
-              <td>{renderProviderHealthCell(summary, statusesQuery.isPending)}</td>
+              <td>{renderProviderHealthCell(summary, statusesQuery.isPending, Boolean(module?.waiting))}</td>
               <td className="col-secondary">{renderProviderSelfTestCell(summary, statusesQuery.isPending)}</td>
               <td className="col-secondary">{renderProviderActivityCell(summary, statusesQuery.isPending)}</td>
-              <td className="col-secondary">{escapeControl(p.module ?? "—")}</td>
+              <td className="col-secondary">{escapeControl(moduleLabel(p.module ?? "—", module?.plugin))}</td>
               <td className="col-secondary">{escapeControl(p.category ?? "—")}</td>
               <td className="col-secondary">{presetId ? escapeControl(presetId) : "Custom"}</td>
             </ListRow>
@@ -1475,6 +1505,56 @@ export function LiveLookupsPage({
         trustStores={trustStoresQuery.data ?? []}
         onCreated={(id) => go("lookups", id)}
       />
+    </>
+  );
+}
+
+function loadingModuleCards(provider: LookupProviderDef): [string, number][] {
+  if (!hasOwnLookupForm(provider.module)) return [["Plugin settings", 3]];
+  return [
+    provider.module === "http_json" ? ["HTTP JSON request", 6] : ["DNS lookup configuration", 3],
+    // A rule has eight fields.
+    ["Verdict rules", 8 * Math.max(1, lookupDnsRuleIds(provider).length)],
+  ];
+}
+
+/** The provider's name, module and state, and what it waits for. */
+function LookupIdentity({
+  provider,
+  module,
+  pluginLink,
+  status,
+  statusPending,
+}: Readonly<{
+  provider: LookupProviderDef;
+  module: LookupModuleInfo | undefined;
+  pluginLink: LinkProps;
+  status: LookupProviderStatus | undefined;
+  statusPending: boolean;
+}>) {
+  return (
+    <>
+      <Identity icon={<Radar size={22} />} title={escapeControl(provider.name || provider.id || "")}>
+        {module?.plugin ? (
+          <a className="text-link" {...pluginLink}>{escapeControl(moduleLabel(provider.module ?? "", true))}</a>
+        ) : (
+          <span>{escapeControl(provider.module ?? "—")}</span>
+        )}
+        {module?.waiting && <> · <State tone="amber">Waiting for plugin</State></>}
+        {status && !module?.waiting && (
+          <>
+            {" · "}
+            <State tone={lookupStateTone(status.state)}>{lookupStateLabel(status.state)}</State>
+          </>
+        )}
+        {statusPending && <> · <Loading layout="text">Loading provider state…</Loading></>}
+      </Identity>
+      {module?.waiting && (
+        <Note severity="warning" title="Waiting for its plugin" action={<HeaderLink label="Open plugin" link={pluginLink} />}>
+          <p>{whyWaiting(module.waiting)}</p>
+          <p>New names aren’t looked up until the plugin is back.</p>
+        </Note>
+      )}
     </>
   );
 }
@@ -1525,6 +1605,9 @@ export function LiveLookupInspector({
   const edges = edgesQuery.data ?? [];
   const edgesLoaded = edgesQuery.isSuccess;
   const requireEdges = isLookupProviderSync(providerId, profilesQuery.data ?? []) && edges.length > 0;
+  const module = moduleOf(modulesQuery.data, provider?.module);
+  const isPlugin = module?.plugin ?? false;
+  const pluginLink = go.link("plugins", provider?.module ?? "");
 
   async function handleTestNow() {
     setTestError("");
@@ -1610,16 +1693,13 @@ export function LiveLookupInspector({
 
     const overview = (
       <>
-        <Identity icon={<Radar size={22} />} title={escapeControl(provider.name || providerId)}>
-          <span>{escapeControl(provider.module ?? "—")}</span>
-          {status && (
-            <>
-              {" · "}
-              <State tone={lookupStateTone(status.state)}>{lookupStateLabel(status.state)}</State>
-            </>
-          )}
-          {statusQuery.isPending && <> · <Loading layout="text">Loading provider state…</Loading></>}
-        </Identity>
+        <LookupIdentity
+          provider={provider}
+          module={module}
+          pluginLink={pluginLink}
+          status={status}
+          statusPending={statusQuery.isPending}
+        />
         {statusQuery.isPending && (
           <>
             <Section title="Self-test">
@@ -1650,7 +1730,7 @@ export function LiveLookupInspector({
                   <FlaskConical size={14} /> {testMutation.isPending ? "Testing…" : "Test now"}
                 </button>
               ) : (
-                <UnavailableAction reason="Set a test domain in Settings first.">
+                <UnavailableAction reason={isPlugin ? NO_PLUGIN_SELF_TEST : NO_SELF_TEST}>
                   <FlaskConical size={14} /> Test now
                 </UnavailableAction>
               )}
@@ -1669,6 +1749,7 @@ export function LiveLookupInspector({
             </QuickActions>
             <SelfTestSection
               providerId={providerId}
+              isPlugin={isPlugin}
               status={status}
               lastResult={lastTest}
               testError={testError}
@@ -1710,7 +1791,11 @@ export function LiveLookupInspector({
 
     let settings: ReactNode;
     // Until the groups and what they use are read, the saved one would look missing.
-    const choicesPending = groupsQuery.isPending || upstreamsQuery.isPending || proxiesQuery.isPending;
+    const choicesPending =
+      groupsQuery.isPending ||
+      upstreamsQuery.isPending ||
+      proxiesQuery.isPending ||
+      (modulesQuery.isPending && !hasOwnLookupForm(provider.module));
     if (resolvedQuery.data && !choicesPending) {
       settings = (
         <LookupSettingsForm
@@ -1732,6 +1817,7 @@ export function LiveLookupInspector({
           bundles={bundlesQuery.data ?? []}
           secrets={secretsQuery.data ?? []}
           trustStores={trustStoresQuery.data ?? []}
+          pluginLink={pluginLink}
         />
       );
     } else if (resolvedQuery.error) {
@@ -1747,11 +1833,7 @@ export function LiveLookupInspector({
         <LoadingCards
           cards={[
             ["Lookup provider settings", 2],
-            ...(provider.module === "http_json"
-              ? ([["HTTP JSON request", 6]] as const)
-              : ([["DNS lookup configuration", 3]] as const)),
-            // A rule has eight fields.
-            ["Verdict rules", 8 * Math.max(1, lookupDnsRuleIds(provider).length)],
+            ...loadingModuleCards(provider),
             ["Timeouts & failure handling", 5],
             ["Verdict cache lifetimes", 4],
             ["Scope", 3],

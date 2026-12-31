@@ -38,7 +38,7 @@ const settingRows = (settings: readonly [string, unknown][]) =>
 export function WaitingSettings({ config, waiting, action }: Readonly<{ config: Record<string, unknown>; waiting: string; action?: ReactNode }>) {
   return (
     <>
-      <Note title="Source settings can't be changed now" action={action}>
+      <Note title="Plugin settings can't be changed now" action={action}>
         <p>{whyWaiting(waiting)} The plugin has to check every change of these settings.</p>
       </Note>
       <FactList rows={settingRows(Object.entries(config))} />

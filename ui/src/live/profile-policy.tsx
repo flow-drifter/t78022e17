@@ -1,4 +1,5 @@
 import { useMemo, type ReactNode } from "react";
+import { useLookupModules } from "@/api/queries/lookups";
 import type {
   BundleDef,
   EdgeView,
@@ -558,6 +559,7 @@ function isAttachmentChanged(current: Attachment, saved: Attachment | undefined)
 function LookupAttachmentRow({
   attachment,
   provider,
+  isPlugin,
   isUnavailable,
   routeProblem,
   scopeItem,
@@ -573,6 +575,8 @@ function LookupAttachmentRow({
 }: Readonly<{
   attachment: Attachment;
   provider: LookupProviderDef | undefined;
+  /** Its module is a plugin, which can only be asked after answering. */
+  isPlugin: boolean;
   isUnavailable: boolean;
   routeProblem?: string | null;
   scopeItem?: LookupScopeItem;
@@ -587,7 +591,10 @@ function LookupAttachmentRow({
   onUpdate: (next: Attachment) => void;
 }>) {
   const displayName = provider?.name || attachment.provider;
-  const timingOptions = useMemo(() => asChoiceOptions(LOOKUP_TIMING), []);
+  const timingOptions = useMemo(
+    () => asChoiceOptions(LOOKUP_TIMING).filter((o) => !isPlugin || o.value === "after_answer" || o.value === attachment.timing),
+    [isPlugin, attachment.timing],
+  );
 
   return (
     <div className="live-subcard">
@@ -603,6 +610,7 @@ function LookupAttachmentRow({
           onChange={(nextTiming) => onUpdate({ ...attachment, timing: nextTiming as LookupTiming })}
         />
         {LOOKUP_TIMING[attachment.timing].help && <small>{LOOKUP_TIMING[attachment.timing].help}</small>}
+        {isPlugin && <small>It uses a plugin. Plugins run beside Core and not on the gateway, so it can only be asked after answering.</small>}
       </Field>
       {routeProblem && (
         <Note severity="warning" title="Route unavailable for this timing">
@@ -679,6 +687,8 @@ export function ProfileLookupProvidersField({
     () => new Map((lookupScopesCtx?.data?.items ?? []).map((item) => [item.provider, item])),
     [lookupScopesCtx?.data],
   );
+  const { data: modules, isPending: modulesPending } = useLookupModules();
+  const isPlugin = (id: string) => modules?.some((m) => m.plugin && m.id === byId.get(id)?.module) ?? false;
   const savedByProvider = useMemo(
     () => new Map((savedAttachments ?? []).map((a) => [a.provider, a])),
     [savedAttachments],
@@ -686,12 +696,13 @@ export function ProfileLookupProvidersField({
   // A saved provider that is gone stays listed, so that it can be removed.
   const providerOptions = useMemo(
     () => [
-      ...providers.flatMap((p) => (p.id ? [{ value: p.id, label: escapeControl(p.name || p.id), search: `${p.name} ${p.id}` }] : [])),
+      // The timing that a new one gets depends on its module.
+      ...providers.filter((p) => !modulesPending || values.lookup_providers.some((a) => a.provider === p.id)).flatMap((p) => (p.id ? [{ value: p.id, label: escapeControl(p.name || p.id), search: `${p.name} ${p.id}` }] : [])),
       ...values.lookup_providers
         .filter((a) => !byId.has(a.provider))
         .map((a) => ({ value: a.provider, label: escapeControl(a.provider) + (providersConfirmed ? " (unavailable)" : "") })),
     ],
-    [providers, values.lookup_providers, byId, providersConfirmed],
+    [providers, values.lookup_providers, byId, providersConfirmed, modulesPending],
   );
 
   const hasBeforeAnswer = values.lookup_providers.some((a) => a.timing === "before_answer");
@@ -748,7 +759,12 @@ export function ProfileLookupProvidersField({
                 ids.map(
                   (id) =>
                     values.lookup_providers.find((a) => a.provider === id) ??
-                    savedByProvider.get(id) ?? { provider: id, timing: "before_answer", include_bundles: [], exclude_bundles: [] },
+                    savedByProvider.get(id) ?? {
+                      provider: id,
+                      timing: isPlugin(id) ? "after_answer" : "before_answer",
+                      include_bundles: [],
+                      exclude_bundles: [],
+                    },
                 ),
               )
             }
@@ -776,6 +792,7 @@ export function ProfileLookupProvidersField({
               key={attachment.provider}
               attachment={attachment}
               provider={provider}
+              isPlugin={isPlugin(attachment.provider)}
               isUnavailable={isUnavailable}
               routeProblem={routeProblem}
               scopeItem={scopeItem}

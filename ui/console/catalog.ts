@@ -85,6 +85,8 @@ const genericCredential = "Generic credential";
 export const LIFETIME_HINT = "Use s, m, h or d, e.g. 90m or 6h, up to 30d. Enter 0s to disable caching.";
 const dns = (v: Values) => v.module === "dns";
 const http = (v: Values) => v.module === "http_json";
+/** Whether a lookup provider's module is a plugin's. */
+export const isPluginLookup = (v: Values): boolean => typeof v.module === "string" && !lookupModules.some((m) => m.id === v.module);
 /** The sources that take an access token and send it their own way. */
 const repository = (v: Values) => v.source === "GitHub" || v.source === "GitLab";
 function authFields(applies: (v: Values) => boolean, credentials: (v: Values) => boolean = applies): Field[] {
@@ -256,6 +258,7 @@ export const specs: Record<Area, Spec> = {
     fields: [
       { key: "module", label: "Module", options: lookupModules.map((m) => m.id) },
       category,
+      { key: "pluginConfig", label: "Plugin settings", type: "plugin", when: isPluginLookup, optional: true },
       { ...group, when: dns },
       { key: "qtype", label: "DNS lookup type", help: "The record type Picket asks this provider for. Query types under Lookup scope control which client requests trigger a check.", options: ["A", "AAAA"], when: dns },
       { key: "test", label: "Self-test name", help: "Use a domain with a known result. The test compares the provider’s reply with the expected verdict.", optional: true, when: (v) => dns(v) || http(v), section: "Self-test" },
@@ -278,14 +281,14 @@ export const specs: Record<Area, Spec> = {
       { key: "path", label: "Verdict path", help: "Select the value in the JSON reply that Picket will compare with your Block if and Clean if conditions.", hint: "JSONPath, e.g. $.risk_score", when: http },
       { key: "block", label: "Block if", hint: "For example, >= 7", optional: true, when: http },
       { key: "clean", label: "Clean if", hint: "For example, < 4", optional: true, when: http },
-      ...authFields(http),
+      ...authFields((v) => http(v) || isPluginLookup(v), http),
       {
         ...group,
         key: "dnsGroup",
         label: "Resolve host through", help: "Choose the DNS servers used to find the lookup service itself. The name being checked is sent to the service over HTTPS.",
         optional: true,
         empty: "Automatic",
-        when: (v) => http(v) && !v.proxy,
+        when: (v) => !dns(v) && !v.proxy,
         section: "Authentication and routing",
       },
       ...["Block", "Clean"].map((verdict): Field => ({
@@ -296,11 +299,11 @@ export const specs: Record<Area, Spec> = {
         hint: LIFETIME_HINT,
       })),
       {
-        key: "failure", section: "Advanced", label: "Failure mode", options: ["Open", "Closed"],
+        key: "failure", section: "Advanced", label: "Failure mode", options: ["Open", "Closed"], when: (v) => !isPluginLookup(v),
         help: "If a lookup fails or times out before the DNS answer, Open lets the query continue. Closed blocks it. Background lookups cannot change an answer already sent.",
       },
       {
-        key: "timeout", section: "Advanced", label: "Before answer timeout (ms)", type: "number", min: 1, max: 10000,
+        key: "timeout", section: "Advanced", label: "Before answer timeout (ms)", type: "number", min: 1, max: 10000, when: (v) => !isPluginLookup(v),
         help: "How long the gateway waits for this provider from query start. All before-answer providers run in parallel, capped by the profile’s before-answer lookup budget.",
       },
       {
@@ -561,12 +564,19 @@ export const labels: Record<string, string> = {
 export function fieldName(page: Area, key: string) {
   return labels[key] ?? specs[page].fields.find((f) => f.key === key)?.label ?? key;
 }
+/** The module that an entry names, if `key` is that. */
+function moduleValue(page: Area, { values }: Entry, key: string): string | undefined {
+  if (page === "providers" && key === "source") return moduleLabel(String(values.source), isPluginSource(values.source));
+  if (page === "lookups" && key === "module") return moduleLabel(String(values.module), isPluginLookup(values));
+  return undefined;
+}
 export function fieldValue(page: Area, row: Entry, key: string, all: Catalog) {
   const value = row.values[key];
+  const module = moduleValue(page, row, key);
+  if (module !== undefined) return module;
   if (key === "certificates") return String(row.certificates?.length || "None");
   if (key === "enabled" && value === "Yes") return row.waiting ? "Waiting for plugin" : "Enabled";
   if (key === "enabled") return "Disabled";
-  if (page === "providers" && key === "source") return moduleLabel(String(value), isPluginSource(value));
   if (Array.isArray(value))
     return String(value.length + (key === "members" ? all.upstreams.filter((u) => u.owner === row.id).length : 0));
   const field = specs[page].fields.find((f) => f.key === key);

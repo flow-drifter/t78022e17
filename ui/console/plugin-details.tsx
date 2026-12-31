@@ -107,7 +107,7 @@ export function DemoPluginSettings({
   }
   return (
     <PluginSettings
-      schema={ctx.demo.plugins.schema}
+      schema={ctx.demo.plugins.schema(module)}
       config={config}
       stored={isNew ? undefined : config}
       draft={draft}
