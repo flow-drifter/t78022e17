@@ -14161,8 +14161,35 @@ fn revert_states(
     v: &mut objects::Violations,
     cov: &mut ObjectCoverage,
 ) {
-    let same = |a: &objects::ObjectPublication, b: &objects::ObjectPublication| {
-        a.object == b.object && a.versions == b.versions && a.allow == b.allow
+    let keeps = |v: Option<&BundleVersion>| matches!(v, Some(BundleVersion::Parts(p)) if p.previous_blocks);
+    // `b`, and without a version kept for its blocks that a publication `since` had given up: it stays away.
+    let same = |a: &objects::ObjectPublication,
+                b: &objects::ObjectPublication,
+                since: &[&objects::ObjectPublication]| {
+        let version = |(k, v): (&String, &BundleVersion)| {
+            let mut v = v.clone();
+            if keeps(Some(&v))
+                && since.iter().any(|p| !keeps(p.versions.get(k)))
+                && let BundleVersion::Parts(p) = &mut v
+            {
+                (p.previous, p.previous_blocks) = (None, false);
+                // All of one version, it is that one.
+                let parts = p
+                    .shards
+                    .values()
+                    .chain(p.ip_shards.values())
+                    .chain(p.segments.values());
+                if p.cold_shards.is_empty()
+                    && p.transition.is_empty()
+                    && parts.into_iter().all(|h| *h == p.head)
+                {
+                    v = BundleVersion::Plain(p.head.clone());
+                }
+            }
+            (k.clone(), v)
+        };
+        let versions: std::collections::BTreeMap<_, _> = b.versions.iter().map(version).collect();
+        a.object == b.object && a.versions == versions && a.allow == b.allow
     };
     let mut forward: Vec<(&[String], &objects::ObjectPublication)> = Vec::new();
     let mut undone: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
@@ -14184,7 +14211,11 @@ fn revert_states(
         let Some(k) = whole else { continue };
         let want = if k == 0 { o } else { forward[k - 1].1 };
         cov.undo_states += 1;
-        if !same(p, want) {
+        let after = chain
+            .iter()
+            .position(|c| std::ptr::eq(*c, want))
+            .map_or(0, |n| n + 1);
+        if !same(p, want, chain.get(after..i).unwrap_or_default()) {
             v.0.push(format!(
                 "{phase}: revert publication {i} ({names:?}) isn't the state before publication \
                  {} of the attempt: {:?} / {:?}",

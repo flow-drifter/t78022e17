@@ -185,18 +185,22 @@ async fn a_flush_during_a_block_scan_raises_nothing() {
         by_name(),
     )
     .await;
-    s.post(vec![s.query("bad.scan.example"), s.query("bad.calm.example")])
-        .await;
+    // Once: the hour can turn while the test runs.
+    let now = Timestamp::now();
+    let records = ["bad.scan.example", "bad.calm.example"].map(|name| {
+        let mut r = s.query(name);
+        r["ts"] = json!(ts_at(now));
+        r
+    });
+    s.post(records.into()).await;
     // No background worker from here on: the test runs the Block checker's passes.
     stop_workers(&s.c).await;
     // Older partitions held exclusively stall the scan (each up to its busy timeout) after it
-    // found the answer in the current hour and before its commit.
+    // found the answer in its hour and before its commit.
     let store = picket_core::logs::LogStore::new(&s.c.state.data_dir);
     let mut held = Vec::new();
     for h in 1..=5 {
-        let hour = picket_core::logs::partition::hour_start(
-            &(Timestamp::now() - jiff::SignedDuration::from_hours(h)),
-        );
+        let hour = picket_core::logs::partition::hour_start(&(now - jiff::SignedDuration::from_hours(h)));
         let part = store.open(&hour, true).unwrap().unwrap();
         part.conn
             .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE")
