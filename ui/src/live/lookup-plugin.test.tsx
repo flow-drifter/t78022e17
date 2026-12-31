@@ -180,6 +180,16 @@ describe("a lookup provider of a plugin", () => {
     await waitFor(() => expect(screen.getByLabelText("Lowest score")).toHaveValue(20));
   });
 
+  it("doesn't bring back a name, trust store or preset that only the list still has", async () => {
+    const stale = { ...PROVIDER, name: "Old name", trust_store: "old-store", preset: { id: "old", params: {} } };
+    const sent = setUp({ routes: [{ path: "/lookup-providers", method: "GET", body: { items: [stale], next_cursor: null } }] });
+    renderLive("/lookup-providers/rep/settings");
+    await screen.findByLabelText("Server");
+    type("Server", "https://b.example");
+    save();
+    await waitFor(() => expect(sent("PUT")[0]).toEqual({ ...PROVIDER, config: { ...(PROVIDER.config as object), server: "https://b.example" } }));
+  });
+
   it("shows what the plugin refuses at the setting it is about", async () => {
     const issue = { entity: "lookup_provider", id: "rep", field: "config.server", severity: "error", code: "bad_config", message: "this server is unknown" };
     setUp({ routes: [{ path: "/lookup-providers/rep", method: "PUT", body: () => reply(422, { error: { code: "invalid", message: "refused", issues: [issue] } }) }] });
