@@ -1534,7 +1534,7 @@ function useLiveRouter(
   const createRoutes: CreateRoutes = {
     kind: id === CREATE_ID ? ((route.tab as PanelKind | undefined) ?? "New") : undefined,
     link: (kind) => {
-      const next: LiveRoute = { page, id: CREATE_ID, tab: kind === "New" ? undefined : kind, search, filters };
+      const next: LiveRoute = { page, id: CREATE_ID, tab: kind === "New" ? undefined : kind, search, filters, range: route.range };
       return link(livePathOf(next), () => navigate(next));
     },
     // The panel asked about its draft already. What it created may be open by now.
