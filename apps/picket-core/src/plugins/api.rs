@@ -36,6 +36,10 @@ pub struct PluginView {
     pub uploaded_at: String,
     /// Why it can't run, and its providers wait. Null while it can.
     pub waiting: Option<String>,
+    /// Core's release, if Picket has a module of this name itself: removing the plugin goes back to that.
+    pub built_in: Option<String>,
+    /// The built-in module runs, because the plugin's file couldn't be read when Core started.
+    pub set_aside: bool,
     /// Its program was removed. It is listed while a provider names the module.
     pub removed: bool,
     pub providers: Vec<Named>,
@@ -63,12 +67,13 @@ async fn list(State(s): State<SharedState>) -> ApiResult<Json<PluginList>> {
     let rows =
         s.db.read(|c| crate::modules::plugins::rows(c).map_err(crate::error::CoreError::Other))
             .await?;
+    let downloads = &s.config.modules.downloads;
     let items = rows
         .into_iter()
         .map(|r| {
             let program = s.plugins.programs.running(&r.identity);
             PluginView {
-                waiting: s.config.modules.downloads.waiting(&r.module),
+                waiting: downloads.waiting(&r.module),
                 providers: model
                     .feed_providers
                     .values()
@@ -81,6 +86,10 @@ async fn list(State(s): State<SharedState>) -> ApiResult<Json<PluginList>> {
                         at: crate::util::ts(&at),
                         message,
                     }),
+                built_in: downloads
+                    .has_built_in(&r.module)
+                    .then(|| picket_api::release_version().to_owned()),
+                set_aside: downloads.plugin(&r.module).is_none(),
                 module: r.module,
                 removed: r.removed,
                 kind: "download".into(),
@@ -111,6 +120,13 @@ async fn log(State(s): State<SharedState>, ApiPath(module): ApiPath<String>) -> 
     Ok(Json(PluginLog {
         lines: program.map(|p| p.log()).unwrap_or_default(),
     }))
+}
+
+async fn built_in(
+    State(s): State<SharedState>,
+    ApiPath(module): ApiPath<String>,
+) -> ApiResult<Json<super::go_back::GoBack>> {
+    Ok(Json(super::go_back::look(&s, &module).await?))
 }
 
 /// What an upload begins with. A refusal before the file is sent can be read; one while it is sent often
@@ -339,8 +355,8 @@ async fn cancel(
 #[serde(deny_unknown_fields)]
 pub struct Removal {
     pub password: String,
-    /// The ids of the providers that the person was told of: they wait from then on. Another one that uses
-    /// the plugin stops the removal.
+    /// The ids of the providers that the person was told of. Another one stops the removal. They wait from then
+    /// on; if the module is built in too, they are those whose secrets go to another host.
     #[serde(default)]
     pub providers: Vec<String>,
 }
@@ -396,6 +412,10 @@ pub fn routes() -> Routes {
             log,
         )
         .route(
+            Op::get("/plugins/{module}/built-in", "getPluginGoBack", "What going back to the built-in module of this name does", "feeds").ok::<super::go_back::GoBack>(),
+            built_in,
+        )
+        .route(
             Op::post(
                 "/plugin-uploads",
                 "beginPluginUpload",
@@ -442,20 +462,20 @@ pub fn routes() -> Routes {
             )
             .no_content()
             .err("404", ENDED)
-            .err("409", "`plugin_refuses`: it refuses the settings of a provider that changed since. `configuration_changed`: the configuration kept changing. Nothing changed."),
+            .err("409", "`plugin_refuses`: it refuses the settings of a provider that changed since. `configuration_changed`: the configuration kept changing, or the secrets of a provider would go to another host now, which the answer to the file didn't say. Nothing changed."),
             install,
         )
         .route(
             Op::delete(
                 "/plugins/{module}",
                 "removePlugin",
-                "Remove a plugin. The providers that use it keep their settings and feeds, and wait for it",
+                "Remove a plugin. The providers that use it keep their settings and feeds, and wait for it. If the module is built in too, that one runs again instead",
                 "feeds",
             )
             .body::<Removal>()
             .no_content()
             .err("403", WRONG)
-            .err("409", "`in_use`: a provider that `providers` doesn't name uses it. Nothing changed.")
+            .err("409", "`in_use`: a provider that `providers` doesn't name uses it. Nothing changed. `built_in_refuses`: the built-in module refuses the settings of a provider, and why. `configuration_changed`: the secrets of a provider that `providers` doesn't name would go to another host. Nothing changed.")
             .err("429", LIMIT),
             remove,
         )

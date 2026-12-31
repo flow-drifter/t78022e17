@@ -931,6 +931,8 @@ pub fn write_feed_provider(
     p: &FeedProviderDef,
 ) -> Result<()> {
     let (plugin_identity, plugin_answer) = crate::modules::plugins::row_of(modules, p)?;
+    // Whether the plugin read the provider last, and from where, counts until the built-in module takes over.
+    let waits = modules.downloads.waiting(&p.module).is_some();
     tx.execute(
         "INSERT INTO feed_providers(id, name, enabled, system, module, config_json, trigger_json, files_json, exclude_json, proxy_id,
             trust_store_id, preset_json, intent_json, plugin_identity, plugin_answer_json)
@@ -939,9 +941,9 @@ pub fn write_feed_provider(
             config_json = excluded.config_json, trigger_json = excluded.trigger_json, files_json = excluded.files_json,
             exclude_json = excluded.exclude_json, proxy_id = excluded.proxy_id, trust_store_id = excluded.trust_store_id,
             preset_json = excluded.preset_json, intent_json = excluded.intent_json,
-            plugin_identity = CASE WHEN module = excluded.module AND config_json = excluded.config_json
+            plugin_identity = CASE WHEN module = excluded.module AND (config_json = excluded.config_json OR ?16)
                 THEN plugin_identity ELSE excluded.plugin_identity END,
-            plugin_answer_json = CASE WHEN module = excluded.module AND config_json = excluded.config_json
+            plugin_answer_json = CASE WHEN module = excluded.module AND (config_json = excluded.config_json OR ?16)
                 THEN plugin_answer_json ELSE excluded.plugin_answer_json END",
         params![
             p.id,
@@ -959,6 +961,7 @@ pub fn write_feed_provider(
             to_json(&super::feed_live::stored_of_provider(p))?,
             plugin_identity,
             plugin_answer,
+            waits,
         ],
     )?;
     tx.execute(

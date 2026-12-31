@@ -15,7 +15,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{Value, json};
 
 use super::Catalogues;
-use super::programs::Programs;
+use super::built_in::{self, Decision, Later};
+use super::programs::{Fault, Programs};
+use crate::config::feed_live;
 use crate::config::model::{FeedProviderDef, Model};
 use crate::config::validate::{Issue, Severity};
 use crate::error::{CoreError, CoreResult};
@@ -71,41 +73,73 @@ pub fn with_stored(
     conn: &Connection,
     modules: &Catalogues,
     programs: Option<&Programs>,
+    now: jiff::Timestamp,
 ) -> Result<Catalogues> {
-    let out = modules.as_of_now();
-    for row in rows(conn)? {
-        let Row { module, identity, .. } = &row;
-        let formats = row.description.as_ref().map_or(&[][..], |d| &d.formats);
-        let (answers, whole) = answers(conn, module, identity, formats)?;
-        let runner = if row.description.is_none() || !whole {
-            tracing::warn!(module, "what core stored of a plugin is damaged");
-            Err(format!(
-                "what core stored of the plugin {module:?} is damaged: upload it again"
-            ))
-        } else {
-            find(&row, programs)
-        };
-        let described = row.description.clone().unwrap_or_else(|| undescribed(module));
-        let plugin = Plugin::new(identity.clone(), described, answers, runner);
-        if let Err(error) = out.downloads.set_plugin(Arc::new(plugin)) {
-            tracing::warn!(module, error, "a stored plugin is left out");
-        }
-    }
-    Ok(out)
+    Ok(stored(conn, modules, programs, now)?.0)
 }
 
-fn find(row: &Row, programs: Option<&Programs>) -> Result<Arc<dyn Runner>, String> {
+/// [`with_stored`], and what was decided about plugins with the name of a built-in module.
+pub fn stored(
+    conn: &Connection,
+    modules: &Catalogues,
+    programs: Option<&Programs>,
+    now: jiff::Timestamp,
+) -> Result<(Catalogues, Vec<Decision>)> {
+    let out = modules.as_of_now();
+    let mut decisions = Vec::new();
+    for row in rows(conn)? {
+        let (module, identity) = (&row.module, &row.identity);
+        let formats = row.description.as_ref().map_or(&[][..], |d| &d.formats);
+        let (answers, whole) = answers(conn, module, identity, formats)?;
+        let program = find(&row, programs);
+        let later = match &program {
+            Err(fault) if fault.may_pass => Later::Read,
+            Ok(_) if row.description.is_some() && !whole => Later::Ask,
+            _ => Later::Never,
+        };
+        let runner = match program {
+            Ok(_) if row.description.is_none() || !whole => {
+                tracing::warn!(module, "what core stored of a plugin is damaged");
+                Err(format!(
+                    "what core stored of the plugin {module:?} is damaged: upload it again"
+                ))
+            }
+            program => program.map_err(|fault| fault.why),
+        };
+        let described = row.description.clone().unwrap_or_else(|| undescribed(module));
+        let mut plugin = Plugin::new(identity.clone(), described, answers, runner);
+        if out.downloads.has_built_in(module) {
+            let (runs, decision) = built_in::at_start(conn, &out, row, plugin, later, now)?;
+            decisions.extend(decision);
+            match runs {
+                Some(runs) => plugin = runs,
+                None => continue,
+            }
+        }
+        let plugin = Arc::new(plugin);
+        if let Err(error) = out.downloads.set_plugin(plugin.clone()) {
+            tracing::warn!(module = plugin.id(), error, "a stored plugin is left out");
+        }
+    }
+    Ok((out, decisions))
+}
+
+fn find(row: &Row, programs: Option<&Programs>) -> Result<Arc<dyn Runner>, Fault> {
     let module = &row.module;
     if row.removed {
-        return Err(removed(module));
+        return Err(Fault::lasting(removed(module)));
     }
-    let programs = programs.ok_or_else(|| format!("the plugin {module:?} doesn't run here"))?;
+    let programs =
+        programs.ok_or_else(|| Fault::lasting(format!("the plugin {module:?} doesn't run here")))?;
     match programs.find(&row.identity, row.protocol) {
         Ok(program) => Ok(program),
-        Err(why) => Err(format!(
-            "the plugin {module:?} can't run: {why} (version {}, {})",
-            row.version, row.file_name
-        )),
+        Err(Fault { why, may_pass }) => Err(Fault {
+            why: format!(
+                "the plugin {module:?} can't run: {why} (version {}, {})",
+                row.version, row.file_name
+            ),
+            may_pass,
+        }),
     }
 }
 
@@ -115,7 +149,7 @@ pub fn removed(module: &str) -> String {
 }
 
 /// A column's text as it is: SQLite keeps text that isn't UTF-8 too.
-fn bytes(r: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Vec<u8>> {
+pub(super) fn bytes(r: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Vec<u8>> {
     use rusqlite::types::ValueRef::{Blob, Text};
     Ok(match r.get_ref(column)? {
         Text(b) | Blob(b) => b.to_vec(),
@@ -224,6 +258,15 @@ pub fn check_save(tx: &Transaction<'_>, before: &Model, after: &Model, id: &str)
         return Ok(());
     }
     let refused = match plugin.waiting() {
+        // So that it can take over: with settings that only the plugin has it can't.
+        Some(why) if after.modules.downloads.has_built_in(&p.module) => {
+            let own = after.modules.as_of_now();
+            own.downloads.remove_plugin(&p.module);
+            feed_live::resolve_provider_definition(&own, p)
+                .and_then(|p| own.downloads.normalize(&p.module, &p.config))
+                .err()
+                .map(|e| format!("{why}. Picket's own version can't take these settings either: {e}"))
+        }
         Some(why) => Some(format!("{why}: its settings can't be changed until it is back")),
         None => plugin.normalize_config(&p.config).err(),
     };

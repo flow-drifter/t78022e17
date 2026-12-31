@@ -878,7 +878,7 @@ fn edges_add(
     let opts = crate::db::DbOptions::core(data_dir);
     let mut conn =
         crate::db::open_connection(&opts, 2048).map_err(|e| ExitError::new(1, format!("{e:#}")))?;
-    let modules = &crate::modules::plugins::with_stored(&conn, modules, None)
+    let modules = &crate::modules::plugins::with_stored(&conn, modules, None, crate::clock::host_now())
         .map_err(|e| ExitError::new(1, format!("{e:#}")))?;
     let body = edge;
     let out = crate::config::store::with_tx(&mut conn, |tx| {

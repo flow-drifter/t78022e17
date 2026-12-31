@@ -4939,6 +4939,29 @@ export type FwMode = 'enforce' | 'monitor' | 'off';
 export type Gap = 'dropped' | 'restarted';
 
 /**
+ * What going back to the built-in module does.
+ */
+export type GoBack = {
+    changed: Array<Changed>;
+    /**
+     * Those that read from another host then. What `secrets` names can go there.
+     */
+    moved: Array<Moved>;
+    /**
+     * The providers that use the module.
+     */
+    providers: Array<Named>;
+    /**
+     * Those whose settings the built-in module refuses: as long as there is one, there is no way back.
+     */
+    refused: Array<Said>;
+    /**
+     * Core's release, which is the built-in module's version.
+     */
+    version: string;
+};
+
+/**
  * One governing profile evaluated for a temporary allow request.
  */
 export type GoverningProfile = {
@@ -7061,6 +7084,10 @@ export type Modes = {
  */
 export type ModuleInfo = {
     /**
+     * Picket has a module of this name itself. With `plugin`, a plugin is in its place.
+     */
+    built_in: boolean;
+    /**
      * The `Config` JSON Schema (the UI renders the provider form from it).
      */
     config_schema: unknown;
@@ -7070,6 +7097,11 @@ export type ModuleInfo = {
      * `suricata`, else `adblock`.
      */
     default_feed: unknown;
+    /**
+     * The settings that only this plugin has, and not the built-in module in whose place it is. As long as a
+     * provider sets one, there is no way back.
+     */
+    extra_settings: Array<string>;
     /**
      * Each provider's one file, for a module whose providers have exactly one (`http`'s
      * `response`): a new provider's `files` entry names it with its feed's settings.
@@ -8059,6 +8091,10 @@ export type PluginLog = {
  */
 export type PluginView = {
     /**
+     * Core's release, if Picket has a module of this name itself: removing the plugin goes back to that.
+     */
+    built_in?: string | null;
+    /**
      * The name of the file that was uploaded.
      */
     file_name: string;
@@ -8076,6 +8112,10 @@ export type PluginView = {
      * Its program was removed. It is listed while a provider names the module.
      */
     removed: boolean;
+    /**
+     * The built-in module runs, because the plugin's file couldn't be read when Core started.
+     */
+    set_aside: boolean;
     size: number;
     uploaded_at: string;
     version: string;
@@ -9616,8 +9656,8 @@ export type ReleaseState = {
 export type Removal = {
     password: string;
     /**
-     * The ids of the providers that the person was told of: they wait from then on. Another one that uses
-     * the plugin stops the removal.
+     * The ids of the providers that the person was told of. Another one stops the removal. They wait from then
+     * on; if the module is built in too, they are those whose secrets go to another host.
      */
     providers?: Array<string>;
 };
@@ -11439,6 +11479,10 @@ export type Summary = {
      */
     already_installed: boolean;
     /**
+     * Core's release, if Picket has a module of this name itself: the plugin takes its place.
+     */
+    built_in?: string | null;
+    /**
      * Those that get other settings, as its defaults differ. They are checked again at once.
      */
     changed: Array<Changed>;
@@ -11454,7 +11498,7 @@ export type Summary = {
      */
     moved: Array<Moved>;
     /**
-     * It has a lower version than the one it replaces.
+     * It has a lower version than the one that runs now.
      */
     older: boolean;
     /**
@@ -13003,7 +13047,7 @@ export type ListAlertsData = {
         /**
          * An alert kind.
          */
-        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'blocked_name_reached' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_name_reader_down' | 'edge_names_skipped' | 'edge_state_not_saved' | 'edge_update_result_unread' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_bundles_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_start_fallback' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profiles_lost' | 'unifi_version_unsupported' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'edge_ap_guard_deploy_failed' | 'edge_ap_guard_left_behind' | 'guard_missing' | 'network_cleanup_failed' | 'dns_redirect_repaired' | 'temporary_allow_refused' | 'dns_redirect_exposure' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'plugin_uploaded' | 'plugin_missing' | 'feed_down' | 'feed_files_failing' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_parser_replay' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'safety_check_incomplete' | 'lookup_provider_down' | 'lookup_provider_auth_failed' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'crosscheck_paused' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'possible_overblock' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
+        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'blocked_name_reached' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_name_reader_down' | 'edge_names_skipped' | 'edge_state_not_saved' | 'edge_update_result_unread' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_bundles_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_start_fallback' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profiles_lost' | 'unifi_version_unsupported' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'edge_ap_guard_deploy_failed' | 'edge_ap_guard_left_behind' | 'guard_missing' | 'network_cleanup_failed' | 'dns_redirect_repaired' | 'temporary_allow_refused' | 'dns_redirect_exposure' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'plugin_uploaded' | 'built_in_module' | 'plugin_missing' | 'feed_down' | 'feed_files_failing' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_parser_replay' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'safety_check_incomplete' | 'lookup_provider_down' | 'lookup_provider_auth_failed' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'crosscheck_paused' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'possible_overblock' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
         /**
          * Items per page (default 100, 1 to 500; else 400).
          */
@@ -19432,7 +19476,7 @@ export type InstallPluginErrors = {
      */
     404: Error;
     /**
-     * `plugin_refuses`: it refuses the settings of a provider that changed since. `configuration_changed`: the configuration kept changing. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `plugin_refuses`: it refuses the settings of a provider that changed since. `configuration_changed`: the configuration kept changing, or the secrets of a provider would go to another host now, which the answer to the file didn't say. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -19511,7 +19555,7 @@ export type RemovePluginErrors = {
      */
     403: Error;
     /**
-     * `in_use`: a provider that `providers` doesn't name uses it. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `in_use`: a provider that `providers` doesn't name uses it. Nothing changed. `built_in_refuses`: the built-in module refuses the settings of a provider, and why. `configuration_changed`: the secrets of a provider that `providers` doesn't name would go to another host. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -19538,6 +19582,37 @@ export type RemovePluginResponses = {
 };
 
 export type RemovePluginResponse = RemovePluginResponses[keyof RemovePluginResponses];
+
+export type GetPluginGoBackData = {
+    body?: never;
+    path: {
+        module: string;
+    };
+    query?: never;
+    url: '/api/ui/v1/plugins/{module}/built-in';
+};
+
+export type GetPluginGoBackErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type GetPluginGoBackError = GetPluginGoBackErrors[keyof GetPluginGoBackErrors];
+
+export type GetPluginGoBackResponses = {
+    /**
+     * Success
+     */
+    200: GoBack;
+};
+
+export type GetPluginGoBackResponse = GetPluginGoBackResponses[keyof GetPluginGoBackResponses];
 
 export type GetPluginLogData = {
     body?: never;
@@ -23436,6 +23511,7 @@ export interface components {
     FwGranularity: FwGranularity;
     FwMode: FwMode;
     Gap: Gap;
+    GoBack: GoBack;
     GoverningProfile: GoverningProfile;
     GrantAllowState: GrantAllowState;
     GrantAnswer: GrantAnswer;
@@ -23995,6 +24071,7 @@ export interface operations {
   installPlugin: { method: "POST"; data: InstallPluginData; response: InstallPluginResponse };
   listPlugins: { method: "GET"; data: ListPluginsData; response: ListPluginsResponse };
   removePlugin: { method: "DELETE"; data: RemovePluginData; response: RemovePluginResponse };
+  getPluginGoBack: { method: "GET"; data: GetPluginGoBackData; response: GetPluginGoBackResponse };
   getPluginLog: { method: "GET"; data: GetPluginLogData; response: GetPluginLogResponse };
   previewQuery: { method: "POST"; data: PreviewQueryData; response: PreviewQueryResponse };
   resolveProfileDraft: { method: "POST"; data: ResolveProfileDraftData; response: ResolveProfileDraftResponse };

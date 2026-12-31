@@ -276,6 +276,16 @@ fn invalidate_provider_source(
     Ok(())
 }
 
+pub(super) fn check_in_full(tx: &Transaction<'_>, m: &Model, id: &str) -> Result<()> {
+    let mut set_off = Vec::new();
+    invalidate_provider_source(tx, id, false, &mut set_off)?;
+    new_list_gen(tx, id, &mut set_off)?;
+    for f in m.feeds.values().filter(|f| f.provider.as_deref() == Some(id)) {
+        invalidate_feed_source(tx, &f.id, &mut set_off)?;
+    }
+    Ok(())
+}
+
 fn new_route_gen(tx: &Transaction<'_>, id: &str, set_off: &mut Vec<SetOff>) -> Result<()> {
     tx.execute(
         "UPDATE feed_provider_state SET proxy_gen = proxy_gen + 1 WHERE provider_id = ?1",

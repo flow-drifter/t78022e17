@@ -383,6 +383,19 @@ pub fn kept_source(
     next
 }
 
+/// Has a plugin say what it makes of the provider that `body` would create: a transaction that creates it can't
+/// ask. A built-in module needs no such thing.
+pub async fn ask_about(modules: &crate::modules::Catalogues, body: &Value) {
+    let (managed, stored) = split_provider(body);
+    if let Ok((def, _, _)) = resolve_provider(modules, &managed, &stored) {
+        let question = picket_download::plugin::Question {
+            module: def.module,
+            config: def.config,
+        };
+        modules.downloads.ask(&[question]).await;
+    }
+}
+
 /// The host a provider's config sends its requests to, as far as its module's location says.
 pub fn destination(modules: &crate::modules::Catalogues, p: &FeedProviderDef) -> String {
     let location = modules

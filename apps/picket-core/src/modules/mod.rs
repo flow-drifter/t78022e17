@@ -1,4 +1,5 @@
 //! Provider catalogues selected when starting a core, with the plugins core knows ([`plugins`]).
+pub mod built_in;
 pub mod download;
 pub mod lookup;
 pub mod plugins;

@@ -9,11 +9,12 @@
 //! 3. The registry changes on the database's writer right after the commit, so that no save comes between
 //!    the two. Checks under way end with the program they began with.
 
-use std::collections::{BTreeSet, HashMap};
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use picket_download::process::{Described, PROTOCOL};
-use picket_download::{ConfigDescription, DownloadModule, Plugin, Runner};
+use picket_download::{ConfigDescription, DownloadModule, Plugin, Registry, Runner};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
@@ -22,6 +23,7 @@ use crate::config::model::{FeedProviderDef, Model, secret_refs_in};
 use crate::config::{Actor, EntityKind, Issue, feed_live, validate};
 use crate::error::{CoreError, CoreResult};
 use crate::modules::Catalogues;
+use crate::modules::built_in;
 use crate::modules::plugins::removed;
 use crate::modules::programs::Installed;
 use crate::state::SharedState;
@@ -70,7 +72,7 @@ pub struct Setting {
     pub new: Value,
 }
 
-fn settings(old: &Value, new: &Value) -> Vec<Setting> {
+pub fn settings(old: &Value, new: &Value) -> Vec<Setting> {
     let keys: BTreeSet<&String> = [old, new]
         .into_iter()
         .filter_map(Value::as_object)
@@ -100,9 +102,9 @@ pub struct Moved {
     pub secrets: Vec<String>,
 }
 
-fn moved(provider: &Named, from: &str, said: &ConfigDescription, kept: Vec<String>) -> Option<Moved> {
-    let to = feed_live::host_of(said.location.clone());
-    let mut secrets = secret_refs_in(&said.config);
+/// `kept`: the names of the secrets that the module stored itself.
+pub fn moved(provider: &Named, from: &str, to: String, config: &Value, kept: Vec<String>) -> Option<Moved> {
+    let mut secrets = secret_refs_in(config);
     secrets.extend(kept);
     secrets.sort();
     secrets.dedup();
@@ -136,6 +138,7 @@ pub struct Plan {
 /// What the build says of `config`, about that very form of it.
 async fn answer(plugin: &Plugin, config: &Value) -> Result<ConfigDescription, String> {
     plugin.describe(config).await;
+    plugin.keep(config);
     let normal = plugin.normalize_config(config);
     plugin.forget_refusal(config);
     normal?;
@@ -147,7 +150,7 @@ async fn answer(plugin: &Plugin, config: &Value) -> Result<ConfigDescription, St
 
 /// What the configuration's own rules have against `after`, by provider, that they didn't have before: a
 /// save would be refused for it, or the next start.
-fn broken(before: &Model, after: &Model, module: &str, now: jiff::Timestamp) -> Vec<Said> {
+pub fn broken(before: &Model, after: &Model, module: &str, now: jiff::Timestamp) -> Vec<Said> {
     let of_provider = |i: Issue| {
         let feed = after.feeds.get(&i.id).filter(|_| i.entity == "feed");
         let id = feed.and_then(|f| f.provider.as_ref()).unwrap_or(&i.id);
@@ -202,20 +205,9 @@ pub async fn plan(
         refused: vec![],
     };
     let id = module.id.clone();
-    let mut kept_secrets: HashMap<String, Vec<String>> = state
+    let mut kept_secrets = state
         .db
-        .read(move |c| {
-            let mut st = c.prepare(
-                "SELECT p.id, s.name FROM provider_secrets s JOIN feed_providers p ON p.id = s.provider_id
-                 WHERE p.module = ?1",
-            )?;
-            let mut names = HashMap::<_, Vec<_>>::new();
-            for row in st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))? {
-                let (provider, name) = row?;
-                names.entry(provider).or_default().push(name);
-            }
-            Ok::<_, CoreError>(names)
-        })
+        .read(move |c| built_in::kept_secrets(c, &id).map_err(CoreError::Other))
         .await?;
     let providers: Vec<&FeedProviderDef> = model
         .feed_providers
@@ -280,8 +272,9 @@ pub async fn plan(
         };
         let from = feed_live::destination(&state.config.modules, p);
         let kept = kept_secrets.remove(&p.id).unwrap_or_default();
-        plan.moved
-            .extend(moved(&named, &from, next.as_ref().unwrap_or(&stays), kept));
+        let said = next.as_ref().unwrap_or(&stays);
+        let to = feed_live::host_of(said.location.clone());
+        plan.moved.extend(moved(&named, &from, to, &said.config, kept));
         answers.push(stays);
         if let Some(said) = next {
             plan.changed.push(Changed {
@@ -301,6 +294,28 @@ pub async fn plan(
     Ok(plan)
 }
 
+/// How `version` compares with what has the module now: the plugin in version `installed`, or the built-in
+/// module, which has Core's. The outer `None`: there is none yet.
+#[expect(clippy::option_option, reason = "no module, or a version that has no order")]
+fn compared(
+    version: &str,
+    installed: Option<&str>,
+    modules: &Registry,
+    module: &str,
+) -> Option<Option<Ordering>> {
+    let core = picket_api::release_version();
+    let now = match modules.plugin(module) {
+        Some(_) => installed,
+        None => modules.has_built_in(module).then_some(core),
+    };
+    Some(picket_version::compare_versions(version, now?))
+}
+
+/// Whether `version` is lower than that.
+pub fn is_older(version: &str, installed: Option<&str>, modules: &Registry, module: &str) -> bool {
+    compared(version, installed, modules, module) == Some(Some(Ordering::Less))
+}
+
 /// The uploaded file behind a plan.
 #[derive(Clone, Debug)]
 pub struct Upload {
@@ -308,19 +323,43 @@ pub struct Upload {
     pub described: Described,
     pub file_name: String,
     pub size: u64,
+    /// The providers whose secrets go to another host with it, as somebody was told.
+    pub told: Vec<String>,
 }
 
-/// Puts `installed` in the place of what runs the module now.
+/// The first provider whose secrets would go to another host, and which isn't among those that somebody was
+/// `told` of.
+pub fn untold<'a>(moved: &'a [Moved], told: &[String]) -> Option<&'a Moved> {
+    let mut sending = moved.iter().filter(|m| !m.secrets.is_empty());
+    sending.find(|m| !told.contains(&m.provider.id))
+}
+
+pub fn named_host(host: &str) -> &str {
+    if host.is_empty() { "an unknown host" } else { host }
+}
+
+/// Puts `installed` in the place of what runs the module now. Without an `actor`, it only takes back the
+/// place that its row says it has.
 pub async fn install(
     state: &SharedState,
     upload: &Upload,
     installed: Arc<Installed>,
-    actor: &Actor,
+    actor: Option<&Actor>,
 ) -> CoreResult<Plan> {
     for _ in 0..PLANS {
         let plan = plan(state, &upload.identity, &upload.described, installed.clone()).await?;
         if let Some(said) = plan.refused.first() {
             return Err(refused(said));
+        }
+        if let Some(m) = untold(&plan.moved, &upload.told) {
+            return Err(CoreError::ConflictCode(
+                "configuration_changed",
+                format!(
+                    "with the plugin, {:?} would send its secrets to {} now: upload it again to agree to that",
+                    m.provider.name,
+                    named_host(&m.to)
+                ),
+            ));
         }
         if commit(state, &plan, upload, actor).await? {
             state.feeds.reload(state).await;
@@ -344,10 +383,15 @@ pub fn refused(said: &Said) -> CoreError {
 }
 
 /// Stores the plan and changes the registry; `false`, with nothing changed, if the configuration did since.
-async fn commit(state: &SharedState, plan: &Plan, upload: &Upload, actor: &Actor) -> CoreResult<bool> {
+async fn commit(
+    state: &SharedState,
+    plan: &Plan,
+    upload: &Upload,
+    actor: Option<&Actor>,
+) -> CoreResult<bool> {
     let now = state.clock.now();
     let (revision, plugin, changed) = (plan.revision, plan.plugin.clone(), plan.configs.clone());
-    let (upload, actor, alerts) = (upload.clone(), actor.clone(), state.alerts.clone());
+    let (upload, actor, alerts) = (upload.clone(), actor.cloned(), state.alerts.clone());
     let old = state.config.modules.as_of_now();
     let registry = state.config.modules.downloads.clone();
     let (after_commit, noted) = (plan.plugin.clone(), alerts.clone());
@@ -366,18 +410,46 @@ async fn commit(state: &SharedState, plan: &Plan, upload: &Upload, actor: &Actor
                     .downloads
                     .set_plugin(plugin.clone())
                     .map_err(CoreError::Invalid)?;
-                let replaced = write_row(tx, &upload, now)?;
-                store(tx, now, &actor, &before, &mut after, &plugin, changed).map_err(CoreError::Other)?;
                 let d = &upload.described;
-                let diff = json!({
-                    "op": if replaced.is_some() { "update" } else { "create" },
-                    "version": d.version, "replaces": replaced, "file": upload.file_name,
-                    "blake3": upload.identity,
-                });
-                journal(tx, now, &actor, &d.module.id, diff)?;
-                crate::config::change::bump_revision(tx)?;
+                let (version, module) = (&d.version, &d.module.id);
+                let had: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT version, identity FROM plugins WHERE module = ?1",
+                        [module],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let names_it = had
+                    .as_ref()
+                    .is_some_and(|(_, identity)| *identity == upload.identity);
+                if actor.is_none() && (!names_it || old.downloads.plugin(module).is_some()) {
+                    // Somebody installed another build, or removed this one.
+                    return Err(CoreError::NotFound(format!("the plugin {module:?} has changed")));
+                }
+                let installed = had.as_ref().map(|(version, _)| version.as_str());
+                let same = names_it && old.downloads.plugin(module).is_some();
+                let compared = compared(version, installed, &old.downloads, module);
                 let mut changes = Changes::default();
-                alerts.raise_in(tx, &uploaded(&upload), &mut changes)?;
+                if let Some(actor) = &actor {
+                    let replaced = write_row(tx, &upload, now)?;
+                    let diff = json!({
+                        "op": if replaced.is_some() { "update" } else { "create" },
+                        "version": version, "replaces": replaced, "file": upload.file_name,
+                        "blake3": upload.identity,
+                    });
+                    journal(tx, now, actor, module, diff)?;
+                    alerts.raise_in(tx, &uploaded(&upload), &mut changes)?;
+                }
+                let actor = actor.unwrap_or_else(Actor::system);
+                store(tx, now, &actor, &before, &mut after, &plugin, changed).map_err(CoreError::Other)?;
+                if !same && compared.is_some_and(|c| c != Some(Ordering::Greater)) {
+                    // What ran before may have remembered what this one can't read.
+                    for p in after.feed_providers.values().filter(|p| p.module == *module) {
+                        crate::config::change::check_in_full(tx, &after, &p.id).map_err(CoreError::Other)?;
+                    }
+                }
+                crate::config::change::bump_revision(tx)?;
+                built_in::decided(tx, &alerts, &d.module.id, &mut changes).map_err(CoreError::Other)?;
                 Ok(Some(changes))
             },
             move |done| {
@@ -482,14 +554,183 @@ pub fn journal(
     Ok(())
 }
 
-/// Removes the program of `module`. Its providers wait from now on: `expected` are those that the person
-/// was told of, and any other one stops the removal.
+/// What a start leaves for later, as the plugins have to be asked for it.
+pub async fn after_start(state: SharedState) {
+    take_back(&state).await;
+    follow_presets(&state).await;
+}
+
+/// Plugins that a built-in module stands in for get their place back, once they have said what they make of
+/// its providers.
+async fn take_back(state: &SharedState) {
+    let downloads = &state.config.modules.downloads;
+    let rows = state.db.read(crate::modules::plugins::rows).await;
+    let rows = rows.unwrap_or_else(|e| {
+        tracing::warn!(error = %format!("{e:#}"), "cannot read which plugins wait for their place");
+        vec![]
+    });
+    for row in rows {
+        let aside = downloads.has_built_in(&row.module) && downloads.plugin(&row.module).is_none();
+        let (true, Some(module)) = (aside && built_in::goes_first(&row), row.description.clone()) else {
+            continue;
+        };
+        let (programs, identity, protocol) =
+            (state.plugins.programs.clone(), row.identity.clone(), row.protocol);
+        // Still not to be read, or removed by now: nothing is new.
+        let Ok(Ok(program)) = tokio::task::spawn_blocking(move || programs.find(&identity, protocol)).await
+        else {
+            continue;
+        };
+        let upload = Upload {
+            identity: row.identity.clone(),
+            described: Described {
+                module,
+                version: row.version.clone(),
+            },
+            file_name: row.file_name.clone(),
+            size: row.size,
+            told: vec![],
+        };
+        // Without the lock on changes, as a plugin can take its time: the commit looks whether the row still
+        // names this build.
+        let why = match install(state, &upload, program, None).await {
+            Ok(_) => {
+                tracing::info!(module = row.module, "a plugin has its place back");
+                continue;
+            }
+            Err(CoreError::NotFound(_)) => continue,
+            Err(why) => why,
+        };
+        tracing::warn!(module = row.module, error = %why, "a plugin doesn't get its place back");
+        let alerts = state.alerts.clone();
+        let told = state.db.write(move |c| {
+            let tx = c.transaction()?;
+            let mut changes = Changes::default();
+            built_in::tell(&tx, &alerts, &row, "meanwhile", &why.to_string(), &mut changes)?;
+            tx.commit()?;
+            alerts.committed(&changes);
+            alerts.announce(changes);
+            Ok::<_, anyhow::Error>(())
+        });
+        if let Err(e) = told.await {
+            tracing::warn!(error = %format!("{e:#}"), "cannot store why a plugin doesn't get its place back");
+        }
+    }
+}
+
+/// This release may have other presets than the one before it. Where a built-in module runs, the start
+/// brings its providers in line. A plugin in the place of one has to be asked first.
+async fn follow_presets(state: &SharedState) {
+    let downloads = &state.config.modules.downloads;
+    for id in downloads
+        .ids()
+        .into_iter()
+        .filter(|id| downloads.has_built_in(id))
+    {
+        let mut done = Ok(false);
+        for _ in 0..PLANS {
+            // Again each time: somebody can have installed another build, or gone back.
+            let Some(plugin) = downloads.plugin(&id).filter(|p| p.waiting().is_none()) else {
+                done = Ok(true);
+                break;
+            };
+            done = follow(state, &plugin).await;
+            if !matches!(done, Ok(false)) {
+                break;
+            }
+        }
+        let error = match done {
+            Ok(true) => continue,
+            Ok(false) => "the configuration kept changing".to_owned(),
+            Err(e) => e.to_string(),
+        };
+        tracing::warn!(
+            module = id,
+            error,
+            "cannot bring a plugin's providers in line with this release's presets"
+        );
+    }
+}
+
+/// `false`, with nothing changed, if the configuration did meanwhile.
+async fn follow(state: &SharedState, plugin: &Arc<Plugin>) -> CoreResult<bool> {
+    let (model, revision) = state.config.model_at_revision().await?;
+    let mut after = model.clone();
+    let mut changed = Vec::new();
+    let id = plugin.id().to_owned();
+    let kept = state.db.read(move |c| built_in::kept_secrets(c, &id));
+    let mut kept = kept.await.map_err(CoreError::Other)?;
+    for p in model.feed_providers.values().filter(|p| p.module == plugin.id()) {
+        let Ok(next) = feed_live::resolve_provider_definition(&model.modules, p) else {
+            continue;
+        };
+        if next.config == p.config {
+            continue;
+        }
+        let refused = match answer(plugin, &next.config).await {
+            Err(reason) => Some(reason),
+            Ok(said) if said.config == p.config => continue,
+            Ok(said) => {
+                let from = feed_live::destination(&model.modules, p);
+                let to = feed_live::host_of(said.location);
+                let kept = kept.remove(&p.id).unwrap_or_default();
+                let move_ = moved(&Named::of(p), &from, to, &said.config, kept);
+                let next = FeedProviderDef {
+                    config: said.config,
+                    ..next
+                };
+                if untold(move_.as_slice(), &[]).is_some() {
+                    Some(feed_live::MOVED_CREDENTIALS.to_owned())
+                } else {
+                    changed.push((Named::of(p), next.config.clone()));
+                    after.feed_providers.insert(p.id.clone(), next);
+                    let why = broken(&model, &after, plugin.id(), state.clock.now()).pop();
+                    if why.is_some() {
+                        after.feed_providers.insert(p.id.clone(), p.clone());
+                        changed.pop();
+                    }
+                    why.map(|w| w.reason)
+                }
+            }
+        };
+        if let Some(reason) = refused {
+            tracing::warn!(provider = %p.id, reason, "a feed provider keeps its last definition");
+        }
+    }
+    if changed.is_empty() {
+        return Ok(true);
+    }
+    let (now, plugin) = (state.clock.now(), plugin.clone());
+    let change = move |tx: &Transaction<'_>| {
+        let current = crate::config::store::revision(tx)? == revision;
+        if current {
+            let mut after = model.clone();
+            store(tx, now, &Actor::system(), &model, &mut after, &plugin, changed)
+                .map_err(CoreError::Other)?;
+            crate::config::change::bump_revision(tx)?;
+        }
+        Ok(current)
+    };
+    let stored = state.config.change_settings(change, |_| Ok(())).await?;
+    if stored {
+        state.feeds.reload(state).await;
+    }
+    Ok(stored)
+}
+
+/// Removes the program of `module`. If the module is built in too, that one takes over
+/// ([`super::go_back`]). Else its providers wait from now on. `expected` are those that the person was told
+/// of: that they will wait, or that their secrets go to another host. Any other one stops the removal.
 pub async fn remove(
     state: &SharedState,
     module: &str,
     expected: &[String],
     actor: &Actor,
 ) -> CoreResult<Vec<Named>> {
+    if state.config.modules.downloads.has_built_in(module) {
+        super::go_back::go_back(state, module, expected, actor).await?;
+        return Ok(vec![]);
+    }
     let now = state.clock.now();
     let modules = state.config.modules.clone();
     let registry = state.config.modules.downloads.clone();
@@ -584,11 +825,9 @@ mod tests {
             name: "The list".into(),
         };
         let move_of = |from: &str, to: &str, config: Value, kept: &[&str]| {
-            let said = json!({"config": config, "location": to, "epoch_key": "", "pause_scope": "",
-                "can_list": false, "fixed_file": null, "default_files": []});
-            let said = serde_json::from_value(said).unwrap();
             let kept = kept.iter().map(|k| (*k).to_owned()).collect();
-            moved(&provider, from, &said, kept).map(|m| (m.from, m.to, m.secrets))
+            moved(&provider, from, feed_live::host_of(to.to_owned()), &config, kept)
+                .map(|m| (m.from, m.to, m.secrets))
         };
         let keyed = || json!({"key": "${secret:key}"});
         let found = |from: &str, to: &str, secrets: &[&str]| {

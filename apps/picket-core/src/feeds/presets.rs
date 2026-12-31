@@ -446,9 +446,12 @@ fn id_of(v: &Value) -> CoreResult<String> {
 /// repository, case-insensitively, and the branch: the default branch when none is set, which no
 /// explicit branch matches, not even `HEAD`; `http`: the canonical URL). Names, credentials,
 /// headers and the selection are the admin's and never count.
+///
+/// Presets are of built-in modules. Theirs says it, also while a plugin is in its place, which would have to be
+/// asked first.
 pub fn same_source(reg: &picket_download::Registry, preset: &FeedProviderDef, cur: &FeedProviderDef) -> bool {
     cur.module == preset.module
-        && reg.get(&preset.module).is_some_and(|m| {
+        && reg.built_in(&preset.module).is_some_and(|m| {
             let key = m.epoch_key(&preset.config);
             !key.is_empty() && m.epoch_key(&cur.config) == key
         })
@@ -458,7 +461,7 @@ pub fn same_source(reg: &picket_download::Registry, preset: &FeedProviderDef, cu
 /// follows a branch, which.
 fn source_label(reg: &picket_download::Registry, p: &FeedProviderDef) -> String {
     let loc = reg
-        .get(&p.module)
+        .built_in(&p.module)
         .map(|m| m.location(&p.config))
         .filter(|l| !l.is_empty())
         .unwrap_or_else(|| "an unknown source".into());
@@ -746,6 +749,7 @@ pub async fn install(state: &SharedState, id: &str, actor: Actor) -> CoreResult<
         let (pv, a) = (install_body(p, pv), actor.clone());
         let def2 = def.clone();
         let modules = state.config.modules.clone();
+        crate::config::feed_live::ask_about(&modules, &pv).await;
         let bundle = p.bundle.clone();
         let clock = state.clock.clone();
         // One transaction: the intent, the provider, and the feeds that exist now in the bundle

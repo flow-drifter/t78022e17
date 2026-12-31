@@ -33,9 +33,17 @@ fn main() -> ExitCode {
         "gitlab" => plugin::main(picket_download_gitlab::Module, &version),
         "http" => plugin::main(picket_download_http::Module, &version),
         "misp" => plugin::main(picket_download_misp::Module, &version),
-        "versions" => {
+        "versions" | "versions_as_http" | "versions_as_dns" => {
             let number = version.split('.').next().and_then(|n| n.parse().ok());
-            plugin::main(versions::Module(number.unwrap_or(1)), &version)
+            let module = versions::Module {
+                number: number.unwrap_or(1),
+                id: match name.as_str() {
+                    "versions_as_http" => "http",
+                    "versions_as_dns" => "dns",
+                    _ => "versions",
+                },
+            };
+            plugin::main(module, &version)
         }
         "faulty" => plugin::main(faulty::Module, &version),
         other => faulty::without_the_sdk(other),

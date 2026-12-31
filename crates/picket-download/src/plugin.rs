@@ -184,6 +184,16 @@ impl Plugin {
         answers.bound();
     }
 
+    /// Keeps the answer for `config` as those of stored configurations are kept, for somebody who goes on
+    /// with it after more questions than [`MAX_ASKED`].
+    pub fn keep(&self, config: &Value) {
+        let mut answers = self.answers.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(Ok(d)) = answers.of(config) {
+            answers.stored.insert(d.config.clone(), d.clone());
+            answers.stored.insert(config.clone(), d);
+        }
+    }
+
     /// Asks again the next time: a refusal may have been the plugin's bad moment.
     pub fn forget_refusal(&self, config: &Value) {
         let mut answers = self.answers.write().unwrap_or_else(PoisonError::into_inner);

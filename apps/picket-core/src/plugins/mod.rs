@@ -7,6 +7,7 @@
 //! what was uploaded goes with it.
 
 pub mod api;
+pub mod go_back;
 pub mod switch;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -18,6 +19,7 @@ use picket_download::process::Program;
 
 use crate::config::Actor;
 use crate::error::{CoreError, CoreResult};
+use crate::modules::built_in::Decision;
 use crate::modules::programs::{Programs, check_program};
 use crate::state::SharedState;
 use crate::web::session::{Check, Key, Limits};
@@ -37,9 +39,11 @@ pub struct Summary {
     pub size: u64,
     /// The version it replaces.
     pub replaces: Option<String>,
+    /// Core's release, if Picket has a module of this name itself: the plugin takes its place.
+    pub built_in: Option<String>,
     /// This very file is installed and runs: there is nothing to do, and the permit is used up.
     pub already_installed: bool,
-    /// It has a lower version than the one it replaces.
+    /// It has a lower version than the one that runs now.
     pub older: bool,
     /// The providers that use the module.
     pub providers: Vec<Named>,
@@ -75,16 +79,24 @@ pub struct Plugins {
     permit: Mutex<Option<Permit>>,
     /// One change at a time.
     changing: tokio::sync::Mutex<()>,
+    /// What this start decided about plugins with the name of a built-in module, until it is stored.
+    decisions: Mutex<Vec<Decision>>,
 }
 
 impl Plugins {
-    pub fn new(allowed: bool, programs: Programs) -> Self {
+    pub fn new(allowed: bool, programs: Programs, decisions: Vec<Decision>) -> Self {
         Self {
             allowed,
             programs,
             permit: Mutex::default(),
             changing: tokio::sync::Mutex::default(),
+            decisions: Mutex::new(decisions),
         }
+    }
+
+    pub fn decisions(&self) -> Vec<Decision> {
+        let mut decisions = self.decisions.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut decisions)
     }
 
     pub fn allowed(&self) -> bool {
@@ -198,18 +210,17 @@ async fn look_at(state: &SharedState, file: StagedFile, file_name: String) -> Co
     let described = program.describe_module().await.map_err(unusable)?;
     let module = described.module.id.clone();
     let modules = &state.config.modules;
-    if modules.downloads.get(&module).is_some() && modules.downloads.plugin(&module).is_none()
-        || modules.lookups.get(&module).is_some()
-    {
+    if modules.lookups.get(&module).is_some() {
         return Err(unusable(format!(
-            "{module:?} is the name of a built-in module: give the plugin another one"
+            "{module:?} is the name of a built-in lookup module: give the plugin another one"
         )));
     }
-    let upload = Upload {
+    let mut upload = Upload {
         identity: file.blake3().to_owned(),
         described,
         file_name,
         size: file.size(),
+        told: vec![],
     };
     let id = module.clone();
     let row = state
@@ -217,14 +228,19 @@ async fn look_at(state: &SharedState, file: StagedFile, file_name: String) -> Co
         .read(move |c| crate::modules::plugins::rows(c).map_err(CoreError::Other))
         .await?
         .into_iter()
-        .find(|r| r.module == id && !r.removed);
+        .find(|r| r.module == id && !r.removed)
+        // Not one that the built-in module stands in for.
+        .filter(|_| modules.downloads.plugin(&module).is_some());
     let plan = switch::plan(state, &upload.identity, &upload.described, Arc::new(program)).await?;
     if let Some(said) = plan.refused.first() {
         return Err(switch::refused(said));
     }
+    let sending = plan.moved.iter().filter(|m| !m.secrets.is_empty());
+    upload.told = sending.map(|m| m.provider.id.clone()).collect();
     let version = &upload.described.version;
-    let numbers = picket_version::release_numbers;
-    let same = state.config.modules.downloads.waiting(&module).is_none()
+    let downloads = &state.config.modules.downloads;
+    let same = matches!(downloads.runnable(&module), Some(Ok(_)))
+        && downloads.plugin(&module).is_some()
         && row.as_ref().is_some_and(|r| r.identity == upload.identity);
     // Uploaded again, it repairs a file that was damaged since the start.
     let (programs, identity) = (state.plugins.programs.clone(), upload.identity.clone());
@@ -234,11 +250,16 @@ async fn look_at(state: &SharedState, file: StagedFile, file_name: String) -> Co
             .map_err(anyhow::Error::from)?;
     let summary = Summary {
         already_installed: whole,
-        older: row
-            .as_ref()
-            .and_then(|r| Some(numbers(version)? < numbers(&r.version)?))
-            .unwrap_or(false),
+        older: switch::is_older(
+            version,
+            row.as_ref().map(|r| r.version.as_str()),
+            downloads,
+            &module,
+        ),
         replaces: row.map(|r| r.version),
+        built_in: downloads
+            .has_built_in(&module)
+            .then(|| picket_api::release_version().to_owned()),
         module,
         version: version.clone(),
         file_name: upload.file_name.clone(),
@@ -271,14 +292,14 @@ pub async fn install(state: &SharedState, id: &str, session: &Key, actor: &Actor
     let installed = tokio::task::spawn_blocking(move || programs.adopt(file.path(), &identity))
         .await
         .map_err(anyhow::Error::from)??;
-    if let Err(e) = switch::install(state, &upload, installed.clone(), actor).await {
-        // It can fail after the commit too, and then this is the one that runs.
-        let downloads = &state.config.modules.downloads;
-        let runs = downloads.waiting(&module).is_none()
-            && downloads
-                .plugin(&module)
-                .is_some_and(|p| p.identity() == upload.identity);
-        if !runs {
+    if let Err(e) = switch::install(state, &upload, installed.clone(), Some(actor)).await {
+        // It can fail after the commit too, and the same build can have been there before. If that isn't
+        // known, the next start looks.
+        let named = state.db.read(move |c| {
+            let sql = "SELECT EXISTS (SELECT 1 FROM plugins WHERE identity = ?1 AND NOT removed)";
+            Ok::<bool, CoreError>(c.query_row(sql, [&upload.identity], |r| r.get(0))?)
+        });
+        if !named.await.unwrap_or(true) {
             installed.retire();
         }
         return Err(e);

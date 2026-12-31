@@ -16,7 +16,7 @@ pub mod process;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use serde_json::Value;
@@ -70,24 +70,32 @@ impl Registry {
         self.plugins.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Puts `plugin` in the place of the one with its id, if there is one.
+    /// Puts `plugin` in the place of the one with its id, or of the built-in module.
     pub fn set_plugin(&self, plugin: Arc<Plugin>) -> Result<(), String> {
         let id = plugin.id().to_owned();
         picket_provider_sdk::check_module_id(&id)?;
-        if self.built_in.contains_key(&id) {
-            return Err(format!("{id:?} is a built-in module"));
-        }
         let mut plugins = self.plugins.write().unwrap_or_else(PoisonError::into_inner);
         plugins.insert(id, plugin);
         Ok(())
     }
 
+    /// If the module is built in too, that one runs from now on.
     pub fn remove_plugin(&self, id: &str) {
         let mut plugins = self.plugins.write().unwrap_or_else(PoisonError::into_inner);
         plugins.remove(id);
     }
 
-    /// The plugin that is the module `id`; `None` for a built-in module too.
+    /// Whether the module `id` is built in, also while a plugin is in its place.
+    pub fn has_built_in(&self, id: &str) -> bool {
+        self.built_in.contains_key(id)
+    }
+
+    /// The built-in module `id`, also while a plugin is in its place.
+    pub fn built_in(&self, id: &str) -> Option<&dyn DownloadModule> {
+        self.built_in.get(id).map(AsRef::as_ref)
+    }
+
+    /// The plugin that is the module `id`; `None` if the built-in one runs.
     pub fn plugin(&self, id: &str) -> Option<Arc<Plugin>> {
         self.plugins().get(id).cloned()
     }
@@ -140,14 +148,9 @@ impl Registry {
 
     /// Module ids, sorted.
     pub fn ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self
-            .built_in
-            .keys()
-            .chain(self.plugins().keys())
-            .cloned()
-            .collect();
-        ids.sort_unstable();
-        ids
+        let plugins = self.plugins();
+        let ids: BTreeSet<&String> = self.built_in.keys().chain(plugins.keys()).collect();
+        ids.into_iter().cloned().collect()
     }
 }
 

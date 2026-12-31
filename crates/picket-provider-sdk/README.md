@@ -245,6 +245,18 @@ ask what it is, and asks it about each provider that uses the module, before any
 settings of all these providers; new defaults apply to those that don't set a value of their own. Give each build that you hand out
 another version, so that people can tell them apart.
 
+### In the place of a built-in module
+
+A plugin with the ID of a download module that Picket has built in, such as `github`, takes its place, for example to
+repair it before the next release. Its providers stay. Two things matter for such a plugin:
+
+- **Version.** Give it a higher version than the Picket release that it is for. It then keeps its place when Picket is updated,
+  until Picket's version is as high. One with a lower version runs only until the next update.
+- **State.** It gets what the built-in module stored of each provider and file. A module that can't read a state has to
+  take it for none and check in full, never fail.
+
+Built-in lookup modules can't be replaced.
+
 ### How it runs
 
 - Picket starts the program once for each check, history, maintenance task or description of a
