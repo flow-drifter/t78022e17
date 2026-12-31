@@ -361,7 +361,7 @@ impl Upstream {
         Ok(Arc::new(Self {
             id: id.into(),
             cfg: cfg.clone(),
-            transport: Transport::routed(&ep, route.clone())?,
+            transport: Transport::routed(&ep, route.clone(), true)?,
             route,
             rtt: RttStats::new(),
             breaker: Breaker::new(),

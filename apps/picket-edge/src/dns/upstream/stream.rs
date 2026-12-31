@@ -1,7 +1,7 @@
 //! Stream transports to one server (edge.md §6 "Connection model"; RFC 7766, RFC 7858, RFC 9210):
 //! plain TCP and DoT.
 //!
-//! - One long-lived connection per server (TLS 1.3 with session resumption for DoT,
+//! - One long-lived connection per server (TLS with session resumption for DoT,
 //!   `TCP_NODELAY`), with pipelining and out-of-order answers: a 16-bit ID space per connection,
 //!   at most 128 queries in flight, answers matched on ID plus question.
 //! - The edge closes a connection that has been quiet for [`IDLE_CLOSE`] (servers close after

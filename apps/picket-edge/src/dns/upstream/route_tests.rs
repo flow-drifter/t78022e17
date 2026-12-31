@@ -44,9 +44,19 @@ pub(super) fn acceptor(
     key: PrivateKeyDer<'static>,
     alpn: &[&[u8]],
 ) -> tokio_rustls::TlsAcceptor {
+    acceptor_offering(cert, key, alpn, rustls::DEFAULT_VERSIONS)
+}
+
+/// As [`acceptor`], offering only the TLS `versions`.
+fn acceptor_offering(
+    cert: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+    alpn: &[&[u8]],
+    versions: Versions,
+) -> tokio_rustls::TlsAcceptor {
     let mut cfg =
         rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(versions)
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
@@ -54,6 +64,8 @@ pub(super) fn acceptor(
     cfg.alpn_protocols = alpn.iter().map(|a| a.to_vec()).collect();
     tokio_rustls::TlsAcceptor::from(Arc::new(cfg))
 }
+
+type Versions = &'static [&'static rustls::SupportedProtocolVersion];
 
 /// An answer to `q`: one A record at the question name.
 pub(super) fn answer(q: &[u8]) -> Vec<u8> {
@@ -74,8 +86,12 @@ struct Server {
 }
 
 async fn dot_server() -> Server {
+    dot_server_offering(rustls::DEFAULT_VERSIONS).await
+}
+
+async fn dot_server_offering(versions: Versions) -> Server {
     let (cert, key, pem) = identity(UPSTREAM);
-    let tls = acceptor(cert, key, &[]);
+    let tls = acceptor_offering(cert, key, &[], versions);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let accepts = Arc::new(AtomicUsize::new(0));
@@ -106,8 +122,12 @@ async fn dot_server() -> Server {
 }
 
 async fn doh_server() -> Server {
+    doh_server_offering(rustls::DEFAULT_VERSIONS).await
+}
+
+async fn doh_server_offering(versions: Versions) -> Server {
     let (cert, key, pem) = identity(UPSTREAM);
-    let tls = acceptor(cert, key, &[b"h2"]);
+    let tls = acceptor_offering(cert, key, &[b"h2"], versions);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let accepts = Arc::new(AtomicUsize::new(0));
@@ -773,6 +793,51 @@ async fn a_dns_providers_routed_server_fails_with_its_proxy_offline() {
         accepts,
         "nothing asked the server directly"
     );
+}
+
+/// A `dns` lookup provider's server that offers TLS 1.2 only answers over DoT and DoH, direct and
+/// through a proxy, as it does core's self-test; the same server as an upstream for the clients'
+/// queries is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tls_1_2_server_serves_lookup_providers_but_no_upstream() {
+    use picket_lookup::DnsServerClient as _;
+    static TLS12: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+    let (dot, doh) = (dot_server_offering(TLS12).await, doh_server_offering(TLS12).await);
+    let f = proxy(Kind::Http).await;
+    let cfg = edge_config(
+        serde_json::json!({"dot": upstream_json("dot", &dot), "doh": upstream_json("doh", &doh)}),
+        serde_json::json!({
+            "dot": {"upstreams": ["dot"], "strategy": "failover"},
+            "doh": {"upstreams": ["doh"], "strategy": "failover"},
+        }),
+        serde_json::json!({"p": proxy_json(Kind::Http, &f)}),
+    );
+    let pool = pool();
+    assert!(pool.configure(&cfg).is_empty());
+    let (_resolver, names) = names(&pool);
+    let client = crate::dns::lookups::EdgeDnsClient::new(names);
+    for (group, s) in [("dot", &dot), ("doh", &doh)] {
+        for via in [None, Some("p")] {
+            let server = picket_lookup::DnsServer {
+                transport: serde_json::from_value(group.into()).unwrap(),
+                ip: s.addr.ip(),
+                port: s.addr.port(),
+                tls_host: Some(UPSTREAM.into()),
+                trust_store: Some(s.pem.clone()),
+                mozilla_roots: false,
+                path: None,
+                proxy: via.map(str::to_owned),
+            };
+            let a = client
+                .query(&server, &query("lookup.example"), Duration::from_secs(5))
+                .await;
+            assert_eq!(a, Ok(answer(&query("lookup.example"))), "{group} via {via:?}");
+        }
+        assert!(
+            pool.resolve(&ask(&pool, group)).await.is_err(),
+            "{group}: an upstream needs TLS 1.3"
+        );
+    }
 }
 
 /// #66: an HTTP lookup provider whose host names resolve through a routed `dns_group` resolves

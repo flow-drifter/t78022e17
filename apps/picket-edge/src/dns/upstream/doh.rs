@@ -1,6 +1,6 @@
 //! DoH to one server (edge.md §6: "DoH upstreams use one hyper h2 connection each"; RFC 8484):
-//! POST `application/dns-message` to the server's path over one HTTP/2 connection, TLS 1.3 to
-//! its IP with its TLS name. The query goes out with ID 0 (RFC 8484 §4.1) and the answer comes
+//! POST `application/dns-message` to the server's path over one HTTP/2 connection, TLS 1.3 (or
+//! 1.2, for a lookup provider's server) to its IP with its TLS name. The query goes out with ID 0 (RFC 8484 §4.1) and the answer comes
 //! back with the caller's ID. Bodies are bounded by the DNS maximum.
 //!
 //! A connection that stops answering (a WAN address change or PPPoE reconnect leaves it open on
@@ -94,8 +94,17 @@ impl DohTransport {
         path: &str,
         trust_store: Option<&str>,
         mozilla_roots: bool,
+        tls13_only: bool,
     ) -> Result<Self> {
-        Self::with_keep_alive(addr, tls_host, path, trust_store, mozilla_roots, KEEP_ALIVE)
+        Self::with_keep_alive(
+            addr,
+            tls_host,
+            path,
+            trust_store,
+            mozilla_roots,
+            tls13_only,
+            KEEP_ALIVE,
+        )
     }
 
     /// Dialed through `route` when one is given.
@@ -110,9 +119,10 @@ impl DohTransport {
         path: &str,
         trust_store: Option<&str>,
         mozilla_roots: bool,
+        tls13_only: bool,
         keep_alive: KeepAlive,
     ) -> Result<Self> {
-        let config = super::tls::client_config(trust_store, mozilla_roots, &[b"h2"], true)?;
+        let config = super::tls::client_config(trust_store, mozilla_roots, &[b"h2"], tls13_only)?;
         let name = super::tls::server_name(tls_host, addr.ip())?;
         // core's client sends the same path (picket_api::edge_config::is_doh_path).
         if !picket_api::edge_config::is_doh_path(path) {
@@ -424,12 +434,13 @@ mod tests {
             "/q",
             None,
             false,
+            true,
         )
         .unwrap();
         assert_eq!(t.uri.to_string(), "https://dns.example:8443/q");
         for bad in ["/a/../q", "/q#x", "/q q", "q"] {
             assert!(
-                DohTransport::new("192.0.2.1:443".parse().unwrap(), None, bad, None, false).is_err(),
+                DohTransport::new("192.0.2.1:443".parse().unwrap(), None, bad, None, false, true).is_err(),
                 "{bad}"
             );
         }
@@ -527,7 +538,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_timed_out_connection_is_replaced() {
         let (addr, pem, accepts) = server(|n| n > 0).await;
-        let t = Arc::new(DohTransport::new(addr, Some(NAME), "/dns-query", Some(&pem), false).unwrap());
+        let t = Arc::new(DohTransport::new(addr, Some(NAME), "/dns-query", Some(&pem), false, true).unwrap());
         let q = query();
         let first = t.query(&q, Duration::from_millis(500), Asker::default()).await;
         assert_eq!(first, Err(TxError::Timeout));
@@ -548,7 +559,8 @@ mod tests {
     async fn the_servers_streams_are_the_places() {
         for streams in [3, 250] {
             let (addr, pem, accepts) = server_with(|_| true, streams).await;
-            let t = Arc::new(DohTransport::new(addr, Some(NAME), "/dns-query", Some(&pem), false).unwrap());
+            let t =
+                Arc::new(DohTransport::new(addr, Some(NAME), "/dns-query", Some(&pem), false, true).unwrap());
             let q = query();
             let limit = usize::try_from(streams).unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -574,7 +586,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_connection_that_answers_others_is_kept() {
         let (addr, pem, accepts) = server(|_| true).await;
-        let t = Arc::new(DohTransport::new(addr, Some(NAME), "/dns-query", Some(&pem), false).unwrap());
+        let t = Arc::new(DohTransport::new(addr, Some(NAME), "/dns-query", Some(&pem), false, true).unwrap());
         let q = query();
         let ask = || t.query(&q, Duration::from_secs(5), Asker::default());
         let start = Instant::now();
@@ -606,7 +618,7 @@ mod tests {
                 .serve_connection(TokioIo::new(tls), svc)
                 .await
         });
-        let t = Arc::new(DohTransport::new(addr, Some(NAME), "/dns-query", Some(&pem), false).unwrap());
+        let t = Arc::new(DohTransport::new(addr, Some(NAME), "/dns-query", Some(&pem), false, true).unwrap());
         let r = t
             .query(&query(), Duration::from_millis(500), Asker::default())
             .await;
@@ -667,7 +679,8 @@ mod tests {
             timeout: Duration::from_millis(200),
         };
         let t = Arc::new(
-            DohTransport::with_keep_alive(via, Some(NAME), "/dns-query", Some(&pem), false, ka).unwrap(),
+            DohTransport::with_keep_alive(via, Some(NAME), "/dns-query", Some(&pem), false, true, ka)
+                .unwrap(),
         );
         let q = query();
         assert!(
@@ -715,7 +728,7 @@ mod tests {
                 });
             }
         });
-        let t = Arc::new(DohTransport::new(via, Some(NAME), "/dns-query", Some(&pem), false).unwrap());
+        let t = Arc::new(DohTransport::new(via, Some(NAME), "/dns-query", Some(&pem), false, true).unwrap());
         let started = Instant::now();
         let mut every = tokio::time::interval(Duration::from_millis(10));
         let (tx, mut answers) = tokio::sync::mpsc::unbounded_channel();

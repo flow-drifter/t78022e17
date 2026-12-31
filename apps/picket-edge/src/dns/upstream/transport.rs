@@ -190,8 +190,10 @@ pub struct Endpoint {
 
 impl Transport {
     /// Builds the transport for `ep`, dialed through `route` when one is given (#66). Only DoT
-    /// and DoH are routed: a proxy could read and change plain answers.
-    pub fn routed(ep: &Endpoint, route: Option<Arc<Route>>) -> Result<Arc<Transport>> {
+    /// and DoH are routed: a proxy could read and change plain answers. With `tls13_only`
+    /// (upstreams) the server must offer TLS 1.3; without it (lookup providers' servers) TLS 1.2
+    /// is accepted too (`docs/decisions/0380-tls-versions-of-lookup-providers.md`).
+    pub fn routed(ep: &Endpoint, route: Option<Arc<Route>>, tls13_only: bool) -> Result<Arc<Transport>> {
         let addr = SocketAddr::new(ep.ip.to_canonical(), ep.port);
         if let Some(r) = &route
             && !ep.protocol.is_encrypted()
@@ -207,7 +209,7 @@ impl Transport {
             UpstreamProtocol::Tcp => Transport::Tcp(Arc::new(StreamTransport::new(addr, None))),
             UpstreamProtocol::Dot => {
                 let config =
-                    super::tls::client_config(ep.trust_store.as_deref(), ep.mozilla_roots, &[], true)?;
+                    super::tls::client_config(ep.trust_store.as_deref(), ep.mozilla_roots, &[], tls13_only)?;
                 let name = super::tls::server_name(ep.tls_host.as_deref(), ep.ip)?;
                 Transport::Dot(Arc::new(StreamTransport::routed(
                     addr,
@@ -222,6 +224,7 @@ impl Transport {
                     ep.path.as_deref().unwrap_or("/dns-query"),
                     ep.trust_store.as_deref(),
                     ep.mozilla_roots,
+                    tls13_only,
                 )?
                 .routed(route)
                 .into(),

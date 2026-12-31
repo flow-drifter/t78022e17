@@ -48,6 +48,8 @@ const MAX_SERVERS: usize = 16;
 /// A provider's DNS server client: the upstream transports, one per server it names. A server
 /// with a proxy (a member of a routed group, #66) is dialed through the edge's route for it
 /// ([`super::upstream::route`]); a proxy the config lacks fails the query, never goes direct.
+/// A server may offer TLS 1.2 only, as with core's client, which runs the self-tests: the upstreams
+/// that carry the clients' queries must offer TLS 1.3.
 pub struct EdgeDnsClient {
     names: Arc<UpstreamNames>,
     transports: Mutex<HashMap<(Endpoint, Option<String>), Transported>>,
@@ -95,7 +97,7 @@ impl EdgeDnsClient {
         }) {
             return Ok(Arc::clone(&t.transport));
         }
-        let t = Transport::routed(&key.0, route.clone())
+        let t = Transport::routed(&key.0, route.clone(), false)
             .map_err(|e| DnsClientError::Connect(crate::diag::cap_chain(&e)))?;
         if g.len() < MAX_SERVERS || g.contains_key(&key) {
             g.insert(

@@ -3,7 +3,7 @@
 //! roots as its store's `mozilla_roots` says (#73), or the Mozilla roots without one
 //! (`picket_api::roots`: `webpki-roots` less the roots with a TLS distrust-after date). One
 //! `ClientConfig` per endpoint, kept across reconnects, so its in-memory session cache gives
-//! TLS 1.3 resumption.
+//! resumption.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -71,8 +71,8 @@ pub fn web_client_config(
     Ok(Arc::new(cfg))
 }
 
-/// A client config: the given roots, TLS 1.3 only (`tls13_only`, upstreams: edge.md §6) or 1.2
-/// and 1.3 (lookup providers' HTTPS APIs), and ALPN `alpn`.
+/// A client config for DNS servers: the given roots, TLS 1.3 only (`tls13_only`: upstreams, which
+/// carry the clients' queries) or 1.2 and 1.3 (lookup providers' servers), and ALPN `alpn`.
 pub fn client_config(
     trust_store: Option<&str>,
     mozilla_roots: bool,
