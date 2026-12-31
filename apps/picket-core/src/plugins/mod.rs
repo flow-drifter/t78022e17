@@ -431,9 +431,9 @@ impl picket_lookup::plugin::Runner for Asked {
 }
 
 fn older(row: Option<&Row>, version: &str) -> bool {
-    let numbers = picket_version::release_numbers;
-    row.and_then(|r| Some(numbers(version)? < numbers(&r.version)?))
-        .unwrap_or(false)
+    row.is_some_and(|r| {
+        picket_version::compare_versions(version, &r.version) == Some(std::cmp::Ordering::Less)
+    })
 }
 
 /// Whether this very file is installed and runs. Uploaded again, it repairs one that was damaged since the start.
@@ -476,10 +476,7 @@ async fn look_at_download(
     let summary = Summary {
         already_installed: installed(state, row.as_ref(), &upload.identity, !runs).await?,
         older: if stays_off {
-            let installed = row.as_ref().map(|r| r.version.as_str());
-            installed.is_some_and(|i| {
-                picket_version::compare_versions(version, i) == Some(std::cmp::Ordering::Less)
-            })
+            older(row.as_ref(), version)
         } else {
             let installed = row.as_ref().map(|r| r.version.as_str());
             switch::is_older(version, installed, downloads, &module)
