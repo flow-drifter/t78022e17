@@ -175,8 +175,8 @@ async fn within<T>(
     tokio::select! {
         biased;
         r = check => r,
-        () = too_long => Err(CheckError::Failed(anyhow!("the check timed out"))),
-        e = too_full => Err(CheckError::Failed(anyhow!("the check stopped: {e}"))),
+        () = too_long => Err(CheckError::Failed(anyhow!("the check timed out{}", ctx.log_end()))),
+        e = too_full => Err(CheckError::Failed(anyhow!("the check stopped: {e}{}", ctx.log_end()))),
     }
 }
 
@@ -707,7 +707,8 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
     // this check observes for.
     let receives_sqs_messages = module.receives_sqs_messages();
     let can_list = module.can_list(&pdef.config);
-    let (pstate, stored, befores, sqs_delivery, formats) = {
+    let begun = {
+        let s = state.clone();
         let (p, fids) = (
             provider.to_string(),
             feeds.iter().map(|f| f.id.clone()).collect::<Vec<_>>(),
@@ -715,6 +716,11 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
         state
             .db
             .write(move |c| {
+                // Under the same lock as [`store::forget_open_checks`]: a start stored after it would stay.
+                if s.shutdown.is_cancelled() {
+                    return Ok(None);
+                }
+                let cut_off = s.feeds.cut_off_providers().contains(&p);
                 let tx = c.transaction()?;
                 store::correct_provider_times(&tx, &p, now)?;
                 let pstate = store::load_provider_state(&tx, &p)?.at(now);
@@ -747,13 +753,18 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                 };
                 store::ensure_provider_state(&tx, &p)?;
                 tx.execute(
-                    "UPDATE feed_provider_state SET check_started_at = ?2 WHERE provider_id = ?1",
-                    rusqlite::params![p, crate::util::ts(&now)],
+                    "UPDATE feed_provider_state SET check_started_at = ?2, failures = failures + ?3
+                     WHERE provider_id = ?1",
+                    rusqlite::params![p, crate::util::ts(&now), cut_off],
                 )?;
                 tx.commit()?;
-                Ok::<_, anyhow::Error>((pstate, stored, befores, sqs_delivery, formats))
+                s.feeds.counted_cut_off(&p);
+                Ok::<_, anyhow::Error>(Some((pstate, stored, befores, sqs_delivery, formats)))
             })
             .await?
+    };
+    let Some((pstate, stored, befores, sqs_delivery, formats)) = begun else {
+        return Ok(());
     };
     let seen_nudge_seq = pstate.nudge_seq;
     // The stored provider must be the one `pdef` names, read with its generation: an edit or a
@@ -1018,6 +1029,10 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             HashMap::new(),
         ),
     };
+    // A check that a stop of core cuts off didn't fail: nothing of it is recorded, and it starts again with core.
+    if state.shutdown.is_cancelled() {
+        return Ok(());
+    }
     // Warm starts first, so the first check's outcome trains a warm model.
     for (feed, r) in history {
         let Some(def) = feeds.iter().find(|f| f.id == feed) else {

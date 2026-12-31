@@ -393,6 +393,9 @@ struct ProviderRt {
     setup_failures: u32,
     /// Fallback retry deadline when a check was deferred because Core had no usable route.
     route_retry_at: Option<Timestamp>,
+    /// Its last check was cut off by the end of core ([`store::ProviderState::cut_off`]), until the next one
+    /// starts.
+    cut_off: bool,
     /// Loaded from the stored state at start, before the first reload gave it its definition.
     restored: bool,
     /// Its place in the start's spread of overdue checks ([`START_SPREAD_S`]): while its schedule
@@ -1312,6 +1315,20 @@ impl Feeds {
     pub fn owed(&self, feed: &str) -> Option<&'static str> {
         self.with(|i| i.feeds.get(feed).and_then(|f| f.owed).map(Cause::as_str))
             .flatten()
+    }
+
+    /// The providers whose last check was cut off by the end of core, and that haven't begun another.
+    pub(crate) fn cut_off_providers(&self) -> Vec<String> {
+        let cut_off = |i: &mut Inner| {
+            let ids = i.providers.iter().filter(|(_, p)| p.cut_off);
+            ids.map(|(id, _)| id.clone()).collect()
+        };
+        self.with(cut_off).unwrap_or_default()
+    }
+
+    /// The start of the provider's next check is stored, and with it that the one before was cut off.
+    pub(crate) fn counted_cut_off(&self, provider: &str) {
+        self.with(|i| i.providers.get_mut(provider).map(|p| p.cut_off = false));
     }
 
     /// Holds a provider's next check until `at` at the earliest: a full light lane's retry, a
@@ -3719,7 +3736,12 @@ fn restore_provider(i: &mut Inner, n: usize, id: String, st: &store::ProviderSta
         (None, Some(c)) if Cause::parse(c).now_wanted() => Some(Cause::parse(c)),
         _ => None,
     };
-    p.retry_at = st.sqs_retry_at.filter(|r| *r > now);
+    // A check that core didn't survive counts as failed: it may be what ended core, for want of memory.
+    let after_cut_off = st
+        .cut_off()
+        .and_then(|at| failure_ask(at, st.failures.saturating_add(1)));
+    p.cut_off = after_cut_off.is_some();
+    p.retry_at = st.sqs_retry_at.max(after_cut_off).filter(|r| *r > now);
     let mut due = st.next_check_at.unwrap_or(now).max(now + spread);
     if let Some(r) = p.retry_at {
         due = due.max(r);
@@ -3796,6 +3818,13 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
         }
         for (n, (id, st)) in pstates.into_iter().enumerate() {
             restore_provider(i, n, id, &st.at(now), now);
+        }
+    });
+    let stopping = state.clone();
+    tokio::spawn(async move {
+        stopping.shutdown.cancelled().await;
+        if let Err(e) = store::forget_open_checks(&stopping).await {
+            tracing::warn!(error = %format!("{e:#}"), "the checks that this stop cuts off wait a minute after the next start");
         }
     });
     // The steps below need the definitions, and nothing serves until this start returns: a

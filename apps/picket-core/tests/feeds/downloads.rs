@@ -9,11 +9,12 @@ use crate::common;
 
 use common::Core;
 use common::feeds::{check_provider, checks, config_seen, create_feed, ui, wait_until};
+use jiff::Timestamp;
 use picket_core::clock::ManualTime;
 use picket_download::{
     CheckError, CheckOutcome, Ctx, DownloadModule, FileCheck, Normalized, ProviderCheck, Req,
 };
-use picket_provider_sdk::testkit::{Reply, ReplyBody, TestServer};
+use picket_provider_sdk::testkit::{Reply, ReplyBody, Seen, TestServer};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -102,11 +103,18 @@ async fn setup(time: &ManualTime) -> (TestServer, Core) {
         _ => Reply::ok("a.example\n"),
     })
     .await;
+    let settings = json!({"web": {"tls": "off", "session_idle": "12h"}, "feeds": {"max_download_mib": 1}});
+    let c = common::start_core_with(Some(settings), options(&srv, time)).await;
+    (srv, c)
+}
+
+/// Core with `srv` as the internet, on `time`.
+fn options(srv: &TestServer, time: &ManualTime) -> picket_core::run::StartOptions {
     let mut opts = picket_core::run::StartOptions {
         release_dir: "/nonexistent/picket-core/edge".into(),
         feed_http: picket_download::client::HttpOptions {
             idle_timeout: Duration::from_secs(24 * 3600),
-            ..picket_download::testkit::http_options(&srv)
+            ..picket_download::testkit::http_options(srv)
         },
         time: Some(time.clone()),
         disk_space: common::test_disk,
@@ -115,9 +123,7 @@ async fn setup(time: &ManualTime) -> (TestServer, Core) {
     Arc::make_mut(&mut opts.modules.downloads)
         .register(Arc::new(Source))
         .unwrap();
-    let settings = json!({"web": {"tls": "off", "session_idle": "12h"}, "feeds": {"max_download_mib": 1}});
-    let c = common::start_core_with(Some(settings), opts).await;
-    (srv, c)
+    opts
 }
 
 fn feed(id: &str, config: Value) -> Value {
@@ -153,7 +159,8 @@ fn staged(c: &Core) -> usize {
 
 async fn asked(srv: &TestServer, path: &str, times: usize) {
     wait_until("the request", || async {
-        srv.seen().iter().filter(|s| s.path == path).count() >= times
+        let asked = |s: &&Seen| s.path == path && s.query.is_none();
+        srv.seen().iter().filter(asked).count() >= times
     })
     .await;
 }
@@ -255,6 +262,98 @@ async fn only_an_edit_of_the_source_ends_a_check_and_a_cooldown_outlasts_it() {
         Ok::<_, anyhow::Error>(scope)
     };
     assert_eq!(c.state.db.write(scopes).await.unwrap(), url("slow"));
+}
+
+/// Starts a core on a copy of `c`'s data directory, as it is now or after an orderly stop.
+async fn again(c: Core, srv: &TestServer, time: &ManualTime, killed: bool) -> Core {
+    let dir = tempfile::tempdir().unwrap();
+    if killed {
+        common::snapshot_dir(c.dir.path(), dir.path());
+    }
+    // A check that an earlier end of core cut off stays open until the next one.
+    let waiting = i64::from(c.state.feeds.retry_pending("p").is_some());
+    c.stop.cancel();
+    if !killed {
+        let open =
+            "SELECT count(*) FROM feed_provider_state WHERE check_started_at > coalesce(last_check_at, '')";
+        wait_until("the stop to be stored", || async {
+            let read = move |db: &mut rusqlite::Connection| {
+                Ok::<_, anyhow::Error>(db.query_row(open, [], |r| r.get::<_, i64>(0))?)
+            };
+            c.state.db.write(read).await.unwrap() == waiting
+        })
+        .await;
+        common::snapshot_dir(c.dir.path(), dir.path());
+    }
+    let init = c.init.clone();
+    drop(c);
+    common::start_core_in(dir, init, options(srv, time)).await
+}
+
+/// A check that core didn't survive waits longer before each further try, as after an error: if it is what ends
+/// core, it doesn't do so over and over. That raises no alert, and a check that ends well clears it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_that_core_did_not_survive_waits_before_it_is_tried_again() {
+    let time = ManualTime::new();
+    let (srv, mut c) = setup(&time).await;
+    create_feed(&c, feed("p", json!({"url": url("slow")}))).await;
+    for (tries, minutes) in [(1, 1), (2, 2), (3, 4)] {
+        asked(&srv, "/slow", tries).await;
+        // As it is stored.
+        let began = Timestamp::from_microsecond(c.state.clock.now().as_microsecond()).unwrap();
+        c = again(c, &srv, &time, true).await;
+        let wait = jiff::SignedDuration::from_mins(minutes);
+        assert_eq!(c.state.feeds.retry_pending("p"), Some(began + wait));
+        if tries == 1 {
+            // An orderly stop meanwhile doesn't end the wait, though it forgets the check that runs.
+            create_feed(&c, feed("other", json!({"url": url("slow?other")}))).await;
+            wait_until("the other check", || async {
+                srv.seen().iter().any(|s| s.query.is_some())
+            })
+            .await;
+            c = again(c, &srv, &time, false).await;
+            assert_eq!(c.state.feeds.retry_pending("other"), None);
+            // It would keep the module's only slot.
+            edit(&c, "other", |p| p["enabled"] = json!(false)).await;
+            assert_eq!(c.state.feeds.retry_pending("p"), Some(began + wait));
+        }
+        assert!(!c.state.feeds.is_checking("p"));
+        time.advance(Duration::from_secs(60 * minutes.unsigned_abs()));
+    }
+    asked(&srv, "/slow", 4).await;
+    let alert = c.state.alerts.get_by_key("feed_provider_down:p").await;
+    assert!(alert.unwrap().is_none());
+    edit(&c, "p", |p| p["config"] = json!({"url": url("list")})).await;
+    wait_until("the new source's check", || async { checks(&c, "p").await == 1 }).await;
+    c = again(c, &srv, &time, true).await;
+    assert_eq!(c.state.feeds.retry_pending("p"), None);
+}
+
+/// A check that an orderly stop cuts off didn't fail: it starts again in core's first minute, however often that
+/// happens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_cut_off_by_an_orderly_stop_starts_again_with_core() {
+    let time = ManualTime::new();
+    let (srv, mut c) = setup(&time).await;
+    create_feed(&c, feed("p", json!({"url": url("slow")}))).await;
+    for tries in 1..=3 {
+        asked(&srv, "/slow", tries).await;
+        c = again(c, &srv, &time, false).await;
+        assert_eq!(c.state.feeds.retry_pending("p"), None);
+        time.advance(Duration::from_secs(60));
+    }
+    asked(&srv, "/slow", 4).await;
+    // Nothing of it is recorded as a failure, nor counted as one.
+    assert_eq!(recorded(&c, "p").await, (0, None));
+    let failures = |db: &mut rusqlite::Connection| {
+        let row = db.query_row(
+            "SELECT failures, failing_since FROM feed_provider_state",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
+        )?;
+        Ok::<_, anyhow::Error>(row)
+    };
+    assert_eq!(c.state.db.write(failures).await.unwrap(), (0, None));
 }
 
 /// A source file over its module's limit fails with an error of its own, and raising the setting for lists
