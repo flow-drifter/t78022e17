@@ -95,15 +95,15 @@ try {
     await show("settings");
     await show(route);
     await control.use();
-    const reached = () => page.waitForURL((url) => url.hash === "#" + String(expected));
-    await reached();
+    const reached = (address) => page.waitForURL((url) => url.hash === "#" + address);
+    await reached(expected);
     await control.shown();
     await page.reload();
     await control.shown();
     await at('.navlink[href="#networks"]').click();
     await page.waitForURL(/#networks$/);
     await page.goBack();
-    await reached();
+    await reached(expected);
     await control.shown();
   }
   // Typing keeps the page and its focus.
