@@ -207,6 +207,12 @@ impl DownloadModule for Module {
         }
         let file = list.finish().await?;
         let mut files = vec![result("list", spoilt(fault, file)?, ctx)];
+        if fault == "one for both" {
+            let (_, first) = &files[0];
+            if let Ok(CheckOutcome::Changed { file, .. }) = first {
+                files.push(result("other", file.clone(), ctx));
+            }
+        }
         if fault == "twice" {
             files.push(("list".into(), Err(CheckError::Missing)));
         }

@@ -365,9 +365,10 @@ async fn accept(check: ProviderCheck, ctx: &Ctx, feeds: &[FileCheck]) -> Result<
             }) => {
                 let name = list.path().to_owned();
                 let list = match taken.get(&name) {
-                    Some(list) => list.clone(),
+                    Some(list) => list.linked(ctx).await?,
                     None => list.take_over(ctx).await?,
                 };
+                // Only its name: `files` has the list itself.
                 taken.insert(name, list.clone());
                 Ok(CheckOutcome::Changed {
                     updated_at,
