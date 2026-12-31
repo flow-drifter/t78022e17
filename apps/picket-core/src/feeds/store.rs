@@ -947,18 +947,23 @@ pub fn last_check_error(c: &Connection, feed: &str) -> rusqlite::Result<Option<S
 }
 
 /// Once the download limit is raised: the files whose format couldn't be detected for it are due
-/// to be tried again. Returns their providers and those whose last check failed as a whole or for
-/// one of their feeds.
+/// to be tried again. Returns their providers and those whose last check failed for the limit, as a
+/// whole or for one of their feeds. The error of such a check names the setting
+/// ([`OverDownloadLimit`](crate::modules::download::OverDownloadLimit)).
 pub fn retry_failing(c: &Connection) -> anyhow::Result<Vec<String>> {
     c.execute(
         "UPDATE feed_provider_file_formats SET probed_at = NULL WHERE over_limit = 1",
         [],
     )?;
     let mut st = c.prepare(
-        "SELECT provider_id FROM feed_provider_state WHERE failing_since IS NOT NULL
+        "SELECT p.provider_id FROM feed_provider_state p WHERE p.failing_since IS NOT NULL
+         AND (SELECT c.error FROM feed_provider_checks c WHERE c.provider_id = p.provider_id
+              ORDER BY c.id DESC LIMIT 1) LIKE '%feeds.max_download_mib%'
          UNION
          SELECT f.provider_id FROM feeds f JOIN feed_state s ON s.feed_id = f.id
          WHERE s.failures > 0 AND f.provider_id IS NOT NULL
+         AND (SELECT c.error FROM feed_checks c WHERE c.feed_id = f.id AND c.method <> 'bootstrap'
+              ORDER BY c.id DESC LIMIT 1) LIKE '%feeds.max_download_mib%'
          UNION
          SELECT provider_id FROM feed_provider_file_formats WHERE over_limit = 1",
     )?;
