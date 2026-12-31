@@ -44,6 +44,7 @@ use arc_swap::ArcSwap;
 use jiff::Timestamp;
 use picket_api::edge_config::ProfileChecks;
 use picket_api::logs::LookupItem;
+use picket_lookup::plugin::Unasked;
 use picket_lookup::{ClientOptions, LookupClient, ProviderSpec, Registry, Role};
 use tokio::sync::Notify;
 
@@ -142,6 +143,13 @@ impl Built {
     fn has_plugin(&self, now: Option<&Arc<picket_lookup::plugin::Plugin>>) -> bool {
         self.plugin.as_ref().map(Arc::as_ptr) == now.map(Arc::as_ptr)
     }
+}
+
+/// Why a provider's queued lookups wait.
+pub(crate) enum Held {
+    /// Its module is a plugin that can't be asked. The provider itself is neither paused nor down.
+    Plugin(Unasked),
+    Client(picket_lookup::client::Refusal),
 }
 
 /// The lookups runtime (module docs).
@@ -312,8 +320,17 @@ impl Lookups {
             .and_then(|c| c.get(provider).map(|b| (b.build, b.client.clone())))
     }
 
-    pub(crate) fn queue_refusal(&self, provider: &str) -> Option<picket_lookup::client::Refusal> {
-        self.client(provider)?.queue_refusal()
+    /// Why no queued lookup of `provider` may start now. Its rows stay as they are until one may.
+    pub(crate) fn queue_refusal(&self, provider: &str) -> Option<Held> {
+        let plugin = self
+            .model()
+            .lookup_providers
+            .get(provider)
+            .and_then(|p| self.registry.load().plugin(&p.module));
+        if let Some(unasked) = plugin.and_then(|p| p.unasked()) {
+            return Some(Held::Plugin(unasked));
+        }
+        self.client(provider)?.queue_refusal().map(Held::Client)
     }
 
     /// Gate timestamps come from the current client, including the gates it retains on an in-place update.

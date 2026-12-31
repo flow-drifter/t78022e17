@@ -178,6 +178,10 @@ impl LookupRunner for Installed {
     fn failing(&self) -> Option<String> {
         self.lookups.failing()
     }
+
+    fn paused_until(&self) -> Option<tokio::time::Instant> {
+        self.lookups.paused_until()
+    }
 }
 
 /// The BLAKE3 of a file's content, in hex.

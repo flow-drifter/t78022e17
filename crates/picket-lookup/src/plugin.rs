@@ -15,6 +15,7 @@ use std::time::Duration;
 use picket_api::answers::{Answer as Said, Answers, check_schema};
 pub use picket_provider_sdk::lookup::{ConfigDescription, ModuleDescription};
 use serde_json::Value;
+use tokio::time::Instant;
 
 use crate::{Answer, BatchSettings, LookupCtx, LookupError, LookupModule, SelfTest, check_name, cron};
 
@@ -40,6 +41,19 @@ pub trait Runner: Send + Sync {
     fn failing(&self) -> Option<String> {
         None
     }
+    /// The end of the pause after a crash: until then it is asked nothing.
+    fn paused_until(&self) -> Option<Instant> {
+        None
+    }
+}
+
+/// Why a lookup would ask nothing now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unasked {
+    /// The plugin can't run ([`Plugin::waiting`]).
+    Missing,
+    /// It has crashed ([`Runner::paused_until`]).
+    Paused { until: Instant },
 }
 
 pub struct Plugin {
@@ -84,6 +98,15 @@ impl Plugin {
     /// Why the plugin runs, but doesn't get anywhere ([`Runner::failing`]).
     pub fn failing(&self) -> Option<String> {
         self.runner.as_ref().ok()?.failing()
+    }
+
+    /// Whether a lookup would ask nothing now, and why. Whoever has names that can wait then leaves them where
+    /// they are.
+    pub fn unasked(&self) -> Option<Unasked> {
+        match &self.runner {
+            Ok(runner) => runner.paused_until().map(|until| Unasked::Paused { until }),
+            Err(_) => Some(Unasked::Missing),
+        }
     }
 
     /// Has the plugin describe `config`, with placeholders for its secrets, so that the methods that aren't

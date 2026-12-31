@@ -152,7 +152,7 @@ fn merge_waiting_reason(current: &mut Option<WaitingReason>, candidate: WaitingR
     let rank = |reason: WaitingReason| match reason {
         WaitingReason::InvalidCredentials => 5,
         WaitingReason::CircuitOpen => 4,
-        WaitingReason::UpstreamUnreachable => 3,
+        WaitingReason::UpstreamUnreachable | WaitingReason::WaitingForPlugin => 3,
         WaitingReason::RateLimited => 2,
         WaitingReason::ProviderBusy => 1,
         _ => 0,
@@ -230,16 +230,19 @@ async fn rows(s: &AppState, table: &'static str) -> anyhow::Result<Counts> {
     let mut out = Counts::default();
     for (provider, total, ready, oldest, retries, retry_at, offline) in groups {
         let held = if lookup {
+            use crate::lookups::Held;
             use picket_lookup::client::Refusal;
-            match s.lookups.queue_refusal(&provider) {
-                Some(Refusal::BreakerOpen { .. }) => Some(WaitingReason::CircuitOpen),
-                Some(Refusal::InvalidCredentials { .. }) => Some(WaitingReason::InvalidCredentials),
-                Some(Refusal::Paused { .. } | Refusal::Limits { retry_in: Some(_) }) => {
-                    Some(WaitingReason::RateLimited)
-                }
-                Some(Refusal::Limits { retry_in: None }) => Some(WaitingReason::ProviderBusy),
-                None => None,
-            }
+            s.lookups.queue_refusal(&provider).map(|held| match held {
+                Held::Plugin(_) => WaitingReason::WaitingForPlugin,
+                Held::Client(refusal) => match refusal {
+                    Refusal::BreakerOpen { .. } => WaitingReason::CircuitOpen,
+                    Refusal::InvalidCredentials { .. } => WaitingReason::InvalidCredentials,
+                    Refusal::Paused { .. } | Refusal::Limits { retry_in: Some(_) } => {
+                        WaitingReason::RateLimited
+                    }
+                    Refusal::Limits { retry_in: None } => WaitingReason::ProviderBusy,
+                },
+            })
         } else {
             None
         };

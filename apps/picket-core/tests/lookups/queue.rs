@@ -3,6 +3,7 @@
 //! queue's share and caps.
 
 use super::*;
+use picket_lookup::plugin::{ConfigDescription, ModuleDescription, Plugin, Runner};
 use picket_lookup::{BatchSettings, LookupCtx, LookupModule};
 
 /// Source (b): an allowed query in a profile with an `after_answer` attachment queues a lookup; core
@@ -362,6 +363,125 @@ async fn a_lookup_without_a_route_goes_on_when_the_routes_change() {
     })
     .await;
     assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 0);
+}
+
+/// A plugin that runs `module` in this process, unless it is in a pause.
+struct Pausing {
+    module: Arc<ScriptedModule>,
+    until: std::sync::Mutex<Option<tokio::time::Instant>>,
+}
+
+#[async_trait::async_trait]
+impl Runner for Pausing {
+    async fn describe(&self, config: &Value) -> Result<ConfigDescription, String> {
+        ConfigDescription::of(&*self.module, config)
+    }
+    async fn lookup(
+        &self,
+        ctx: &LookupCtx,
+        config: &Value,
+        names: &[&str],
+        _: bool,
+    ) -> Result<BTreeMap<String, Answer>, LookupError> {
+        if self.paused_until().is_some() {
+            return Err(LookupError::RouteUnavailable("in the pause".into()));
+        }
+        let answer = self.module.lookup(ctx, config, names[0]).await?;
+        Ok(BTreeMap::from([(names[0].to_owned(), answer)]))
+    }
+    fn paused_until(&self) -> Option<tokio::time::Instant> {
+        self.until
+            .lock()
+            .unwrap()
+            .filter(|t| *t > tokio::time::Instant::now())
+    }
+}
+
+/// While the plugin of a provider is missing, or in its pause after a crash, the names that wait for it cost
+/// nothing: no row is written and no call counted, however long that takes. Another provider goes on, and
+/// they are asked once the plugin can be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn names_that_wait_for_a_plugin_stay_as_they_are() {
+    use picket_core::queues::{WaitingReason, registry, report::QueueReport};
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::with_time(
+        vec![
+            named_provider("q9", json!({})),
+            json!({"id": "dns", "name": "DNS", "module": "dns", "recheck": {"enabled": false},
+                "config": {"servers": {"group": "cloudflare"}}}),
+        ],
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [
+            {"provider": "q9", "timing": "after_answer"}, {"provider": "dns", "timing": "after_answer"}]}),
+        by_name(),
+        Some(&time),
+        true,
+    )
+    .await;
+    let state = &s.c.state;
+    let runs = Arc::new(Pausing {
+        module: s.module.clone(),
+        until: Default::default(),
+    });
+    let other = ScriptedModule::new("dns", |_, _, _| {
+        Box::pin(async {
+            Ok(Answer {
+                verdict: Verdict::Clean,
+                detail: None,
+            })
+        })
+    });
+    let put = async |runner: Result<Arc<dyn Runner>, String>| {
+        let mut registry = picket_lookup::Registry::empty();
+        registry.insert(other.clone());
+        let plugin = Plugin::new("build".into(), ModuleDescription::of(&*s.module), [], runner);
+        registry.set_plugin(Arc::new(plugin)).unwrap();
+        state.lookups.set_registry(state, registry).await;
+    };
+    let rows = async || {
+        let read = |c: &rusqlite::Connection| {
+            let mut st = c.prepare("SELECT * FROM lookup_queue WHERE provider_id = 'q9' ORDER BY name")?;
+            let columns = st.column_count();
+            let rows = st.query_map([], |r| {
+                (0..columns)
+                    .map(|i| r.get::<_, rusqlite::types::Value>(i))
+                    .collect()
+            })?;
+            Ok::<_, anyhow::Error>(rows.collect::<rusqlite::Result<Vec<Vec<_>>>>()?)
+        };
+        state.db.read(read).await.unwrap()
+    };
+    let calls = || state.lookups.client("q9").unwrap().metrics().calls;
+
+    put(Err("the plugin was removed".into())).await;
+    let names = ["a.example", "b.example", "c.example"];
+    s.post(names.iter().map(|n| s.query(n)).collect()).await;
+    wait_for("the other provider's answers", 10, || async {
+        other.calls() == 3 && q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 3
+    })
+    .await;
+    let before = rows().await;
+    assert_eq!(before.len(), 3);
+    let waits = async || {
+        for _ in 0..10 {
+            time.advance(Duration::from_secs(60));
+            picket_core::lookups::queue::turn(state).await.unwrap();
+        }
+        assert_eq!(rows().await, before);
+        assert_eq!((calls(), s.module.calls()), (0, 0));
+        let queue = registry::ALL.iter().find(|q| q.id() == "lookup").unwrap();
+        let counts = queue.counts(state).await.unwrap();
+        assert_eq!(counts.waiting, Some(WaitingReason::WaitingForPlugin));
+    };
+    waits().await;
+    let end = tokio::time::Instant::now() + Duration::from_secs(3600);
+    *runs.until.lock().unwrap() = Some(end);
+    put(Ok(runs.clone())).await;
+    waits().await;
+
+    *runs.until.lock().unwrap() = None;
+    picket_core::lookups::queue::turn(state).await.unwrap();
+    wait_for("their answers", 10, || async { rows().await.is_empty() }).await;
+    assert_eq!((calls(), s.module.calls()), (3, 3));
 }
 
 /// A retry queued before `retries` was turned off makes no call: it is dropped and counted.
