@@ -1,4 +1,5 @@
 import { FILE_DOWN } from "./lists";
+import { EXAMPLE } from "./plugin-ids";
 import { EDGE_CABIN, EDGE_HOME, EDGE_OFFICE, KIDS_BUNDLE, KIDS_SOCIAL, KIDS_VIDEO, PARTNER_THREATS, SOCIAL_TRIAL } from "./ids";
 // What the pages read that the demo works out from its own state: the delivery of a configuration
 // save, alerts, the diagnostic lines, SQS queues, feed updates and bundle builds.
@@ -59,6 +60,16 @@ describe("a feed's runs", () => {
   });
 });
 
+describe("what a bundle answers for a name", () => {
+  const outcome = (bundle: string, name: string) => demo().request<{ outcome: unknown }>("GET", `/bundles/${bundle}/explain?name=${name}`).body.outcome;
+
+  it("follows the rules that Core puts into its own feeds", () => {
+    expect(outcome("block-common", "use-application-dns.net")).toEqual({ rewrite: { rcode: 3 } });
+    expect(outcome("allow-common", "ipv4only.arpa")).not.toBe("none");
+    expect(outcome("allow-common", "x.ipv4only.arpa")).toBe("none");
+  });
+});
+
 describe("the diagnostic lines", () => {
   const lines = (items: { at: string }[]) => items.map((l) => l.at);
 
@@ -71,7 +82,8 @@ describe("the diagnostic lines", () => {
     expect(second.items.some((l) => first.items.some((f) => f.id === l.id))).toBe(false);
     const worse = request<Schemas["DiagPage"]>("GET", "/diagnostics/core?severity=warn").body.items;
     expect(worse.map((l) => [l.severity, l.target])).toEqual(
-      ["edges::status", "feeds::check", "feeds::ingest", "feeds::check", "metrics"].map((target) => ["warn", "picket_core::" + target]));
+      [...["edges::status", "feeds::check", "feeds::ingest", "feeds::check", "metrics"].map((target) => ["warn", "picket_core::" + target]), ["warn", ""]]);
+    expect(worse.at(-1)?.plugin).toBe(EXAMPLE);
     const named = request<Schemas["DiagPage"]>("GET", "/diagnostics/core?q=HAGEZI").body.items;
     expect(named.length).toBeGreaterThan(0);
     expect(named.every((l) => l.text.includes("hagezi"))).toBe(true);
@@ -226,6 +238,15 @@ describe("a bundle's figures", () => {
     startBuild(state, common, state.startedAt + 10_000);
     expect(read(request, 10_000 + BUILD_MS)).toEqual({ ...before, keys: before.keys + 1 });
     expect(bundleStatus(request, "block-common", 10_000 + BUILD_MS).feed_runs["hagezi-adblock-light"]).toBe(12);
+  });
+
+  it("change once a day in a chart of any range", () => {
+    const { request } = demo();
+    const changes = (window: string) => {
+      const { series } = request<{ series: { points: [number, number | null][] }[] }>("GET", `/metrics?series=feed_records_added&window=${window}`).body;
+      return series[0]!.points.filter(([, v]) => v).length;
+    };
+    expect([changes("24h"), changes("72h")]).toEqual([1, 3]);
   });
 
   it("are what the feed holds, also in its updates", () => {

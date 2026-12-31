@@ -299,7 +299,7 @@ function edgePhase(edge: string) {
 }
 
 /** A chart line of plausible values around `base`, one point per step, aligned to the requested range. */
-function line(name: string, labels: Record<string, string>, q: URLSearchParams, now: number, base: number, shape: (i: number, n: number) => number, cutoffMs: number | null = null) {
+function line(name: string, labels: Record<string, string>, q: URLSearchParams, now: number, base: number, shape: Shape, cutoffMs: number | null = null) {
   const parsed = rangeOf(q, now);
   const step = parsed.ok ? parsed.range.stepS : 900;
   const span = parsed.ok ? parsed.range.spanS : 86_400;
@@ -320,18 +320,18 @@ function line(name: string, labels: Record<string, string>, q: URLSearchParams, 
       points: Array.from({ length: n }, (_, i): [number, number | null] => {
         const ts = start + i * step;
         if (cutoffMs !== null && (ts + step) * 1000 > cutoffMs) return [ts, null];
-        return [ts, Math.max(0, Math.round(base * shape(i, n)))];
+        return [ts, Math.max(0, Math.round(base * shape(i, n, step)))];
       }),
     },
   };
 }
 
 // An edge-filtered chart represents just that gateway's readings, with null gaps when offline.
-function dnsMetric(name: string, q: URLSearchParams, now: number, s: DemoState, base: number, shape: (i: number, n: number) => number, edge = q.get("edge")) {
+function dnsMetric(name: string, q: URLSearchParams, now: number, s: DemoState, base: number, shape: Shape, edge = q.get("edge")) {
   if (!edge || edge === "all") return line(name, {}, q, now, base, shape);
   const phase = edgePhase(edge);
   const cutoff = offlineCutoffOf(s.edges.find((e) => e.def.id === edge));
-  const made = line(name, { edge }, q, now, base, (i, n) => shape(i + phase, n), cutoff);
+  const made = line(name, { edge }, q, now, base, (i, n, stepS) => shape(i + phase, n, stepS), cutoff);
   return { ...made, line: { ...made.line, edge } as unknown as typeof made.line };
 }
 
@@ -339,25 +339,30 @@ const flat = (wobble: number, phase = 0) => (i: number) => 1 + Math.sin(i * 0.37
 const growing = (by: number) => (i: number, n: number) => 1 + (by * i) / Math.max(1, n - 1);
 
 /** One change in a day's points, as a list that is published once a day has. */
-const daily = (i: number) => (i % 96 === 40 ? 1 : 0);
+const daily: Shape = (i, _n, stepS) => happens(96, 40, i, stepS);
+/** One in the step where something falls that happens every so many quarters of an hour, whatever a chart's step is. */
+const happens = (every: number, first: number, i: number, stepS: number) => {
+  const times = (until: number) => Math.max(0, Math.ceil((until / QUARTER_S - first) / every));
+  return times((i + 1) * stepS) - times(i * stepS);
+};
+const QUARTER_S = 900;
 const providerFeeds = (s: DemoState) => s.feeds.filter((f) => f.provider).map((f) => f.id ?? "");
 
 /** A line core keeps per edge: the edge is the line's own, as core answers it. */
-function perEdge(name: string, labels: { edge: string; [label: string]: string }, q: URLSearchParams, now: number, base: number, shape: (i: number, n: number) => number, cutoffMs: number | null = null): ReturnType<typeof line> {
+function perEdge(name: string, labels: { edge: string; [label: string]: string }, q: URLSearchParams, now: number, base: number, shape: Shape, cutoffMs: number | null = null): ReturnType<typeof line> {
   const made = line(name, labels, q, now, base, shape, cutoffMs);
   return { ...made, line: { ...made.line, edge: labels.edge } as unknown as typeof made.line };
 }
 
-type Shape = (i: number, n: number) => number;
+type Shape = (i: number, n: number, stepS: number) => number;
 type Made = (q: URLSearchParams, now: number) => ReturnType<typeof line>[];
 /** A series of core's split by one label: each value's size and shape. */
 const split = (name: string, label: string, values: Record<string, [base: number, shape: Shape]>): Record<string, Made> => ({
   [name]: (q, now) => Object.entries(values).map(([value, [base, shape]]) => line(name, { [label]: value }, q, now, base, shape)),
 });
 /** Once or twice a day. */
-const seldom = (at: number) => (i: number) => (i % 60 === at ? 1 : 0);
-/** In the steps of a day, which are 15 minutes. */
-const everyThreeHours: Shape = (i) => (i % 12 === 4 ? 1 : 0);
+const seldom = (at: number): Shape => (i, _n, stepS) => happens(60, at, i, stepS);
+const everyThreeHours: Shape = (i, _n, stepS) => happens(12, 4, i, stepS);
 /** What the DNSSEC audit made of Home's answers, by class; Office's queries are not logged whole. */
 const AUDITED: [cls: string, outcome: string, base: number][] = [["secure", "", 9], ["insecure", "", 21], ["bogus", "", 0], ["fallback", "secure", 2], ["forward_zone", "", 1], ["edge", "", 1]];
 

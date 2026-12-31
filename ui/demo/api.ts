@@ -46,7 +46,7 @@ function dnsPresetLayer(fixtures: Record<string, unknown>, preset: unknown): { i
   if (ref.id === "cloudflare-security" && Object.keys(params).length === 0) {
     const config: Rec = {
       qtype: "A",
-      rules: [{ id: "cf5ec000000040008000000000000001", reason: "Blocked by Cloudflare", when: { ede: [15, 16, 17] }, verdict: "block" }],
+      rules: [{ id: "cf5ec000000040008000000000000001", reason: "Blocked (EDE 15, 16, or 17)", when: { ede: [15, 16, 17] }, verdict: "block" }],
       self_test: { name: "malware.testcategory.com", expect: "block", cron: "0 * * * *" },
     };
     return { id: "cloudflare-security", layer: { config, category: "security" } };
@@ -56,8 +56,8 @@ function dnsPresetLayer(fixtures: Record<string, unknown>, preset: unknown): { i
     const config: Rec = {
       qtype: "A",
       rules: [
-        { id: "aecd0000000040008000000000000001", reason: "Blocked by NextDNS", when: { ede: [15, 16, 17] }, verdict: "block" },
-        { id: "aecd0000000040008000000000000002", reason: "Blocked by NextDNS (sinkhole)", when: { answers_in: ["0.0.0.0", "::"] }, verdict: "block" },
+        { id: "aecd0000000040008000000000000001", reason: "Blocked (EDE 15, 16, or 17)", when: { ede: [15, 16, 17] }, verdict: "block" },
+        { id: "aecd0000000040008000000000000002", reason: "Sinkholed (0.0.0.0 or ::)", when: { answers_in: ["0.0.0.0", "::"] }, verdict: "block" },
       ],
       ...(name ? { self_test: { name, expect: "block", cron: "0 * * * *" } } : {}),
     };

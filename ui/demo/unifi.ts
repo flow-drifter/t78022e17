@@ -211,6 +211,8 @@ function delivery(s: DemoState, now: number): StatusView {
     // What an edge that is away read last.
     const at = online ? now - 30_000 : lastSeen - 30_000;
     const observed = iso(at);
+    const expires = at + 1000 * controller.max_age_s;
+    const away = expires <= now ? "expired" : "stale";
     const read = {
       edge: def.id, complete: true, started_at: observed, observed_at: observed, received_at: observed,
       read_id: assignment(u), capabilities: { groups: true, tags: true, port_history: true, nat: true, adoption: true },
@@ -219,9 +221,9 @@ function delivery(s: DemoState, now: number): StatusView {
     return [{ edge: def.id, name: def.name || def.id, controller, last_read: read, last_complete_read: read,
       ready: online,
       site: { id: site.id, name: site.id, desc: site.name, read_id: read.read_id, observed_at: observed, age_s: Math.round((now - at) / 1000),
-        expires_at: iso(at + 1000 * controller.max_age_s), freshness: online ? "fresh" : "stale", clients_left_out: 0 },
+        expires_at: iso(expires), freshness: online ? "fresh" : away, clients_left_out: 0 },
       assignment: assignment(u), applied: online ? assignment(u) : null, state: online ? "active" : "pending",
-      lease_observed_at: observed, lease_expires_at: iso(at + 1000 * controller.max_age_s) }];
+      lease_observed_at: observed, lease_expires_at: iso(expires) }];
   });
   return { edges };
 }
