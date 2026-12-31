@@ -190,19 +190,22 @@ pub async fn plan(
 }
 
 /// `p` with the values that it keeps set by itself. Otherwise its next save would take the defaults that the build
-/// refuses, whatever it changes. A setting that it doesn't have is null then, unless the build refuses that too.
+/// refuses, whatever it changes. A setting that it doesn't have is null then, but for one that the build doesn't
+/// take that way.
 async fn with_its_own(
     plugin: &Plugin,
     modules: &Catalogues,
     p: &LookupProviderDef,
     kept: &[Setting],
 ) -> LookupProviderDef {
-    let with = |missing: bool| {
+    let has = |key: &str| p.config.get(key).is_some();
+    let missing: Vec<&str> = kept.iter().map(|s| &*s.key).filter(|k| !has(k)).collect();
+    let with = |nulls: &[&str]| {
         let mut stored = live::stored_of(p);
         if let Some(stored) = stored.as_object_mut() {
             let config = stored.entry("config").or_insert_with(|| json!({}));
             for setting in kept {
-                if missing || p.config.get(&setting.key).is_some() {
+                if has(&setting.key) || nulls.contains(&&*setting.key) {
                     config[&setting.key] = setting.old.clone();
                 }
             }
@@ -212,12 +215,18 @@ async fn with_its_own(
             ..p.clone()
         }
     };
-    let all = with(true);
-    let taken = match live::resolve_definition(modules, &all) {
-        Ok(next) => answer(plugin, &next.config).await.is_ok(),
-        Err(_) => false,
-    };
-    if taken { all } else { with(false) }
+    let all_but = |out: &&str| missing.iter().copied().filter(|k| k != out).collect::<Vec<_>>();
+    // Each is a question to the build: one, and one more for each setting that is missing beside another.
+    let others = missing.iter().map(all_but).filter(|nulls| !nulls.is_empty());
+    for nulls in std::iter::once(missing.clone()).chain(others) {
+        let next = with(&nulls);
+        if let Ok(resolved) = live::resolve_definition(modules, &next)
+            && answer(plugin, &resolved.config).await.is_ok()
+        {
+            return next;
+        }
+    }
+    with(&[])
 }
 
 /// Puts the build behind `runner` in the place of what runs the module now.
