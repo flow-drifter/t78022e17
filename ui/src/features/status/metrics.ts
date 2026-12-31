@@ -381,17 +381,20 @@ function coreResourceUsage(
     return unsplitResourceReading(rounded, "Host");
   }
   const first = Math.min(Math.round(process * 100), rounded);
-  // Without plugins there is no such reading. Their memory is the most of the step and the host's its last, so it
-  // is held to what is left beside Core.
-  const second = Math.min(Math.round((plugins ?? 0) * 100), rounded - first);
+  // Without plugins there is no such reading. Their memory is the most of the step and the host's its last, so in the
+  // stack it is held to what is left beside Core. A chart of chosen parts shows all of it.
+  const used = Math.round((plugins ?? 0) * 100);
+  const second = Math.min(used, rounded - first);
   const remainder = Math.max(0, rounded - first - second);
+  const partsWith = (share: number): ResourcePart[] => [
+    ["mint", first / 100, "Picket Core"],
+    ...(plugins === null ? [] : [["violet", share / 100, "Plugins"] satisfies ResourcePart]),
+    ["blue-fill", remainder / 100, "Other"],
+  ];
   return {
     total: rounded / 100,
-    parts: [
-      ["mint", first / 100, "Picket Core"],
-      ...(plugins === null ? [] : [["violet", second / 100, "Plugins"] satisfies ResourcePart]),
-      ["blue-fill", remainder / 100, "Other"],
-    ],
+    parts: partsWith(second),
+    ...(used > second ? { measured: partsWith(used) } : {}),
   };
 }
 

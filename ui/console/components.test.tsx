@@ -1188,6 +1188,21 @@ describe("chart ranges, status windows, and queue labels", () => {
     }
   });
 
+  it("shows all of the plugins' memory alone, and what fits under the host's reading beside Core", () => {
+    const mib = 1024 * 1024;
+    const from = Date.parse("2026-12-19T08:00:00Z");
+    const range: TimeSpan = { from, to: from + 900_000 };
+    const line = (name: string, value: number) => ({ name, labels: {}, edge: null, points: [[from / 1000, value * mib] as [number, number]] });
+    const chart = makeChart(900, range.from, range.to, [line("core_host_mem_size", 100), line("core_host_mem_available", 60), line("core_rss", 30), line("plugin_mem", 25)]);
+    render(<CorePerformance summary={buildCoreResources(chart, chartIntervals(chart, range, { completedOnly: true, now: range.to }))} range={range} />);
+    const memory = (of: string) => screen.getByRole("slider", { name: `${of} Memory` }).closest(".edge-metric");
+    expect(memory("Host")).toHaveTextContent("40 MiB");
+    fireEvent.click(screen.getByRole("button", { name: "Plugins" }));
+    expect(memory("Plugins")).toHaveTextContent("25 MiB");
+    fireEvent.click(screen.getByRole("button", { name: "Picket Core" }));
+    expect(screen.getByRole("slider", { name: /Core.* Memory$/ }).closest(".edge-metric")).toHaveTextContent("40 MiB");
+  });
+
   it("renders amber and blue chart thresholds in CorePerformance and EdgePerformanceView and exposes them on keyboard focus", () => {
     const mib = 1024 * 1024;
     const gib = 1024 * 1024 * 1024;
