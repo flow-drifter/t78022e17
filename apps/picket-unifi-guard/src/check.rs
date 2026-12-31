@@ -2479,6 +2479,70 @@ mod tests {
         }
     }
 
+    /// What decides whether a guard on trial stays.
+    #[test]
+    fn traffic_is_wrong_if_it_passes_or_not_against_the_rules() {
+        let text = r#"{"picket": {"user": "picket", "allow_v4": ["192.0.2.0/24"]}}"#;
+        let cfg = crate::config::parse_config_str(text).unwrap();
+        let target = |host: &str| ProbeTarget {
+            host: host.parse().unwrap(),
+            port: 443,
+        };
+        let (allowed, other) = (target("192.0.2.1"), target("198.51.100.1"));
+        let judge = |name: &str, may_pass: bool, target: &ProbeTarget, outcome: ProbeOutcome| {
+            let mut faults = BTreeSet::from(["found before".to_string()]);
+            let conclusive = judge_probes(&cfg, name, may_pass, [(target, &outcome)], &mut faults);
+            assert!(faults.remove("found before"));
+            (faults.into_iter().next(), conclusive)
+        };
+        let blocked = || ProbeOutcome::BlockedLocal("EPERM".into());
+        let leaked = || ProbeOutcome::Leaked("connected".into());
+        let fault = |text: &str| (Some(text.to_string()), true);
+        for (name, may_pass, target, outcome, want) in [
+            ("nobody", false, &other, blocked(), (None, true)),
+            (
+                "nobody",
+                false,
+                &other,
+                leaked(),
+                fault("nobody to 198.51.100.1:443 isn't blocked"),
+            ),
+            // In monitor mode.
+            ("nobody", true, &other, leaked(), (None, true)),
+            (
+                "nobody",
+                true,
+                &other,
+                blocked(),
+                fault("nobody to 198.51.100.1:443 is blocked"),
+            ),
+            ("picket", true, &allowed, leaked(), (None, true)),
+            (
+                "picket",
+                true,
+                &allowed,
+                blocked(),
+                fault("picket to 192.0.2.1:443 is blocked"),
+            ),
+            // The configuration doesn't let Picket reach it.
+            ("picket", true, &other, blocked(), (None, true)),
+        ] {
+            assert_eq!(judge(name, may_pass, target, outcome), want, "{name} {may_pass}");
+        }
+        for outcome in [
+            ProbeOutcome::Inconclusive("no route".into()),
+            ProbeOutcome::Error("spawn".into()),
+        ] {
+            assert_eq!(judge("nobody", false, &other, outcome), (None, false));
+        }
+        // One probe without a result is enough, wherever it comes.
+        let probes = [
+            (&other, &ProbeOutcome::Inconclusive("no route".into())),
+            (&other, &blocked()),
+        ];
+        assert!(!judge_probes(&cfg, "nobody", false, probes, &mut BTreeSet::new()));
+    }
+
     /// Otherwise a guard on trial would be bad for blocking what the configuration doesn't allow.
     #[test]
     fn picket_must_only_reach_what_it_is_allowed_to() {
