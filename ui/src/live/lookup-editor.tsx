@@ -383,14 +383,14 @@ export function lookupIntentFromResolved(
   resolved: ResolvedView,
 ): LookupIntentDraft {
   const rawStored = asRecord(resolved.stored);
-  let trustStore: string | null | undefined = provider.trust_store ?? undefined;
+  let trustStore: string | null | undefined;
   if (Object.hasOwn(rawStored, "trust_store")) {
     trustStore = typeof rawStored.trust_store === "string" ? rawStored.trust_store : null;
   }
   return {
-    name: provider.name || provider.id || "",
+    name: (typeof rawStored.name === "string" && rawStored.name) || provider.name || provider.id || "",
     module: provider.module ?? "",
-    preset: parsePresetRef(rawStored.preset ?? provider.preset),
+    preset: parsePresetRef(rawStored.preset),
     trustStore,
     stored: stripManagedKeys(rawStored),
     clearCachedOnSave: false,
