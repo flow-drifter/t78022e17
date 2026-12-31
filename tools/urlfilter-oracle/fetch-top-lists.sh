@@ -21,9 +21,12 @@
 # same bytes. Old snapshots stay until you delete their directories.
 #
 # MANIFEST.tsv records, per list: name, bytes, SHA-256, the URL the bytes came from and the upstream
-# revision. GitHub-hosted lists are fetched from the commit the branch pointed at ("git <sha>"), so
-# `reproduce` gets the same bytes back; for the others the revision is the list's own "! Version:" or
-# "! Last modified:" header ("-" without one), and `reproduce` reports when upstream has moved on.
+# revision. Lists on GitHub and GitLab are fetched from the commit the branch pointed at ("git <sha>"),
+# so `reproduce` gets the same bytes back while the host keeps that commit. HaGeZi's GitHub account has
+# answered 404 since 2026-12-31, so its lists come from the author's GitLab mirror, which replaces its
+# history with every update: its commits were gone within three weeks. For the others the
+# revision is the list's own "! Version:" or "! Last modified:" header ("-" without one), and
+# `reproduce` reports when upstream has moved on.
 # The snapshot id is the first 16 hex digits of the SHA-256 of the manifest's "<sha256>  <name>"
 # lines, so it names the bytes, not the time.
 set -eu
@@ -34,11 +37,12 @@ export LC_ALL
 dir="${PICKET_TOP_LISTS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/picket/top-lists}"
 tab=$(printf '\t')
 
-# name, then the URL; "github:<owner>/<repo>/<branch>/<path>" is fetched from a pinned commit.
+# name, then the URL; "github:<owner>/<repo>/<branch>/<path>", or the same with "gitlab:", is fetched
+# from a pinned commit.
 LISTS='adguard-dns.txt https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt
 easylist.txt https://easylist.to/easylist/easylist.txt
-hagezi-pro.txt github:hagezi/dns-blocklists/main/adblock/pro.txt
-hagezi-tif.txt github:hagezi/dns-blocklists/main/adblock/tif.txt
+hagezi-pro.txt gitlab:hagezi/mirror/main/dns-blocklists/adblock/pro.txt
+hagezi-tif.txt gitlab:hagezi/mirror/main/dns-blocklists/adblock/tif.txt
 firehol-level1.netset github:firehol/blocklist-ipsets/master/firehol_level1.netset'
 
 die() {
@@ -70,20 +74,25 @@ rows_id() { # file
 	awk -F'\t' '!/^#/ { printf "%s  %s\n", $3, $1 }' < "$file" | sha256sum | cut -c1-16
 }
 
-# Resolves "github:owner/repo/branch/path" to a raw URL at the branch's current commit.
+# Resolves "github:owner/repo/branch/path" or "gitlab:..." to a raw URL at the branch's current commit.
 pin() { # spec -> "url<TAB>revision"
-	rest="${1#github:}"
+	host="${1%%:*}"
+	rest="${1#*:}"
 	owner="${rest%%/*}"
 	rest="${rest#*/}"
 	repo="${rest%%/*}"
 	rest="${rest#*/}"
 	branch="${rest%%/*}"
 	path="${rest#*/}"
-	ref=$(git ls-remote "https://github.com/$owner/$repo" "refs/heads/$branch") ||
+	ref=$(git ls-remote "https://$host.com/$owner/$repo.git" "refs/heads/$branch") ||
 		die "could not resolve $owner/$repo@$branch to a commit"
 	commit="${ref%%"$tab"*}"
 	printf '%s\n' "$commit" | grep -Eqx '[0-9a-f]{40}' || die "unexpected commit id for $owner/$repo: $commit"
-	printf 'https://raw.githubusercontent.com/%s/%s/%s/%s\tgit %s\n' "$owner" "$repo" "$commit" "$path" "$commit"
+	case "$host" in
+	github) raw="https://raw.githubusercontent.com/$owner/$repo/$commit" ;;
+	*) raw="https://gitlab.com/$owner/$repo/-/raw/$commit" ;;
+	esac
+	printf '%s/%s\tgit %s\n' "$raw" "$path" "$commit"
 }
 
 # The list's own version, as printable ASCII: it goes into a tab-separated manifest.
@@ -180,7 +189,7 @@ fetch_all() {
 	rows="$work/rows"
 	while read -r name src; do
 		case "$src" in
-		github:*)
+		github:* | gitlab:*)
 			pinned=$(pin "$src")
 			url="${pinned%%"$tab"*}"
 			rev="${pinned#*"$tab"}"

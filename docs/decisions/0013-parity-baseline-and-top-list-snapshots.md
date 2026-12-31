@@ -71,7 +71,7 @@ rules). A corpus group checks it against the oracle.
   `MANIFEST.tsv` with, per file:
   - its size and SHA-256;
   - its source URL;
-  - its upstream revision: a pinned commit for the GitHub-hosted lists, the list's own version or
+  - its upstream revision: a pinned commit for the lists on GitHub and GitLab, the list's own version or
     last-modified header for the others.
 
   The snapshot id is derived from the file digests, so it names the bytes. `verify` checks a
@@ -95,8 +95,8 @@ rules). A corpus group checks it against the oracle.
 ## Consequences
 
 - Every parity claim in PARITY.md names a baseline and a snapshot id. Anyone can verify it:
-  `reproduce` re-fetches the snapshot (exactly for the pinned lists), then `live-parity.sh` runs
-  the comparison.
+  `reproduce` re-fetches the snapshot (exactly for the pinned lists, while their hosts keep the
+  commits), then `live-parity.sh` runs the comparison.
 - Bumping the oracle's modules is a reviewed baseline change, never a lockfile-only merge
   (PARITY.md already asked for this; the test now enforces it).
 - Two lists, the AdGuard DNS filter and EasyList, come from hosts with no commit to pin. A

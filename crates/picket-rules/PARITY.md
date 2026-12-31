@@ -249,11 +249,15 @@ the repository:
   by the script afterwards. The `current` link then names it, so a failed fetch leaves the previous
   one current. Delete old or damaged snapshot directories by hand;
 - its `MANIFEST.tsv` records per list the size, SHA-256, source URL and upstream revision (the
-  GitHub-hosted lists are fetched from a pinned commit; the others carry their `! Version:` or
+  lists on GitHub and GitLab are fetched from a pinned commit; the others carry their `! Version:` or
   `! Last modified:` header), and the snapshot id is derived from the SHA-256s;
 - `fetch-top-lists.sh verify` checks a snapshot against its manifest, and
   `fetch-top-lists.sh reproduce <MANIFEST.tsv>` fetches the same sources again and fails if any
-  bytes differ (the pinned lists always come back; the others only until upstream moves on).
+  bytes differ (the pinned lists come back while the host keeps the commit; the others only until
+  upstream moves on). HaGeZi's GitHub account has answered 404 since 2026-12-31: a manifest that names it
+  can't be reproduced, and the lists come from the author's mirror, `https://gitlab.com/hagezi/mirror`.
+  The mirror replaces its history with every update, and its commits were gone within three weeks:
+  keep the snapshot directory to compare the same bytes later.
 
 The test resolves `current` once (`PICKET_TOP_LISTS_DIR` may also name a snapshot directory itself),
 checks the manifest before it reads a list, and checks each list's size and SHA-256 on the very bytes
