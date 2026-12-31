@@ -2513,6 +2513,47 @@ fn stored_literal_credentials_are_masked_and_never_saved_again() {
     refused(c.create(EntityKind::LookupProvider, p), "literal_credential");
 }
 
+/// An `http` feed provider's header that no request can carry is refused on save. One that an
+/// earlier release stored still loads and is reported; the provider's other settings can be saved,
+/// and so can the corrected header.
+#[test]
+fn a_stored_header_that_cannot_be_sent_loads_and_blocks_no_other_setting() {
+    let mut c = Cfg::new();
+    let config = |accept: &str| json!({"url": "https://lists.example/l.txt", "headers": {"Accept": accept}});
+    let bad = config("text/plain\n");
+    refused(
+        c.create(EntityKind::FeedProvider, fp("h", "http", bad.clone())),
+        "bad_config",
+    );
+    c.ok(EntityKind::FeedProvider, fp("h", "http", config("text/plain")));
+    c.conn
+        .execute(
+            "UPDATE feed_providers SET config_json = ?1, intent_json = json_set(intent_json, '$.config', json(?1)) WHERE id = 'h'",
+            [bad.to_string()],
+        )
+        .unwrap();
+    let m = store::load_model(&c.conn).unwrap();
+    assert_eq!(m.feed_providers["h"].config, bad);
+    let issues = c.issues();
+    let of_header = |i: &&picket_core::config::validate::Issue| i.message.contains("header accept");
+    assert_eq!(
+        issues.iter().find(of_header).map(|i| i.code.as_str()),
+        Some("bad_config"),
+        "{issues:?}"
+    );
+    let mut renamed = fp("h", "http", bad);
+    renamed["name"] = json!("Renamed");
+    c.update(EntityKind::FeedProvider, "h", renamed).unwrap();
+    let m = store::load_model(&c.conn).unwrap();
+    assert_eq!(m.feed_providers["h"].name, "Renamed");
+    c.update(
+        EntityKind::FeedProvider,
+        "h",
+        fp("h", "http", config("text/plain")),
+    )
+    .unwrap();
+}
+
 /// providers.md §1, §4 (core.md §7 config schema check): a lookup provider's config is checked
 /// against its module's `Config` on save, with `${secret:…}` references taking placeholder values,
 /// so a refusal never quotes a secret; an unknown module is refused.
