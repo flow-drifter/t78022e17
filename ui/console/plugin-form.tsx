@@ -5,13 +5,14 @@ import {
   shownOf,
   pluginFieldError,
   pluginFields,
+  rawOf,
   type MapRow,
   type PluginEdits,
   type PluginField,
   type PluginRaw,
 } from "../src/lib/plugin-config";
 import { whyWaiting } from "@/lib/plugins";
-import { omitKey } from "../src/lib/merge";
+import { deepEqual, omitKey } from "../src/lib/merge";
 import { secretRefs } from "../src/lib/secret-refs";
 import { escapeControl } from "../src/lib/text";
 import { Field } from "../src/live/field";
@@ -243,7 +244,10 @@ function PluginSetting({ described, form }: Readonly<{ described: PluginField; f
 
   function change(raw: PluginRaw) {
     const next = editOf(field, raw, baseline);
-    onChange({ edits: changesNothing(next, saved) ? others : { ...others, [key]: next }, reset: otherResets });
+    const same = changesNothing(next, saved);
+    // A text that only reads the same stays as it is typed: "1.0" can become "1.05".
+    const back = same && deepEqual(raw, rawOf(field, saved));
+    onChange({ edits: back ? others : { ...others, [key]: { ...next, same } }, reset: otherResets });
   }
 
   function reset() {
