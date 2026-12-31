@@ -30,6 +30,7 @@ impl LookupModule for Module {
         self.id
     }
     fn config_schema(&self) -> schemars::Schema {
+        eprintln!("describes its module");
         let format = if self.number == 5 { "password" } else { "text" };
         let part = if self.number < 2 { "old" } else { "new" };
         schemars::json_schema!({
@@ -42,6 +43,7 @@ impl LookupModule for Module {
         })
     }
     fn validate(&self, config: &Value) -> Result<(), String> {
+        eprintln!("looks at the settings");
         if config["strict"] == true && (self.number == 4 || self.number == 3 && config["part"] == "new") {
             return Err(format!("version {} doesn't take this", self.number));
         }

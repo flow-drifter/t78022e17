@@ -582,8 +582,10 @@ async fn take_back(state: &SharedState) {
         };
         let (programs, identity, protocol) =
             (state.plugins.programs.clone(), row.identity.clone(), row.protocol);
+        let id = row.module.clone();
         // Still not to be read, or removed by now: nothing is new.
-        let Ok(Ok(program)) = tokio::task::spawn_blocking(move || programs.find(&identity, protocol)).await
+        let Ok(Ok(program)) =
+            tokio::task::spawn_blocking(move || programs.find(&id, &identity, protocol)).await
         else {
             continue;
         };

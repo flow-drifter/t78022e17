@@ -28,6 +28,20 @@ async fn core_lines_are_admin_only_redacted_and_plain() {
     let items = v["items"].as_array().unwrap();
     assert_eq!(items.len(), 1, "{v}");
     assert_eq!(items[0]["severity"], json!("warn"));
+    assert_eq!(
+        (&items[0]["area"], &items[0]["plugin"]),
+        (&json!("system"), &Value::Null)
+    );
+    for (component, count) in [("system,plugin:x", 2), ("feeds", 0), ("plugin:x", 0)] {
+        let (_, v) = get(
+            &c,
+            &format!("/diagnostics/core?q=probe-5d1&component={component}"),
+        )
+        .await;
+        assert_eq!(v["items"].as_array().unwrap().len(), count, "{component}: {v}");
+    }
+    let (st, _) = get(&c, "/diagnostics/core?component=nothing").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(items[0]["target"], json!("picket_core::it"));
     assert_eq!(
         items[0]["text"],

@@ -273,7 +273,7 @@ Built-in lookup modules can't be replaced.
   of the plugin's log in the error. The feed keeps its last version, and other providers carry on.
 - A cancelled check ends the program at once, with the processes it started. `ctx.cancel` never fires in a
   plugin. A process that starts a session of its own (`setsid`) isn't ended.
-- What the module prints or logs with `tracing` goes to Picket's log, at most 100 lines per run, with the
+- What the module prints or logs with `tracing` goes to Picket's log (Diagnostics, filtered by the plugin), at most 100 lines per run, with the
   values of secrets removed. A longer line is cut at 500 characters.
 - A cancelled or failed check has one result for all files, as the program is gone.
 

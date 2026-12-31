@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::api::limit_param;
 use super::error::{ApiError, ApiPath, ApiQuery, ApiResult};
-use crate::diag::{BUFFER, Cursor, DiagPage, EXPORT_BYTES, Filter, PAGE_RECORDS, Severity};
+use crate::diag::{BUFFER, Component, Cursor, DiagPage, EXPORT_BYTES, Filter, PAGE_RECORDS, Severity};
 use crate::state::SharedState;
 
 /// Where diagnostic lines come from.
@@ -83,6 +83,8 @@ const MAX_EDGE_CURSOR: usize = 256;
 /// `?severity=…&from=…&to=…&q=…&cursor=…&limit=…`
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct DiagQuery {
+    /// Lines of these, separated by commas: areas (`DiagArea`), and plugins as `plugin:` and their module.
+    pub component: Option<String>,
     /// Lines of this severity or a worse one.
     pub severity: Option<Severity>,
     /// Oldest line time (RFC 3339).
@@ -129,7 +131,30 @@ fn filter(
         from: time_param("from", from)?,
         to: time_param("to", to)?,
         text,
+        ..Filter::default()
     })
+}
+
+/// The most components that a filter names: Core's areas and every plugin of an installation.
+const MAX_COMPONENTS: usize = 100;
+
+/// The components that a query names, checked.
+fn components(names: Option<&str>) -> ApiResult<Vec<Component>> {
+    let names: Vec<_> = names
+        .into_iter()
+        .flat_map(|n| n.split(','))
+        .filter(|n| !n.is_empty())
+        .collect();
+    if names.len() > MAX_COMPONENTS {
+        return Err(ApiError::bad_request(format!(
+            "component: at most {MAX_COMPONENTS}"
+        )));
+    }
+    let known = |c| {
+        Component::parse(c)
+            .ok_or_else(|| ApiError::bad_request("component: an area, or `plugin:` and a module"))
+    };
+    names.into_iter().map(known).collect()
 }
 
 /// `GET diagnostics/core`: core's lines, newest first.
@@ -140,7 +165,10 @@ pub async fn core(ApiQuery(q): ApiQuery<DiagQuery>) -> ApiResult<Json<DiagPage>>
         .as_deref()
         .map(|c| Cursor::decode(c).ok_or_else(|| ApiError::bad_request("bad cursor")))
         .transpose()?;
-    let filter = filter(q.severity, q.from.as_deref(), q.to.as_deref(), q.q)?;
+    let filter = Filter {
+        components: components(q.component.as_deref())?,
+        ..filter(q.severity, q.from.as_deref(), q.to.as_deref(), q.q)?
+    };
     Ok(Json(BUFFER.page(&filter, cursor, limit)))
 }
 
@@ -543,6 +571,8 @@ pub async fn edge_export(
 /// `?severity=…&from=…&to=…&q=…`
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct DiagExportQuery {
+    /// Lines of these, separated by commas: areas (`DiagArea`), and plugins as `plugin:` and their module.
+    pub component: Option<String>,
     /// Lines of this severity or a worse one.
     pub severity: Option<Severity>,
     /// Oldest line time (RFC 3339); at most 72 hours back, which is also the default.
@@ -614,7 +644,10 @@ pub async fn core_export(
     State(s): State<SharedState>,
     ApiQuery(q): ApiQuery<DiagExportQuery>,
 ) -> ApiResult<Response> {
-    let filter = filter(q.severity, q.from.as_deref(), q.to.as_deref(), q.q)?;
+    let filter = Filter {
+        components: components(q.component.as_deref())?,
+        ..filter(q.severity, q.from.as_deref(), q.to.as_deref(), q.q)?
+    };
     let exporting = Exporting::start().ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,

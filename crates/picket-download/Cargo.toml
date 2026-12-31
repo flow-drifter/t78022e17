@@ -21,7 +21,7 @@ http.workspace = true
 picket-api = { workspace = true, features = ["roots"] }
 picket-proxy = { workspace = true, features = ["http-client"] }
 reqwest.workspace = true
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["param", "process"] }
 rustls.workspace = true
 rustls-pki-types.workspace = true
 schemars.workspace = true

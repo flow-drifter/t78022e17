@@ -195,6 +195,12 @@ impl Core {
         self.get("/plugins").await["items"][0].clone()
     }
 
+    /// What Core's log has of the plugin `module`, the newest first.
+    pub async fn log_of(&self, module: &str) -> String {
+        let path = format!("/diagnostics/core?component=plugin:{module}");
+        self.get(&path).await["items"].to_string()
+    }
+
     /// How many files the plugins' folder has, and uploads in the staging folder.
     pub fn files(&self) -> (usize, usize) {
         let names = |d: &str| {

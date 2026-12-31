@@ -5307,6 +5307,56 @@
         ],
         "type": "object"
       },
+      "DiagArea": {
+        "description": "The part of Core that a line is from: the modules' paths are too many to choose from.",
+        "oneOf": [
+          {
+            "const": "feeds",
+            "description": "Feed providers, their checks and lists.",
+            "type": "string"
+          },
+          {
+            "const": "lookups",
+            "description": "Lookup providers and their queue.",
+            "type": "string"
+          },
+          {
+            "const": "gateways",
+            "description": "Gateways, their sessions and UniFi.",
+            "type": "string"
+          },
+          {
+            "const": "rules",
+            "description": "The rules that gateways get, and the stores behind them.",
+            "type": "string"
+          },
+          {
+            "const": "dns",
+            "description": "DNSSEC checks and Core's own DNS.",
+            "type": "string"
+          },
+          {
+            "const": "logs",
+            "description": "The query log and alerts.",
+            "type": "string"
+          },
+          {
+            "const": "web",
+            "description": "The console, its API and sign-in.",
+            "type": "string"
+          },
+          {
+            "const": "system",
+            "description": "Everything else: the configuration, the databases, metrics, backups.",
+            "type": "string"
+          },
+          {
+            "const": "plugin",
+            "description": "A plugin's own lines.",
+            "type": "string"
+          }
+        ]
+      },
       "DiagDestination": {
         "description": "The file the edge's diagnostic lines go to.",
         "oneOf": [
@@ -5383,6 +5433,10 @@
       "DiagRecord": {
         "description": "One line as the API gives it.",
         "properties": {
+          "area": {
+            "$ref": "#/components/schemas/DiagArea",
+            "description": "What wrote it."
+          },
           "at": {
             "description": "When core wrote it (RFC 3339).",
             "type": "string"
@@ -5391,11 +5445,18 @@
             "description": "The line's id in this run of core: opaque, unique.",
             "type": "string"
           },
+          "plugin": {
+            "description": "The module of the plugin that wrote it; null for Core's own lines.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "severity": {
             "$ref": "#/components/schemas/DiagSeverity"
           },
           "target": {
-            "description": "The module that wrote it.",
+            "description": "The part of Core that wrote it; empty for a plugin's line.",
             "type": "string"
           },
           "text": {
@@ -5407,6 +5468,7 @@
           "id",
           "at",
           "severity",
+          "area",
           "target",
           "text"
         ],
@@ -11242,21 +11304,6 @@
         ],
         "type": "object"
       },
-      "LastError": {
-        "properties": {
-          "at": {
-            "type": "string"
-          },
-          "message": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "at",
-          "message"
-        ],
-        "type": "object"
-      },
       "Layer": {
         "description": "One layer of a provider's chain, first to last.",
         "properties": {
@@ -14031,6 +14078,8 @@
           "crosscheck",
           "core_rss",
           "core_cpu_ms",
+          "plugin_mem",
+          "plugin_cpu_ms",
           "core_disk_used",
           "core_disk_free",
           "core_disk_size",
@@ -15056,6 +15105,20 @@
             "kind": "counter",
             "labels": [
               "edge"
+            ]
+          },
+          "plugin_cpu_ms": {
+            "family": "picket_plugin_cpu_ms_total",
+            "kind": "corecounter",
+            "labels": [
+              "module"
+            ]
+          },
+          "plugin_mem": {
+            "family": "picket_plugin_mem",
+            "kind": "coregauge",
+            "labels": [
+              "module"
             ]
           },
           "queries": {
@@ -17309,21 +17372,6 @@
         ],
         "type": "object"
       },
-      "PluginLog": {
-        "description": "The last lines that a plugin wrote since Core started, the oldest first.",
-        "properties": {
-          "lines": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "lines"
-        ],
-        "type": "object"
-      },
       "PluginView": {
         "description": "A plugin.",
         "properties": {
@@ -17340,17 +17388,6 @@
           },
           "kind": {
             "$ref": "#/components/schemas/Kind"
-          },
-          "last_error": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/LastError"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Its last call that failed since Core started."
           },
           "module": {
             "type": "string"
@@ -30828,6 +30865,15 @@
         "operationId": "getCoreDiagnostics",
         "parameters": [
           {
+            "description": "Lines of these, separated by commas: areas (`DiagArea`), and plugins as `plugin:` and their module.",
+            "in": "query",
+            "name": "component",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "The `next_cursor` of the previous page: older lines.",
             "in": "query",
             "name": "cursor",
@@ -30930,6 +30976,15 @@
       "get": {
         "operationId": "exportCoreDiagnostics",
         "parameters": [
+          {
+            "description": "Lines of these, separated by commas: areas (`DiagArea`), and plugins as `plugin:` and their module.",
+            "in": "query",
+            "name": "component",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
           {
             "description": "Oldest line time (RFC 3339); at most 72 hours back, which is also the default.",
             "in": "query",
@@ -39176,50 +39231,6 @@
           }
         },
         "summary": "What going back to the built-in module of this name does",
-        "tags": [
-          "feeds"
-        ]
-      }
-    },
-    "/api/ui/v1/plugins/{module}/log": {
-      "get": {
-        "operationId": "getPluginLog",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "module",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/PluginLog"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "summary": "The last lines a plugin wrote",
         "tags": [
           "feeds"
         ]

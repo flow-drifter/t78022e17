@@ -12,6 +12,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use common::{Bench, program};
 use picket_download::plugin::Runner;
+use picket_download::process::usage::{Taken, Usage};
 use picket_download::{CheckError, Ctx, FileCheck, NewFiles, ProviderCheck};
 use picket_provider_sdk::plugin::messages::{
     Context, Hello, Job, MAX_TO_HOST, PROTOCOL, Question, ToHost, ToPlugin, frame, read,
@@ -346,20 +347,28 @@ async fn a_description_that_fails() {
 async fn the_log() {
     let bench = Bench::new(|_| Reply::ok("")).await;
     let ctx = bench.ctx();
-    let plugin = program("faulty");
+    let (plugin, lines) = common::listened("faulty");
+    let texts = || {
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|l| l.0.clone())
+            .collect::<Vec<_>>()
+    };
     let run = async |config: Value| plugin.check(&ctx, &config, None, &[], &[]).await;
     run(json!({"fault": "prints"})).await.unwrap_err();
     // Its log is read beside its result.
-    common::until("the log", || plugin.log().len() == 2).await;
-    assert_eq!(plugin.log(), ["on stdout", "on stderr"]);
+    common::until("the log", || texts().len() == 2).await;
+    assert_eq!(texts(), ["on stdout", "on stderr"]);
 
     let secret = "plugin-log-secret-4711";
     picket_provider_sdk::secrets::remember_values(&[("key".to_owned(), secret.to_owned())].into());
     run(json!({"fault": "prints a secret", "secret": secret}))
         .await
         .unwrap_err();
-    common::until("the next line", || plugin.log().len() == 3).await;
-    let log = plugin.log();
+    common::until("the next line", || texts().len() == 3).await;
+    let log = texts();
     assert!(!log[2].contains("plugin"), "{}", log[2]);
     assert!(log[2].starts_with("...."), "{}", log[2]);
 
@@ -369,7 +378,40 @@ async fn the_log() {
             .ends_with("line 19998 / line 19999 / (a line over 64 KiB is left out)"),
         "{e}"
     );
-    assert_eq!(plugin.log().len(), 100);
+    // The first hundred of a minute, and that there are more.
+    let log = texts();
+    assert_eq!((log.len(), log[102].as_str()), (3 + 101, "line 99"));
+    assert_eq!(log[103], "(more lines, which aren't logged)");
+}
+
+/// The CPU time and memory of a run count once, though nobody looked while it lived.
+#[tokio::test]
+async fn what_a_run_used() {
+    let bench = Bench::new(|_| Reply::ok("")).await;
+    let ctx = bench.ctx();
+    let usage = Arc::new(Usage::default());
+    let plugin = program("faulty");
+    plugin.count_in(usage.clone());
+    assert_eq!(usage.take(), Taken::default());
+
+    // Killed while it computes, on several threads.
+    let spins = json!({"fault": "spin"});
+    let check = plugin.check(&ctx, &spins, None, &[], &[]);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1500), check)
+            .await
+            .is_err()
+    );
+    let used = usage.take();
+    assert!(used.cpu_ms > 0 && used.memory > 100_000, "{used:?}");
+    assert_eq!(usage.take(), Taken::default(), "it is over");
+
+    // One that ends by itself, before a second is over.
+    let prints = json!({"fault": "prints without end"});
+    plugin.check(&ctx, &prints, None, &[], &[]).await.unwrap_err();
+    // The kernel counts the CPU time in steps of 10 ms, and this can take less.
+    assert!(usage.take().memory > 0);
+    assert_eq!(usage.take(), Taken::default());
 }
 
 /// It gets nothing of the host's: no variables, no open files, no rights, but limits.

@@ -2646,6 +2646,11 @@ export type DeviceView = {
 };
 
 /**
+ * The part of Core that a line is from: the modules' paths are too many to choose from.
+ */
+export type DiagArea = 'feeds' | 'lookups' | 'gateways' | 'rules' | 'dns' | 'logs' | 'web' | 'system' | 'plugin';
+
+/**
  * The file the edge's diagnostic lines go to.
  */
 export type DiagDestination = 'ssd' | 'journal';
@@ -2691,6 +2696,10 @@ export type DiagPage = {
  */
 export type DiagRecord = {
     /**
+     * What wrote it.
+     */
+    area: DiagArea;
+    /**
      * When core wrote it (RFC 3339).
      */
     at: string;
@@ -2698,9 +2707,13 @@ export type DiagRecord = {
      * The line's id in this run of core: opaque, unique.
      */
     id: string;
+    /**
+     * The module of the plugin that wrote it; null for Core's own lines.
+     */
+    plugin?: string | null;
     severity: DiagSeverity;
     /**
-     * The module that wrote it.
+     * The part of Core that wrote it; empty for a plugin's line.
      */
     target: string;
     /**
@@ -5756,11 +5769,6 @@ export type LancaView = {
     zones: Array<string>;
 };
 
-export type LastError = {
-    at: string;
-    message: string;
-};
-
 /**
  * One layer of a provider's chain, first to last.
  */
@@ -7035,7 +7043,7 @@ export type MatcherStage = {
 /**
  * A series core records, by its base name: a heartbeat field path with map keys left out (`upstream.queries`; ask `upstream.<id>.queries` for one key), or core's own series name. A histogram (`histogram`, `corehistogram`) is charted as `<name>.p50` or `<name>.p99`. `x-picket-series` gives each one's kind, label keys and Prometheus family in `GET /metrics`; `x-picket-export-only` the families only the export holds (the job lanes, `GET jobs`; each bundle's current version's statistics, `GET bundles/{id}/versions`).
  */
-export type MetricSeries = 'queries' | 'by_decision.allow' | 'by_decision.block' | 'by_decision.rewrite' | 'by_decision.refused' | 'by_decision.servfail' | 'rejected' | 'refused' | 'cache_hits' | 'cache_misses' | 'stale_served' | 'latency_us' | 'panics' | 'fw_ack_late' | 'fw_servfail' | 'upstream.queries' | 'upstream.hedges' | 'upstream.rtt_ms' | 'upstream.errors' | 'upstream.invalid' | 'upstream.scrubbed' | 'lookups.calls' | 'lookups.call_ms' | 'lookups.timeouts' | 'lookups.late' | 'lookups.errors' | 'lookups.rejected' | 'lookups.refused' | 'lookups.auth_errors' | 'lookups.breaker_open' | 'lookups.paused' | 'lookups.cache_hits' | 'lookups.set_hits' | 'lookups.cache_misses' | 'lookups.evictions' | 'lookups.entries' | 'lookups.bytes' | 'lookups.inflight' | 'cold.blocks' | 'cold.unchecked' | 'cold.page_reads' | 'cold.slow' | 'spool.bytes' | 'spool.oldest_ts' | 'logs.dropped' | 'rss' | 'bundle_mem' | 'mem_available' | 'cpu_ms.edge' | 'cpu_ms.helper' | 'cgroup_mem.unit' | 'cgroup_mem.helper_rss' | 'disk.data_dir.used' | 'disk.data_dir.free' | 'disk.ssd_dir.used' | 'disk.ssd_dir.free' | 'disk.data_dir.size' | 'disk.data_dir.reserved' | 'disk.ssd_dir.size' | 'disk.ssd_dir.reserved' | 'disk.data_dir.floor' | 'disk.ssd_dir.floor' | 'disk.ssd_dir.parts' | 'host_mem_size' | 'host_swap_size' | 'host_swap_used' | 'host_zram_mem_used' | 'host_cpu_busy_ratio' | 'host_cpu_count' | 'cgroup_mem_limit' | 'cgroup_cpu_throttled_ms' | 'fw.entries' | 'fw.max' | 'fw.rejects' | 'fw.mon_rejects' | 'log_records' | 'log_dropped' | 'log_answer_missing' | 'log_checks' | 'queries_by_transport' | 'activations_failed' | 'fw_repairs' | 'tls_refused_unlogged' | 'fw_drift' | 'convergence_lag_s' | 'feed_checks' | 'feed_records_added' | 'feed_records_deleted' | 'feed_records' | 'feed_parse_errors' | 'feed_held_runs' | 'lookup_calls' | 'lookup_timeouts' | 'lookup_errors' | 'lookup_rejected' | 'lookup_refused' | 'lookup_auth_errors' | 'lookup_cache_hits' | 'lookup_cache_misses' | 'lookup_verdicts' | 'lookup_dropped' | 'lookup_queue' | 'lookup_breaker_open' | 'lookup_paused' | 'rechecks' | 'recheck_blocks' | 'lookup_call_ms' | 'queue_depth' | 'queue_dropped' | 'verdict_set_deltas' | 'verdict_set_bases' | 'verdict_set_records' | 'verdict_set_overlay_bytes' | 'feed_hits' | 'trial_would_block' | 'retro_hits' | 'wire_mismatch' | 'cold_missed_blocks' | 'attribution_self_checks' | 'evidence_bytes' | 'analysis_skipped' | 'dnssec_results' | 'dnssec_fallback' | 'dnssec_answers' | 'dnssec_coverage' | 'dnssec_dropped' | 'crosscheck' | 'core_rss' | 'core_cpu_ms' | 'core_disk_used' | 'core_disk_free' | 'core_disk_size' | 'core_host_mem_size' | 'core_host_mem_available' | 'core_host_swap_size' | 'core_host_swap_used' | 'core_host_zram_mem_used' | 'core_host_cpu_busy_ratio' | 'core_host_cpu_count' | 'core_cgroup_mem_limit' | 'db_bytes' | 'store_bytes' | 'core_db_maintenance' | 'job_ms' | 'core_upstream_queries' | 'core_upstream_errors' | 'core_upstream_rtt_ms';
+export type MetricSeries = 'queries' | 'by_decision.allow' | 'by_decision.block' | 'by_decision.rewrite' | 'by_decision.refused' | 'by_decision.servfail' | 'rejected' | 'refused' | 'cache_hits' | 'cache_misses' | 'stale_served' | 'latency_us' | 'panics' | 'fw_ack_late' | 'fw_servfail' | 'upstream.queries' | 'upstream.hedges' | 'upstream.rtt_ms' | 'upstream.errors' | 'upstream.invalid' | 'upstream.scrubbed' | 'lookups.calls' | 'lookups.call_ms' | 'lookups.timeouts' | 'lookups.late' | 'lookups.errors' | 'lookups.rejected' | 'lookups.refused' | 'lookups.auth_errors' | 'lookups.breaker_open' | 'lookups.paused' | 'lookups.cache_hits' | 'lookups.set_hits' | 'lookups.cache_misses' | 'lookups.evictions' | 'lookups.entries' | 'lookups.bytes' | 'lookups.inflight' | 'cold.blocks' | 'cold.unchecked' | 'cold.page_reads' | 'cold.slow' | 'spool.bytes' | 'spool.oldest_ts' | 'logs.dropped' | 'rss' | 'bundle_mem' | 'mem_available' | 'cpu_ms.edge' | 'cpu_ms.helper' | 'cgroup_mem.unit' | 'cgroup_mem.helper_rss' | 'disk.data_dir.used' | 'disk.data_dir.free' | 'disk.ssd_dir.used' | 'disk.ssd_dir.free' | 'disk.data_dir.size' | 'disk.data_dir.reserved' | 'disk.ssd_dir.size' | 'disk.ssd_dir.reserved' | 'disk.data_dir.floor' | 'disk.ssd_dir.floor' | 'disk.ssd_dir.parts' | 'host_mem_size' | 'host_swap_size' | 'host_swap_used' | 'host_zram_mem_used' | 'host_cpu_busy_ratio' | 'host_cpu_count' | 'cgroup_mem_limit' | 'cgroup_cpu_throttled_ms' | 'fw.entries' | 'fw.max' | 'fw.rejects' | 'fw.mon_rejects' | 'log_records' | 'log_dropped' | 'log_answer_missing' | 'log_checks' | 'queries_by_transport' | 'activations_failed' | 'fw_repairs' | 'tls_refused_unlogged' | 'fw_drift' | 'convergence_lag_s' | 'feed_checks' | 'feed_records_added' | 'feed_records_deleted' | 'feed_records' | 'feed_parse_errors' | 'feed_held_runs' | 'lookup_calls' | 'lookup_timeouts' | 'lookup_errors' | 'lookup_rejected' | 'lookup_refused' | 'lookup_auth_errors' | 'lookup_cache_hits' | 'lookup_cache_misses' | 'lookup_verdicts' | 'lookup_dropped' | 'lookup_queue' | 'lookup_breaker_open' | 'lookup_paused' | 'rechecks' | 'recheck_blocks' | 'lookup_call_ms' | 'queue_depth' | 'queue_dropped' | 'verdict_set_deltas' | 'verdict_set_bases' | 'verdict_set_records' | 'verdict_set_overlay_bytes' | 'feed_hits' | 'trial_would_block' | 'retro_hits' | 'wire_mismatch' | 'cold_missed_blocks' | 'attribution_self_checks' | 'evidence_bytes' | 'analysis_skipped' | 'dnssec_results' | 'dnssec_fallback' | 'dnssec_answers' | 'dnssec_coverage' | 'dnssec_dropped' | 'crosscheck' | 'core_rss' | 'core_cpu_ms' | 'plugin_mem' | 'plugin_cpu_ms' | 'core_disk_used' | 'core_disk_free' | 'core_disk_size' | 'core_host_mem_size' | 'core_host_mem_available' | 'core_host_swap_size' | 'core_host_swap_used' | 'core_host_zram_mem_used' | 'core_host_cpu_busy_ratio' | 'core_host_cpu_count' | 'core_cgroup_mem_limit' | 'db_bytes' | 'store_bytes' | 'core_db_maintenance' | 'job_ms' | 'core_upstream_queries' | 'core_upstream_errors' | 'core_upstream_rtt_ms';
 
 /**
  * The Prometheus export (`GET /metrics`) on a port of its own.
@@ -8097,13 +8105,6 @@ export type PluginList = {
 };
 
 /**
- * The last lines that a plugin wrote since Core started, the oldest first.
- */
-export type PluginLog = {
-    lines: Array<string>;
-};
-
-/**
  * A plugin.
  */
 export type PluginView = {
@@ -8116,10 +8117,6 @@ export type PluginView = {
      */
     file_name: string;
     kind: Kind;
-    /**
-     * Its last call that failed since Core started.
-     */
-    last_error?: LastError | null;
     module: string;
     /**
      * Its name for people. Null: the module says none.
@@ -14555,6 +14552,10 @@ export type GetCoreDiagnosticsData = {
     path?: never;
     query?: {
         /**
+         * Lines of these, separated by commas: areas (`DiagArea`), and plugins as `plugin:` and their module.
+         */
+        component?: string;
+        /**
          * The `next_cursor` of the previous page: older lines.
          */
         cursor?: string;
@@ -14608,6 +14609,10 @@ export type ExportCoreDiagnosticsData = {
     body?: never;
     path?: never;
     query?: {
+        /**
+         * Lines of these, separated by commas: areas (`DiagArea`), and plugins as `plugin:` and their module.
+         */
+        component?: string;
         /**
          * Oldest line time (RFC 3339); at most 72 hours back, which is also the default.
          */
@@ -19644,37 +19649,6 @@ export type GetPluginGoBackResponses = {
 
 export type GetPluginGoBackResponse = GetPluginGoBackResponses[keyof GetPluginGoBackResponses];
 
-export type GetPluginLogData = {
-    body?: never;
-    path: {
-        module: string;
-    };
-    query?: never;
-    url: '/api/ui/v1/plugins/{module}/log';
-};
-
-export type GetPluginLogErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type GetPluginLogError = GetPluginLogErrors[keyof GetPluginLogErrors];
-
-export type GetPluginLogResponses = {
-    /**
-     * Success
-     */
-    200: PluginLog;
-};
-
-export type GetPluginLogResponse = GetPluginLogResponses[keyof GetPluginLogResponses];
-
 export type PreviewQueryData = {
     body: PreviewBody;
     headers: {
@@ -23436,6 +23410,7 @@ export interface components {
     DeviceCount: DeviceCount;
     DeviceList: DeviceList;
     DeviceView: DeviceView;
+    DiagArea: DiagArea;
     DiagDestination: DiagDestination;
     DiagLog: DiagLog;
     DiagPage: DiagPage;
@@ -23588,7 +23563,6 @@ export interface components {
     LancaServedEvent: LancaServedEvent;
     LancaSettings: LancaSettings;
     LancaView: LancaView;
-    LastError: LastError;
     Layer: Layer;
     Level: Level;
     Limits: Limits;
@@ -23696,7 +23670,6 @@ export interface components {
     PlainAction: PlainAction;
     PluginFile: PluginFile;
     PluginList: PluginList;
-    PluginLog: PluginLog;
     PluginView: PluginView;
     Policy: Policy;
     PolicyBundle: PolicyBundle;
@@ -24104,7 +24077,6 @@ export interface operations {
   listPlugins: { method: "GET"; data: ListPluginsData; response: ListPluginsResponse };
   removePlugin: { method: "DELETE"; data: RemovePluginData; response: RemovePluginResponse };
   getPluginGoBack: { method: "GET"; data: GetPluginGoBackData; response: GetPluginGoBackResponse };
-  getPluginLog: { method: "GET"; data: GetPluginLogData; response: GetPluginLogResponse };
   previewQuery: { method: "POST"; data: PreviewQueryData; response: PreviewQueryResponse };
   resolveProfileDraft: { method: "POST"; data: ResolveProfileDraftData; response: ResolveProfileDraftResponse };
   listProfiles: { method: "GET"; data: ListProfilesData; response: ListProfilesResponse };

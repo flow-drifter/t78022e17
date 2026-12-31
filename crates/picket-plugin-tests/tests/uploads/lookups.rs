@@ -91,8 +91,11 @@ async fn upload_use_replace_and_remove() {
     assert!(crash.to_string().contains("exit status: 3"), "{crash}");
     let plugin = c.plugin().await;
     assert_eq!(plugin["process"]["crashes"], 1);
-    let error = plugin["last_error"]["message"].as_str().unwrap();
-    assert!(error.contains("exit status: 3"), "{error}");
+    let log = c.log_of("faulty_lookup").await;
+    assert!(
+        log.contains("exit status: 3") && log.contains("asked about a.test"),
+        "{log}"
+    );
     // Each build tests all providers at once, and this one would take the others with it.
     let harmless = provider("crash", json!({"test": "b.test"}));
     let (status, body) = c.send(Method::PUT, "/lookup-providers/crash", harmless).await;
@@ -264,8 +267,8 @@ async fn a_damaged_lookup_plugin() {
         c.test("asked").await.to_string().contains(gone)
     })
     .await;
-    let error = c.plugin().await["last_error"]["message"].clone();
-    assert!(error.as_str().unwrap().contains(gone), "{error}");
+    let log = c.log_of("faulty_lookup").await;
+    assert!(log.contains(gone), "{log}");
     let summary = c.upload("faulty_lookup", "1.0.0").await;
     assert_eq!(summary["already_installed"], false, "it is repaired");
     until("the end of the pause", async || {
@@ -327,4 +330,60 @@ async fn a_lookup_goes_on_while_its_plugin_is_replaced() {
     release.cancel();
     assert_eq!(under_way.await.unwrap()["result"], "pass");
     until("the old build to go", async || c.files() == (1, 0)).await;
+}
+
+/// The names that people looked up aren't in what Core writes for others to keep, nor is what the plugin says of
+/// itself. Diagnostics has both.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_stay_in_cores_memory() {
+    #[derive(Clone, Default)]
+    struct Kept(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Kept {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let kept = Kept::default();
+    let to = kept.clone();
+    // Each test has a process of its own.
+    tracing_subscriber::fmt()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::TRACE)
+        .with_writer(move || to.clone())
+        .init();
+    let srv = server().await;
+    let c = start(options(&srv)).await;
+    c.upload("faulty_lookup", "1.0.0").await;
+    c.create("asked", json!({"test": "looked-up.test"})).await;
+    c.test("asked").await;
+    c.create("crash", json!({"test": "exit.test"})).await;
+    c.test("crash").await;
+    let lines = [
+        "describes its module",
+        "looks at the settings",
+        "asked about looked-up.test",
+        "a call failed: ",
+    ];
+    let has = async || {
+        let log = c.log_of("faulty_lookup").await;
+        lines.iter().all(|l| log.contains(l))
+    };
+    until("the plugin's log", has).await;
+    // One that never says its module. It can have been a lookup plugin.
+    let permit = c.permit().await;
+    let (status, _) = c.put(&permit, program("ends", "1.0.0")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    until("what it wrote", async || {
+        let log = c.get("/diagnostics/core?q=GLIBC_2.99").await;
+        log["items"].to_string().contains("the refused upload wrote")
+    })
+    .await;
+    let text = String::from_utf8_lossy(&kept.0.lock().unwrap()).into_owned();
+    assert!(text.contains("a plugin was installed"), "nothing was kept");
+    for line in lines.iter().chain(&["the refused upload wrote"]) {
+        assert!(!text.contains(line), "{line}");
+    }
 }

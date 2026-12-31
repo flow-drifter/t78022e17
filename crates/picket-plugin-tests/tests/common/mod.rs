@@ -1,16 +1,27 @@
 #![allow(dead_code, reason = "each test program uses a part")]
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use picket_download::Ctx;
-use picket_download::process::Program;
+use picket_download::process::{LogLine, Program};
 use picket_provider_sdk::testkit::{Reply, Seen, Staging, TestServer};
 
 /// The plugin of this name (`src/main.rs`).
 pub fn program(name: &str) -> Program {
     Program::new(link(name))
 }
+
+/// The same, and what it writes: with a note of each line that can hold a name that people looked up.
+pub fn listened(name: &str) -> (Program, Lines) {
+    let lines = Lines::default();
+    let to = lines.clone();
+    let log = move |l: LogLine<'_>| to.lock().unwrap().push((l.text.to_owned(), l.names));
+    (program(name).logged_by(Arc::new(log)), lines)
+}
+
+pub type Lines = Arc<Mutex<Vec<(String, bool)>>>;
 
 /// The test program under another name.
 pub fn link(name: &str) -> PathBuf {

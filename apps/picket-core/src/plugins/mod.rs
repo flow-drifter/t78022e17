@@ -15,9 +15,10 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use picket_download::StagedFile;
-use picket_download::process::{AnyModule, DescribedLookup, Program};
+use picket_download::process::{AnyModule, DescribedLookup, LogLine, Program};
 
 use crate::config::Actor;
+use crate::diag::{BUFFER, Severity, plugin_line};
 use crate::error::{CoreError, CoreResult};
 use crate::modules::built_in::Decision;
 use crate::modules::plugins::{Kind, Row};
@@ -244,12 +245,18 @@ async fn look_at(
     .map_err(anyhow::Error::from)?
     .map_err(unusable)?;
     journal_start(state, permit, session, actor, &file, &file_name).await?;
-    let program = Program::new(file.path());
-    let described = program.describe_any().await.map_err(unusable)?;
+    let nameless = Arc::new(Nameless::default());
+    let log = nameless.clone();
+    let program = Program::new(file.path()).logged_by(Arc::new(move |line: LogLine<'_>| log.take(line.text)));
+    let described = program.describe_any().await.map_err(|e| {
+        nameless.stays_nameless();
+        unusable(e)
+    })?;
     let (id, kind) = match &described {
         AnyModule::Download(d) => (d.module.id.clone(), Kind::Download),
         AnyModule::Lookup(d) => (d.module.id.clone(), Kind::Lookup),
     };
+    nameless.name(&id, kind);
     let modules = &state.config.modules;
     if modules.lookups.contains(&id) && modules.lookups.plugin(&id).is_none() {
         return Err(unusable(format!(
@@ -269,6 +276,57 @@ async fn look_at(
         AnyModule::Download(d) => look_at_download(state, file, file_name, d, program, row).await,
         AnyModule::Lookup(d) => look_at_lookup(state, file, file_name, d, program, row).await,
     }
+}
+
+/// The lines of an upload, whose module isn't known until the plugin has said it.
+#[derive(Default)]
+struct Nameless(Mutex<UploadLog>);
+
+#[derive(Default)]
+struct UploadLog {
+    module: Option<(String, Kind)>,
+    /// Those before that.
+    lines: Vec<String>,
+    /// It never said its module.
+    refused: bool,
+}
+
+impl Nameless {
+    fn log(&self) -> MutexGuard<'_, UploadLog> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn take(&self, line: &str) {
+        let mut log = self.log();
+        match &log.module {
+            Some((module, kind)) => plugin_line(module, "", Severity::Info, line, *kind == Kind::Lookup),
+            None if log.refused => refused_line(line),
+            None => log.lines.push(line.to_owned()),
+        }
+    }
+
+    fn name(&self, module: &str, kind: Kind) {
+        let mut log = self.log();
+        for line in std::mem::take(&mut log.lines) {
+            plugin_line(module, "", Severity::Info, &line, kind == Kind::Lookup);
+        }
+        log.module = Some((module.to_owned(), kind));
+    }
+
+    /// Its lines can say why, those that still come too.
+    fn stays_nameless(&self) {
+        let mut log = self.log();
+        std::mem::take(&mut log.lines)
+            .iter()
+            .for_each(|l| refused_line(l));
+        log.refused = true;
+    }
+}
+
+/// It may have been a lookup plugin, so stderr doesn't get it ([`plugin_line`]).
+fn refused_line(line: &str) {
+    let line = format!("the refused upload wrote: {line}");
+    BUFFER.push(Severity::Info, module_path!(), &line);
 }
 
 async fn row_of(state: &SharedState, module: &str) -> CoreResult<Option<Row>> {
@@ -447,8 +505,8 @@ pub async fn install(state: &SharedState, id: &str, session: &Key, actor: &Actor
     };
     of_the_same_kind(row_of(state, module).await?.as_ref(), module, kind)?;
     let old = running(state, module).map(|(old, _)| old);
-    let (programs, new) = (state.plugins.programs.clone(), identity.clone());
-    let installed = tokio::task::spawn_blocking(move || programs.adopt(file.path(), &new))
+    let (programs, id, new) = (state.plugins.programs.clone(), module.clone(), identity.clone());
+    let installed = tokio::task::spawn_blocking(move || programs.adopt(file.path(), &id, &new))
         .await
         .map_err(anyhow::Error::from)??;
     let done = match upload.as_ref() {
@@ -465,11 +523,14 @@ pub async fn install(state: &SharedState, id: &str, session: &Key, actor: &Actor
             let sql = "SELECT EXISTS (SELECT 1 FROM plugins WHERE identity = ?1 AND NOT removed)";
             Ok::<bool, CoreError>(c.query_row(sql, [&identity], |r| r.get(0))?)
         });
-        if !named.await.unwrap_or(true) {
+        if named.await.unwrap_or(true) {
+            state.plugins.programs.in_place(&installed);
+        } else {
             installed.retire();
         }
         return Err(e);
     }
+    state.plugins.programs.in_place(&installed);
     if let Some(old) = old.filter(|o| o != identity) {
         state.plugins.programs.retire(&old);
     }

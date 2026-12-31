@@ -10,6 +10,7 @@
 //! its children, and then removes the folder.
 
 pub mod lookups;
+pub mod usage;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
@@ -17,7 +18,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -41,6 +42,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use self::usage::Usage;
 use crate::http::Body;
 use crate::plugin::{Runner, check_module};
 use crate::{
@@ -56,6 +58,8 @@ const OOM_SCORE: &str = "1000";
 const START: Duration = Duration::from_secs(20);
 /// How long the description of a module takes at most, its start included.
 const DESCRIBE: Duration = Duration::from_secs(20);
+/// The time between two looks at what a run uses.
+const LOOK: Duration = Duration::from_secs(1);
 /// How long to wait for the last lines of the log of a plugin that has ended.
 const LAST_LINES: Duration = Duration::from_secs(1);
 /// Descriptions of one plugin at once. The checks are limited by their slots.
@@ -64,10 +68,10 @@ const DESCRIPTIONS: usize = 4;
 /// included. Together they may have as many bytes as one message.
 const MAX_OPEN: usize = 256;
 
-/// The lines of its log that a host keeps of a plugin, and that one run adds to the host's own log in a
-/// minute.
-const KEPT_LINES: usize = 100;
+/// The lines that one run adds to the host's log in a minute, and the last ones after those that its errors can
+/// need.
 const LOGGED_LINES: usize = 100;
+const LAST_OF_MANY: usize = 100;
 /// The longest line that is read. It is cut to `SHOWN` after secrets are removed from it.
 const MAX_LINE: usize = 64 << 10;
 const SHOWN: usize = 500;
@@ -85,11 +89,24 @@ pub enum AnyModule {
 pub struct Program {
     path: PathBuf,
     check: Option<Arc<Check>>,
-    log: Arc<Mutex<VecDeque<String>>>,
+    log: Option<Arc<Log>>,
+    usage: Arc<OnceLock<Arc<Usage>>>,
     descriptions: Arc<Semaphore>,
 }
 
 type Check = dyn Fn() -> Result<(), String> + Send + Sync;
+/// Takes the lines that a plugin writes.
+pub type Log = dyn Fn(LogLine<'_>) + Send + Sync;
+
+/// A line that a plugin wrote, without secrets.
+#[derive(Clone, Copy, Debug)]
+pub struct LogLine<'a> {
+    /// Whose check wrote it; empty for a description, and for lookups.
+    pub provider: &'a str,
+    pub text: &'a str,
+    /// It can hold a name that somebody looked up.
+    pub names: bool,
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -102,7 +119,8 @@ impl Program {
         Self {
             path: std::path::absolute(&path).unwrap_or(path),
             check: None,
-            log: Arc::default(),
+            log: None,
+            usage: Arc::default(),
             descriptions: Arc::new(Semaphore::new(DESCRIPTIONS)),
         }
     }
@@ -115,9 +133,19 @@ impl Program {
         }
     }
 
-    /// What the plugin wrote last, over all its runs, without secrets.
-    pub fn log(&self) -> Vec<String> {
-        lock(&self.log).iter().cloned().collect()
+    /// Gives `log` what the plugin writes. Otherwise it goes to the host's own log, names that people looked up
+    /// only at the level `debug`.
+    pub fn logged_by(self, log: Arc<Log>) -> Self {
+        Self {
+            log: Some(log),
+            ..self
+        }
+    }
+
+    /// Counts in `usage` what the processes use that it starts from now on, also with its copies.
+    pub fn count_in(&self, usage: Arc<Usage>) {
+        // It is counted already, in the same place.
+        self.usage.set(usage).ok();
     }
 
     /// Starts the plugin and has it describe its module. The error is a sentence that says why it can't
@@ -149,7 +177,12 @@ impl Program {
 
     async fn describe_by(&self, job: Job) -> Result<Outcome, String> {
         let _place = self.descriptions.acquire().await.map_err(|e| e.to_string())?;
-        self.run(None, Place::default(), job).await
+        let place = Place {
+            // One rule for all lines of a lookup plugin.
+            names: matches!(job, Job::DescribeSettings { .. }),
+            ..Place::default()
+        };
+        self.run(None, place, job).await
     }
 
     /// Runs `job`, answering what the plugin asks meanwhile from the check's context `ctx`.
@@ -382,8 +415,7 @@ struct Place {
     scratch: Option<Scratch>,
     secrets: Secrets,
     log_end: LogEnd,
-    /// Its log can hold the names that people looked up. The host keeps them out of its own log, unless
-    /// that has the level `debug`.
+    /// [`LogLine::names`].
     names: bool,
 }
 
@@ -416,6 +448,8 @@ struct Process {
     scratch: Option<Scratch>,
     /// [`oom_kills`] at its start.
     oom_kills: Option<u64>,
+    /// Until the last look at it.
+    usage: Option<Arc<Usage>>,
 }
 
 impl Process {
@@ -449,7 +483,12 @@ impl Process {
         let ((Some(input), Some(output), Some(log)), Some(group)) = (pipes, group) else {
             return Err("the plugin has no pipes".into());
         };
+        let usage = program.usage.get().cloned();
+        if let Some(usage) = &usage {
+            usage.began(group.as_raw_nonzero().get());
+        }
         let process = Self {
+            usage,
             child: Some(child),
             group,
             input,
@@ -486,8 +525,16 @@ impl Process {
             }
             Ok(Ok(_)) => {}
         }
+        // Whatever it does with its job, it can have ended before the next look, and its memory with it.
+        self.look();
         self.write(&ToPlugin::Job(Box::new(job)), &[]).await?;
         Ok(output)
+    }
+
+    fn look(&self) {
+        if let Some(usage) = &self.usage {
+            usage.look(self.group.as_raw_nonzero().get());
+        }
     }
 
     /// Gives the process its job and answers its questions until it is done.
@@ -501,8 +548,14 @@ impl Process {
         let mut messages = std::pin::pin!(messages_of(output));
         let mut answers = FuturesUnordered::<BoxFuture<'_, (usize, Answer)>>::new();
         let mut held = 0;
+        let mut look_at = tokio::time::Instant::now() + LOOK;
         loop {
             let message = tokio::select! {
+                () = tokio::time::sleep_until(look_at), if self.usage.is_some() => {
+                    self.look();
+                    look_at = tokio::time::Instant::now() + LOOK;
+                    continue;
+                }
                 Some((size, answer)) = answers.next(), if !answers.is_empty() => {
                     held -= size;
                     if let Some((id, answer, bytes)) = answer {
@@ -555,7 +608,10 @@ impl Process {
         }
     }
 
-    fn kill(&self) {
+    fn kill(&mut self) {
+        if let Some(usage) = self.usage.take() {
+            usage.ends(self.group.as_raw_nonzero().get());
+        }
         // Once the process was waited for, its number can be another's.
         if self.child.as_ref().is_some_and(|c| c.id().is_some())
             && let Err(e) = kill_process_group(self.group, Signal::KILL)
@@ -869,9 +925,9 @@ impl Pieces {
     }
 }
 
-/// Reads a plugin's log to its end: into `kept`, its last lines for errors, and its first ones into the
-/// host's log.
-async fn keep_log(from: ChildStderr, kept: Arc<Mutex<VecDeque<String>>>, place: Place) {
+/// Reads a plugin's log to its end: its first lines of each minute into the host's log, and all, for the errors,
+/// into the check's.
+async fn keep_log(from: ChildStderr, to: Option<Arc<Log>>, place: Place) {
     let mut from = BufReader::new(from);
     let provider = place.provider;
     let keep = |line: &[u8]| {
@@ -879,15 +935,17 @@ async fn keep_log(from: ChildStderr, kept: Arc<Mutex<VecDeque<String>>>, place: 
         let line = redact_line(&place.secrets.redact(&String::from_utf8_lossy(line)));
         let line = sanitize_for_message(line.trim_end(), SHOWN);
         place.log_end.push(line.clone());
-        push(&mut lock(&kept), line.clone(), KEPT_LINES);
         line
     };
-    let log = |line: &str| {
-        if place.names {
-            tracing::debug!(%provider, "plugin: {line}");
-        } else {
-            tracing::info!(%provider, "plugin: {line}");
-        }
+    let names = place.names;
+    let log = |text: &str| match &to {
+        Some(log) => log(LogLine {
+            provider: &provider,
+            text,
+            names,
+        }),
+        None if names => tracing::debug!(%provider, "plugin: {text}"),
+        None => tracing::info!(%provider, "plugin: {text}"),
     };
     // After the first lines of each minute only the last ones count. Removing secrets from all that a plugin
     // prints without end would keep a thread busy.
@@ -910,7 +968,7 @@ async fn keep_log(from: ChildStderr, kept: Arc<Mutex<VecDeque<String>>>, place: 
             if later.is_empty() {
                 log("(more lines, which aren't logged)");
             }
-            push(&mut later, line, KEPT_LINES);
+            push(&mut later, line, LAST_OF_MANY);
         }
     }
     for line in later {

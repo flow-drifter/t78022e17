@@ -24,6 +24,22 @@ impl Catalogues {
     }
 }
 
+impl Catalogues {
+    /// The modules that are plugins which can run now.
+    pub fn plugins(&self) -> Vec<String> {
+        let ids = |all: Vec<String>, plugin: &dyn Fn(&str) -> bool| {
+            all.into_iter().filter(|id| plugin(id)).collect::<Vec<_>>()
+        };
+        let mut plugins = ids(self.downloads.ids(), &|id| {
+            self.downloads.plugin(id).is_some_and(|p| p.waiting().is_none())
+        });
+        plugins.extend(ids(self.lookups.ids(), &|id| {
+            self.lookups.plugin(id).is_some_and(|p| p.waiting().is_none())
+        }));
+        plugins
+    }
+}
+
 impl PartialEq for Catalogues {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.downloads, &other.downloads) && Arc::ptr_eq(&self.lookups, &other.lookups)

@@ -4,13 +4,16 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::program;
 use picket_download::process::lookups::{IDLE, LookupProgram, MAX_CALLS};
+use picket_download::process::usage::{Taken, Usage};
+use picket_lookup::plugin::{ConfigDescription, ModuleDescription, Plugin, Runner};
 use picket_provider_sdk::lookup::{
-    Answer, HttpClient, HttpError, HttpRequest, HttpResponse, LookupCtx, LookupError, LookupModule,
+    Answer, HttpClient, HttpError, HttpRequest, HttpResponse, LookupCtx, LookupError, LookupModule, Verdict,
 };
 use picket_provider_sdk::testkit::{ManualClock, MockDns, MockHttp, connections};
 use serde_json::{Value, json};
@@ -165,6 +168,8 @@ impl HttpClient for Held {
 /// A plugin with faults, two providers' contexts, and the client that holds back the answers for `held…`.
 struct Bench {
     plugin: Arc<LookupProgram>,
+    lines: common::Lines,
+    usage: Arc<Usage>,
     ctx: Arc<LookupCtx>,
     other: Arc<LookupCtx>,
     asked: tokio::sync::mpsc::UnboundedReceiver<String>,
@@ -175,12 +180,17 @@ impl Bench {
     fn new() -> Self {
         let (tx, asked) = tokio::sync::mpsc::unbounded_channel();
         let release = Arc::new(Semaphore::new(0));
+        let (plugin, lines) = common::listened("faulty_lookup");
+        let usage = Arc::new(Usage::default());
+        plugin.count_in(usage.clone());
         let http = Arc::new(Held {
             asked: tx,
             release: release.clone(),
         });
         Self {
-            plugin: Arc::new(LookupProgram::new(program("faulty_lookup"))),
+            plugin: Arc::new(LookupProgram::new(plugin)),
+            lines,
+            usage,
             ctx: Arc::new(ctx("p", http.clone(), no_dns())),
             other: Arc::new(ctx("q", http, no_dns())),
             asked,
@@ -240,9 +250,12 @@ async fn one_process_for_all_with_a_state_for_each_provider() {
         (&changed["config"]["n"], &changed["count"]),
         (&json!(2), &json!(2))
     );
-    // The names are in the plugin's own log.
+    // Its lines say that they can hold names.
     common::until("the log", || {
-        b.plugin.log().iter().any(|l| l == "asked about b.test")
+        b.lines
+            .lock()
+            .unwrap()
+            .contains(&("asked about b.test".to_owned(), true))
     })
     .await;
     drop(b);
@@ -274,6 +287,40 @@ async fn many_lookups_at_once() {
         lookup.await.unwrap().unwrap();
     }
     assert!(b.ask("a.test").await.is_ok());
+}
+
+/// Its process stays, and each look counts only what it used since the one before.
+#[tokio::test]
+async fn what_a_process_that_stays_uses() {
+    let b = Bench::new();
+    let pid = b.pid().await;
+    // As the kernel says it, in ticks of 10 ms.
+    let ticks = || {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let fields: Vec<_> = stat.rsplit_once(") ").unwrap().1.split(' ').collect();
+        fields[11..15]
+            .iter()
+            .map(|f| f.parse::<u64>().unwrap())
+            .sum::<u64>()
+    };
+    let (mut taken, mut before) = (0, 0);
+    for _ in 0..5 {
+        for _ in 0..50 {
+            b.ask("a.test").await.unwrap();
+        }
+        before = ticks();
+        let used = b.usage.take();
+        assert!(used.memory > 100_000, "{used:?}");
+        taken += used.cpu_ms;
+    }
+    let hz = rustix::param::clock_ticks_per_second();
+    let all = (before * 1000 / hz)..=(ticks() * 1000 / hz);
+    assert!(all.contains(&taken), "{taken} isn't in {all:?}");
+    let usage = b.usage.clone();
+    drop(b);
+    common::until("the process to end", || !alive(pid)).await;
+    usage.take();
+    assert_eq!(usage.take(), Taken::default());
 }
 
 /// A crash ends the open lookups at once. The next process waits for its pause.
@@ -438,5 +485,59 @@ async fn a_file_that_is_no_lookup_plugin() {
             matches!(&e, LookupError::RouteUnavailable(e) if e.starts_with(why)),
             "nothing was asked. {name}: {e}"
         );
+    }
+}
+
+/// An answer counts only for the call and the name that it is for. Whatever else a plugin says is an error, never
+/// "not listed".
+#[tokio::test]
+async fn wrong_answers() {
+    let ctx = ctx("p", MockHttp::new(|_| unreachable!()), no_dns());
+    let runner = Arc::new(Runs(LookupProgram::new(program("wrong_answers"))));
+    let module = ModuleDescription {
+        id: "wrong".into(),
+        name: None,
+        config_schema: json!({"type": "object"}),
+    };
+    let plugin = Plugin::new("build".into(), module, [], Ok(runner));
+    let ask = async |name: &str| plugin.lookup(&ctx, &json!({}), name).await;
+    let e = ask("another-name.test").await.unwrap_err();
+    assert!(
+        matches!(&e, LookupError::Failed(e) if e.to_string() == "the plugin gave no answer for the name"),
+        "{e:?}"
+    );
+    for name in ["another-call.test", "a.test", "b.test"] {
+        assert_eq!(ask(name).await.unwrap().verdict, Verdict::Clean, "{name}");
+    }
+    for name in ["rubbish", "unknown", "cut", "another_job"] {
+        a_faulty_process(name, &ctx).await;
+    }
+}
+
+async fn a_faulty_process(name: &str, ctx: &LookupCtx) {
+    let e = ask(&LookupProgram::new(program(name)), ctx, "a.test").await;
+    // The call may have reached the plugin before that, or not.
+    assert!(
+        matches!(e, Err(LookupError::Failed(_) | LookupError::RouteUnavailable(_))),
+        "{name}: {e:?}"
+    );
+}
+
+/// As Core runs a plugin's program.
+struct Runs(LookupProgram);
+
+#[async_trait::async_trait]
+impl Runner for Runs {
+    async fn describe(&self, _: &Value) -> Result<ConfigDescription, String> {
+        Err("not asked here".into())
+    }
+    async fn lookup(
+        &self,
+        ctx: &LookupCtx,
+        config: &Value,
+        names: &[&str],
+        batch: bool,
+    ) -> Result<BTreeMap<String, Answer>, LookupError> {
+        self.0.lookup(ctx, config, names, batch).await
     }
 }

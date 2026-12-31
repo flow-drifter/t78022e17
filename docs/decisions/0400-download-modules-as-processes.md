@@ -61,6 +61,15 @@ module. An orderly stop (a restart, an update, a reboot) takes the mark back: su
 ended only once its feeds are recorded too. Its cause is stored with the mark, so one that "Check now" started is repeated,
 whatever the schedule says.
 
+**What a plugin writes and uses is Core's to show.** Its lines (100 a minute for each run) and its failed calls (100 a
+minute) are in Core's log. Diagnostics finds them by the plugin, which each line has as a field of its own; there is no second log.
+`plugin_cpu_ms` and `plugin_mem` are sampled with Core's own usage every 30 seconds, for each plugin. Most plugins live for
+seconds, so each process is looked at once a second while it works, and once more right before its end is waited for, when its
+CPU time can still be read. A killed run counts too, and nothing counts twice. What a process uses in the
+moment after its last look is missing, and the kernel counts CPU time in steps of 10 ms. The memory is what the limit is about: the process's own, without
+mapped files. In a chart, a step has the most of its samples, as the last one would mostly be 0. Core's own series leave plugins
+out. An upload that isn't installed yet counts nowhere.
+
 **The process group is killed before the process is reaped.** Afterwards its number could belong to another process, and a
 child that the plugin left behind would stay.
 
