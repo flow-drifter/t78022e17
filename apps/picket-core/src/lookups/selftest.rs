@@ -32,7 +32,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Notify;
 
-use crate::alerts::names;
+use crate::alerts::{Alerts, names};
+use crate::modules::plugins::Kind;
 use crate::state::{AppState, SharedState};
 
 /// A self-test's last result, as `last_self_test_json` and the API hold it.
@@ -331,22 +332,31 @@ async fn run_test(
         return Ok(None);
     };
     let model = state.lookups.model();
-    let (prior, prior_wrong): (SelfTestState, bool) = {
-        let pid = provider.to_string();
+    let key = format!("lookup_self_test_failed:{provider}");
+    let (prior, prior_wrong, is_off): (SelfTestState, bool, bool) = {
+        let (pid, key) = (provider.to_string(), key.clone());
+        let module = model.lookup_providers.get(provider).map(|p| p.module.clone());
         state
             .db
             .read(move |c| {
-                let s: Option<Option<String>> = rusqlite::OptionalExtension::optional(c.query_row(
+                let tx = c.unchecked_transaction()?;
+                let s: Option<Option<String>> = rusqlite::OptionalExtension::optional(tx.query_row(
                     "SELECT last_self_test_json FROM lookup_providers WHERE id = ?1",
                     [&pid],
                     |r| r.get(0),
                 ))?;
-                Ok::<_, anyhow::Error>(
-                    s.flatten()
-                        .and_then(|s| serde_json::from_str::<SelfTestView>(&s).ok())
-                        .map(|v| (v.state, v.wrong_since_pass))
-                        .unwrap_or_default(),
-                )
+                let (mut prior, wrong) = s
+                    .flatten()
+                    .and_then(|s| serde_json::from_str::<SelfTestView>(&s).ok())
+                    .map(|v| (v.state, v.wrong_since_pass))
+                    .unwrap_or_default();
+                let off = crate::modules::plugins::are_off(&tx)?;
+                let is_off = module.is_some_and(|m| off.get(&m) == Some(&Kind::Lookup));
+                // Switching the plugin off ended the alert ([`crate::feeds::waiting`]): the next failure raises it again.
+                if prior == SelfTestState::Failing && Alerts::unsettled_in(&tx, &key)?.is_none() {
+                    prior = SelfTestState::Suspect;
+                }
+                Ok::<_, anyhow::Error>((prior, wrong, is_off))
             })
             .await
             .inspect_err(|_| {
@@ -422,8 +432,8 @@ async fn run_test(
         .get(provider)
         .map(|p| p.name.clone())
         .unwrap_or_default();
-    let key = format!("lookup_self_test_failed:{provider}");
-    let raise = (action == SelfTestAction::RaiseAlert).then(|| {
+    // A test can outlast the switching off of its plugin.
+    let raise = (action == SelfTestAction::RaiseAlert && !is_off).then(|| {
         let mut details = serde_json::json!({
             "provider": provider,
             "provider_name": pname,

@@ -517,6 +517,38 @@ async fn an_upload_while_off_brings_its_defaults_for_lookups() {
     assert_eq!(kept, json!({"strict": true, "part": "old"}));
 }
 
+impl Core {
+    async fn is_open(&self, key: &str) -> bool {
+        let alert = self.state.alerts.get_by_key(key).await.unwrap();
+        alert.is_some_and(|a| a.resolved_at.is_none())
+    }
+}
+
+/// Switching off ends the alert. A plugin that is still wrong afterwards gets it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_that_is_still_wrong_after_off_and_on_gets_its_alert_again() {
+    let srv = server().await;
+    let c = start(options(&srv)).await;
+    c.upload("faulty_lookup", "1.0.0").await;
+    c.create("asked", json!({"test": "clean.test"})).await;
+    let key = "lookup_self_test_failed:asked";
+    let raised = async || {
+        c.test("asked").await;
+        c.is_open(key).await
+    };
+    until("the alert", raised).await;
+    let named = json!({"providers": ["asked"]});
+    let (status, body) = c.send(Method::POST, "/plugins/faulty_lookup/off", named).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    until("the alert to end", async || !c.is_open(key).await).await;
+
+    let (status, body) = c.switch_on("faulty_lookup").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    until("the alert to come back", raised).await;
+    let alert = c.state.alerts.get_by_key(key).await.unwrap().unwrap();
+    assert!(alert.details["flush"].is_object(), "{alert:?}");
+}
+
 /// A build that a test scripts, in the place of an uploaded file.
 struct Scripted {
     refuses: fn(&Value) -> bool,
