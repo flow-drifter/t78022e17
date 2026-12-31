@@ -40,6 +40,7 @@ import type {
   Discoveries,
   FeedDef,
   FeedProviderDef,
+  ModuleInfo,
   Page,
   PendingFeed,
   ProviderCheckView,
@@ -630,6 +631,7 @@ function providerStatusBadge(
 ): { label: ReactNode; tone: string } {
   if (provider.enabled === false) return { label: "Disabled", tone: "gray" };
   if (status?.checking || progress?.state === "checking") return { label: "Checking", tone: "blue" };
+  if (status?.waiting) return { label: "Waiting for plugin", tone: "amber" };
   if (status?.failing_since) return { label: "Failing", tone: "red" };
   if (status?.paused_until) return { label: "Paused", tone: "amber" };
   if (!status) {
@@ -678,8 +680,8 @@ function changedSourceFields(source: SourceDraft, next: SourceDraft): Set<string
 }
 
 /** Before Core has said which modules it has, the built-in ones. */
-function moduleOptions(modules: readonly { id: string }[] | undefined) {
-  const ids = modules?.length ? modules.map((m) => m.id) : ["http", "github", "emerging_threats", "alphamountain_threat_1000", "misp"];
+function moduleOptions(modules: readonly Pick<ModuleInfo, "id" | "waiting">[] | undefined) {
+  const ids = modules?.length ? modules.filter((m) => !m.waiting).map((m) => m.id) : ["http", "github", "emerging_threats", "alphamountain_threat_1000", "misp"];
   return ids.map((id) => ({ value: id, label: escapeControl(id) }));
 }
 
@@ -1328,6 +1330,12 @@ function statusPlaceholder(readState: StatusReadState): ReactNode {
   return readState === "loading" ? <Loading layout="text">Loading…</Loading> : "Unavailable";
 }
 
+function whyUncheckable(provider: FeedProviderDef, status: ProviderStatus | undefined): string | undefined {
+  if (provider.enabled === false) return "Enable this provider in Settings to check it.";
+  if (status?.waiting) return "This provider can be checked when its plugin is back.";
+  return undefined;
+}
+
 function ProviderOverviewTab({
   provider,
   status,
@@ -1364,6 +1372,7 @@ function ProviderOverviewTab({
   const hitLimitCount = skippedLimitTotal(skipped);
   const reopenedCount = pendingReview.filter((p) => p.reopened).length;
   const missingStatusText = statusPlaceholder(readState);
+  const uncheckable = whyUncheckable(provider, status);
 
   return (
     <>
@@ -1380,6 +1389,13 @@ function ProviderOverviewTab({
             onRetry={check.retryStatus}
           />
         </div>
+      )}
+
+      {status?.waiting && (
+        <Note severity="warning" title="Waiting for its plugin">
+          <p>{escapeControl(status.waiting)}.</p>
+          <p>The feeds keep their last version. They are updated again when the plugin is back.</p>
+        </Note>
       )}
 
       {check.error && (
@@ -1463,8 +1479,8 @@ function ProviderOverviewTab({
       )}
 
       <QuickActions>
-        {provider.enabled === false ? (
-          <UnavailableAction reason="Enable this provider in Settings to check it.">
+        {uncheckable ? (
+          <UnavailableAction reason={uncheckable}>
             <RefreshCw /> Check now
           </UnavailableAction>
         ) : (
@@ -3080,6 +3096,7 @@ function ProviderExclusions({
 function ProviderSettingsForm({
   provider,
   listsFiles,
+  waiting,
   resolved,
   settingsState,
   onSettingsStateChange,
@@ -3088,6 +3105,8 @@ function ProviderSettingsForm({
 }: Readonly<{
   provider: FeedProviderDef & { id: string };
   listsFiles: boolean | undefined;
+  /** Why the provider waits for its plugin, which has to accept a change of its source. */
+  waiting: string | null | undefined;
   resolved: ResolvedView;
   settingsState: ProviderSettingsState;
   onSettingsStateChange: Dispatch<SetStateAction<ProviderSettingsState>>;
@@ -3301,6 +3320,7 @@ function ProviderSettingsForm({
           <Toggle label="Enabled" value={enabled} onChange={(v) => updateDraft((d) => ({ ...d, enabled: v }))} />
           <ProviderSource
             provider={activeProvider}
+            waiting={waiting ?? null}
             draft={draft.source ?? {}}
             fieldErrors={serverErrors}
             onOpenNested={setNestedReq}
@@ -3390,6 +3410,7 @@ function ProviderSettingsTab({
         <ProviderSettingsForm
           provider={provider}
           listsFiles={status?.lists_files}
+          waiting={status?.waiting}
           resolved={resolvedQuery.data}
           settingsState={settingsState}
           onSettingsStateChange={onSettingsStateChange}
