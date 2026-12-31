@@ -384,12 +384,17 @@ pub fn kept_source(
 }
 
 /// The host a provider's config sends its requests to, as far as its module's location says.
-fn destination(modules: &crate::modules::Catalogues, p: &FeedProviderDef) -> String {
+pub fn destination(modules: &crate::modules::Catalogues, p: &FeedProviderDef) -> String {
     let location = modules
         .downloads
         .get(&p.module)
         .map(|m| m.location(&p.config))
         .unwrap_or_default();
+    host_of(location)
+}
+
+/// The host in what a module says of its location, or all of it if that is no address.
+pub fn host_of(location: String) -> String {
     url::Url::parse(&location)
         .ok()
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase))

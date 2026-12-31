@@ -29,6 +29,9 @@ tokio = { workspace = true, features = ["rt", "time"] }
 url.workspace = true
 
 [dev-dependencies]
+picket-core = { path = "../../apps/picket-core", features = ["testkit"] }
+reqwest = { workspace = true, features = ["json"] }
+rustls.workspace = true
 picket-download = { workspace = true, features = ["testkit"] }
 picket-provider-run = { path = "../../apps/picket-provider-run" }
 picket-provider-sdk = { workspace = true, features = ["testkit"] }

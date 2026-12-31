@@ -66,6 +66,7 @@ pub mod lookups;
 pub mod metrics;
 pub mod modules;
 pub mod net;
+pub mod plugins;
 pub mod psl;
 pub mod queues;
 pub mod recovery;

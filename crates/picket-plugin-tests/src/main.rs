@@ -1,29 +1,43 @@
 //! A plugin that is another one under each name it is started by: a module of Picket's, the example, or one
-//! with a fault.
+//! with a fault. Its file can end with `\nplugin <name> <version>` instead: Core stores a plugin under a name of
+//! its own, and each such file is another build.
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use picket_plugin_tests::{asking, faulty};
-use picket_provider_sdk::download::DownloadModule;
+use picket_plugin_tests::{asking, faulty, versions};
+use picket_provider_sdk::plugin;
 
-fn plugin(module: impl DownloadModule) -> ExitCode {
-    picket_provider_sdk::plugin::main(module, "1.2.3")
+/// The name and version at the end of this program's file.
+fn at_the_end() -> Option<(String, String)> {
+    let mut file = std::fs::File::open("/proc/self/exe").ok()?;
+    file.seek(SeekFrom::End(-128)).ok()?;
+    let mut end = Vec::new();
+    file.read_to_end(&mut end).ok()?;
+    let end = String::from_utf8_lossy(&end).into_owned();
+    let (name, version) = end.rsplit_once("\nplugin ")?.1.split_once(' ')?;
+    Some((name.to_owned(), version.to_owned()))
 }
 
 fn main() -> ExitCode {
     let program = PathBuf::from(std::env::args_os().next().unwrap_or_default());
     let name = program.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    match name {
-        "alphamountain_threat_1000" => plugin(picket_download_alphamountain::Module),
-        "asking" => plugin(asking::Module),
-        "emerging_threats" => plugin(picket_download_emerging_threats::Module),
-        "example_list" => plugin(reference_download::Example),
-        "github" => plugin(picket_download_github::Module),
-        "gitlab" => plugin(picket_download_gitlab::Module),
-        "http" => plugin(picket_download_http::Module),
-        "misp" => plugin(picket_download_misp::Module),
-        "faulty" => plugin(faulty::Module),
+    let (name, version) = at_the_end().unwrap_or((name.to_owned(), "1.2.3".into()));
+    match name.as_str() {
+        "alphamountain_threat_1000" => plugin::main(picket_download_alphamountain::Module, &version),
+        "asking" => plugin::main(asking::Module, &version),
+        "emerging_threats" => plugin::main(picket_download_emerging_threats::Module, &version),
+        "example_list" => plugin::main(reference_download::Example, &version),
+        "github" => plugin::main(picket_download_github::Module, &version),
+        "gitlab" => plugin::main(picket_download_gitlab::Module, &version),
+        "http" => plugin::main(picket_download_http::Module, &version),
+        "misp" => plugin::main(picket_download_misp::Module, &version),
+        "versions" => {
+            let number = version.split('.').next().and_then(|n| n.parse().ok());
+            plugin::main(versions::Module(number.unwrap_or(1)), &version)
+        }
+        "faulty" => plugin::main(faulty::Module, &version),
         other => faulty::without_the_sdk(other),
     }
 }

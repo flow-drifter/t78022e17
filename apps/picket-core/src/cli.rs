@@ -77,6 +77,10 @@ pub enum Cmd {
         /// are in the start log line), so parallel test runs never race for a port.
         #[arg(long, hide = true)]
         any_port: bool,
+        /// Let administrators upload plugins in the console: programs that can do all that core can.
+        /// Those that are installed run without this too.
+        #[arg(long, env = "PICKET_ALLOW_PLUGIN_UPLOADS", value_parser = clap::builder::FalseyValueParser::new())]
+        allow_plugin_uploads: bool,
     },
     /// Print core's identity fingerprint, offline.
     Identity {
@@ -247,9 +251,19 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
             let _ = writeln!(o, "{}", out.password);
             Ok(())
         }
-        Cmd::Run { dir, any_port } => {
+        Cmd::Run {
+            dir,
+            any_port,
+            allow_plugin_uploads,
+        } => {
             reexec_with_env(&dir.data_dir)?;
-            run_service(crate::run::run_with_modules(dir.data_dir, any_port, modules))
+            let opts = crate::run::StartOptions {
+                any_port,
+                modules,
+                plugin_uploads: allow_plugin_uploads,
+                ..Default::default()
+            };
+            run_service(crate::run::run_with(dir.data_dir, opts))
         }
         Cmd::Identity { dir } => {
             let fp =
@@ -864,7 +878,7 @@ fn edges_add(
     let opts = crate::db::DbOptions::core(data_dir);
     let mut conn =
         crate::db::open_connection(&opts, 2048).map_err(|e| ExitError::new(1, format!("{e:#}")))?;
-    let modules = &crate::modules::plugins::with_stored(&conn, modules)
+    let modules = &crate::modules::plugins::with_stored(&conn, modules, None)
         .map_err(|e| ExitError::new(1, format!("{e:#}")))?;
     let body = edge;
     let out = crate::config::store::with_tx(&mut conn, |tx| {

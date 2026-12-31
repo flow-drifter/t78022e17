@@ -562,7 +562,7 @@ fn journal(
     journal::record(tx, now, actor.ip.as_deref(), &actor.source, kind, id, diff)
 }
 
-fn journal_diff(
+pub(crate) fn journal_diff(
     tx: &Transaction<'_>,
     now: jiff::Timestamp,
     actor: &Actor,

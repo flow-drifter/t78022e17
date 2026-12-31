@@ -180,6 +180,26 @@ write what Core can, its database and its key for secrets included. It can also 
 Only requests through `ctx` use the provider's proxy, certificates and limits, so send all of them that way.
 Install only plugins whose author you trust.
 
+### Settings
+
+Picket's console makes the form for a provider's settings from the module's `config_schema`: texts, numbers,
+switches, choices, lists of texts and maps of texts. A property's `title` (or its name) is the label, its `description` the
+help. Any other type is a field for JSON.
+
+Mark a setting that takes a secret with `"format": "password"`. The console then offers the secrets that Picket
+keeps, and Core takes nothing but one `${secret:name}` there. The module gets the value in a check, and the
+reference in `normalize_config`:
+
+```rust
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct Config {
+    /// The key that the list's server asks for, if any.
+    #[serde(default)]
+    #[schemars(extend("format" = "password"))]
+    key: Option<String>,
+}
+```
+
 ### Build
 
 Build on a system with the oldest glibc that the plugin has to run on. A program needs at least the version
@@ -216,6 +236,14 @@ module's ID. The path needs a slash:
 ```sh
 picket-provider-run check --module ./target/release/my-plugin --config cfg.json
 ```
+
+### Upload
+
+Uploads are off until Picket is started with `picket-core run --allow-plugin-uploads`, or with
+`PICKET_ALLOW_PLUGIN_UPLOADS=1` in its environment. Then upload the file in the console under Plugins. Picket starts it to
+ask what it is, and asks it about each provider that uses the module, before anything is installed. If you upload another build, it has to take the
+settings of all these providers; new defaults apply to those that don't set a value of their own. Give each build that you hand out
+another version, so that people can tell them apart.
 
 ### How it runs
 
