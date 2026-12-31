@@ -27286,7 +27286,7 @@
             "type": "object"
           },
           "revision": {
-            "description": "Profiles and edges (#71): the revision of what this view was read from, its stored intent\nand its definition together. A save sent with it (`base_revision`) is refused with\n`409 intent_changed` if the entity changed since, so nothing written in between is lost.",
+            "description": "The revision of what this view was read from, its stored intent and its definition together. Null for a\ndraft, and for the kinds without one. A save sent with it (`base_revision`) is refused with\n`409 intent_changed` if the entity changed since, so nothing written in between is lost.",
             "type": [
               "string",
               "null"
@@ -38387,6 +38387,16 @@
             }
           },
           {
+            "description": "The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The\nsave is refused with `409 intent_changed` unless the provider still has it, so nothing\nwritten since that read is lost. A flush or a self-test doesn't change it. Left out, the save\nis unconditional.",
+            "in": "query",
+            "name": "base_revision",
+            "required": false,
+            "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
+              "type": "string"
+            }
+          },
+          {
             "description": "`true` moves the provider's cache generation on, clearing its cached verdicts on every\nedge and core. Left out or `false`, the save keeps them, a change to the module config\nincluded: only an explicit `true` clears.",
             "in": "query",
             "name": "clear_cached_verdicts",
@@ -38434,7 +38444,7 @@
                 }
               }
             },
-            "description": "`subdomains_review`: see `accept_subdomains`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`intent_changed`: base_revision no longer matches the lookup provider; read its resolved view again. `subdomains_review`: see `accept_subdomains`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"

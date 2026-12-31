@@ -225,6 +225,12 @@ async fn get_entity(state: SharedState, kind: EntityKind, id: String) -> ApiResu
 /// `PUT lookup-providers/{id}`'s query string (providers.md §4).
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct LookupSaveQuery {
+    /// The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The
+    /// save is refused with `409 intent_changed` unless the provider still has it, so nothing
+    /// written since that read is lost. A flush or a self-test doesn't change it. Left out, the save
+    /// is unconditional.
+    #[schemars(regex(pattern = REVISION_PATTERN))]
+    pub base_revision: Option<String>,
     /// `true` moves the provider's cache generation on, clearing its cached verdicts on every
     /// edge and core. Left out or `false`, the save keeps them, a change to the module config
     /// included: only an explicit `true` clears.
@@ -502,7 +508,7 @@ fn entity_routes(r: EntityRoute) -> Routes {
         EntityKind::LookupProvider => routes.route(
             put.query::<LookupSaveQuery>().err(
                 "409",
-                "`subdomains_review`: see `accept_subdomains`. Nothing changed.",
+                "`intent_changed`: base_revision no longer matches the lookup provider; read its resolved view again. `subdomains_review`: see `accept_subdomains`. Nothing changed.",
             ),
             move |State(s): State<SharedState>,
                   peer: Option<axum::Extension<PeerAddr>>,
@@ -510,6 +516,7 @@ fn entity_routes(r: EntityRoute) -> Routes {
                   ApiQuery(q): ApiQuery<LookupSaveQuery>,
                   ApiJson(body): ApiJson<Value>| async move {
                 let opts = crate::config::SaveOpts {
+                    base_revision: parse_revision("base_revision", q.base_revision.as_deref())?,
                     clear_cached_verdicts: q.clear_cached_verdicts,
                     accept_subdomains: q.accept.parse()?,
                     ..Default::default()

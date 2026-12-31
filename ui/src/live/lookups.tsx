@@ -976,7 +976,7 @@ function LookupSettingsForm({
         id: providerId,
         body,
         flags: draft.clearCachedOnSave ? { clear_cached_verdicts: true } : undefined,
-        check: overwrite
+        compose: overwrite
           ? undefined
           : async () => {
               const fresh = await unwrap(
@@ -987,6 +987,7 @@ function LookupSettingsForm({
               if (!sameJson(comparableLookupStored(fresh.stored), baseSnapshot)) {
                 throw new StaleEntity(fresh);
               }
+              return { body, revision: fresh.revision };
             },
         over: overwrite ? (current) => overIntent(editBase?.body, body, current, LOOKUP_PROVIDER_LAYERS) : undefined,
       });

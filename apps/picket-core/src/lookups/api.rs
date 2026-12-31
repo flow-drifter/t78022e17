@@ -1494,6 +1494,9 @@ async fn resolved(
         );
         v.effective = def;
     }
+    v.revision = Some(crate::config::layers::revision_hex(
+        crate::config::live::revision(p),
+    ));
     Ok(Json(v))
 }
 

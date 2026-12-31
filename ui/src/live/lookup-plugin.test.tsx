@@ -217,6 +217,69 @@ describe("a lookup provider of a plugin", () => {
   });
 });
 
+describe("two people who save the same lookup provider", () => {
+  /** Core with the provider: `meanwhile` runs once, between the console's read and its save. */
+  function setUpCore(meanwhile: (core: { stored: Provider; revision: string }) => void) {
+    const core = { stored: { ...PROVIDER, after_answer_timeout_ms: 5000 } as Provider, revision: "r1" };
+    let first = true;
+    const revisions: (string | null)[] = [];
+    const sent = setUp({
+      routes: [
+        { path: "/lookup-providers/rep/resolved", body: () => ({ ...core, effective: { ...DEFAULTS, ...core.stored }, inherited: DEFAULTS, provenance: {}, chain: [] }) },
+        {
+          path: "/lookup-providers/rep",
+          method: "PUT",
+          body: (c: Call) => {
+            if (first) meanwhile(core);
+            first = false;
+            revisions.push(c.query.get("base_revision"));
+            if (revisions.at(-1) !== core.revision) return reply(409, { error: { code: "intent_changed", message: "changed since" } });
+            core.stored = c.body as Provider;
+            return { id: "rep" };
+          },
+        },
+      ],
+    });
+    return { core, revisions, sent };
+  }
+
+  it("says so when the other save came between, and keeps the other's changes when saved over it", async () => {
+    const { core, revisions } = setUpCore((c) => Object.assign(c, { stored: { ...c.stored, after_answer_timeout_ms: 7000 }, revision: "r2" }));
+    renderLive("/lookup-providers/rep/settings");
+    await screen.findByLabelText("Server");
+    type("Name", "Mine");
+    save();
+    expect(await screen.findByText("Lookup provider changed elsewhere")).toBeInTheDocument();
+    expect(revisions).toEqual(["r1"]);
+    expect(core.stored).toMatchObject({ name: "Reputation", after_answer_timeout_ms: 7000 });
+    fireEvent.click(screen.getByRole("button", { name: "Save mine over it" }));
+    await waitFor(() => expect(core.stored).toMatchObject({ name: "Mine", after_answer_timeout_ms: 7000 }));
+    expect(revisions).toEqual(["r1", "r2"]);
+  });
+
+  it("saves with the new revision when only the defaults changed", async () => {
+    const { core, revisions } = setUpCore((c) => Object.assign(c, { revision: "r2" }));
+    renderLive("/lookup-providers/rep/settings");
+    await screen.findByLabelText("Server");
+    type("Name", "Mine");
+    save();
+    await waitFor(() => expect(core.stored.name).toBe("Mine"));
+    expect(revisions).toEqual(["r1", "r2"]);
+    expect(screen.queryByText("Lookup provider changed elsewhere")).toBeNull();
+  });
+
+  it("renames it on what the other save stored", async () => {
+    const { core, revisions } = setUpCore((c) => Object.assign(c, { stored: { ...c.stored, after_answer_timeout_ms: 7000 }, revision: "r2" }));
+    renderLive("/lookup-providers/rep");
+    fireEvent.click(await screen.findByRole("button", { name: "Rename Reputation" }));
+    const input = await screen.findByRole("textbox", { name: "Rename" });
+    fireEvent.change(input, { target: { value: "Mine" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(core.stored).toMatchObject({ name: "Mine", after_answer_timeout_ms: 7000 }));
+    expect(revisions).toEqual(["r1", "r2"]);
+  });
+});
+
 describe("the finder", () => {
   it("leads to no setting that a plugin's provider doesn't have", () => {
     const found = (term: string, module: string) => {

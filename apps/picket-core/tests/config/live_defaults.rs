@@ -1003,6 +1003,57 @@ async fn feed_and_provider_conditional_saves_reject_stale_base_revision() {
     assert_eq!(prov_final["name"], "Fresh Provider");
 }
 
+/// The same for lookup providers. Core changes the cache generation by itself, so a flush is no change here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lookup_provider_conditional_saves_reject_a_stale_base_revision() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    quad9_group(&c, "q9", "dot").await;
+    let named = |name: &str, preset: Value| {
+        let mut provider = quad9();
+        provider["name"] = name.into();
+        provider["preset"] = preset;
+        provider
+    };
+    let preset = || json!({"id": "quad9"});
+    ok(&c, Method::POST, "/lookup-providers", named("Quad9", preset())).await;
+    let revision = async || {
+        let view = ok(&c, Method::GET, "/lookup-providers/q9/resolved", Value::Null).await;
+        view["revision"].as_str().unwrap().to_owned()
+    };
+    let path = |revision: &str| format!("/lookup-providers/q9?base_revision={revision}");
+    let first = revision().await;
+    ok(&c, Method::POST, "/lookup-providers/q9/flush", json!({})).await;
+    assert_eq!(revision().await, first);
+
+    // Two people save what they read before.
+    ok(&c, Method::PUT, &path(&first), named("Mine", preset())).await;
+    let (status, v) = send(&c, Method::PUT, &path(&first), named("Theirs", preset())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "intent_changed");
+    assert_eq!(get(&c, "/lookup-providers/q9").await.1["name"], "Mine");
+
+    // One without its preset is another one too.
+    let second = revision().await;
+    ok(
+        &c,
+        Method::PUT,
+        "/lookup-providers/q9",
+        named("Mine", Value::Null),
+    )
+    .await;
+    let (status, v) = send(&c, Method::PUT, &path(&second), named("Theirs", preset())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    let (status, _) = send(&c, Method::PUT, &path("bad"), named("Theirs", preset())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    ok(
+        &c,
+        Method::PUT,
+        &path(&revision().await),
+        named("Theirs", preset()),
+    )
+    .await;
+}
+
 /// #66: a group's route is an override no preset sets, with provenance: left out it inherits
 /// direct, a stored `null` is an explicit direct route, and a proxy id names one. A release that
 /// can't build the group's preset keeps the group with its last members and its route, never

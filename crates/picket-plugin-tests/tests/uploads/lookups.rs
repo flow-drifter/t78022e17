@@ -740,3 +740,24 @@ async fn a_provider_that_keeps_its_settings_can_be_saved() {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 }
+
+/// Another build can bring other defaults while somebody edits. What they compose from the old ones isn't saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_from_before_an_update_is_refused() {
+    let srv = server().await;
+    let c = start(options(&srv)).await;
+    c.scripted("1.0.0", json!({"part": "old"}), takes_all()).await;
+    c.create("a", json!({})).await;
+    let read = c.get("/lookup-providers/a/resolved").await;
+    let save = format!(
+        "/lookup-providers/a?base_revision={}",
+        read["revision"].as_str().unwrap()
+    );
+    c.scripted("2.0.0", json!({"part": "new"}), takes_all()).await;
+    let (status, body) = c.send(Method::PUT, &save, provider("a", json!({}))).await;
+    assert_eq!(
+        (status, &body["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("intent_changed")),
+        "{body}"
+    );
+}
