@@ -97,6 +97,8 @@ describe("the settings form of a plugin", () => {
     expect(refuses("days", "1.5")).toBe("Days: enter a whole number.");
     expect(refuses("days", "0")).toBe("Days: enter 1 or more.");
     expect(refuses("days", "31")).toBe("Days: enter 30 or less.");
+    // JSON would round it.
+    expect(editOf({ ...field("days"), max: undefined }, "9007199254740993").error).toBe("Days: this number is too large.");
     expect(refuses("ratio", "much")).toBe("Ratio: enter a number.");
     expect(refuses("limits", "{size")).toBe("Limits: this isn't valid JSON.");
     expect(refuses("headers", [{ id: "a", name: "", value: "x" }])).toBe("Headers: enter a name in each row.");
@@ -126,6 +128,14 @@ describe("the settings form of a plugin", () => {
     for (const [key, value] of Object.entries(stored)) {
       expect(changesNothing(editOf(field(key), rawOf(field(key), value)), value), key).toBe(true);
     }
+  });
+
+  it("tells an entry that is null from one that is missing", () => {
+    const limits = (raw: string) => editOf(field("limits"), raw);
+    expect(changesNothing(limits('{"size": null}'), {})).toBe(false);
+    expect(changesNothing(limits("{}"), { size: null })).toBe(false);
+    // Emptied, a setting without a value has none still.
+    expect(changesNothing(editOf(field("key"), ""), undefined)).toBe(true);
   });
 
   it("changes only what was edited, also beside settings that the schema doesn't know", () => {
