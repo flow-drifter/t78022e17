@@ -1,5 +1,6 @@
 // The extension's optional permissions (browser-extension.md §1): the edge's origin, requested at
-// setup, and blocked sub-resource detection, off until turned on in the options.
+// setup, and blocked sub-resource detection, which the first setup asks for too unless its box in
+// the options is unticked.
 
 /** Blocked sub-resource detection: `webRequest` + `<all_urls>`. */
 export const DETECTION_PERMISSIONS = { permissions: ['webRequest'], origins: ['<all_urls>'] };
