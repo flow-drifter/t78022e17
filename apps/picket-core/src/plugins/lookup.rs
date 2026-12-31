@@ -64,6 +64,7 @@ async fn answer(plugin: &Plugin, config: &Value) -> Result<Arc<ConfigDescription
     use picket_lookup::LookupModule as _;
     let config = asked(config);
     plugin.describe(&config).await;
+    plugin.keep(&config);
     let accepted = plugin.validate(&config);
     plugin.forget_refusal(&config);
     accepted?;
