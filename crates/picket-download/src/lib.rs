@@ -82,6 +82,11 @@ impl Registry {
         Ok(())
     }
 
+    pub fn remove_plugin(&self, id: &str) {
+        let mut plugins = self.plugins.write().unwrap_or_else(PoisonError::into_inner);
+        plugins.remove(id);
+    }
+
     /// The plugin that is the module `id`; `None` for a built-in module too.
     pub fn plugin(&self, id: &str) -> Option<Arc<Plugin>> {
         self.plugins().get(id).cloned()
