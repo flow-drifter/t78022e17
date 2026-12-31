@@ -1184,6 +1184,7 @@ fn apply_nat_cleanup_alerts_in(
     tx: &Transaction<'_>,
     applied: &picket_api::session::Applied,
     ch: &mut Changes,
+    names: &mut NetworkNames,
 ) -> rusqlite::Result<()> {
     let mut cleanup_groups: BTreeMap<(&str, picket_api::unifi_nat::Family), CleanupGroup<'_>> =
         BTreeMap::new();
@@ -1217,7 +1218,7 @@ fn apply_nat_cleanup_alerts_in(
                 format!(
                     "Check {} redirect cleanup on network {} in UniFi Policy Table.",
                     r.family.as_str().to_uppercase(),
-                    crate::util::sanitize_for_message(&r.network, 64),
+                    names.label(tx, ctx.edge_id, &r.network)?,
                 ),
             ];
             let spec = RaiseSpec::new(
@@ -1259,13 +1260,49 @@ fn apply_nat_cleanup_alerts_in(
     Ok(())
 }
 
+/// What a person knows an edge's networks as, read when the first one is named.
+#[derive(Default)]
+struct NetworkNames(Option<BTreeMap<String, String>>);
+
+impl NetworkNames {
+    /// The network's name in the last read of the controller, else the one it had when it got a profile (it can
+    /// be deleted in UniFi by now), else its id.
+    fn label(&mut self, tx: &Transaction<'_>, edge: &str, id: &str) -> rusqlite::Result<String> {
+        if self.0.is_none() {
+            let mut names: BTreeMap<_, _> = crate::unifi::store::bindings(tx, Some(edge))?
+                .into_iter()
+                .map(|b| (b.object, b.name_at_bind))
+                .collect();
+            if let Some(site) = crate::unifi::store::snapshot_inventory(tx, edge)? {
+                names.extend(
+                    site.networks
+                        .into_iter()
+                        .filter(|n| !n.name.is_empty())
+                        .map(|n| (n.id, n.name)),
+                );
+            }
+            self.0 = Some(names);
+        }
+        let name = self
+            .0
+            .as_ref()
+            .and_then(|names| names.get(id))
+            .filter(|n| !n.is_empty());
+        Ok(crate::util::sanitize_for_message(
+            name.map_or(id, String::as_str),
+            64,
+        ))
+    }
+}
+
 fn apply_nat_alerts_in(
     ctx: &AlertApply<'_>,
     tx: &Transaction<'_>,
     applied: &picket_api::session::Applied,
     ch: &mut Changes,
 ) -> rusqlite::Result<()> {
-    apply_nat_cleanup_alerts_in(ctx, tx, applied, ch)?;
+    let mut names = NetworkNames::default();
+    apply_nat_cleanup_alerts_in(ctx, tx, applied, ch, &mut names)?;
 
     for res in applied.controller_nat.values() {
         let Some(rep) = &res.repaired else {
@@ -1283,7 +1320,7 @@ fn apply_nat_alerts_in(
                 format!(
                     "Verify that {rule} on {} ({}) is active in UniFi Policy Table for TCP and UDP port 53.",
                     ctx.edge_name,
-                    crate::util::sanitize_for_message(net, 64),
+                    names.label(tx, ctx.edge_id, net)?,
                 ),
                 format!("Confirm the gateway helper reports active {fam} DNS coverage for this network."),
                 "Confirm UniFi gateway DNS firewall policies are ordered above catch-all rules.".to_string(),
@@ -2402,6 +2439,7 @@ pub async fn on_heartbeat(
                 alerts.condition_in(&tx, spec, *since, *threshold, now, &mut ch)?;
             }
             let mono = clock.instant();
+            let mut late_since_now = None;
             let (fw_late_next, fw_late_fx) =
                 fw_ack_late.stage(&edge_id, &hb2.boot, hb2.metrics.fw_ack_late, mono);
             match fw_late_fx {
@@ -2411,7 +2449,9 @@ pub async fn on_heartbeat(
                     window_s,
                 } => {
                     let spec = fw_ack_late_spec(&edge_id, &edge_name, observed, reports, window_s);
+                    let was_open = crate::alerts::Alerts::is_open_in(&tx, &spec.dedupe_key)?;
                     if alerts.condition_in(&tx, &spec, Some(now), Duration::ZERO, now, &mut ch)? {
+                        late_since_now = (!was_open).then_some((observed, window_s));
                         alerts.refresh_open_in(&tx, &spec, &mut ch)?;
                     }
                 }
@@ -2430,6 +2470,9 @@ pub async fn on_heartbeat(
             }
             tx.commit()?;
             fw_ack_late.commit(&edge_id, fw_late_next);
+            if let Some((late, window_s)) = late_since_now {
+                tracing::warn!(edge = %edge_id, late, window_s, "firewall confirmations came late: answers left before the helper confirmed their addresses");
+            }
             alerts.committed(&ch);
             revoke_acked_event(&coalesced, &edge_id, fx.acked);
             if fx.grants {

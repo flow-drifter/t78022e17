@@ -537,6 +537,8 @@ struct FeedCtx<'a> {
     before: &'a FeedBefore,
     source_gen: Option<i64>,
     provider_check_id: Option<i64>,
+    /// How many checks in a row before this one failed for the whole provider.
+    provider_failures: u32,
     now: Timestamp,
     duration_ms: u64,
 }
@@ -1484,6 +1486,7 @@ async fn finish_feeds(
             .map(|e| crate::util::sanitize_for_message(&format!("every file failed: {e}"), MAX_ERROR)),
         _ => None,
     };
+    let down_error = error_text.clone();
     // 1. The provider's record, state, listing and alerts.
     // A file over the download limit doesn't shrink by trying again, so its alert doesn't wait:
     // each feed's own (`on_failure`), or the provider's while it has no feed to raise one for.
@@ -1715,6 +1718,7 @@ async fn finish_feeds(
                 )?;
                 let start =
                     |t: Option<String>| t.as_deref().and_then(crate::util::parse_ts).map_or(now, |t| t.min(now));
+                let earlier_failures = failures;
                 let failures = if all_failed { failures.saturating_add(1) } else { 0 };
                 let failing = all_failed.then(|| start(failing));
                 let since = (all_failed && !feeds_over_limit).then(|| start(down));
@@ -1781,7 +1785,7 @@ async fn finish_feeds(
                         alerts.raise_in(tx, &spec, &mut ch)?;
                     }
                 }
-                Ok(Some((check_id, provider_down || all_failed, failures, applied, ch)))
+                Ok(Some((check_id, provider_down || all_failed, (earlier_failures, failures), applied, ch)))
             },
             move |stored| {
                 if let Some((.., applied, changes)) = stored {
@@ -1792,11 +1796,15 @@ async fn finish_feeds(
             },
         )
         .await?;
-    let Some((check_id, suppress_down, failures, applied, ch)) = stored else {
+    let Some((check_id, suppress_down, (provider_failures, failures), applied, ch)) = stored else {
         void(state, &provider);
         return Ok(());
     };
     state.alerts.announce(ch);
+    // Loud when it begins to fail, not at each check while it lasts.
+    if all_failed && provider_failures == 0 {
+        tracing::warn!(provider = %provider, error = down_error.unwrap_or_default(), "feed provider check failed");
+    }
     let mut added = Vec::new();
     if let Some(applied) = applied.filter(|a| !a.created.is_empty()) {
         tracing::info!(provider = %provider, feeds = ?applied.created, bundled = ?applied.bundled, "the provider's listing added feeds");
@@ -1832,6 +1840,7 @@ async fn finish_feeds(
             before,
             source_gen,
             provider_check_id: Some(check_id),
+            provider_failures,
             now: at,
             duration_ms,
         };
@@ -3398,7 +3407,13 @@ async fn on_failure(fc: &FeedCtx<'_>, e: CheckError, suppress_down: bool) -> Res
     state.alerts.announce(ch);
     state.feeds.set_ask(&feed, ask);
     metrics::check(state, &feed, false).await;
-    tracing::info!(feed = %feed, failures, error = %error, "feed check failed");
+    // Loud when it begins to fail, not at each check while it lasts, nor for each file of a provider
+    // that fails as a whole: one that still fails once its provider doesn't is named then.
+    if before.st.failures <= fc.provider_failures && !suppress_down {
+        tracing::warn!(feed = %feed, failures, error = %error, "feed check failed");
+    } else {
+        tracing::info!(feed = %feed, failures, error = %error, "feed check failed");
+    }
     Ok(())
 }
 

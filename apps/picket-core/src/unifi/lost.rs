@@ -49,13 +49,16 @@ pub fn alert(tx: &Transaction<'_>, c: &Controller, name: &str) -> rusqlite::Resu
         .map(|((_, network), _)| (network.clone(), named(&network)))
         .collect();
     let lost: Vec<String> = [
-        ("have no profile, so DNS is refused there", &profile),
-        ("may no longer name additional profiles", &additional),
-        ("have no destination access", &access),
+        ("has", "have", "no profile, so DNS is refused there", &profile),
+        ("may", "may", "no longer name additional profiles", &additional),
+        ("has", "have", "no destination access", &access),
     ]
     .into_iter()
-    .filter(|(_, networks)| !networks.is_empty())
-    .map(|(what, networks)| format!("{} {what}", listed(networks)))
+    .filter(|(.., networks)| !networks.is_empty())
+    .map(|(one, several, what, networks)| {
+        let verb = if networks.len() == 1 { one } else { several };
+        format!("{} {verb} {what}", listed(networks))
+    })
     .collect();
     if lost.is_empty() {
         return Ok(None);
