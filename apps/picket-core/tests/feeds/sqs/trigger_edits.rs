@@ -194,7 +194,9 @@ async fn a_feed_left_out_of_an_edits_check_waits_for_min_interval() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_trigger_edit_during_a_check_rederives_the_feeds_asks() {
     let (srv, q, slow) = servers().await;
-    let c = start(&srv, &q, json!({})).await;
+    // Not the real date: on the last day of a year, the yearly cron would be due within a day.
+    let time = picket_core::clock::ManualTime::starting_at("2026-11-21T10:00:00Z".parse().unwrap());
+    let c = start_with_time(&srv, &q, json!({}), Some(time.clone())).await;
     edit_provider(&c, |p| {
         p["trigger"] = json!({"kind": "dynamic", "min_interval": "1m"})
     })
@@ -229,14 +231,17 @@ async fn a_trigger_edit_during_a_check_rederives_the_feeds_asks() {
         !c.state.feeds.is_checking("q") && !c.state.feeds.is_busy("q")
     })
     .await;
+    // The edit's own check waits for `min_interval`.
+    time.advance(Duration::from_secs(61));
     wait_until("the asks re-derived", || async {
         c.state.feeds.ask("q").is_none()
     })
     .await;
     let due = c.state.feeds.next_due("q").unwrap();
-    assert!(
-        due > Timestamp::now() + jiff::SignedDuration::from_hours(24),
-        "the yearly cron decides: due {due}"
+    assert_eq!(
+        due,
+        "2027-01-01T00:00:00Z".parse().unwrap(),
+        "the yearly cron decides"
     );
     let stored: Option<String> = c
         .state
