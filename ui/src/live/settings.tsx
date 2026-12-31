@@ -730,7 +730,7 @@ function FeedLimitsSection({ ctx }: Readonly<{ ctx: SettingsFormCtx }>) {
         ctx={ctx}
         path="feeds.max_download_mib"
         label="Maximum download (MiB)"
-        help="Maximum size of one decompressed feed file (1 to 4096 MiB)."
+        help="Maximum size of one list after decompression (1 to 4096 MiB). An archive with lists in it has its provider's own limits."
         baseline="256"
         min={1}
         max={4096}

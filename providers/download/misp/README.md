@@ -39,8 +39,9 @@ The events of a [MISP](https://www.misp-project.org/) server, one file per event
 - **Limits:** a server's index may list 200,000 events, and one event may have 1,000,000
   attributes with those of its objects. Past either the check fails and says how many there are;
   the feeds keep what they have. The index holds every event the API key's user can see, whatever
-  `files` and `published_only` select. A higher download limit (`max_download_mib`) also raises the
-  memory that reading one answer can need. MISP checks run one at a time.
+  `files` and `published_only` select. The setting for lists (`feeds.max_download_mib`) also limits
+  each answer, because a higher one raises the memory that reading an answer can need. For the same reason
+  MISP checks run one at a time, also while an answer downloads slowly.
 - `version`: the SHA-256 of the converted list. An event change that leaves the values and
   their dates alone (a comment, a skipped type) is `Unchanged`; editing a kept attribute moves
   its `timestamp`, and so its date when it has no `first_seen`. `updated_at`: the event's

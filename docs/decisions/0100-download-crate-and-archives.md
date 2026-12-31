@@ -93,15 +93,18 @@ conflicts in either order fail the archive. A directory may repeat.
 
 | `archive_limits` field | Default | Maximum |
 | --- | ---: | ---: |
-| `compressed_bytes` | 256 MiB | 512 MiB |
-| `expanded_bytes` | 256 MiB | 1 GiB |
-| `member_bytes` | 64 MiB | 256 MiB |
+| `compressed_bytes` | 256 MiB | 1 GiB |
+| `expanded_bytes` | 256 MiB | 4 GiB |
+| `member_bytes` | 64 MiB | 1 GiB |
 | `members` | 1,024 | 4,096 |
 | `path_bytes` | 512 | 1,024 |
 | `seconds` | 60 | 300 |
 
-Each bound accepts positive integers. Byte settings use bytes. The host download limit
-also applies. Tar metadata, padding and skipped members count toward the stream budget.
+The highest values are enough for each other: 4 GiB were unpacked in [less than 20 seconds](../benchmarks/2987-large-downloads.md).
+
+Each bound accepts positive integers. Byte settings use bytes. They alone limit the archive.
+The host's download limit (`feeds.max_download_mib`) applies to each selected list in it, and to an
+`http` answer that is no archive. Tar metadata, padding and skipped members count toward the stream budget.
 The blocking extraction task checks its monotonic deadline and cancellation between bounded
 reads. Selected contents go to host-generated staging names. All handles stay provisional
 until the entire stream, end records and gzip checksum pass. Failure drops them together,
@@ -109,6 +112,34 @@ so ingestion receives no partial result. The tar and gzip fuzz targets use small
 limits. Their seeds include decompression bombs past the expanded limit, nested archives,
 links, devices, FIFOs, directories, PAX and GNU extension records, sparse files, truncated
 streams, malformed headers and traversal paths.
+
+## Slow downloads and source files
+
+A check starts in slots of the light lane: at most two for a module, unless it says otherwise, and four for
+all modules. A download that takes longer than 10 seconds takes one of eight download slots as soon as one
+is free, and the check gives its own slots to others. After the download it frees the download slot, then
+waits for its own again. So slow servers don't hold up other lists, and unpacking and converting stay
+limited. The shared code does this in `Ctx::stage` and `Ctx::download`, and every built-in module downloads
+its files with them. `misp` keeps its module's slot while it downloads, because its checks need too much memory to
+run side by side.
+
+A download may take an hour, and 30 seconds without data end it. An answer that is read into memory has
+five minutes. Downloads, and the wait for slots after them, don't count towards the check's deadline, but
+the whole check ends after three hours. Changing a provider's source, disabling or deleting it ends its
+check and records nothing.
+
+`feeds.max_download_mib` limits one list. A *source file*, from which a module makes its lists, has the
+limit that the module gives (`Ctx::download`), at most 4 GiB. It goes into the check's scratch folder in
+`staging/`, where the module can also unpack it, and which is removed when the check ends. The type of
+a source file is not that of a list, so Core can't take one for the other. Archives are source files. An
+error about this limit doesn't name the setting, and raising the setting doesn't start such a check again.
+
+A check stops before less than 512 MiB of the disk are free. Below that Core takes no logs either. A file whose
+size the server gives needs room for all of it from the start. The writers ask again every 16 MiB and
+look up to 256 MiB ahead, since other checks write too. A file of unknown size counts as small until it is
+larger than 16 MiB. The compressed copy of a list asks in the same way.
+Core looks once a second at what a module writes into its scratch folder itself, so a module that writes
+more than 256 MiB in a second can go below.
 
 A refusal is an `ArchiveError`: a stable `ArchiveRefusal` value and a message that names
 the member and, where one applies, the limit. The message is what the check stores. The

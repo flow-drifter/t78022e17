@@ -33,3 +33,4 @@ to always use the single response or `tar` to configure file patterns before dis
 Standalone gzip supplies a decompressed `response`. A tar supplies a listing and a
 SHA-256 version for each regular member. See the [archive decision](../../../docs/decisions/0100-download-crate-and-archives.md)
 for format support, refusal reasons, check semantics and the configurable limits.
+`archive_limits` apply to the archive, `feeds.max_download_mib` to each list in it and to a plain list.

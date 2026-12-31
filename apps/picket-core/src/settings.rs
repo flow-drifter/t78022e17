@@ -442,7 +442,8 @@ impl Default for Resolver {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct FeedsSettings {
-    /// The download size cap, counted decoded.
+    /// The most MiB of one list, counted decoded. An archive that lists come in has its provider's
+    /// `archive_limits`.
     pub max_download_mib: u32,
     /// The most feeds one feed provider may have.
     pub max_per_provider: u32,

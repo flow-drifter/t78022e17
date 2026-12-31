@@ -42,7 +42,7 @@ export const settingsSections: { id: string; name: string; icon: typeof Database
     name: "Feed limits",
     icon: icons.feeds,
     fields: [
-      { key: "max_download_mib", label: "Maximum download (MiB)", help: "The maximum size of one feed file after decompression. Larger updates are rejected." },
+      { key: "max_download_mib", label: "Maximum download (MiB)", help: "The maximum size of one list after decompression. Larger updates are rejected. An archive with lists in it has its provider's own limits." },
       { key: "max_per_provider", label: "Feeds per provider", help: "Limits how many feeds one provider can create. You can still browse its other discovered files." },
     ],
   },
