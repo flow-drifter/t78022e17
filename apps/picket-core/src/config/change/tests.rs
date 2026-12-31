@@ -1165,3 +1165,31 @@ fn bundle_delete_recreate_and_trial_cleanup_clear_guardrail_rows() {
     assert_eq!(row_counts(&c, "tb-shared"), (2, 1));
     assert_eq!(row_counts(&c, "keep"), (2, 1));
 }
+
+/// A finished check of the old source isn't one that the end of core cut off, which would hold the new
+/// source's first check back after a restart.
+#[test]
+fn a_new_source_forgets_when_the_old_ones_check_began() {
+    let (_dir, mut c) = db();
+    let provider = |url: &str| json!({"id": "p", "name": "p", "module": "http", "config": {"url": url}});
+    let kind = EntityKind::FeedProvider;
+    ok(&mut c, kind, Op::Create(provider("https://lists.example/a")));
+    c.execute(
+        "UPDATE feed_provider_state SET check_started_at = '2026-01-01T00:00:00Z',
+            last_check_at = '2026-01-01T00:00:01Z' WHERE provider_id = 'p'",
+        [],
+    )
+    .unwrap();
+    let cut_off = |c: &Connection| {
+        crate::feeds::store::load_provider_state(c, "p")
+            .unwrap()
+            .cut_off()
+    };
+    assert_eq!(cut_off(&c), None);
+    ok(
+        &mut c,
+        kind,
+        Op::Update("p".into(), provider("https://lists.example/b")),
+    );
+    assert_eq!(cut_off(&c), None);
+}

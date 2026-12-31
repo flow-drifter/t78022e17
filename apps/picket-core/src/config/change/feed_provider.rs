@@ -264,10 +264,11 @@ fn invalidate_provider_source(
     crate::feeds::sqs::clear_provider_pending(tx, id)?;
     crate::feeds::provider_store::delete_tasks(tx, id)?;
     // The check of the old source no longer holds the new one back: a restart before the next
-    // check starts the provider as a live edit does (no last check, so no `min_interval` wait).
+    // check starts the provider as a live edit does (no last check, so no `min_interval` wait). Nor does it
+    // look as if the end of core had cut a check off, which is one that began after the last one.
     tx.execute(
         "UPDATE feed_provider_state SET state_json = NULL, state_after_edit_json = NULL, next_check_at = NULL,
-            due_cause = ?2, last_check_at = NULL
+            due_cause = ?2, last_check_at = NULL, check_started_at = NULL
          WHERE provider_id = ?1",
         params![id, if created { "first" } else { "edit" }],
     )?;
