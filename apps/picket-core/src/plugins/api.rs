@@ -26,6 +26,8 @@ use crate::web::session::Authenticated;
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct PluginView {
     pub module: String,
+    /// Its name for people. Null: the module says none.
+    pub name: Option<String>,
     pub kind: Kind,
     pub version: String,
     /// The name of the file that was uploaded.
@@ -120,6 +122,7 @@ async fn list(State(s): State<SharedState>) -> ApiResult<Json<PluginList>> {
                 built_in: (r.kind == Kind::Download && downloads.has_built_in(&r.module))
                     .then(|| picket_api::release_version().to_owned()),
                 set_aside: r.kind == Kind::Download && downloads.plugin(&r.module).is_none(),
+                name: r.name().map(str::to_owned),
                 module: r.module,
                 removed: r.removed,
                 kind: r.kind,

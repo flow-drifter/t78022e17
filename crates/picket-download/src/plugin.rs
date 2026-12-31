@@ -152,6 +152,9 @@ impl DownloadModule for Plugin {
     fn id(&self) -> &str {
         &self.module.id
     }
+    fn display_name(&self) -> Option<&str> {
+        self.module.name.as_deref()
+    }
     fn config_schema(&self) -> schemars::Schema {
         schemars::Schema::try_from(self.module.config_schema.clone()).unwrap_or_default()
     }
@@ -300,6 +303,9 @@ fn check_default_files(files: &[(String, Value)], formats: &[FeedFormat]) -> Res
 /// Refuses a description of a module that the host couldn't work with.
 pub fn check_module(m: &ModuleDescription) -> Result<(), String> {
     picket_provider_sdk::check_module_id(&m.id)?;
+    if let Some(name) = &m.name {
+        picket_provider_sdk::check_module_name(name)?;
+    }
     check_size(m, MAX_MODULE_DESCRIPTION)?;
     check_schema(&m.config_schema)?;
     if m.formats.is_empty() {
@@ -356,6 +362,7 @@ mod tests {
 
     fn module() -> ModuleDescription {
         ModuleDescription {
+            name: None,
             id: "sample".into(),
             config_schema: json!({"type": "object", "properties": {"url": {"type": "string"}}}),
             receives_sqs_messages: false,
@@ -538,7 +545,10 @@ mod tests {
     fn descriptions_are_checked_and_bounded() {
         check_module(&module()).unwrap();
         let long = "x".repeat(MAX_MODULE_DESCRIPTION);
-        let bad: [fn(&mut ModuleDescription); 10] = [
+        let bad: [fn(&mut ModuleDescription); 13] = [
+            |m| m.name = Some(" ".into()),
+            |m| m.name = Some("a\u{1b}b".into()),
+            |m| m.name = Some("x".repeat(129)),
             |m| m.default_feed = json!({"format": "hosts"}),
             |m| m.id = "No".into(),
             |m| m.config_schema = json!({"type": "string"}),

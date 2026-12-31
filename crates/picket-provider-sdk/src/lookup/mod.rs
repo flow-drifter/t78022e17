@@ -49,6 +49,10 @@ pub struct BatchSettings {
 #[async_trait::async_trait]
 pub trait LookupModule: Send + Sync {
     fn id(&self) -> &str;
+    /// Its name for people. Without one the console shows the id.
+    fn display_name(&self) -> Option<&str> {
+        None
+    }
     fn config_schema(&self) -> schemars::Schema;
     /// Checks a `config` before it is saved, and again as core starts. Its secrets are replaced by
     /// placeholders, so their values can't be checked here. The administrator sees the error. The

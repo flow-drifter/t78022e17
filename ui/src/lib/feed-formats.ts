@@ -14,7 +14,7 @@ export const FEED_FORMATS = ["adblock", "hosts", "plain", "suricata", "misp-warn
  */
 export const EVERY_FEED_FORMAT_LISTED: FeedFormat extends (typeof FEED_FORMATS)[number] ? true : never = true;
 
-type Module = Pick<ModuleInfo, "id" | "formats" | "default_feed">;
+type Module = Pick<ModuleInfo, "id" | "name" | "formats" | "default_feed">;
 
 /**
  * The formats a module's feeds may be read as, in the order they are offered. Every format while
@@ -32,7 +32,7 @@ export function formatsNote(module: Partial<Module> | undefined): string | null 
   if (!module?.id || !module.formats || module.formats.length === 0) return null;
   const formats = moduleFormats(module);
   if (FEED_FORMATS.every((f) => formats.includes(f))) return null;
-  return `${module.id} writes ${formats.join(" or ")} files, so its feeds read them as ${formats.length === 1 ? "that" : "one of those"}.`;
+  return `${module.name ?? module.id} writes ${formats.join(" or ")} files, so its feeds read them as ${formats.length === 1 ? "that" : "one of those"}.`;
 }
 
 type Reads = Pick<FeedDef, "format" | "format_options">;

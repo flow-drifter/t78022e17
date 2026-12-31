@@ -28,7 +28,8 @@ as it arrives.
 **The SDK's own types are the messages**, as JSON beside raw bytes. There is no second set of types to keep in
 step. The price is that a change of an SDK type can change a message, so a test compares each with a stored copy.
 `PROTOCOL` rises with any change, and Core runs only plugins with its own number. An old plugin is built again;
-nobody has to keep two forms readable.
+nobody has to keep two forms readable. A new field that is left out when it has no value, such as a module's name, is no such
+change: either side ignores a field that it doesn't know in what a module says of itself.
 
 **A body is pulled**, 256 KiB at a time. A module that stops reading holds up nothing but itself, with no window to
 keep account of.

@@ -785,6 +785,10 @@ impl DownloadModule for Module {
         "gitlab"
     }
 
+    fn display_name(&self) -> Option<&str> {
+        Some("GitLab")
+    }
+
     fn config_schema(&self) -> schemars::Schema {
         schema_of::<Config>()
     }

@@ -40,10 +40,10 @@ export function PluginState({ plugin }: Readonly<{ plugin: Pick<PluginView, "wai
 }
 
 /** For a provider that fails: how to go on without the plugin. */
-export function PluginInPlace({ module }: Readonly<{ module: string }>) {
+export function PluginInPlace({ name }: Readonly<{ name: string }>) {
   return (
     <p>
-      The plugin {escapeControl(module)} runs in the place of Picket&rsquo;s own version. If it is at fault, open it and go back to the
+      The plugin {escapeControl(name)} runs in the place of Picket&rsquo;s own version. If it is at fault, open it and go back to the
       built-in version. Until then the feeds keep their last version.
     </p>
   );
@@ -163,7 +163,7 @@ function SummaryView({ summary, replacing }: Readonly<{ summary: PluginSummary; 
       {other && (
         <Note severity="warning" title="This is another plugin">
           <p>
-            It doesn&rsquo;t replace {escapeControl(replacing)}, which stays as it is.
+            It doesn&rsquo;t replace the plugin that you opened, which stays as it is.
           </p>
         </Note>
       )}
@@ -177,7 +177,8 @@ function SummaryView({ summary, replacing }: Readonly<{ summary: PluginSummary; 
       <SecretsMove moved={summary.moved} />
       <FactList
         rows={[
-          { label: "Plugin", value: escapeControl(summary.module) },
+          { label: "Plugin", value: escapeControl(summary.name ?? summary.module) },
+          { label: "Module", value: <code>{escapeControl(summary.module)}</code> },
           { label: "Version", value: escapeControl(summary.version) },
           { label: "Replaces", value: versionChange(summary) },
           { label: "File", value: `${escapeControl(summary.file_name)} · ${formatBytes(summary.size)}` },
@@ -368,7 +369,7 @@ export function PluginUploadForm({
           {step.at === "sending" && <SendingProgress sent={step.sent} total={step.total} />}
           {step.at === "nothing" && (
             <p>
-              This very file is installed and runs: {escapeControl(step.summary.module)} {escapeControl(step.summary.version)}. There is
+              This very file is installed and runs: {escapeControl(step.summary.name ?? step.summary.module)} {escapeControl(step.summary.version)}. There is
               nothing to do.
             </p>
           )}
@@ -385,14 +386,14 @@ export function PluginUploadForm({
 }
 
 /** Opens the upload over the plugin's own panel. */
-function ReplacePlugin({ module, children }: Readonly<{ module: string; children: (close: () => void) => ReactNode }>) {
+function ReplacePlugin({ name, children }: Readonly<{ name: string; children: (close: () => void) => ReactNode }>) {
   const [open, setOpen] = useState(false);
   return (
     <>
       <button type="button" className="action secondary" onClick={() => setOpen(true)}>
         <RefreshCw /> Replace
       </button>
-      <CreatePanel open={open} title={`Replace ${escapeControl(module)}`} onClose={() => setOpen(false)}>
+      <CreatePanel open={open} title={`Replace ${name}`} onClose={() => setOpen(false)}>
         {children}
       </CreatePanel>
     </>
@@ -402,11 +403,11 @@ function ReplacePlugin({ module, children }: Readonly<{ module: string; children
 type Named = PluginView["providers"][number];
 
 function RemovePlugin({
-  module,
+  name,
   kind,
   providers,
   remove,
-}: Readonly<{ module: string; kind: PluginView["kind"]; providers: readonly Named[]; remove: (providers: string[]) => Promise<void> }>) {
+}: Readonly<{ name: string; kind: PluginView["kind"]; providers: readonly Named[]; remove: (providers: string[]) => Promise<void> }>) {
   return (
     <div className="delete-row">
       <Action
@@ -414,7 +415,7 @@ function RemovePlugin({
         deletesRecord
         icon={<Trash2 />}
         label="Remove plugin"
-        title={`Remove ${escapeControl(module)}?`}
+        title={`Remove ${name}?`}
         submit="Remove"
         apply={() => remove(providers.map((p) => p.id))}
       >
@@ -468,7 +469,7 @@ function GoBackToBuiltIn({
         apply={() => remove(Object.fromEntries((look?.moved ?? []).filter((p) => p.secrets.length > 0).map((p) => [p.id, p.to])))}
       >
         <p>
-          Picket&rsquo;s own {escapeControl(module)}{look && <>, version {escapeControl(look.version)},</>} takes the place of this plugin. The
+          Picket&rsquo;s own {module}{look && <>, version {escapeControl(look.version)},</>} takes the place of this plugin. The
           plugin is removed. The feeds and their lists stay, and the next check is a full one.
         </p>
         {!effect && <output>Checking the providers…</output>}
@@ -548,7 +549,7 @@ export function PluginPanels({
 }>) {
   const { module, version, waiting, providers, last_error: failed, kind, process } = plugin;
   const lookup = kind === "lookup";
-  const name = escapeControl(module);
+  const name = escapeControl(plugin.name ?? module);
   return (
     <Panels
       tab={tab}
@@ -565,12 +566,12 @@ export function PluginPanels({
               <BuiltInNote plugin={plugin} />
               {waiting && (
                 <Note severity="warning" title="This plugin can't run">
-                  <p>{whyWaiting(waiting, module)}</p>
+                  <p>{whyWaiting(waiting, { ...plugin, own: true })}</p>
                   {providers.length > 0 && <p>Its providers wait, and {lookup ? "new names aren’t looked up" : "their feeds keep their last version"}.</p>}
                 </Note>
               )}
               <QuickActions>
-                <ReplacePlugin module={module}>{renderUpload}</ReplacePlugin>
+                <ReplacePlugin name={name}>{renderUpload}</ReplacePlugin>
               </QuickActions>
               <Section title="Providers that use it">
                 {providers.length === 0 && <p>No provider uses this plugin.</p>}
@@ -602,6 +603,7 @@ export function PluginPanels({
               <Section title="Installed file">
                 <FactList
                   rows={[
+                    { label: "Module", value: <code>{escapeControl(module)}</code> },
                     { label: "File", value: escapeControl(plugin.file_name) },
                     { label: "Size", value: formatBytes(plugin.size) },
                     { label: "Uploaded", value: timestamp(plugin.uploaded_at) },
@@ -611,7 +613,7 @@ export function PluginPanels({
               {plugin.built_in ? (
                 <GoBackToBuiltIn module={module} lookBack={lookBack} remove={(secretsTo) => remove([], secretsTo)} />
               ) : (
-                !plugin.removed && <RemovePlugin module={module} kind={kind} providers={providers} remove={remove} />
+                !plugin.removed && <RemovePlugin name={name} kind={kind} providers={providers} remove={remove} />
               )}
             </>
           ),

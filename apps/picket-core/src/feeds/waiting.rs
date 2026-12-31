@@ -22,6 +22,8 @@ pub async fn update(state: &SharedState) {
 
 struct Waits {
     why: String,
+    /// The module's name for people, or its id.
+    label: String,
     /// `feed` or `lookup`.
     kind: &'static str,
     providers: Vec<serde_json::Value>,
@@ -51,7 +53,14 @@ async fn try_update(state: &SharedState) -> anyhow::Result<()> {
             (None, Some(why)) => (why, "lookup"),
             (None, None) => continue,
         };
+        let download = modules.downloads.get(&module);
+        let lookup = modules.lookups.get(&module);
+        let label = (download.as_ref().and_then(|m| m.display_name()))
+            .or(lookup.as_ref().and_then(|m| m.display_name()))
+            .unwrap_or(&module)
+            .to_owned();
         let waits = waiting.entry(module).or_insert(Waits {
+            label,
             why,
             kind,
             providers: vec![],
@@ -80,6 +89,7 @@ async fn try_update(state: &SharedState) -> anyhow::Result<()> {
             }
             for (module, waits) in waiting {
                 let Waits {
+                    label,
                     why,
                     kind,
                     mut providers,
@@ -87,8 +97,8 @@ async fn try_update(state: &SharedState) -> anyhow::Result<()> {
                 let count = providers.len();
                 providers.truncate(MOST);
                 let title = match count {
-                    1 => format!("Plugin {module} can't run: 1 {kind} provider waits for it"),
-                    n => format!("Plugin {module} can't run: {n} {kind} providers wait for it"),
+                    1 => format!("Plugin {label} can't run: 1 {kind} provider waits for it"),
+                    n => format!("Plugin {label} can't run: {n} {kind} providers wait for it"),
                 };
                 let details =
                     json!({"module": module, "reason": why, "count": count, "providers": providers});

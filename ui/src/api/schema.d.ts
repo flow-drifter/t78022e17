@@ -6495,6 +6495,10 @@ export type LookupModuleInfo = {
     config_schema: unknown;
     id: string;
     /**
+     * Its name for people. Null: the module says none.
+     */
+    name?: string | null;
+    /**
      * A program of its own that Core runs. Its providers are asked after the answer only.
      */
     plugin: boolean;
@@ -7131,6 +7135,10 @@ export type ModuleInfo = {
      * `files` may hold globs: `check()` lists the provider's files.
      */
     lists_files: boolean;
+    /**
+     * Its name for people. Null: the module says none.
+     */
+    name?: string | null;
     /**
      * True for a plugin: a module that isn't part of core but a program of its own.
      */
@@ -8113,6 +8121,10 @@ export type PluginView = {
      */
     last_error?: LastError | null;
     module: string;
+    /**
+     * Its name for people. Null: the module says none.
+     */
+    name?: string | null;
     /**
      * Of a lookup plugin, whose process stays while it is used. Null for a download plugin, which is started for
      * each check.
@@ -11531,6 +11543,10 @@ export type Summary = {
      * there.
      */
     moved: Array<Moved>;
+    /**
+     * Its name for people. Null: the module says none.
+     */
+    name?: string | null;
     /**
      * It has a lower version than the one that runs now.
      */

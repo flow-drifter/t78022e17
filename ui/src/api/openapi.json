@@ -12714,6 +12714,13 @@
           "id": {
             "type": "string"
           },
+          "name": {
+            "description": "Its name for people. Null: the module says none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "plugin": {
             "description": "A program of its own that Core runs. Its providers are asked after the answer only.",
             "type": "boolean"
@@ -15439,6 +15446,13 @@
             "description": "`files` may hold globs: `check()` lists the provider's files.",
             "type": "boolean"
           },
+          "name": {
+            "description": "Its name for people. Null: the module says none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "plugin": {
             "description": "True for a plugin: a module that isn't part of core but a program of its own.",
             "type": "boolean"
@@ -17340,6 +17354,13 @@
           },
           "module": {
             "type": "string"
+          },
+          "name": {
+            "description": "Its name for people. Null: the module says none.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "process": {
             "anyOf": [
@@ -24958,6 +24979,13 @@
               "$ref": "#/components/schemas/Moved"
             },
             "type": "array"
+          },
+          "name": {
+            "description": "Its name for people. Null: the module says none.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "older": {
             "description": "It has a lower version than the one that runs now.",

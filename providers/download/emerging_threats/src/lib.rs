@@ -345,6 +345,10 @@ impl DownloadModule for Module {
         "emerging_threats"
     }
 
+    fn display_name(&self) -> Option<&str> {
+        Some("Emerging Threats")
+    }
+
     fn config_schema(&self) -> schemars::Schema {
         schema_of::<Config>()
     }

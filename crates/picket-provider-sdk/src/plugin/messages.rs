@@ -8,7 +8,8 @@
 //! Those that can hold a secret have no `Debug`.
 //!
 //! Most types are the SDK's own, so a change to one of them can change a message. The test
-//! `the_messages_of_this_protocol` holds a copy of each and fails then: raise [`PROTOCOL`].
+//! `the_messages_of_this_protocol` holds a copy of each and fails then: raise [`PROTOCOL`]. A new field that
+//! is left out without a value needs that only in a type with `deny_unknown_fields`.
 
 use std::collections::BTreeMap;
 use std::io::{Error, Read};
@@ -737,6 +738,7 @@ mod tests {
         };
         let module = ModuleDescription {
             id: "m".into(),
+            name: None,
             config_schema: json!({"type": "object"}),
             receives_sqs_messages: true,
             lists_files: true,
@@ -765,6 +767,7 @@ mod tests {
             Outcome::LookupModule(DescribedLookup {
                 module: lookup::ModuleDescription {
                     id: "m".into(),
+                    name: None,
                     config_schema: json!({"type": "object"}),
                 },
                 version: "1.0.0".into(),
@@ -825,6 +828,24 @@ mod tests {
             now == MESSAGES,
             "A message has changed: raise PROTOCOL, and make this the new messages.txt:\n{now}"
         );
+    }
+
+    /// A plugin may say its module's name. A host or a plugin from before names reads and sends the rest.
+    #[test]
+    fn a_name_needs_no_new_protocol() {
+        #[derive(serde::Deserialize)]
+        struct Before {
+            id: String,
+        }
+        for module in [
+            json!({"id": "m", "config_schema": {}}),
+            json!({"id": "m", "config_schema": {}, "name": "A name"}),
+        ] {
+            let now: lookup::ModuleDescription = serde_json::from_value(module.clone()).unwrap();
+            assert_eq!(now.name.as_deref(), module.get("name").and_then(|n| n.as_str()));
+            assert_eq!(serde_json::to_value(&now).unwrap(), module);
+            assert_eq!(serde_json::from_value::<Before>(module).unwrap().id, "m");
+        }
     }
 
     /// Each can be read again as it was.

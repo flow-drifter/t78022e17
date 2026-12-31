@@ -874,8 +874,8 @@ export function ProviderSource({
 
   return (
     <>
-      {waiting && info?.built_in && <WaitingInPlace waiting={waiting} action={openPlugin} />}
-      {waiting && !info?.built_in && <WaitingSettings config={saved} waiting={waiting} action={openPlugin} />}
+      {waiting && info?.built_in && <WaitingInPlace waiting={waiting} plugin={{ module, name: info.name }} action={openPlugin} />}
+      {waiting && !info?.built_in && <WaitingSettings config={saved} waiting={waiting} plugin={{ module, name: info?.name }} action={openPlugin} />}
       {!waiting && pluginModule && (
         <PluginSource key={module} {...pluginSource} saved={saved} schema={pluginModule.config_schema} inheritance={inheritance} />
       )}

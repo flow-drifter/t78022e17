@@ -66,6 +66,9 @@ impl LookupModule for Example {
     fn id(&self) -> &'static str {
         "example_lookup"
     }
+    fn display_name(&self) -> Option<&str> {
+        Some("Example lookup")
+    }
     fn config_schema(&self) -> schemars::Schema {
         picket_provider_sdk::schema_of::<Config>()
     }

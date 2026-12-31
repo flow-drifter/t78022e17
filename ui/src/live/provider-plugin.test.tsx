@@ -365,6 +365,40 @@ describe("the way from a provider or an alert to the plugin", () => {
     expect(await screen.findByRole("link", { name: "example_list · plugin" })).toHaveAttribute("href", "/plugins/example_list");
   });
 
+  it("shows the plugin by its name, and finds its provider by that", async () => {
+    const named = MODULES.map((m) => (m.id === "example_list" ? { ...m, name: "Example list" } : m));
+    const waiting = 'the plugin "example_list" was removed';
+    const status = makeProviderStatus({ provider: "threats", name: "Threats", module: "example_list", waiting });
+    setUp({ url: "https://lists.example/a" }, undefined, [
+      { path: "/download-modules", body: named },
+      { path: "/feed-providers/threats/status", body: status },
+    ]);
+    renderLive("/feed-providers/threats");
+    expect(await screen.findByRole("link", { name: "Example list · plugin" })).toHaveAttribute("href", "/plugins/example_list");
+    expect(await screen.findByText('The plugin "Example list" was removed.')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    expect(await screen.findByText(/^The plugin "Example list" was removed\. The plugin has to check/)).toBeInTheDocument();
+    for (const [term, found] of [["example li", true], ["example_li", true], ["other", false]] as const) {
+      fireEvent.change(screen.getByLabelText("Search providers"), { target: { value: term } });
+      await waitFor(() => expect(screen.queryAllByRole("row", { name: /Example threats/ })).toHaveLength(found ? 1 : 0));
+    }
+  });
+
+  it("names the plugin that an alert is about", async () => {
+    const alert = {
+      id: 7, kind: "plugin_missing", type: "operational", area: areaOfKind("plugin_missing"), severity: "warning", state: "open", title: "Plugin Example list can't run",
+      details: { module: "x", reason: "its file is damaged", count: 0, providers: [] }, count: 1, dedupe_key: "plugin_missing:x",
+      first_seen: "2026-12-31T09:00:00Z", last_seen: "2026-12-31T09:00:00Z", resolved_by_hand: false, edge: null, feed: null, feed_provider: null, bundle: null,
+    };
+    mockApi([
+      { path: "/alerts", body: { items: [alert], next_cursor: null } },
+      { path: "/alerts/7", body: { alert, history: [] } },
+      { path: "/plugins", body: { max_size: 1, items: [{ module: "x", name: "Example list", kind: "download", version: "1.0.0", file_name: "x", size: 1, uploaded_at: "2026-12-30T10:00:00Z", removed: false, providers: [] }] } },
+    ]);
+    renderLive("/alerts/7");
+    expect(await screen.findByRole("link", { name: /^Example list/ })).toHaveAttribute("href", "/plugins/x");
+  });
+
   it.each(["", "/settings"])("links a provider that waits to its plugin (%s)", async (tab) => {
     const status = makeProviderStatus({ provider: "threats", name: "Example threats", module: "example_list", waiting: 'the plugin "example_list" was removed' });
     setUp({ url: "https://lists.example/a" }, undefined, [

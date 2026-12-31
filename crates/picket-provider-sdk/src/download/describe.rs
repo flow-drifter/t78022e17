@@ -11,6 +11,9 @@ use super::{DownloadModule, FeedFormat};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModuleDescription {
     pub id: String,
+    /// Its name for people. A plugin may say none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub config_schema: Value,
     pub receives_sqs_messages: bool,
     pub lists_files: bool,
@@ -26,6 +29,7 @@ impl ModuleDescription {
     pub fn of(m: &dyn DownloadModule) -> Self {
         Self {
             id: m.id().to_owned(),
+            name: m.display_name().map(str::to_owned),
             config_schema: m.config_schema().to_value(),
             receives_sqs_messages: m.receives_sqs_messages(),
             lists_files: m.lists_files(),

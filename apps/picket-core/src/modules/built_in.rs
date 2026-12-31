@@ -304,8 +304,9 @@ pub fn tell(
 
 fn notice(row: &Row, runs: &str, reason: &str) -> RaiseSpec {
     let Row { module, version, .. } = row;
+    let name = row.name().unwrap_or(module);
     let title = match runs {
-        "plugin" => format!("Plugin {module} {version} stays in the place of Picket's own version"),
+        "plugin" => format!("Plugin {name} {version} stays in the place of Picket's own version"),
         _ => format!("Picket's own version of {module} runs instead of the plugin"),
     };
     RaiseSpec::new(

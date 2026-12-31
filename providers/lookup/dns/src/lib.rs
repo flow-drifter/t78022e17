@@ -241,6 +241,10 @@ impl LookupModule for Module {
         ID
     }
 
+    fn display_name(&self) -> Option<&str> {
+        Some("DNS resolver")
+    }
+
     fn config_schema(&self) -> schemars::Schema {
         schemars::schema_for!(RawConfig)
     }

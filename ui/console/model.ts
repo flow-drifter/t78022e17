@@ -8,7 +8,7 @@ import { acceptsFeed, appendSource, ruleValue, sourceRows, writeSource, parseLis
 import { groupServers, layerFor } from "./layers";
 import { isProfileId } from "../src/lib/ids";
 import { fillCatalog, fillState, truncateTimings } from "../demo/full";
-import { demoPlugins, EXAMPLE, OFFICE, REPUTATION } from "../demo/plugins";
+import { demoPlugins, EXAMPLE, OFFICE, PLUGIN_NAMES, REPUTATION } from "../demo/plugins";
 import { lookupsOf as sampleLookups } from "../demo/trace";
 import type { DataSet } from "./data-set";
 import { FieldError } from "./setting-focus";
@@ -1327,7 +1327,7 @@ export function session(dataSet: DataSet = "basic") {
       case "unifi":
         return state.edges.map((e) => e.def);
       case "plugins":
-        return plugins.list().map((p) => ({ id: p.module, name: p.module }));
+        return plugins.list().map((p) => ({ id: p.module, name: p.name ?? p.module }));
       case "upstreams":
         return [...catalog.upstreams, ...presetServers()];
       default:
@@ -1485,7 +1485,7 @@ export function session(dataSet: DataSet = "basic") {
     const noun = kind === "lookup" ? "lookup" : "feed";
     seedWarning(at, {
       kind: "plugin_missing", dedupe_key: "plugin_missing:" + module,
-      title: `Plugin ${module} can't run: ${waiting.length} ${noun} provider${waiting.length === 1 ? " waits" : "s wait"} for it`,
+      title: `Plugin ${PLUGIN_NAMES.get(module) ?? module} can't run: ${waiting.length} ${noun} provider${waiting.length === 1 ? " waits" : "s wait"} for it`,
       details: { module, reason: plugins.waiting(module), count: waiting.length, providers: waiting },
     });
   }
@@ -1873,7 +1873,7 @@ export function session(dataSet: DataSet = "basic") {
           stored: graceSeconds === undefined ? view.stored : [...view.stored, "firewall.grace_s"],
         },
         providers: resolved("providers").map((p) => ({ ...p, waiting: plugins.waiting(String(p.values.source)) })),
-        plugins: plugins.list().map((p) => ({ ...p, id: p.module, name: p.module })),
+        plugins: plugins.list().map((p) => ({ ...p, id: p.module, name: p.name ?? p.module })),
         groups,
         lookups,
         upstreams,

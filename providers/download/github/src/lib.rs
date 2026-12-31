@@ -1020,6 +1020,10 @@ impl DownloadModule for Module {
         "github"
     }
 
+    fn display_name(&self) -> Option<&str> {
+        Some("GitHub")
+    }
+
     fn config_schema(&self) -> schemars::Schema {
         schema_of::<Config>()
     }

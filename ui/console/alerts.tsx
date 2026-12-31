@@ -805,7 +805,7 @@ function AlertRelatedSection({
   const related = { go, showType: linkTitles.length > 1 };
   return (
     <Section title={linkTitles.length === 1 ? linkTitles[0] : "Related items"}>
-      {plugin && <LinkRow {...related} page="plugins" id={plugin} label={escapeControl(plugin)} icon={<Puzzle />} />}
+      {plugin && <LinkRow {...related} page="plugins" id={plugin} label={escapeControl(data.plugins.find((p) => p.module === plugin)?.name ?? plugin)} icon={<Puzzle />} />}
       {waiting.map((p) => (
         <LinkRow key={p.id} {...related} page={waitingPage} id={p.id} label={escapeControl(p.name)} icon={waitingPage === "lookups" ? <Globe /> : <CloudDownload />} />
       ))}

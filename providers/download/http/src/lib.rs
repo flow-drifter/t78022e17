@@ -520,6 +520,10 @@ impl DownloadModule for Module {
         "http"
     }
 
+    fn display_name(&self) -> Option<&str> {
+        Some("Web address")
+    }
+
     fn config_schema(&self) -> schemars::Schema {
         schema_of::<Config>()
     }

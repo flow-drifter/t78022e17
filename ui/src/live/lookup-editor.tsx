@@ -17,7 +17,7 @@ import { sameJson } from "@/features/lists/inherit";
 import { scopeRefusal } from "@/features/lookup-providers/policy";
 import { moved } from "@/features/profiles/model";
 import { applyPluginEdits, pluginConfigErrors, untouchedSwitches } from "@/lib/plugin-config";
-import { hasOwnLookupForm, moduleLabel } from "@/lib/plugins";
+import { hasOwnLookupForm, moduleChoices } from "@/lib/plugins";
 import { matchesPattern } from "@/lib/schema";
 import { LOOKUP_FAIL_MODE, options } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -1766,6 +1766,7 @@ function PluginLookupSection({
         <WaitingSettings
           config={config}
           waiting={module.waiting}
+          plugin={{ module: module.id, name: module.name }}
           action={pluginLink && <HeaderLink label="Open plugin" link={pluginLink} />}
         />
       ) : (
@@ -2572,9 +2573,7 @@ export function LookupFormFields({
               { value: "dns", label: "DNS resolver lookup (dns)" },
               { value: "http_json", label: "HTTP JSON API (http_json)" },
               // One that waits can't check a new provider's settings.
-              ...modules
-                .filter((m) => m.plugin && !m.waiting)
-                .map((m) => ({ value: m.id, label: escapeControl(moduleLabel(m.id, true)) })),
+              ...moduleChoices(modules.filter((m) => m.plugin && !m.waiting)),
             ]}
             onChange={onModuleChange}
           />

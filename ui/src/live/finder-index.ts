@@ -9,6 +9,7 @@ import type {
   LookupProviderDef,
   NetworkView,
   PluginView,
+  LookupModuleInfo,
   PolicyRow,
   ProfileDef,
   ProxyDef,
@@ -99,6 +100,7 @@ export interface FinderData {
   proxies?: ProxyDef[];
   queues?: SqsQueueDef[];
   plugins?: PluginView[];
+  lookupModules?: Pick<LookupModuleInfo, "id" | "name">[];
   settings?: SettingsView;
 }
 
@@ -621,14 +623,21 @@ function specsForLookupProvider(provider: LookupProviderDef): ResourceSettingSpe
   return specs;
 }
 
-function addLookupSettingHits(map: Map<string, LiveSettingHit>, lookups: readonly LookupProviderDef[]): void {
+/** The names of lookup modules, by id. */
+const moduleNames = (data: FinderData) => new Map(data.lookupModules?.map((m) => [m.id, m.name ?? undefined]));
+
+function addLookupSettingHits(
+  map: Map<string, LiveSettingHit>,
+  lookups: readonly LookupProviderDef[],
+  names: ReadonlyMap<string, string | undefined>,
+): void {
   for (const provider of lookups) {
     const id = provider.id ?? "";
     if (!id) continue;
     addResourceSpecs(map, specsForLookupProvider(provider), {
       id,
       name: escapeControl(provider.name || id),
-      detail: provider.module ? escapeControl(provider.module) : undefined,
+      detail: provider.module ? escapeControl(names.get(provider.module) ?? provider.module) : undefined,
     });
   }
 }
@@ -644,7 +653,7 @@ function buildResourceSettingHits(data: FinderData): LiveSettingHit[] {
   addEdgeSettingHits(map, edges);
   addClientSettingHits(map, data.unifiClients ?? [], edgeNames);
   addUnifiDeviceSettingHits(map, data.unifiDevices ?? [], edges, edgeNames);
-  addLookupSettingHits(map, data.lookups ?? []);
+  addLookupSettingHits(map, data.lookups ?? [], moduleNames(data));
 
   return [...map.values()];
 }
@@ -857,6 +866,7 @@ function collectBundleFinderResults(bundles: BundleDef[] | undefined, needle: st
 
 function collectLookupFinderResults(
   lookups: LookupProviderDef[] | undefined,
+  names: ReadonlyMap<string, string | undefined>,
   needle: string,
   term: string,
 ): FinderResult[] {
@@ -865,7 +875,7 @@ function collectLookupFinderResults(
     const id = p.id ?? "";
     if (!id) continue;
     const name = p.name || id;
-    const baseFields = [name, id, p.module, p.category].filter(
+    const baseFields = [name, id, p.module, names.get(p.module ?? ""), p.category].filter(
       (v): v is string => typeof v === "string" && v.length > 0,
     );
     const ruleIds = lookupDnsRuleIds(p);
@@ -1110,13 +1120,13 @@ export function buildFinderResults(term: string, data: FinderData): FinderResult
     collectNamedFinderResults(data.upstreams, "upstreams", "Upstream", needle, trimmed),
     collectNamedFinderResults(data.groups, "groups", "Upstream group", needle, trimmed),
     collectForwardZoneFinderResults(data, rawNeedle, unfanged, flagged),
-    collectLookupFinderResults(data.lookups, needle, trimmed),
+    collectLookupFinderResults(data.lookups, moduleNames(data), needle, trimmed),
     collectAlertFinderResults(data.alerts, rawNeedle, trimmed, flagged),
     collectSecretFinderResults(data.secrets, needle, trimmed),
     collectTrustStoreFinderResults(data.stores, needle, trimmed),
     collectProxyFinderResults(data.proxies, needle, trimmed),
     collectNamedFinderResults(data.queues, "queues", "SQS queue", needle, trimmed),
-    collectNamedFinderResults(data.plugins?.map((p) => ({ id: p.module })), "plugins", "Plugin", needle, trimmed),
+    collectNamedFinderResults(data.plugins?.map((p) => ({ id: p.module, name: p.name ?? undefined })), "plugins", "Plugin", needle, trimmed),
   ];
   const shown = displayText(unfanged, flagged);
   return [
