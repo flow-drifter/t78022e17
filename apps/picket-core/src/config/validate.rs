@@ -293,6 +293,29 @@ fn literal_credential_rule(o: &mut Out, entity: &str, id: &str, field: &str, cfg
     }
 }
 
+/// A feed provider's setting that its module marks as a secret, holding one in clear: in what it runs with,
+/// or in what is stored of its own.
+fn marked_credential_rule(m: &Model, o: &mut Out, p: &super::model::FeedProviderDef) {
+    let Some(module) = m.modules.downloads.get(&p.module) else {
+        return;
+    };
+    let schema = module.config_schema().to_value();
+    let own = super::feed_live::stored_of_provider(p);
+    let clear = [Some(&p.config), own.get("config")]
+        .into_iter()
+        .flatten()
+        .find_map(|c| super::credentials::find_marked_literal(&schema, c));
+    if let Some(path) = clear {
+        o.err(
+            "feed_provider",
+            &p.id,
+            Some(&format!("config.{path}")),
+            "literal_credential",
+            format!("config.{path} is a secret: store it as one and write ${{secret:name}} there"),
+        );
+    }
+}
+
 /// A saved lookup provider, upstream, group or feed provider naming a preset this release can't
 /// build (#12, #70): refused on its own save even when it was already so (a save would store a definition without the preset's
 /// servers and rules, which a later start would keep). Other saves aren't held up by it.
@@ -354,6 +377,7 @@ pub fn credential_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
         EntityKind::FeedProvider => {
             if let Some(p) = m.feed_providers.get(id) {
                 literal_credential_rule(&mut o, "feed_provider", id, "config", &p.config);
+                marked_credential_rule(m, &mut o, p);
             }
         }
         EntityKind::LookupProvider => {
@@ -2748,6 +2772,7 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
             );
         }
         literal_credential_rule(o, e, id, "config", &p.config);
+        marked_credential_rule(m, o, p);
         // The feed preset it inherits from (#70): one this release ships, of its module.
         if module.is_some()
             && let Err(why) = super::feed_live::preset_layer(&p.module, p.preset.as_ref())

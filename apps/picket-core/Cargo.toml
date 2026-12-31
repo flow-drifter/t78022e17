@@ -63,6 +63,7 @@ picket-lookup.workspace = true
 picket-schedule.workspace = true
 picket-version.workspace = true
 anyhow.workspace = true
+regex.workspace = true
 thiserror.workspace = true
 clap = { workspace = true, features = ["env"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "signal"] }
@@ -130,8 +131,6 @@ picket-wire.workspace = true
 [dev-dependencies]
 # Git blob hashes in the GitHub test fixture.
 sha1.workspace = true
-# The patterns the API document states, checked against the parsers.
-regex.workspace = true
 allocation-counter.workspace = true
 # The other implementation of DEFLATE, which the edge has.
 miniz_oxide.workspace = true

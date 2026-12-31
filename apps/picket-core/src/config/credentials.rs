@@ -387,6 +387,77 @@ fn mask_in(rules: Rules, v: &Value, ctx: Ctx) -> Value {
     }
 }
 
+/// The path of a setting that `schema` marks as a secret (`"format": "password"`), at any depth, and that
+/// holds anything but one `${secret:name}` reference. Of alternatives (`anyOf`), each one's marks count.
+pub fn find_marked_literal(schema: &Value, config: &Value) -> Option<String> {
+    marked_literal(schema, schema, config, String::new(), &mut Vec::new())
+}
+
+/// `seen` has the references that led to the schema of this value: a schema can name itself.
+fn marked_literal<'a>(
+    root: &'a Value,
+    of: &'a Value,
+    v: &Value,
+    path: String,
+    seen: &mut Vec<&'a str>,
+) -> Option<String> {
+    if v.is_null() {
+        return None;
+    }
+    if of.get("format").and_then(Value::as_str) == Some("password") {
+        let reference = v
+            .as_str()
+            .is_some_and(picket_provider_sdk::secrets::is_secret_ref);
+        return (!reference).then_some(path);
+    }
+    if let Some(name) = of.get("$ref").and_then(Value::as_str)
+        && !seen.contains(&name)
+    {
+        seen.push(name);
+        let named = name.strip_prefix('#').and_then(|p| root.pointer(p));
+        if let Some(found) = named.and_then(|of| marked_literal(root, of, v, path.clone(), seen)) {
+            return Some(found);
+        }
+    }
+    let lists = ["allOf", "anyOf", "oneOf"];
+    let alternatives = lists.iter().filter_map(|word| of.get(word)?.as_array()).flatten();
+    let conditional = ["then", "else"].iter().filter_map(|word| of.get(word));
+    for same in alternatives.chain(conditional) {
+        if let Some(found) = marked_literal(root, same, v, path.clone(), seen) {
+            return Some(found);
+        }
+    }
+    let inner = |of, name: &str, v| marked_literal(root, of, v, join(&path, name), &mut Vec::new());
+    match v {
+        Value::Object(o) => o
+            .iter()
+            .find_map(|(name, v)| members(of, name).into_iter().find_map(|of| inner(of, name, v))),
+        Value::Array(a) => a.iter().enumerate().find_map(|(i, v)| {
+            let own = of.get("prefixItems").and_then(|p| p.get(i));
+            inner(own.or_else(|| of.get("items"))?, &i.to_string(), v)
+        }),
+        _ => None,
+    }
+}
+
+/// What the object schema `of` says of its member `name`.
+fn members<'a>(of: &'a Value, name: &str) -> Vec<&'a Value> {
+    let patterns = of.get("patternProperties").and_then(Value::as_object);
+    // One that this can't read counts for every name.
+    let fits = |pattern: &str| regex::Regex::new(pattern).map_or(true, |r| r.is_match(name));
+    let mut found: Vec<_> = patterns
+        .into_iter()
+        .flatten()
+        .filter(|(pattern, _)| fits(pattern))
+        .map(|(_, of)| of)
+        .collect();
+    found.extend(of.get("properties").and_then(|p| p.get(name)));
+    if found.is_empty() {
+        found.extend(of.get("additionalProperties"));
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -577,6 +648,72 @@ mod tests {
         ] {
             assert_eq!(find_literal(&v), None, "{v}");
             assert_eq!(mask(&v), v);
+        }
+    }
+
+    #[test]
+    fn a_marked_setting_takes_a_reference_only() {
+        let schema = json!({"properties": {
+            "url": {"type": "string"},
+            "key": {"type": ["string", "null"], "format": "password"},
+            "login": {"properties": {"pin": {"type": "string", "format": "password"}}}
+        }});
+        let found = |config: Value| find_marked_literal(&schema, &config);
+        for good in [
+            json!({"url": "https://lists.example"}),
+            json!({"key": null}),
+            json!({"key": "${secret:key}", "login": {"pin": "${secret:pin}"}}),
+        ] {
+            assert_eq!(found(good), None);
+        }
+        assert_eq!(found(json!({"key": "in clear"})).as_deref(), Some("key"));
+        assert_eq!(
+            found(json!({"key": "Bearer ${secret:key}"})).as_deref(),
+            Some("key")
+        );
+        assert_eq!(
+            found(json!({"login": {"pin": 1234}})).as_deref(),
+            Some("login.pin")
+        );
+    }
+
+    #[test]
+    fn a_mark_counts_wherever_the_schema_has_it() {
+        let deep = (0..12).fold(json!({"$ref": "#/$defs/Pin"}), |of, _| json!({"allOf": [of]}));
+        let schema = json!({
+            "$defs": {
+                "Login": {"type": "object", "properties": {"pin": {"$ref": "#/$defs/Pin"}, "next": {"$ref": "#/$defs/Login"}}},
+                "Pin": {"type": "string", "format": "password"},
+                "Loop": {"$ref": "#/$defs/Loop"}
+            },
+            "properties": {
+                "login": {"anyOf": [{"$ref": "#/$defs/Login"}, {"type": "null"}]},
+                "pins": {"type": "array", "items": {"$ref": "#/$defs/Pin"}},
+                "by_name": {"type": "object", "additionalProperties": {"allOf": [{"$ref": "#/$defs/Pin"}]}},
+                "loop": {"$ref": "#/$defs/Loop"},
+                "deep": deep,
+                "ports": {"type": "object", "patternProperties": {"^[0-9]+$": {"$ref": "#/$defs/Pin"}}},
+                "kind": {"type": "object", "if": {"required": ["pin"]}, "then": {"$ref": "#/$defs/Login"}}
+            }
+        });
+        for (config, path) in [
+            (json!({"login": {"pin": "1234"}}), Some("login.pin")),
+            (
+                json!({"login": {"next": {"pin": "1234"}}}),
+                Some("login.next.pin"),
+            ),
+            (json!({"pins": ["${secret:a}", "1234"]}), Some("pins.1")),
+            (json!({"by_name": {"a": "1234"}}), Some("by_name.a")),
+            (json!({"deep": "1234"}), Some("deep")),
+            (json!({"ports": {"name": "x", "443": "1234"}}), Some("ports.443")),
+            (json!({"kind": {"pin": "1234"}}), Some("kind.pin")),
+            (
+                json!({"login": {"pin": "${secret:a}", "user": "me"}, "pins": ["${secret:a}"], "loop": "x"}),
+                None,
+            ),
+            (json!({"login": null}), None),
+        ] {
+            assert_eq!(find_marked_literal(&schema, &config).as_deref(), path, "{config}");
         }
     }
 }
