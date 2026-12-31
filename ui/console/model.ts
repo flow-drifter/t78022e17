@@ -1370,15 +1370,17 @@ export function session(dataSet: DataSet = "basic") {
   }
   /** The next sample that its gateway would answer the same way now: it is still there, and no allow began or ended since. */
   function nextAsked(at: number) {
-    for (let tries = 0; tries < replay.length; tries++) {
-      const l = required(replay[sequence++ % replay.length], "sample request");
+    const from = sequence % replay.length;
+    const inTurn = [...replay.slice(from), ...replay.slice(0, from)];
+    const next = inTurn.findIndex((l) => {
       const allowed = investigation.allows.some((a) => a.state === "active" && a.kind === "dns" && a.edge === l.edge && a.device === l.device
         && a.target === l.qname && Date.parse(a.expires_at) > at);
       const byAllow = (l.reason as { kind?: string } | null)?.kind === "temp_allow";
       const same = byAllow ? allowed : !(allowed && l.decision === "block");
-      if (same && state.edges.some((e) => e.def.id === l.edge)) return l;
-    }
-    return undefined;
+      return same && state.edges.some((e) => e.def.id === l.edge);
+    });
+    sequence += next + 1;
+    return inTurn[next];
   }
   /** The id of a new feed: a provider with one file gives its feed its own. */
   const fileFeedId = (provider: string, file: string) => {
