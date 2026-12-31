@@ -1776,6 +1776,15 @@ export type CertificateSummary = {
 };
 
 /**
+ * A provider that gets other settings.
+ */
+export type Changed = {
+    id: string;
+    name: string;
+    settings: Array<Setting>;
+};
+
+/**
  * The reply of `GET metrics`.
  */
 export type Chart = {
@@ -5719,6 +5728,11 @@ export type LancaView = {
     zones: Array<string>;
 };
 
+export type LastError = {
+    at: string;
+    message: string;
+};
+
 /**
  * One layer of a provider's chain, first to last.
  */
@@ -7104,6 +7118,27 @@ export type MostOf = {
     profiles: Array<TopItem>;
 };
 
+/**
+ * A provider that reads from another host than before, as the two builds say.
+ */
+export type Moved = {
+    /**
+     * Empty if the build before didn't say it, or its answer is lost.
+     */
+    from: string;
+    id: string;
+    name: string;
+    /**
+     * The names of the secrets that the new host can get: those in its settings, and those that the
+     * plugin keeps for it.
+     */
+    secrets: Array<string>;
+    /**
+     * Empty if the new build doesn't say it.
+     */
+    to: string;
+};
+
 export type NameCheck = {
     /**
      * The checks of the request's `answers`, in their order; empty unless `checks_answer`.
@@ -7178,6 +7213,14 @@ export type NameReaderView = {
      * How it is, as the edge's last heartbeat says; null before one that says.
      */
     status?: NameReaderStatus | null;
+};
+
+/**
+ * A provider as an answer or an alert names it.
+ */
+export type Named = {
+    id: string;
+    name: string;
 };
 
 export type NamedState = 'active' | 'pending';
@@ -7986,6 +8029,61 @@ export type Phase = 'rejected' | 'accepted' | 'installing' | 'starting' | 'compl
  * `keep`, `disable` or `delete`.
  */
 export type PlainAction = 'keep' | 'disable' | 'delete';
+
+/**
+ * The program, as it was built.
+ */
+export type PluginFile = Blob | File;
+
+export type PluginList = {
+    items: Array<PluginView>;
+    /**
+     * The largest file, in bytes.
+     */
+    max_size: number;
+    /**
+     * Plugins may be uploaded: Core was started with `--allow-plugin-uploads`.
+     */
+    uploads_allowed: boolean;
+};
+
+/**
+ * The last lines that a plugin wrote since Core started, the oldest first.
+ */
+export type PluginLog = {
+    lines: Array<string>;
+};
+
+/**
+ * A plugin.
+ */
+export type PluginView = {
+    /**
+     * The name of the file that was uploaded.
+     */
+    file_name: string;
+    /**
+     * `download`: feed providers use it.
+     */
+    kind: string;
+    /**
+     * Its last call that failed since Core started.
+     */
+    last_error?: LastError | null;
+    module: string;
+    providers: Array<Named>;
+    /**
+     * Its program was removed. It is listed while a provider names the module.
+     */
+    removed: boolean;
+    size: number;
+    uploaded_at: string;
+    version: string;
+    /**
+     * Why it can't run, and its providers wait. Null while it can.
+     */
+    waiting?: string | null;
+};
 
 /**
  * The configuration and bundle versions the record was decided with.
@@ -9513,6 +9611,18 @@ export type ReleaseState = {
 };
 
 /**
+ * What a removal takes.
+ */
+export type Removal = {
+    password: string;
+    /**
+     * The ids of the providers that the person was told of: they wait from then on. Another one that uses
+     * the plugin stops the removal.
+     */
+    providers?: Array<string>;
+};
+
+/**
  * The body of `POST /feeds/{id}/parser-replay`.
  */
 export type ReplayBody = {
@@ -10280,6 +10390,15 @@ export type SafetyFindingKind = 'warn' | 'allow';
 export type SafetyState = 'checked' | 'pending' | 'skipped';
 
 /**
+ * Something the new build says of a provider.
+ */
+export type Said = {
+    id: string;
+    name: string;
+    reason: string;
+};
+
+/**
  * Answer-section records only, at age zero. Supported types: A, AAAA, CNAME. Other types are
  * refused rather than silently omitting SVCB hints or targets from response checks.
  */
@@ -10646,6 +10765,18 @@ export type SessionView = {
      * The account: `admin`.
      */
     user: string;
+};
+
+/**
+ * A setting that changes. A secret in it is a reference such as `${secret:name}`.
+ */
+export type Setting = {
+    key: string;
+    new: unknown;
+    /**
+     * Null if it isn't set.
+     */
+    old: unknown;
 };
 
 /**
@@ -11300,9 +11431,48 @@ export type StoreCoverage = {
 };
 
 /**
- * `GET query-summary` (a view per device, and per profile for its devices).
+ * What the uploaded file is, and what installing it does.
  */
 export type Summary = {
+    /**
+     * This very file is installed and runs: there is nothing to do, and the permit is used up.
+     */
+    already_installed: boolean;
+    /**
+     * Those that get other settings, as its defaults differ. They are checked again at once.
+     */
+    changed: Array<Changed>;
+    file_name: string;
+    /**
+     * Those that keep their settings, although its defaults differ, and why.
+     */
+    kept: Array<Said>;
+    module: string;
+    /**
+     * Those that read from another host then, also without another setting. What `secrets` names can go
+     * there.
+     */
+    moved: Array<Moved>;
+    /**
+     * It has a lower version than the one it replaces.
+     */
+    older: boolean;
+    /**
+     * The providers that use the module.
+     */
+    providers: Array<Named>;
+    /**
+     * The version it replaces.
+     */
+    replaces?: string | null;
+    size: number;
+    version: string;
+};
+
+/**
+ * `GET query-summary` (a view per device, and per profile for its devices).
+ */
+export type Summary2 = {
     blocked: number;
     /**
      * Decisions over time, one line per decision, stepped as the dashboard charts are.
@@ -11953,6 +12123,32 @@ export type Uplink = {
      */
     port_name?: string | null;
     switch_mac?: string | null;
+};
+
+/**
+ * A permit to upload one file.
+ */
+export type UploadPermit = {
+    id: string;
+    /**
+     * What was uploaded has to be installed by then.
+     */
+    until: string;
+};
+
+/**
+ * What an upload begins with. A refusal before the file is sent can be read; one while it is sent often
+ * can't, as the connection breaks.
+ */
+export type UploadRequest = {
+    /**
+     * The password of the account that is signed in.
+     */
+    password: string;
+    /**
+     * The file's size in bytes.
+     */
+    size: number;
 };
 
 /**
@@ -12807,7 +13003,7 @@ export type ListAlertsData = {
         /**
          * An alert kind.
          */
-        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'blocked_name_reached' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_name_reader_down' | 'edge_names_skipped' | 'edge_state_not_saved' | 'edge_update_result_unread' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_bundles_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_start_fallback' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profiles_lost' | 'unifi_version_unsupported' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'edge_ap_guard_deploy_failed' | 'edge_ap_guard_left_behind' | 'guard_missing' | 'network_cleanup_failed' | 'dns_redirect_repaired' | 'temporary_allow_refused' | 'dns_redirect_exposure' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'plugin_missing' | 'feed_down' | 'feed_files_failing' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_parser_replay' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'safety_check_incomplete' | 'lookup_provider_down' | 'lookup_provider_auth_failed' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'crosscheck_paused' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'possible_overblock' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
+        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'blocked_name_reached' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_name_reader_down' | 'edge_names_skipped' | 'edge_state_not_saved' | 'edge_update_result_unread' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_bundles_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_start_fallback' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profiles_lost' | 'unifi_version_unsupported' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'edge_ap_guard_deploy_failed' | 'edge_ap_guard_left_behind' | 'guard_missing' | 'network_cleanup_failed' | 'dns_redirect_repaired' | 'temporary_allow_refused' | 'dns_redirect_exposure' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'plugin_uploaded' | 'plugin_missing' | 'feed_down' | 'feed_files_failing' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_parser_replay' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'safety_check_incomplete' | 'lookup_provider_down' | 'lookup_provider_auth_failed' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'crosscheck_paused' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'possible_overblock' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
         /**
          * Items per page (default 100, 1 to 500; else 400).
          */
@@ -19041,6 +19237,339 @@ export type GetOpenApiResponses = {
 
 export type GetOpenApiResponse = GetOpenApiResponses[keyof GetOpenApiResponses];
 
+export type BeginPluginUploadData = {
+    body: UploadRequest;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/api/ui/v1/plugin-uploads';
+};
+
+export type BeginPluginUploadErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `uploads_off`: Core wasn't started with `--allow-plugin-uploads`. `forbidden`: the password is wrong (counted toward the failed-sign-in limit).
+     */
+    403: Error;
+    /**
+     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `too_large`: over `max_size`.
+     */
+    413: Error;
+    /**
+     * `too_many_requests`: too many wrong passwords from this address; Retry-After says when to try again.
+     */
+    429: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * `no_room`: not enough free space on the data drive.
+     */
+    507: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type BeginPluginUploadError = BeginPluginUploadErrors[keyof BeginPluginUploadErrors];
+
+export type BeginPluginUploadResponses = {
+    /**
+     * Success
+     */
+    201: UploadPermit;
+};
+
+export type BeginPluginUploadResponse = BeginPluginUploadResponses[keyof BeginPluginUploadResponses];
+
+export type CancelPluginUploadData = {
+    body?: never;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/ui/v1/plugin-uploads/{id}';
+};
+
+export type CancelPluginUploadErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `not_found`: the upload has ended: 15 minutes passed, the session or the password changed, or it was installed or dropped, or another upload began.
+     */
+    404: Error;
+    /**
+     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type CancelPluginUploadError = CancelPluginUploadErrors[keyof CancelPluginUploadErrors];
+
+export type CancelPluginUploadResponses = {
+    /**
+     * Success
+     */
+    204: void;
+};
+
+export type CancelPluginUploadResponse = CancelPluginUploadResponses[keyof CancelPluginUploadResponses];
+
+export type PutPluginFileData = {
+    body: PluginFile;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path: {
+        id: string;
+    };
+    query: {
+        /**
+         * The file's name, shown in the list.
+         */
+        file_name: string;
+    };
+    url: '/api/ui/v1/plugin-uploads/{id}';
+};
+
+export type PutPluginFileErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `not_found`: the upload has ended: 15 minutes passed, the session or the password changed, or it was installed or dropped, or another upload began.
+     */
+    404: Error;
+    /**
+     * `plugin_unusable`: it can't be used, and why. `plugin_refuses`: it refuses the settings of a provider, and why. The upload has ended. `conflict`: the permit's file was sent already. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * `no_room`: not enough free space on the data drive.
+     */
+    507: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type PutPluginFileError = PutPluginFileErrors[keyof PutPluginFileErrors];
+
+export type PutPluginFileResponses = {
+    /**
+     * Success
+     */
+    200: Summary;
+};
+
+export type PutPluginFileResponse = PutPluginFileResponses[keyof PutPluginFileResponses];
+
+export type InstallPluginData = {
+    body?: never;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/ui/v1/plugin-uploads/{id}/install';
+};
+
+export type InstallPluginErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `not_found`: the upload has ended: 15 minutes passed, the session or the password changed, or it was installed or dropped, or another upload began.
+     */
+    404: Error;
+    /**
+     * `plugin_refuses`: it refuses the settings of a provider that changed since. `configuration_changed`: the configuration kept changing. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type InstallPluginError = InstallPluginErrors[keyof InstallPluginErrors];
+
+export type InstallPluginResponses = {
+    /**
+     * Success
+     */
+    204: void;
+};
+
+export type InstallPluginResponse = InstallPluginResponses[keyof InstallPluginResponses];
+
+export type ListPluginsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/ui/v1/plugins';
+};
+
+export type ListPluginsErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type ListPluginsError = ListPluginsErrors[keyof ListPluginsErrors];
+
+export type ListPluginsResponses = {
+    /**
+     * Success
+     */
+    200: PluginList;
+};
+
+export type ListPluginsResponse = ListPluginsResponses[keyof ListPluginsResponses];
+
+export type RemovePluginData = {
+    body: Removal;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path: {
+        module: string;
+    };
+    query?: never;
+    url: '/api/ui/v1/plugins/{module}';
+};
+
+export type RemovePluginErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `forbidden`: the password is wrong (counted toward the failed-sign-in limit). Nothing changed.
+     */
+    403: Error;
+    /**
+     * `in_use`: a provider that `providers` doesn't name uses it. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `too_many_requests`: too many wrong passwords from this address; Retry-After says when to try again.
+     */
+    429: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type RemovePluginError = RemovePluginErrors[keyof RemovePluginErrors];
+
+export type RemovePluginResponses = {
+    /**
+     * Success
+     */
+    204: void;
+};
+
+export type RemovePluginResponse = RemovePluginResponses[keyof RemovePluginResponses];
+
+export type GetPluginLogData = {
+    body?: never;
+    path: {
+        module: string;
+    };
+    query?: never;
+    url: '/api/ui/v1/plugins/{module}/log';
+};
+
+export type GetPluginLogErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type GetPluginLogError = GetPluginLogErrors[keyof GetPluginLogErrors];
+
+export type GetPluginLogResponses = {
+    /**
+     * Success
+     */
+    200: PluginLog;
+};
+
+export type GetPluginLogResponse = GetPluginLogResponses[keyof GetPluginLogResponses];
+
 export type PreviewQueryData = {
     body: PreviewBody;
     headers: {
@@ -20142,7 +20671,7 @@ export type GetQuerySummaryResponses = {
     /**
      * Success
      */
-    200: Summary;
+    200: Summary2;
 };
 
 export type GetQuerySummaryResponse = GetQuerySummaryResponses[keyof GetQuerySummaryResponses];
@@ -22764,6 +23293,7 @@ export interface components {
     Capabilities: Capabilities;
     Category: Category;
     CertificateSummary: CertificateSummary;
+    Changed: Changed;
     Chart: Chart;
     CheckBucket: CheckBucket;
     CheckDecision: CheckDecision;
@@ -22951,6 +23481,7 @@ export interface components {
     LancaServedEvent: LancaServedEvent;
     LancaSettings: LancaSettings;
     LancaView: LancaView;
+    LastError: LastError;
     Layer: Layer;
     Level: Level;
     Limits: Limits;
@@ -23013,9 +23544,11 @@ export interface components {
     ModuleInfo: ModuleInfo;
     ModuleInfoList: ModuleInfoList;
     MostOf: MostOf;
+    Moved: Moved;
     NameCheck: NameCheck;
     NameReaderStatus: NameReaderStatus;
     NameReaderView: NameReaderView;
+    Named: Named;
     NamedState: NamedState;
     NamedVersion: NamedVersion;
     NamedView: NamedView;
@@ -23054,6 +23587,10 @@ export interface components {
     PendingUpdate: PendingUpdate;
     Phase: Phase;
     PlainAction: PlainAction;
+    PluginFile: PluginFile;
+    PluginList: PluginList;
+    PluginLog: PluginLog;
+    PluginView: PluginView;
     Policy: Policy;
     PolicyBundle: PolicyBundle;
     PolicyDrop: PolicyDrop;
@@ -23140,6 +23677,7 @@ export interface components {
     ReleaseNext: ReleaseNext;
     ReleaseRelation: ReleaseRelation;
     ReleaseState: ReleaseState;
+    Removal: Removal;
     ReplayBody: ReplayBody;
     ReplayScope: ReplayScope;
     ReplaySummary: ReplaySummary;
@@ -23184,6 +23722,7 @@ export interface components {
     SafetyFindingCounts: SafetyFindingCounts;
     SafetyFindingKind: SafetyFindingKind;
     SafetyState: SafetyState;
+    Said: Said;
     SampleRecord: SampleRecord;
     SaveResult: SaveResult;
     ScheduleView: ScheduleView;
@@ -23200,6 +23739,7 @@ export interface components {
     ServiceUrls: ServiceUrls;
     SessionInfo: SessionInfo;
     SessionView: SessionView;
+    Setting: Setting;
     Settings: Settings;
     SettingsPatch: SettingsPatch;
     SettingsView: SettingsView;
@@ -23226,6 +23766,7 @@ export interface components {
     StepResult: StepResult;
     StoreCoverage: StoreCoverage;
     Summary: Summary;
+    Summary2: Summary2;
     TempAllowEvent: TempAllowEvent;
     TempAllowView: TempAllowView;
     TemporaryAllowEligibility: TemporaryAllowEligibility;
@@ -23261,6 +23802,8 @@ export interface components {
     UpdateGates: UpdateGates;
     UpdateRecord: UpdateRecord;
     Uplink: Uplink;
+    UploadPermit: UploadPermit;
+    UploadRequest: UploadRequest;
     UpstreamDef: UpstreamDef;
     UpstreamDefPage: UpstreamDefPage;
     UpstreamDraft: UpstreamDraft;
@@ -23446,6 +23989,13 @@ export interface operations {
   testLookupProvider: { method: "POST"; data: TestLookupProviderData; response: TestLookupProviderResponse };
   getMetrics: { method: "GET"; data: GetMetricsData; response: GetMetricsResponse };
   getOpenApi: { method: "GET"; data: GetOpenApiData; response: GetOpenApiResponse };
+  beginPluginUpload: { method: "POST"; data: BeginPluginUploadData; response: BeginPluginUploadResponse };
+  cancelPluginUpload: { method: "DELETE"; data: CancelPluginUploadData; response: CancelPluginUploadResponse };
+  putPluginFile: { method: "PUT"; data: PutPluginFileData; response: PutPluginFileResponse };
+  installPlugin: { method: "POST"; data: InstallPluginData; response: InstallPluginResponse };
+  listPlugins: { method: "GET"; data: ListPluginsData; response: ListPluginsResponse };
+  removePlugin: { method: "DELETE"; data: RemovePluginData; response: RemovePluginResponse };
+  getPluginLog: { method: "GET"; data: GetPluginLogData; response: GetPluginLogResponse };
   previewQuery: { method: "POST"; data: PreviewQueryData; response: PreviewQueryResponse };
   resolveProfileDraft: { method: "POST"; data: ResolveProfileDraftData; response: ResolveProfileDraftResponse };
   listProfiles: { method: "GET"; data: ListProfilesData; response: ListProfilesResponse };

@@ -1710,6 +1710,7 @@ mod tooltip_tests {
             ("/feeds/import", vec![("id", 64), ("name", 128)]),
             ("/logs", log.clone()),
             ("/logs/totals", log),
+            ("/plugin-uploads/{id}", vec![("file_name", 255)]),
             ("/query-summary", vec![("profile", 128)]),
             ("/trial-results", vec![("bundle", 128), ("profile", 128)]),
         ];

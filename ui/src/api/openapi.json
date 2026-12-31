@@ -3424,6 +3424,29 @@
         ],
         "type": "object"
       },
+      "Changed": {
+        "description": "A provider that gets other settings.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "settings": {
+            "items": {
+              "$ref": "#/components/schemas/Setting"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "settings"
+        ],
+        "type": "object"
+      },
       "Chart": {
         "description": "The reply of `GET metrics`.",
         "properties": {
@@ -11160,6 +11183,21 @@
         ],
         "type": "object"
       },
+      "LastError": {
+        "properties": {
+          "at": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "at",
+          "message"
+        ],
+        "type": "object"
+      },
       "Layer": {
         "description": "One layer of a provider's chain, first to last.",
         "properties": {
@@ -15386,6 +15424,40 @@
         ],
         "type": "object"
       },
+      "Moved": {
+        "description": "A provider that reads from another host than before, as the two builds say.",
+        "properties": {
+          "from": {
+            "description": "Empty if the build before didn't say it, or its answer is lost.",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "secrets": {
+            "description": "The names of the secrets that the new host can get: those in its settings, and those that the\nplugin keeps for it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "to": {
+            "description": "Empty if the new build doesn't say it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "from",
+          "to",
+          "secrets"
+        ],
+        "type": "object"
+      },
       "NameCheck": {
         "properties": {
           "answers": {
@@ -15519,6 +15591,22 @@
         "required": [
           "alerts",
           "max_alerts"
+        ],
+        "type": "object"
+      },
+      "Named": {
+        "description": "A provider as an answer or an alert names it.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
         ],
         "type": "object"
       },
@@ -17096,6 +17184,118 @@
           "delete"
         ],
         "type": "string"
+      },
+      "PluginFile": {
+        "description": "The program, as it was built.",
+        "format": "binary",
+        "type": "string"
+      },
+      "PluginList": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/PluginView"
+            },
+            "type": "array"
+          },
+          "max_size": {
+            "description": "The largest file, in bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "uploads_allowed": {
+            "description": "Plugins may be uploaded: Core was started with `--allow-plugin-uploads`.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "uploads_allowed",
+          "max_size",
+          "items"
+        ],
+        "type": "object"
+      },
+      "PluginLog": {
+        "description": "The last lines that a plugin wrote since Core started, the oldest first.",
+        "properties": {
+          "lines": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "lines"
+        ],
+        "type": "object"
+      },
+      "PluginView": {
+        "description": "A plugin.",
+        "properties": {
+          "file_name": {
+            "description": "The name of the file that was uploaded.",
+            "type": "string"
+          },
+          "kind": {
+            "description": "`download`: feed providers use it.",
+            "type": "string"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LastError"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its last call that failed since Core started."
+          },
+          "module": {
+            "type": "string"
+          },
+          "providers": {
+            "items": {
+              "$ref": "#/components/schemas/Named"
+            },
+            "type": "array"
+          },
+          "removed": {
+            "description": "Its program was removed. It is listed while a provider names the module.",
+            "type": "boolean"
+          },
+          "size": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "uploaded_at": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "waiting": {
+            "description": "Why it can't run, and its providers wait. Null while it can.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "module",
+          "kind",
+          "version",
+          "file_name",
+          "size",
+          "uploaded_at",
+          "removed",
+          "providers"
+        ],
+        "type": "object"
       },
       "Policy": {
         "description": "The configuration and bundle versions the record was decided with.",
@@ -20508,6 +20708,27 @@
         ],
         "type": "object"
       },
+      "Removal": {
+        "additionalProperties": false,
+        "description": "What a removal takes.",
+        "properties": {
+          "password": {
+            "type": "string"
+          },
+          "providers": {
+            "default": [],
+            "description": "The ids of the providers that the person was told of: they wait from then on. Another one that uses\nthe plugin stops the removal.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "password"
+        ],
+        "type": "object"
+      },
       "ReplayBody": {
         "additionalProperties": false,
         "description": "The body of `POST /feeds/{id}/parser-replay`.",
@@ -22121,6 +22342,26 @@
           }
         ]
       },
+      "Said": {
+        "description": "Something the new build says of a provider.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "reason"
+        ],
+        "type": "object"
+      },
       "SampleRecord": {
         "additionalProperties": false,
         "description": "Answer-section records only, at age zero. Supported types: A, AAAA, CNAME. Other types are\nrefused rather than silently omitting SVCB hints or targets from response checks.",
@@ -22717,6 +22958,24 @@
           "expires_at",
           "idle_timeout_s",
           "id"
+        ],
+        "type": "object"
+      },
+      "Setting": {
+        "description": "A setting that changes. A secret in it is a reference such as `${secret:name}`.",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "new": true,
+          "old": {
+            "description": "Null if it isn't set."
+          }
+        },
+        "required": [
+          "key",
+          "old",
+          "new"
         ],
         "type": "object"
       },
@@ -24525,6 +24784,81 @@
         "type": "object"
       },
       "Summary": {
+        "description": "What the uploaded file is, and what installing it does.",
+        "properties": {
+          "already_installed": {
+            "description": "This very file is installed and runs: there is nothing to do, and the permit is used up.",
+            "type": "boolean"
+          },
+          "changed": {
+            "description": "Those that get other settings, as its defaults differ. They are checked again at once.",
+            "items": {
+              "$ref": "#/components/schemas/Changed"
+            },
+            "type": "array"
+          },
+          "file_name": {
+            "type": "string"
+          },
+          "kept": {
+            "description": "Those that keep their settings, although its defaults differ, and why.",
+            "items": {
+              "$ref": "#/components/schemas/Said"
+            },
+            "type": "array"
+          },
+          "module": {
+            "type": "string"
+          },
+          "moved": {
+            "description": "Those that read from another host then, also without another setting. What `secrets` names can go\nthere.",
+            "items": {
+              "$ref": "#/components/schemas/Moved"
+            },
+            "type": "array"
+          },
+          "older": {
+            "description": "It has a lower version than the one it replaces.",
+            "type": "boolean"
+          },
+          "providers": {
+            "description": "The providers that use the module.",
+            "items": {
+              "$ref": "#/components/schemas/Named"
+            },
+            "type": "array"
+          },
+          "replaces": {
+            "description": "The version it replaces.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "module",
+          "version",
+          "file_name",
+          "size",
+          "already_installed",
+          "older",
+          "providers",
+          "changed",
+          "moved",
+          "kept"
+        ],
+        "type": "object"
+      },
+      "Summary2": {
         "description": "`GET query-summary` (a view per device, and per profile for its devices).",
         "properties": {
           "blocked": {
@@ -26005,6 +26339,44 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "UploadPermit": {
+        "description": "A permit to upload one file.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "until": {
+            "description": "What was uploaded has to be installed by then.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "until"
+        ],
+        "type": "object"
+      },
+      "UploadRequest": {
+        "additionalProperties": false,
+        "description": "What an upload begins with. A refusal before the file is sent can be read; one while it is sent often\ncan't, as the connection breaks.",
+        "properties": {
+          "password": {
+            "description": "The password of the account that is signed in.",
+            "type": "string"
+          },
+          "size": {
+            "description": "The file's size in bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "password",
+          "size"
+        ],
         "type": "object"
       },
       "UpstreamDef": {
@@ -27928,6 +28300,7 @@
                 "proxy_unreachable",
                 "release_invalid",
                 "feed_provider_down",
+                "plugin_uploaded",
                 "plugin_missing",
                 "feed_down",
                 "feed_files_failing",
@@ -38128,6 +38501,550 @@
         ]
       }
     },
+    "/api/ui/v1/plugin-uploads": {
+      "post": {
+        "operationId": "beginPluginUpload",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UploadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadPermit"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`uploads_off`: Core wasn't started with `--allow-plugin-uploads`. `forbidden`: the password is wrong (counted toward the failed-sign-in limit)."
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`too_large`: over `max_size`."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`too_many_requests`: too many wrong passwords from this address; Retry-After says when to try again."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`no_room`: not enough free space on the data drive."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Allow the upload of one plugin, for 15 minutes and this session. The password is checked like a sign-in: a plugin can do all that Core can",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
+    "/api/ui/v1/plugin-uploads/{id}": {
+      "delete": {
+        "operationId": "cancelPluginUpload",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`not_found`: the upload has ended: 15 minutes passed, the session or the password changed, or it was installed or dropped, or another upload began."
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Drop an upload that wasn't installed",
+        "tags": [
+          "feeds"
+        ]
+      },
+      "put": {
+        "operationId": "putPluginFile",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The file's name, shown in the list.",
+            "in": "query",
+            "name": "file_name",
+            "required": true,
+            "schema": {
+              "maxLength": 255,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "$ref": "#/components/schemas/PluginFile"
+              }
+            },
+            "text/plain": {
+              "schema": {
+                "$ref": "#/components/schemas/PluginFile"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Summary"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`not_found`: the upload has ended: 15 minutes passed, the session or the password changed, or it was installed or dropped, or another upload began."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`plugin_unusable`: it can't be used, and why. `plugin_refuses`: it refuses the settings of a provider, and why. The upload has ended. `conflict`: the permit's file was sent already. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`no_room`: not enough free space on the data drive."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Send the plugin's file. Core checks it, starts it to ask what it is, and asks it about each provider of its module. Nothing is installed yet",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
+    "/api/ui/v1/plugin-uploads/{id}/install": {
+      "post": {
+        "operationId": "installPlugin",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`not_found`: the upload has ended: 15 minutes passed, the session or the password changed, or it was installed or dropped, or another upload began."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`plugin_refuses`: it refuses the settings of a provider that changed since. `configuration_changed`: the configuration kept changing. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Install the uploaded plugin, in the place of the one that has its module now. Checks under way end with that one",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
+    "/api/ui/v1/plugins": {
+      "get": {
+        "operationId": "listPlugins",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PluginList"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The plugins, and whether one may be uploaded",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
+    "/api/ui/v1/plugins/{module}": {
+      "delete": {
+        "operationId": "removePlugin",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "module",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Removal"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`forbidden`: the password is wrong (counted toward the failed-sign-in limit). Nothing changed."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`in_use`: a provider that `providers` doesn't name uses it. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`too_many_requests`: too many wrong passwords from this address; Retry-After says when to try again."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Remove a plugin. The providers that use it keep their settings and feeds, and wait for it",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
+    "/api/ui/v1/plugins/{module}/log": {
+      "get": {
+        "operationId": "getPluginLog",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "module",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PluginLog"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The last lines a plugin wrote",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
     "/api/ui/v1/preview": {
       "post": {
         "operationId": "previewQuery",
@@ -39918,7 +40835,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Summary"
+                  "$ref": "#/components/schemas/Summary2"
                 }
               }
             },

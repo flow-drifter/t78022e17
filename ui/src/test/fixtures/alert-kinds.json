@@ -1791,6 +1791,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "plugin_uploaded",
+  "title": "Plugin uploaded",
+  "description": "Somebody uploaded a plugin, a program that can do all that Picket can. If it wasn't you or somebody you know, remove it and change the password.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised by each upload that is installed."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "by_hand",
+   "condition": null,
+   "when": null
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "plugin_missing",
   "title": "Plugin can't run",
   "description": "Feed providers wait for a plugin that isn't there or doesn't work. Their feeds keep their last version.",

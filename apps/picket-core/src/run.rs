@@ -75,6 +75,8 @@ pub struct StartOptions {
     pub feed_stores: Option<(crate::store::fs::FsRef, PathBuf)>,
     /// Sender-specific route selector for Core's own outbound traffic (defaults to host kernel routes).
     pub route_selector: Option<Arc<picket_proxy::RouteSelector>>,
+    /// Plugins may be uploaded (`run --allow-plugin-uploads`).
+    pub plugin_uploads: bool,
 }
 
 impl Default for StartOptions {
@@ -93,6 +95,7 @@ impl Default for StartOptions {
             disk_space,
             feed_stores: None,
             route_selector: None,
+            plugin_uploads: false,
         }
     }
 }
@@ -239,9 +242,11 @@ async fn open_after_recovery(
         SecretsKey::load(data_dir).map_err(|e| failed(format!("cannot read secrets.key: {e:#}")))?;
 
     // The plugins core knows, before anything asks for a provider's module.
+    let programs = crate::modules::programs::Programs::new(data_dir, clock.clone());
+    let found = programs.clone();
     let modules = opts.modules.clone();
     let modules = db
-        .read(move |c| crate::modules::plugins::with_stored(c, &modules))
+        .read(move |c| crate::modules::plugins::with_stored(c, &modules, Some(&found)))
         .await
         .map_err(|e| failed(format!("cannot read the plugins from core.db: {e:#}")))?;
     let stored = modules.clone();
@@ -390,6 +395,7 @@ async fn open_after_recovery(
             data_dir: data_dir.to_path_buf(),
             marker,
             config,
+            plugins: crate::plugins::Plugins::new(opts.plugin_uploads, programs),
             auth: crate::web::auth::AuthState::new(db.clone(), Some(alerts.clone()), clock.clone()),
             alerts,
             scheduler: Scheduler::new(),
@@ -459,6 +465,8 @@ pub async fn start_with(
         }
     };
     let state = confirm_install(state).await?;
+    // Not before: a failed start may go back to an instance with other plugins.
+    crate::plugins::clean(&state).await;
     tracing::info!(
         version = picket_api::release_version(),
         fingerprint = %started.fingerprint,
@@ -825,20 +833,11 @@ fn raise_open_files_limit() {
     }
 }
 
-pub async fn run_with_modules(
-    data_dir: PathBuf,
-    any_port: bool,
-    modules: crate::modules::Catalogues,
-) -> Result<(), ExitError> {
+pub async fn run_with(data_dir: PathBuf, opts: StartOptions) -> Result<(), ExitError> {
     let stop = picket_api::stop::Stop::watch()
         .map_err(|e| ExitError::new(1, format!("can't watch SIGTERM: {e}")))?;
     raise_open_files_limit();
     let shutdown = CancellationToken::new();
-    let opts = StartOptions {
-        any_port,
-        modules,
-        ..StartOptions::default()
-    };
     let (state, _info) = start_with(&data_dir, shutdown.clone(), opts)
         .await
         .map_err(|e| crate::write_fault::name_start_failure(&data_dir, e))?;

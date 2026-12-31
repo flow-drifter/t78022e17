@@ -3073,6 +3073,9 @@ impl Feeds {
         select::announce(state).await;
         select::resolve_reviewed(state).await;
         waiting::update(state, &model).await;
+        if let Err(e) = crate::plugins::switch::forget_removed(state).await {
+            tracing::warn!(error = %e, "cannot forget a removed plugin that no provider names");
+        }
         self.claims.wake.notify_one();
         // A task skipped while its provider's definition was loading runs now.
         self.upkeep.wake.notify_one();

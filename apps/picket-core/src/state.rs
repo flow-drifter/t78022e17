@@ -94,6 +94,8 @@ pub struct AppState {
     /// `metrics.db`.
     pub metrics_db: Db,
     pub config: ConfigStore,
+    /// Uploading, replacing and removing plugins.
+    pub plugins: crate::plugins::Plugins,
     pub alerts: Alerts,
     pub scheduler: Scheduler,
     pub retention: crate::retention::Retention,

@@ -2663,6 +2663,7 @@ pub fn routes() -> Routes {
     }
     r.merge(crate::feeds::api::routes())
         .merge(crate::feeds::discovery::routes())
+        .merge(crate::plugins::api::routes())
         .merge(crate::feeds::activity::routes())
         .merge(crate::compiler::api::routes())
         .merge(crate::logs::api::routes())
