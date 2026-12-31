@@ -183,7 +183,7 @@ export function summarizeBackgroundQueues(
     const rowAlerts = kinds ? openQueueAlerts.filter((a) => kinds.includes(a.kind)) : [];
 
     // Transient wait reasons (retry_backoff, rate_limited, provider_busy, lane_full, scheduled,
-    // disabled, not_configured) stay informational, and gated states with Core-delayed alerts
+    // disabled, not_configured, waiting_for_plugin) stay informational, and gated states with Core-delayed alerts
     // (circuit_open, upstream_unreachable) surface as warning status until Core raises the
     // sustained alert. Immediate intervention is reserved for unavailable counts, unsynchronised
     // clock, invalid credentials, exhausted retries (`attempts`), and open alerts.

@@ -347,8 +347,14 @@ async fn the_pause_after_a_crash() {
     };
     crash().await;
     for pause in [1, 2, 4] {
+        let left = b.plugin.paused_until().unwrap() - tokio::time::Instant::now();
+        assert!(
+            left <= Duration::from_secs(pause) && left > Duration::from_secs(pause / 2),
+            "{left:?}"
+        );
         assert!(b.ask("a.test").await.is_err(), "in the pause of {pause} s");
         later(pause).await;
+        assert_eq!(b.plugin.paused_until(), None);
         crash().await;
     }
     later(8).await;

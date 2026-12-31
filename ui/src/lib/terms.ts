@@ -24,6 +24,7 @@ export const QUEUE_WAIT = {
     label: "Waiting for a reachable upstream",
     help: "DNSSEC checks wait until Core reaches a DoT or DoH member of its DNSSEC upstream group. If Core runs behind a UniFi gateway with a Picket edge, the edge's PicketEdge:DNS-Ext:* and PicketEdge:DNS-App:* policies reject that traffic unless an administrator ALLOW rule for Core sits above them (docs/unifi-controller.md, “First connection”).",
   },
+  waiting_for_plugin: { label: "Waiting for a plugin" },
   clock_unsynchronised: { label: "Clock not synchronised" },
   scheduled: { label: "Scheduled" },
   retry_backoff: { label: "Waiting to retry" },

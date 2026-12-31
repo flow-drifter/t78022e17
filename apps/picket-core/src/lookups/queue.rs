@@ -829,7 +829,8 @@ async fn dispatch(state: &SharedState) -> anyhow::Result<Duration> {
     let q = &state.lookups.queue;
     let mut batches = HashMap::new();
     for (provider, definition) in &state.lookups.model().lookup_providers {
-        use picket_lookup::client::Refusal;
+        use super::Held;
+        use picket_lookup::{client::Refusal, plugin::Unasked};
         let size = state.lookups.client(provider).map_or(1, |c| c.batch_size());
         if size > 1 {
             // Count queued jobs too. A large batch must leave claim and timing capacity
@@ -846,13 +847,18 @@ async fn dispatch(state: &SharedState) -> anyhow::Result<Duration> {
         }
         let wait = match state.lookups.queue_refusal(provider) {
             Some(
-                Refusal::Paused { until }
-                | Refusal::BreakerOpen { until }
-                | Refusal::InvalidCredentials { until },
+                Held::Plugin(Unasked::Paused { until })
+                | Held::Client(
+                    Refusal::Paused { until }
+                    | Refusal::BreakerOpen { until }
+                    | Refusal::InvalidCredentials { until },
+                ),
             ) => until.saturating_duration_since(tokio::time::Instant::now()),
+            // An upload changes the configuration, which wakes the dispatcher.
+            Some(Held::Plugin(Unasked::Missing)) => next_gate,
             // A token is due at `retry_in`. A full provider waits for a released claim
             // (CAPACITY_RECHECK).
-            Some(Refusal::Limits { retry_in }) => retry_in.unwrap_or(CAPACITY_RECHECK),
+            Some(Held::Client(Refusal::Limits { retry_in })) => retry_in.unwrap_or(CAPACITY_RECHECK),
             None => continue,
         };
         held.push(provider.clone());

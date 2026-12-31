@@ -103,11 +103,12 @@ impl Ends {
         self.last = Some(Ended { at, why, log });
     }
 
-    /// Why there is no process now, while the pause lasts.
-    fn pause(&self) -> Option<String> {
+    /// Until when there is no process, and why, while the pause lasts.
+    fn pause(&self) -> Option<(Instant, &str)> {
         let last = self.last.as_ref()?;
         let pause = FIRST_PAUSE.saturating_mul(1 << self.in_a_row.saturating_sub(1).min(16));
-        (last.at.elapsed() < pause.min(MAX_PAUSE)).then(|| last.why.clone())
+        let until = last.at + pause.min(MAX_PAUSE);
+        (Instant::now() < until).then_some((until, &last.why))
     }
 }
 
@@ -241,6 +242,11 @@ impl LookupProgram {
         Some(last.why.clone())
     }
 
+    /// The end of the pause after a crash.
+    pub fn paused_until(&self) -> Option<Instant> {
+        lock(&self.ends).pause().map(|(until, _)| until)
+    }
+
     /// The last lines that the last process wrote, if it ended because of `why`. The errors of lookups leave them
     /// out, as they can hold names of other lookups, and such an error can get into an alert.
     pub fn end_of_log(&self, why: &str) -> Option<String> {
@@ -313,8 +319,8 @@ impl LookupProgram {
         if let Some(live) = live.as_ref().filter(|live| !live.tell.is_closed()) {
             return Ok(live.clone());
         }
-        if let Some(why) = lock(&self.ends).pause() {
-            return Err(not_asked(&why));
+        if let Some((_, why)) = lock(&self.ends).pause() {
+            return Err(not_asked(why));
         }
         let (tell, told) = unbounded_channel();
         let new = Live {

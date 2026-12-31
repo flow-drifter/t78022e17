@@ -27,7 +27,9 @@ comes too late is dropped. Requests and DNS queries of the plugin are Core's, on
   listed" and isn't stored. It counts for the provider's breaker, and as one of the name's attempts
   (`after_answer_max_attempts`). So a name that crashes the plugin is given up after its last attempt.
 - *Nothing was asked* (the plugin is missing, in the pause after a crash, or has 64 lookups under way): the name waits, without
-  losing an attempt, and the provider's health isn't touched.
+  losing an attempt, and the provider's health isn't touched. While the plugin is missing or in its pause, the queue leaves the
+  provider's names where they are, as for a provider that is paused. So names that wait for weeks cost no writes, and an upload
+  has them asked at once.
 - *The provider refused* (rate limit, credentials): as for a built-in module.
 
 **A crash ends all open lookups.** The next process waits 1 second after the crash, then 2, 4, up to 5 minutes, until one has lived for

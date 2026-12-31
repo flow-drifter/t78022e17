@@ -48,6 +48,8 @@ pub enum WaitingReason {
     InvalidCredentials,
     /// DNSSEC checks that need a request wait for a reachable member of `dnssec.group` (#72).
     UpstreamUnreachable,
+    /// The module of a lookup provider is a plugin that is missing, or pauses after a crash.
+    WaitingForPlugin,
     ClockUnsynchronised,
     Scheduled,
     RetryBackoff,
