@@ -91,7 +91,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     fsync_dir(dir)
 }
 
-/// Writes a new private file (0600) that must not exist yet, and fsyncs it.
+/// Writes a new private file (0600) that must not exist yet, and fsyncs it. If that fails, as on a full disk, no
+/// part of it stays.
 pub fn write_private_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut f = OpenOptions::new()
         .write(true)
@@ -99,8 +100,11 @@ pub fn write_private_new(path: &Path, bytes: &[u8]) -> Result<()> {
         .mode(0o600)
         .open(path)
         .with_context(|| format!("create {}", path.display()))?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
+        let _ = fs::remove_file(path);
+        return Err(e.into());
+    }
     Ok(())
 }
 
