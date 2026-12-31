@@ -2498,7 +2498,7 @@ async fn an_exception_of_the_version_before_does_not_make_a_cold_block_hot() {
 /// While a block bundle's parts swap over several publications, the version it ran before still blocks, and
 /// the record says so (`previous_blocks`). `b-kv`'s first head blocks `old.example`, its second only
 /// `new.example`: the edge's block between the two is replayed with the kept head and passes the
-/// self-check. Without the flag, which edges up to 1.0.2 never send, the kept head isn't asked. A name both
+/// self-check. Without the flag the kept head isn't asked. A name both
 /// heads block passes whichever of them the edge asked, and a block of the kept head is credited above a
 /// mapping both have.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

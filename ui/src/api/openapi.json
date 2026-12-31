@@ -2916,7 +2916,7 @@
             "description": "In union mode (#153 §3.5, §6.8): the version the bundle ran before, retained until the\nconfig swap, as its own `versions` entry (a plain head, or its parts when it was mixed).\nWhat it allows still allows, after this version (an allow-list bundle; in a degraded\ntransition, an exclusion from a lookup scope too)."
           },
           "previous_blocks": {
-            "description": "`previous` is a block or scope bundle's, and what it blocks is still blocked, after this version.\nEdges up to 1.0.2 don't send it: they ask such a version only for exclusions.",
+            "description": "`previous` is a block or scope bundle's, and what it blocks is still blocked, after this version.\nWithout it, `previous` is asked only for what it allows (an allow bundle) or excludes from a lookup\nscope (a block bundle that one names).",
             "type": "boolean"
           },
           "segments": {

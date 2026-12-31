@@ -28,8 +28,7 @@ release tags hold plain versions only.
   tried, as below.
 - Debian has `~` for the first `-` (`1.0.2~build.3-1`), so that apt puts such a build before the release too.
 
-The first release is 1.0.2. From it on, each published release from the floor through the
-candidate must have a direct upgrade path. Intervening releases can be skipped. Core
+Each published release from the floor through the candidate must have a direct upgrade path. Intervening releases can be skipped. Core
 checks the last confirmed release in `.picket-core-instance` before cleaning the data
 directory or opening its databases. The SQLite schema numbers still govern which data
 the binary can read. An older release's schema is upgraded by the steps in
@@ -160,7 +159,7 @@ the code marked `until-floor:` that nothing needs any more. The next release has
 
 ## The first release
 
-1.0.2 is the first entry of `releases` and the first floor. 1.0.0 and 1.0.1 were a trial of the release
+1.0.2 is the first entry of `releases` and was the first floor. 1.0.0 and 1.0.1 were a trial of the release
 workflow, with their tags removed again. Data of the trial is refused, and data of development builds isn't
 supported: such an instance starts with an empty data directory. Nothing after 1.0.2 may ask for that.
 

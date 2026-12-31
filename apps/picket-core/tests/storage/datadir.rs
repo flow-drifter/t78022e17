@@ -1324,6 +1324,7 @@ fn offline_edits_are_refused_when_the_floor_prevents_trial_rollback() {
     let run = run_bin(&["run", "--data-dir", path]);
     assert_eq!(run.status.code(), Some(78), "{}", stderr(&run));
     assert!(stderr(&run).contains("upgrade floor"));
+    assert!(stderr(&run).contains("and start it once, then this one"));
     let key = picket_api::ids::fingerprint_spki(b"an edge key");
     let db = fs::read(dir.join("core.db")).unwrap();
     for out in [

@@ -37,11 +37,11 @@ fn without_version_alerts(mut answers: Value) -> Value {
     answers
 }
 
-pub(super) struct Release {
+struct Release {
     dir: PathBuf,
-    pub(super) version: String,
-    pub(super) about: Value,
-    pub(super) answers: Value,
+    version: String,
+    about: Value,
+    answers: Value,
 }
 
 fn root() -> PathBuf {
@@ -54,7 +54,7 @@ fn json(path: &Path) -> Value {
 }
 
 /// The releases this one has to upgrade from: from the floor up to the one before it.
-pub(super) fn earlier() -> Vec<Release> {
+fn earlier() -> Vec<Release> {
     let policy = json(&root().join("packaging/upgrade.json"));
     let mut listed: Vec<String> = serde_json::from_value(policy["releases"].clone()).unwrap();
     let floor = listed.iter().position(|v| *v == policy["upgrade_floor"]).unwrap();
@@ -133,7 +133,7 @@ fn plain_http(dir: &Path) {
     db.execute(row, []).unwrap();
 }
 
-pub(super) fn init_outcome(dir: &Path) -> InitOutcome {
+fn init_outcome(dir: &Path) -> InitOutcome {
     InitOutcome {
         marker: picket_core::instance::require_marker(dir).unwrap(),
         password: String::new(),
@@ -144,7 +144,7 @@ pub(super) fn init_outcome(dir: &Path) -> InitOutcome {
 }
 
 /// At the time of the recording: retention would delete the logs otherwise, sooner or later.
-pub(super) fn options(r: &Release) -> StartOptions {
+fn options(r: &Release) -> StartOptions {
     let at = r.about["recorded_at"].as_str().unwrap().parse().unwrap();
     StartOptions {
         release_dir: "/nonexistent/picket-core/edge".into(),
@@ -154,7 +154,7 @@ pub(super) fn options(r: &Release) -> StartOptions {
 }
 
 /// The data directory the release left behind.
-pub(super) async fn unpacked(r: &Release) -> tempfile::TempDir {
+async fn unpacked(r: &Release) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let unpacked = tokio::process::Command::new("tar")
         .args(["--strip-components=1", "--no-same-owner", "-xzf"])

@@ -5,8 +5,8 @@ pull requests grew from a few small fixes into 10–28k-line rewrites that intro
 
 ## Releases must keep working
 
-Picket has releases, from 1.0.2 on. They run on real gateways in semi-production; there are no public
-users. Every release from `upgrade_floor` on (`packaging/upgrade.json`) must update directly to
+Picket has releases. They run on real gateways in semi-production; there are no public users.
+Every release from `upgrade_floor` on (`packaging/upgrade.json`) must update directly to
 `main` and keep its data, its settings and its filtering. An empty data directory is never the answer
 to a change. `docs/decisions/0250-production-upgrades.md` has the whole way.
 

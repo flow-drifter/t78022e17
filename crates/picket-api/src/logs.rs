@@ -1236,7 +1236,8 @@ pub struct BundleParts {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous: Option<Box<BundleVersion>>,
     /// `previous` is a block or scope bundle's, and what it blocks is still blocked, after this version.
-    /// Edges up to 1.0.2 don't send it: they ask such a version only for exclusions.
+    /// Without it, `previous` is asked only for what it allows (an allow bundle) or excludes from a lookup
+    /// scope (a block bundle that one names).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub previous_blocks: bool,
 }

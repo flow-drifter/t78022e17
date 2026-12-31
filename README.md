@@ -366,10 +366,11 @@ can't say that its clock is synchronised. `tools/workload` and `scripts/check-pa
 ## Releases and upgrades
 
 Supported releases are those in [`packaging/upgrade.json`](packaging/upgrade.json) from `upgrade_floor` on. Each
-updates directly to the next ones and keeps its data. The first is 1.0.2: data of releases below it is refused, and data
-of development builds isn't supported. Core upgrades `core.db` and `metrics.db` at the first start of a new release,
-after a snapshot that it goes back to if the start fails. It refuses a file of any other schema version (exit 78). A change to a schema, a stored value, a file
-or a message needs an upgrade step or a reader for the old form ([`AGENTS.md`](AGENTS.md)).
+updates directly to the next ones and keeps its data. Data of releases below the floor is refused: update them to a
+supported release first. Data of development builds isn't supported. Core upgrades `core.db` and `metrics.db` at the
+first start of a new release, after a snapshot that it goes back to if the start fails. It refuses a file of any other
+schema version (exit 78). A change to a schema, a stored value, a file or a message needs an upgrade step or a reader
+for the old form ([`AGENTS.md`](AGENTS.md)).
 
 [Decision 0250](docs/decisions/0250-production-upgrades.md) covers the floor, upgrades and recovery, and how a
 release is made.

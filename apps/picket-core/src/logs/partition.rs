@@ -5,7 +5,8 @@
 //! or defaulted columns, so any release reads and writes any partition by the columns both know:
 //! a table or column the partition lacks reads as empty or its default, and writes leave it out
 //! ([`Partition::insert`], [`super::record::select_sql_from`]). A newer partition is never a
-//! reason to exit.
+//! reason to exit. An instance keeps those of every release it has run for as long as its logs are
+//! kept, so old forms stay readable whatever the upgrade floor is.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};

@@ -14,7 +14,8 @@ the folder `dns-blocklists`.
 **A download module `gitlab`**, as `github` is one, with a folder: `files` are paths in it. So the files of the mirror
 have the names they had in the repository, and nothing that names a file, a feed or a provider has to change.
 
-**The upgrade from 1.0.2 and 1.0.3 moves existing providers.** A `github` provider of `hagezi/dns-blocklists` on its
+**The upgrade to 1.0.4 moved existing providers.** (Its step went when 1.0.4 became the oldest release to update
+from.) A `github` provider of `hagezi/dns-blocklists` on its
 default branch reads the mirror afterwards, whether or not it names the preset and whatever its id. This is the one
 case where Picket points a provider to another address without being asked:
 

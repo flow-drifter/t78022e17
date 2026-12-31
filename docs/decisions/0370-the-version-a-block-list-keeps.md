@@ -50,10 +50,8 @@ those not taken back yet.
 
 **In one publication nothing is kept,** and nothing else changes.
 
-**Core replays it.** A record names the kept version under `BundleParts.previous`, with `previous_blocks: true`. Edges up
-to 1.0.2 send `previous` for a block bundle only where a lookup scope excludes it, and don't ask it for blocks, so Core
-asks it only with the flag. A Core of 1.0.2 ignores the flag. It then takes a block by the kept version for a mismatch.
-That needs a Core that went back while its edges didn't.
+**Core replays it.** A record names the kept version under `BundleParts.previous`, with `previous_blocks: true`. A
+`previous` without the flag is there for an allow list or a lookup scope only, so Core doesn't ask it for blocks.
 
 ## What it costs
 

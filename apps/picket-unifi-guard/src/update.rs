@@ -270,8 +270,8 @@ fn version(host: &dyn Host, binary: &Path) -> Result<String> {
     Ok(version.context("it prints no version")?.to_string())
 }
 
-/// Whether a guard of this version has `update`.
-// until-floor: 1.0.3
+/// Whether a guard of this version has `update`. The floor doesn't settle it: a guard whose updates failed
+/// stays older than the Picket beside it, so 1.0.2's can be on a gateway of any later release.
 fn can_judge(version: &str) -> bool {
     compare_versions(version, "1.0.3") != Some(Ordering::Less)
 }
