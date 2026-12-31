@@ -796,8 +796,9 @@ jobs:
           artifact-ids: ${{ env.TEST_ARCHIVE_ID }}
           path: ${{ runner.temp }}/rust-tests
 
-      # The action has stalled twice on the same runner (#2156). Fetch the ZIP by ID over
-      # REST on the second attempt and verify the upload digest before extracting it.
+      # On some runners a stalled download stalls again (#2156). So fetch the ZIP by ID over REST:
+      # a connection slower than 3 MB/s for 15 s is dropped, and a new one goes on where it ended.
+      # Verify the upload digest before extracting it.
       - &retry-suite
         name: Retry the test suite download
         id: retry-fetch
@@ -808,7 +809,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           : "${TEST_ARCHIVE_SHA256:?Missing test archive digest}"
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$TEST_ARCHIVE_ID/zip" > suite.zip
+          for _ in $(seq 15); do
+            curl --fail --silent --show-error --location --continue-at - --max-time 120 --speed-limit 3000000 --speed-time 15 \
+              --header "Authorization: Bearer $GH_TOKEN" --output suite.zip \
+              --write-out '%{http_code}, %{size_download} bytes in %{time_total} s\n' \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$TEST_ARCHIVE_ID/zip" && break
+            sleep 2
+          done
           echo "$TEST_ARCHIVE_SHA256  suite.zip" | sha256sum --check --strict
           unzip -oq suite.zip -d rust-tests
           rm suite.zip
