@@ -4,6 +4,7 @@
   color-scheme: light dark;
   --canvas: #fff;
   --surface: #f7f9fc;
+  --raised: #fff;
   --hover: #24374c0a;
   --line: #dfe4ec;
   --edge: #cdd4e0;
@@ -27,6 +28,7 @@
   :root {
     --canvas: #101216;
     --surface: #16191e;
+    --raised: #232831;
     --hover: #ffffff09;
     --line: #2a2e35;
     --edge: #363c46;
@@ -142,7 +144,7 @@ section + section,
 .hint,
 .fineprint {
   color: var(--muted);
-  font-size: 0.9rem;
+  font-size: 12px;
 }
 
 .fineprint {
@@ -168,7 +170,7 @@ code {
 
 button {
   font: inherit;
-  font-size: 0.9rem;
+  font-size: 12.5px;
   font-weight: 500;
   min-height: 33px;
   padding: 0 11px;
@@ -280,25 +282,49 @@ input::placeholder {
   width: auto;
 }
 
-/* An <output>, inline by default. */
+/* An <output>, with the console's icon and box of a note, or of a message about a success. */
 .status {
   --tone: var(--blue);
-  display: block;
+  display: flex;
+  gap: 9px;
   margin: 12px 0;
-  padding: 10px 12px;
+  padding: 12px;
   border: 1px solid color-mix(in srgb, var(--tone) 24%, transparent);
   border-radius: 7px;
   background: color-mix(in srgb, var(--tone) 8%, transparent);
   color: var(--tone);
+  font-size: 12px;
+  line-height: 1.55;
   overflow-wrap: anywhere;
+}
+
+.status::before {
+  content: "";
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  background: var(--tone);
+  mask: url("/icons/note-info.svg") center / contain no-repeat;
 }
 
 .status.error {
   --tone: var(--coral);
 }
 
+.status.error::before {
+  mask-image: url("/icons/note-error.svg");
+}
+
 .status.ok {
   --tone: var(--mint);
+  border-color: var(--edge);
+  background: var(--raised);
+  color: var(--text);
+}
+
+.status.ok::before {
+  mask-image: url("/icons/note-ok.svg");
 }
 
 /* Popup */
@@ -333,6 +359,7 @@ body.popup nav {
 
 .list li.empty {
   color: var(--muted);
+  font-size: 12px;
   border-bottom: none;
 }
 
@@ -351,13 +378,13 @@ body.popup nav {
 
 .muted {
   color: var(--muted);
-  font-size: 0.8rem;
+  font-size: 11.5px;
 }
 
 .row-error {
   color: var(--coral);
-  font-size: 0.8rem;
-  margin-top: 2px;
+  font-size: 11.5px;
+  margin-top: 4px;
 }
 
 [hidden] {
