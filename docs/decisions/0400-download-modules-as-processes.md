@@ -53,7 +53,8 @@ enough. A cgroup for plugins would separate them, but Core would have to manage 
 container.
 
 **A check that Core didn't survive waits before it is tried again.** Otherwise it would be due again at the next start, and
-could end Core over and over. Core already stores when a check starts. If one never ended, its provider waits as after an
+could end Core over and over. Core stores when a check begins to run its module, not while it
+waits for its turn. If one never ended, its provider waits as after an
 error, one minute and then twice as long each time, up to an hour, without an alert of its own. This holds for every
 module. An orderly stop (a restart, an update, a reboot) takes the mark back: such a check starts again with Core.
 
