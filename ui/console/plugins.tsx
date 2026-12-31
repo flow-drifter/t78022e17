@@ -306,14 +306,15 @@ export function PluginUploadForm({
     };
   }, []);
 
-  // Each step takes the place of the one before, with its controls, so the focus goes to the new one.
+  // Each step takes the place of the one before, with its controls, so the focus goes to the new one: to its
+  // password, if that was refused.
   const at = step.at === "installing" ? "confirm" : step.at;
   const shown = useRef(at);
   useEffect(() => {
     if (shown.current === at) return;
     shown.current = at;
-    if (document.activeElement !== passwordInput.current) heading.current?.focus();
-  }, [at]);
+    (passwordError ? passwordInput : heading).current?.focus();
+  }, [at, passwordError]);
 
   const clearError = () => setError({ title: "Not uploaded", text: "" });
 
@@ -323,8 +324,6 @@ export function PluginUploadForm({
     if (uploads.wrongPassword(e)) {
       setPassword("");
       setPasswordError(uploads.describe(e));
-      // The field is there once this step is drawn.
-      requestAnimationFrame(() => passwordInput.current?.focus());
     } else {
       setError({ title, text: uploads.describe(e) });
     }
