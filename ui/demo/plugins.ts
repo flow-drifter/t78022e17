@@ -1,6 +1,6 @@
 // The demo's plugins, and an upload that looks at a file's name only: `example_list-2.0.0` is the plugin
 // `example_list` in version 2.0.0, a name with `broken` is refused, and any other is a plugin of its own.
-import type { PluginGoBack, PluginSummary, PluginView } from "../src/api/types";
+import type { PluginGoBack, PluginSummary, PluginSwitchOn, PluginView } from "../src/api/types";
 import { EXAMPLE, OFFICE, REPUTATION } from "./plugin-ids";
 import { required } from "./required";
 import { iso, RELEASE } from "./seed";
@@ -39,6 +39,9 @@ const LOOKUP_SCHEMA = {
 export const PLUGIN_NAMES: ReadonlyMap<string, string> = new Map([[EXAMPLE, "Example list"], [REPUTATION, "Example reputation"]]);
 const nameOf = (module: string) => PLUGIN_NAMES.get(module) ?? null;
 
+/** Why its providers wait, if no module of Picket's own runs instead. */
+const switchedOff = (module: string) => `the plugin "${module}" is switched off`;
+
 type Stored = Omit<PluginView, "providers">;
 type Named = PluginView["providers"][number];
 
@@ -47,13 +50,13 @@ const missing = (module: string) => `the plugin "${module}" can't run: the plugi
 function seeded(now: number): Stored[] {
   return [
     {
-      module: EXAMPLE, name: nameOf(EXAMPLE), kind: "download", version: "1.4.0", file_name: "example_list-1.4.0", size: 9_437_184, uploaded_at: iso(now - 90 * HOUR), waiting: null, removed: false, built_in: null, set_aside: false,
+      module: EXAMPLE, name: nameOf(EXAMPLE), kind: "download", version: "1.4.0", file_name: "example_list-1.4.0", size: 9_437_184, uploaded_at: iso(now - 90 * HOUR), waiting: null, off: false, removed: false, built_in: null, set_aside: false,
     },
     {
-      module: REPUTATION, name: nameOf(REPUTATION), kind: "lookup", version: "2.1.0", file_name: "name_reputation-2.1.0", size: 8_388_608, uploaded_at: iso(now - 200 * HOUR), waiting: null, removed: false, built_in: null, set_aside: false,
+      module: REPUTATION, name: nameOf(REPUTATION), kind: "lookup", version: "2.1.0", file_name: "name_reputation-2.1.0", size: 8_388_608, uploaded_at: iso(now - 200 * HOUR), waiting: null, off: false, removed: false, built_in: null, set_aside: false,
       process: { running: true, crashes: 1, memory: 23_068_672 },
     },
-    { module: OFFICE, name: nameOf(OFFICE), kind: "download", version: "0.9.2", file_name: "office_lists-0.9.2", size: 7_340_032, uploaded_at: iso(now - 700 * HOUR), waiting: missing(OFFICE), removed: false, built_in: null, set_aside: false },
+    { module: OFFICE, name: nameOf(OFFICE), kind: "download", version: "0.9.2", file_name: "office_lists-0.9.2", size: 7_340_032, uploaded_at: iso(now - 700 * HOUR), waiting: missing(OFFICE), off: false, removed: false, built_in: null, set_aside: false },
   ];
 }
 
@@ -104,6 +107,7 @@ export function demoPlugins(now: number, providersOf: (module: string) => Named[
     return {
       module, name: nameOf(module), kind: old?.kind ?? "download", version, file_name: file.name, size: file.size, replaces: old?.version ?? null, built_in: builtIn(module),
       already_installed: old !== undefined && !old.waiting && old.file_name === file.name,
+      stays_off: old?.off ?? false,
       older: isLower(version, old?.version ?? builtIn(module) ?? version),
       providers,
       changed: changes && old.kind === "download" ? providers.slice(0, 1).map((p) => ({ ...p, settings: [{ key: "max_age_days", old: 30, new: 14 }, { key: "url", old: "https://lists.example/threats", new: "https://cdn.example/threats" }] })) : [],
@@ -136,17 +140,26 @@ export function demoPlugins(now: number, providersOf: (module: string) => Named[
       uploads.delete(id);
       const { module, kind, version, file_name, size } = summary;
       const process = kind === "lookup" ? { running: false, crashes: 0 } : null;
-      const plugin: Stored = { module, name: nameOf(module), kind, version, file_name, size, uploaded_at: iso(at), waiting: null, removed: false, built_in: builtIn(module), set_aside: false, process };
+      const plugin: Stored = { module, name: nameOf(module), kind, version, file_name, size, uploaded_at: iso(at), waiting: summary.stays_off && !builtIn(module) ? switchedOff(module) : null, off: summary.stays_off, removed: false, built_in: builtIn(module), set_aside: false, process };
       stored = [...stored.filter((p) => p.module !== module), plugin].toSorted((a, b) => a.module.localeCompare(b.module));
       return summary;
     },
     lookBack: (module: string): PluginGoBack => ({ version: RELEASE, providers: providersOf(module), changed: [], moved: [], refused: [] }),
+    lookOn: (module: string): PluginSwitchOn => ({ build: find(module)?.file_name ?? "", version: find(module)?.version ?? "", providers: providersOf(module), changed: [], moved: [], kept: [], refused: [] }),
+    switchOff(module: string) {
+      const change = (p: Stored): Stored => ({ ...p, off: true, set_aside: false, waiting: p.built_in ? null : switchedOff(module), process: null });
+      stored = stored.map((p) => (p.module === module ? change(p) : p));
+    },
+    switchOn(module: string) {
+      const change = (p: Stored): Stored => ({ ...p, off: false, waiting: null, process: p.kind === "lookup" ? { running: false, crashes: 0 } : null });
+      stored = stored.map((p) => (p.module === module ? change(p) : p));
+    },
     drop: (id: string) => {
       uploads.delete(id);
     },
     remove(module: string) {
       if (builtIn(module) || providersOf(module).length === 0) stored = stored.filter((p) => p.module !== module);
-      else stored = stored.map((p) => (p.module === module ? { ...p, waiting: `the plugin "${module}" was removed`, removed: true, process: null } : p));
+      else stored = stored.map((p) => (p.module === module ? { ...p, waiting: `the plugin "${module}" was removed`, removed: true, off: false, process: null } : p));
     },
   };
 }

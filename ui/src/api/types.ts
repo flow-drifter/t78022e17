@@ -203,6 +203,7 @@ export type PluginView = S["PluginView"];
 export type PluginSummary = S["Summary"];
 /** What going back from a plugin to the built-in module does (`GET plugins/{module}/built-in`). */
 export type PluginGoBack = S["GoBack"];
+export type PluginSwitchOn = S["SwitchOn"];
 
 /** A page of a cursor-paginated list (api.md §7). */
 export interface Page<T> {

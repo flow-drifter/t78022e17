@@ -384,6 +384,22 @@ describe("the way from a provider or an alert to the plugin", () => {
     }
   });
 
+  it("says that somebody switched the plugin off, and not that something is wrong", async () => {
+    const waiting = 'the plugin "example_list" is switched off';
+    const status = makeProviderStatus({ provider: "threats", name: "Threats", module: "example_list", waiting });
+    setUp({ url: "https://lists.example/a" }, undefined, [
+      { path: "/download-modules", body: MODULES.map((m) => (m.id === "example_list" ? { ...m, waiting, off: true } : m)) },
+      { path: "/feed-provider-status", body: { items: [status] } },
+      { path: "/feed-providers/threats/status", body: status },
+    ]);
+    renderLive("/feed-providers/threats");
+    expect(await screen.findByText("Its plugin is switched off")).toBeInTheDocument();
+    expect(screen.getByText(/They are updated again when the plugin is switched on\./)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("row", { name: /Example threats/ })).toHaveTextContent("Plugin switched off"));
+    expect(screen.queryByText("Waiting for plugin")).toBeNull();
+    expect(screen.queryByText("Waiting for its plugin")).toBeNull();
+  });
+
   it("names the plugin that an alert is about", async () => {
     const alert = {
       id: 7, kind: "plugin_missing", type: "operational", area: areaOfKind("plugin_missing"), severity: "warning", state: "open", title: "Plugin Example list can't run",

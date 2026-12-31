@@ -3,8 +3,7 @@ import { useState } from "react";
 import { Check, Eraser, FlaskConical, Pencil, Plus, X } from "lucide-react";
 import { dnsGroups } from "./dns-groups";
 import { isIpAddress } from "../src/lib/ip";
-import { whyWaiting } from "../src/lib/plugins";
-import { HeaderLink } from "./primitives";
+import { WaitsForPlugin } from "./plugins";
 import { PanelAction, ActionHint, OrderButtons, QuickActions } from "./actions";
 import { AlertLink, FactList, Note, interval, Activity, QueryList, Choice, Section, SettingLabel, TestResult } from "./shared";
 import { ruleId, type DnsRule, type Entry, type Values } from "./catalog";
@@ -299,14 +298,7 @@ export function LookupOverview({ item, ctx }: Readonly<{ item: Entry; ctx: Detai
   return (
     <>
       {item.waiting && (
-        <Note
-          severity="warning"
-          title="Waiting for its plugin"
-          action={<HeaderLink label="Open plugin" link={go.link("plugins", String(item.values.module))} />}
-        >
-          <p>{whyWaiting(item.waiting)}</p>
-          <p>New names aren’t looked up until the plugin is back.</p>
-        </Note>
+        <WaitsForPlugin reason={item.waiting} plugin={data.plugins.find((p) => p.module === item.values.module)} lookup link={go.link("plugins", String(item.values.module))} />
       )}
       {retryAt && retryAt > Date.now() && item.values.enabled !== "No" && (
         <Note severity="warning" title="Lookups paused" action={<AlertLink alert={data.alerts.find((a) => a.id === alertId)} go={go} />}>

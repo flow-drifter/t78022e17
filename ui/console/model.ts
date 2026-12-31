@@ -1545,6 +1545,10 @@ export function session(dataSet: DataSet = "basic") {
         resolvePluginMissing(module);
         raisePluginMissing(module, new Date().toISOString());
       },
+      switchOff(module: string) {
+        plugins.switchOff(module);
+        resolvePluginMissing(module);
+      },
     },
     listing,
     detectedFormat,

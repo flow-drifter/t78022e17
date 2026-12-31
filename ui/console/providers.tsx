@@ -1,5 +1,5 @@
 import { useView, useViewList } from "./view-state";
-import { whyWaiting } from "@/lib/plugins";
+import { WaitsForPlugin } from "./plugins";
 import { timestamp } from "./time";
 import { CheckResults } from "./checks";
 import { escapeControl } from "../src/lib/text";
@@ -12,7 +12,6 @@ import { nextRuns } from "../src/lib/cron";
 import { providerFailure, profileBundles } from "./model";
 import { providerAllowedFormats, providerFixedFile, providerListsFiles, type Entry } from "./catalog";
 import type { DetailProps } from "./inventory";
-import { HeaderLink } from "./primitives";
 import { ActionHint, QuickActions, UnavailableAction } from "./actions";
 import { AlertLink, Choice, ListSearch, Note, Pop } from "./shared";
 import { DataTable, FilterPanel, SelectPage, limit, toggle } from "./table";
@@ -50,9 +49,9 @@ function listing({ item, ctx: { data, demo } }: Props) {
   });
 }
 
-function nextProviderCheck(item: Entry, last: { t: string } | undefined, at: number) {
+function nextProviderCheck(item: Entry, last: { t: string } | undefined, at: number, back: string) {
   if (item.values.enabled === "No") return "Paused";
-  if (item.waiting) return "When its plugin is back";
+  if (item.waiting) return `When its plugin is ${back}`;
   if (item.values.trigger === "Cron") {
     const cron = nextRuns(String(item.values.cron), 1)?.[0];
     return cron ? timestamp(+cron) : "No runs in the next two years.";
@@ -83,7 +82,8 @@ export function ProviderOverview(props: Readonly<Props>) {
   const checks = demo.providerChecks(item.id, data.readAt);
   const { at, checking, last } = checks;
   const enabled = item.values.enabled !== "No";
-  const upcoming = nextProviderCheck(item, last, at);
+  const back = data.plugins.find((p) => p.module === item.values.source)?.off ? "switched on" : "back";
+  const upcoming = nextProviderCheck(item, last, at, back);
   const pending = rows.filter((r) => r.state === "New" || r.state === "Matched").length;
   const results = (
     <CheckResults
@@ -111,7 +111,7 @@ export function ProviderOverview(props: Readonly<Props>) {
             </button>
           </ActionHint>
         ) : (
-          <UnavailableAction reason={enabled ? "This provider can be checked when its plugin is back." : "Enable this provider in Settings to check it."}>
+          <UnavailableAction reason={enabled ? `This provider can be checked when its plugin is ${back}.` : "Enable this provider in Settings to check it."}>
             <RefreshCw />
             Check now
           </UnavailableAction>
@@ -122,14 +122,7 @@ export function ProviderOverview(props: Readonly<Props>) {
   if (!item.waiting) return results;
   return (
     <>
-      <Note
-        severity="warning"
-        title="Waiting for its plugin"
-        action={<HeaderLink label="Open plugin" link={go.link("plugins", String(item.values.source))} />}
-      >
-        <p>{whyWaiting(item.waiting)}</p>
-        <p>The feeds keep their last version. They are updated again when the plugin is back.</p>
-      </Note>
+      <WaitsForPlugin reason={item.waiting} plugin={data.plugins.find((p) => p.module === item.values.source)} link={go.link("plugins", String(item.values.source))} />
       {results}
     </>
   );

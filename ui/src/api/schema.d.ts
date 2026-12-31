@@ -6508,6 +6508,10 @@ export type LookupModuleInfo = {
      */
     name?: string | null;
     /**
+     * Somebody switched the plugin off; `waiting` says so.
+     */
+    off: boolean;
+    /**
      * A program of its own that Core runs. Its providers are asked after the answer only.
      */
     plugin: boolean;
@@ -7148,6 +7152,10 @@ export type ModuleInfo = {
      * Its name for people. Null: the module says none.
      */
     name?: string | null;
+    /**
+     * Somebody switched the plugin off. The built-in module of its name runs, or `waiting` says so.
+     */
+    off: boolean;
     /**
      * True for a plugin: a module that isn't part of core but a program of its own.
      */
@@ -8123,6 +8131,10 @@ export type PluginView = {
      * Its name for people. Null: the module says none.
      */
     name?: string | null;
+    /**
+     * Somebody switched it off. The built-in module of its name runs, or its providers wait.
+     */
+    off: boolean;
     /**
      * Of a lookup plugin, whose process stays while it is used. Null for a download plugin, which is started for
      * each check.
@@ -9688,12 +9700,12 @@ export type ReleaseState = {
 };
 
 /**
- * What a removal takes.
+ * What a removal takes, and switching a plugin off.
  */
 export type Removal = {
     /**
      * The ids of the providers that the person was told of: they wait from then on. Another one that uses
-     * the plugin stops the removal. Not needed if the module is built in too.
+     * the plugin stops the removal. Not needed if the built-in module of its name runs then.
      */
     providers?: Array<string>;
     /**
@@ -11558,6 +11570,10 @@ export type Summary = {
      */
     replaces?: string | null;
     size: number;
+    /**
+     * The plugin of this module is switched off, and this one stays off until somebody switches it on.
+     */
+    stays_off: boolean;
     version: string;
 };
 
@@ -11584,6 +11600,57 @@ export type Summary2 = {
     temporary_allows: Array<AllowView>;
     top: Array<TopItem>;
     top_blocked: Array<TopItem>;
+};
+
+/**
+ * What switching a plugin on would do.
+ */
+export type SwitchOn = {
+    /**
+     * Which build was asked: switching on takes it, so that no other one runs.
+     */
+    build: string;
+    /**
+     * Those that get other settings, as its defaults differ.
+     */
+    changed: Array<Changed>;
+    /**
+     * Those that keep their settings, although its defaults differ, and why.
+     */
+    kept: Array<Said>;
+    /**
+     * Those that read from another host then. What `secrets` names can go there.
+     */
+    moved: Array<Moved>;
+    /**
+     * The providers that use the module.
+     */
+    providers: Array<Named>;
+    /**
+     * Those whose settings it refuses: as long as there is one, it stays off.
+     */
+    refused: Array<Said>;
+    /**
+     * The plugin's version.
+     */
+    version: string;
+};
+
+/**
+ * What switching a plugin on takes.
+ */
+export type SwitchingOn = {
+    /**
+     * The `build` that Core named with what switching on does.
+     */
+    build: string;
+    /**
+     * The providers whose secrets go to another host then, by id, and that host, as the person was told. Any
+     * other move stops it.
+     */
+    secrets_to?: {
+        [key: string]: string;
+    };
 };
 
 /**
@@ -19650,6 +19717,144 @@ export type GetPluginGoBackResponses = {
 
 export type GetPluginGoBackResponse = GetPluginGoBackResponses[keyof GetPluginGoBackResponses];
 
+export type SwitchPluginOffData = {
+    body: Removal;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path: {
+        module: string;
+    };
+    query?: never;
+    url: '/api/ui/v1/plugins/{module}/off';
+};
+
+export type SwitchPluginOffErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `in_use`: the providers would wait, and `providers` doesn't name one of them. `configuration_changed`: the secrets of a provider would go to another host than `secrets_to` says. `conflict`: it is off already, and the built-in module still can't run instead. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type SwitchPluginOffError = SwitchPluginOffErrors[keyof SwitchPluginOffErrors];
+
+export type SwitchPluginOffResponses = {
+    /**
+     * Success
+     */
+    204: void;
+};
+
+export type SwitchPluginOffResponse = SwitchPluginOffResponses[keyof SwitchPluginOffResponses];
+
+export type SwitchPluginOnData = {
+    body: SwitchingOn;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path: {
+        module: string;
+    };
+    query?: never;
+    url: '/api/ui/v1/plugins/{module}/on';
+};
+
+export type SwitchPluginOnErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `plugin_unusable`: its file can't run, and why. `plugin_refuses`: it refuses the settings of a provider. `configuration_changed`: the secrets of a provider would go to another host than `secrets_to` says, or the configuration kept changing. `plugin_changed`: another build was uploaded since. `conflict`: it is on already. Else it stays off. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type SwitchPluginOnError = SwitchPluginOnErrors[keyof SwitchPluginOnErrors];
+
+export type SwitchPluginOnResponses = {
+    /**
+     * Success
+     */
+    204: void;
+};
+
+export type SwitchPluginOnResponse = SwitchPluginOnResponses[keyof SwitchPluginOnResponses];
+
+export type LookPluginSwitchOnData = {
+    body?: never;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path: {
+        module: string;
+    };
+    query?: never;
+    url: '/api/ui/v1/plugins/{module}/on/look';
+};
+
+export type LookPluginSwitchOnErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `plugin_unusable`: its file can't run, and why. `conflict`: it is on already. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type LookPluginSwitchOnError = LookPluginSwitchOnErrors[keyof LookPluginSwitchOnErrors];
+
+export type LookPluginSwitchOnResponses = {
+    /**
+     * Success
+     */
+    200: SwitchOn;
+};
+
+export type LookPluginSwitchOnResponse = LookPluginSwitchOnResponses[keyof LookPluginSwitchOnResponses];
+
 export type PreviewQueryData = {
     body: PreviewBody;
     headers: {
@@ -23849,6 +24054,8 @@ export interface components {
     StoreCoverage: StoreCoverage;
     Summary: Summary;
     Summary2: Summary2;
+    SwitchOn: SwitchOn;
+    SwitchingOn: SwitchingOn;
     TempAllowEvent: TempAllowEvent;
     TempAllowView: TempAllowView;
     TemporaryAllowEligibility: TemporaryAllowEligibility;
@@ -24078,6 +24285,9 @@ export interface operations {
   listPlugins: { method: "GET"; data: ListPluginsData; response: ListPluginsResponse };
   removePlugin: { method: "DELETE"; data: RemovePluginData; response: RemovePluginResponse };
   getPluginGoBack: { method: "GET"; data: GetPluginGoBackData; response: GetPluginGoBackResponse };
+  switchPluginOff: { method: "POST"; data: SwitchPluginOffData; response: SwitchPluginOffResponse };
+  switchPluginOn: { method: "POST"; data: SwitchPluginOnData; response: SwitchPluginOnResponse };
+  lookPluginSwitchOn: { method: "POST"; data: LookPluginSwitchOnData; response: LookPluginSwitchOnResponse };
   previewQuery: { method: "POST"; data: PreviewQueryData; response: PreviewQueryResponse };
   resolveProfileDraft: { method: "POST"; data: ResolveProfileDraftData; response: ResolveProfileDraftResponse };
   listProfiles: { method: "GET"; data: ListProfilesData; response: ListProfilesResponse };

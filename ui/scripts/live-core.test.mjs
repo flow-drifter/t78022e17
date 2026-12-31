@@ -6284,6 +6284,18 @@ test("uploads a plugin, uses, replaces and removes it, and uploads it again in a
   assert.match(replaced, /Listed/);
   assert.equal((await api("GET", "/plugins")).items[0].version, "2.0.0");
 
+  await page.getByRole("button", { name: "Switch off", exact: true }).click();
+  const off = page.getByRole("dialog", { name: "Switch Example list off?" });
+  assert.match(await off.innerText(), /Listed/);
+  await off.getByRole("button", { name: "Switch off", exact: true }).click();
+  await page.getByText("This plugin is switched off").waitFor();
+  assert.match((await api("GET", `/feed-providers/${provider.id}/status`)).waiting, /is switched off/);
+  await page.getByRole("button", { name: "Switch on", exact: true }).click();
+  const on = page.getByRole("dialog", { name: "Switch Example list on?" });
+  await on.getByRole("button", { name: "Switch on", exact: true }).click();
+  await on.waitFor({ state: "hidden" });
+  assert.equal((await api("GET", `/feed-providers/${provider.id}/status`)).waiting, null);
+
   await page.getByRole("tab", { name: "Settings" }).click();
   await page.getByRole("button", { name: "Remove plugin" }).click();
   const removal = page.getByRole("dialog", { name: "Remove Example list?" });

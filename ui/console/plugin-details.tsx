@@ -70,6 +70,19 @@ export function PluginDetails({ plugin, ctx }: Readonly<{ plugin: Data["plugins"
         return Promise.resolve();
       }}
       lookBack={() => Promise.resolve(demo.plugins.lookBack(plugin.module))}
+      power={{
+        off: () => {
+          demo.plugins.switchOff(plugin.module);
+          changed(`Switched ${plugin.name} off`);
+          return Promise.resolve();
+        },
+        on: () => {
+          demo.plugins.switchOn(plugin.module);
+          changed(`Switched ${plugin.name} on`);
+          return Promise.resolve();
+        },
+        lookOn: () => Promise.resolve(demo.plugins.lookOn(plugin.module)),
+      }}
     />
   );
 }
