@@ -167,12 +167,7 @@ export function startOptions(env: OptionsEnv = defaultEnv()): void {
   const finishSave = async (asked: Promise<boolean>, withDetection: boolean, edgeUrl: string, coreUrl: string): Promise<void> => {
     save.disabled = true;
     try {
-      let granted = false;
-      try {
-        granted = await asked;
-      } catch {
-        granted = false;
-      }
+      const granted = await asked.catch(() => false);
       if (withDetection) {
         showDetectionAnswer(granted);
       }
