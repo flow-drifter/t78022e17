@@ -73,6 +73,24 @@ docker run --rm --network host -v <data-dir>:/var/lib/picket-core picket-core:<v
     backup --data-dir /var/lib/picket-core --output /var/lib/picket-core/backup-$(date +%Y%m%d-%H%M%S).tar.zst
 ```
 
+## Plugins
+
+A plugin is a download module that Picket doesn't have: a program that you or somebody else wrote
+([how](crates/picket-provider-sdk/README.md#a-module-as-a-plugin)). It can do everything that Picket can, so upload only what
+you trust. Uploads are off until you allow them where Core is started; plugins that are installed run without it. With the
+Debian package:
+
+```sh
+sudo systemctl edit picket-core
+# add these two lines, save, and restart Core:
+#   [Service]
+#   Environment=PICKET_ALLOW_PLUGIN_UPLOADS=1
+sudo systemctl restart picket-core
+```
+
+In a container, add `-e PICKET_ALLOW_PLUGIN_UPLOADS=1` to `docker run`. Then upload the file in the console under
+Plugins. A backup doesn't hold the programs: after a restore, upload them again.
+
 ## Reaching core through NAT or a port forward (containers, WSL)
 
 Core's `Host` allowlist accepts its names (`web.names`, or `picket.home.arpa` while none is set:
