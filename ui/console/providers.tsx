@@ -1,3 +1,4 @@
+import { useView, useViewList } from "./view-state";
 import { whyWaiting } from "@/lib/plugins";
 import { timestamp } from "./time";
 import { CheckResults } from "./checks";
@@ -258,8 +259,8 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
     item,
     ctx: { demo, data, changed, go },
   } = props;
-  const [q, setQ] = useState("");
-  const [status, setStatus] = useState<string[]>([]);
+  const [q, setQ] = useView("find");
+  const [status, setStatus] = useViewList("status");
   const [offset, setOffset] = useState(0);
   const [paths, setPaths] = useState<string[]>([]);
   const [expanded, setExpanded] = useState(false);

@@ -11,7 +11,7 @@ import type {
 } from "@/api/types";
 import { assignmentReason } from "@/features/unifi/reasons";
 import { escapeControl } from "@/lib/text";
-import { fmt } from "../../console/routes";
+import { fmt, type LiveFilters } from "../../console/routes";
 import { encodeNetworkKey } from "./network-model";
 import { describeGrantState } from "./temporary-allow";
 import {
@@ -588,8 +588,33 @@ function matchesTempAccessFilter(allows: ClientAllowCounts, filter: ClientFilter
 
 function matchesProfileFilter(effective: ClientEffectiveSummary, filter: string): boolean {
   if (filter === "all") return true;
-  if (filter === "__unassigned__") return effective.hasEffective && effective.profileIds.length === 0;
+  if (filter === NONE_PROFILE) return effective.hasEffective && effective.profileIds.length === 0;
   return effective.profileIds.includes(filter);
+}
+
+const oneOf = <T extends string>(value: string | undefined, known: readonly T[]) => known.find((v) => v === value) ?? "all";
+
+/** The filters that an address names. An unknown value is as none. */
+export function clientFiltersOf(route: LiveFilters | undefined): ClientFilterState {
+  return {
+    state: oneOf(route?.state, ["online", "offline"] as const),
+    connection: oneOf(route?.connection, ["wired", "wireless"] as const),
+    tempAccess: oneOf(route?.temporary, ["any", "active", "pending", "refused"] as const),
+    profile: route?.profile ?? "all",
+    edge: route?.edge ?? "all",
+  };
+}
+
+/** The address's names of the filters, empty for those that take all. */
+export function routeClientFilters({ state, connection, tempAccess, profile, edge }: ClientFilterState): LiveFilters {
+  const chosen = (value: string) => (value === "all" ? "" : value);
+  return {
+    state: chosen(state),
+    connection: chosen(connection),
+    temporary: chosen(tempAccess),
+    profile: chosen(profile),
+    edge: chosen(edge),
+  };
 }
 
 export function matchesClientFilters(ctx: ClientRowContext, filters: ClientFilterState): boolean {

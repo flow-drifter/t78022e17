@@ -19,10 +19,10 @@ import { parseDaysSetting, SystemSettings } from "./settings";
 import { EndpointHealth, ServerList } from "./upstreams";
 
 const noopGo: Go = Object.assign(() => {}, {
-  link: () => ({ href: "#", onClick: () => {} }),
+  link: () => ({ href: "#", onClick: () => {} }), list: () => {},
 });
 const noopTab: SelectTab = Object.assign(() => {}, {
-  link: () => ({ href: "#", onClick: () => {} }),
+  link: () => ({ href: "#", onClick: () => {} }), list: () => {},
 });
 
 function makeCtx(
@@ -524,7 +524,7 @@ describe("settings numeric day serialization, bounds, reload, and reset", () => 
         overridesOnly: false,
         toggleOverrides: () => {},
         go: Object.assign(() => {}, {
-          link: () => ({ href: "#", onClick: () => {} }),
+          link: () => ({ href: "#", onClick: () => {} }), list: () => {},
         }),
         createDependency: () => {},
       } as unknown as Omit<DetailProps, "nameDraft">;

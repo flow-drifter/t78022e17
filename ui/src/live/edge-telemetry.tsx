@@ -19,6 +19,7 @@ import { cleanLiveFilters, fmt, type Go, type LiveFilters } from "../../console/
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
+import { useDecisions, useView } from "../../console/view-state";
 import { QueryResult } from "./query-result";
 import { Loading } from "./loading";
 import { ChartLoading, LatencyLoading, MetricLoading, RecentQueriesLoading, ResourceChartsLoading } from "./chart-loading";
@@ -426,8 +427,9 @@ export function LiveEdgeActivity({
   go: Go;
 }>) {
   const gatewayId = edge?.gateway_id ?? null;
-  const [clientTraffic, setClientTraffic] = useState(false);
-  const [selectedDecisions, setSelectedDecisions] = useState<string[]>([]);
+  const [traffic, setTraffic] = useView("traffic");
+  const clientTraffic = traffic === "clients";
+  const [selectedDecisions, setSelectedDecisions] = useDecisions();
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
   const keepPrevious = Boolean(range.hours);
   const ready = !edgesLoading && !(edgesError && !edge);
@@ -518,7 +520,7 @@ export function LiveEdgeActivity({
   return (
     <>
       {gatewayId ? (
-        <TrafficScope clients={clientTraffic} onChange={setClientTraffic} />
+        <TrafficScope clients={clientTraffic} onChange={(clients) => setTraffic(clients ? "clients" : "")} />
       ) : (
         <Note title="Combined gateway traffic">
           <p>

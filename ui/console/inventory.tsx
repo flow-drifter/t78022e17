@@ -1,3 +1,4 @@
+import { useView } from "./view-state";
 import { HeaderLink } from "./primitives";
 import { RelatedList } from "./table";
 import { timestamp, relativeTime } from "./time";
@@ -773,7 +774,8 @@ export function DeviceDetails({ d, ctx }: Readonly<{ d: Station; ctx: DetailProp
   const request = data.grantRequest(d);
   const requestAlert = data.alerts.find((a) => request && a.id === request.alertId);
   const gatewayEdge = "is_gateway" in d && d.is_gateway ? data.edges.find((e) => e.id === d.edge) : undefined;
-  const [clients, setClients] = useState(false);
+  const [traffic, setTraffic] = useView("traffic");
+  const clients = traffic === "clients";
   const served = gatewayEdge && clients;
   const peers = data.stations.filter((s) => s.edge === d.edge && data.parent(s)?.id === d.id);
   const p = policy(d);
@@ -834,8 +836,8 @@ export function DeviceDetails({ d, ctx }: Readonly<{ d: Station; ctx: DetailProp
           content: <>
             {gatewayEdge && (
               <fieldset className="segments traffic-scope" aria-label="DNS traffic">
-                <button aria-pressed={!clients} onClick={() => setClients(false)}>Gateway’s own</button>
-                <button aria-pressed={clients} onClick={() => setClients(true)}>Client requests</button>
+                <button aria-pressed={!clients} onClick={() => setTraffic("")}>Gateway’s own</button>
+                <button aria-pressed={clients} onClick={() => setTraffic("clients")}>Client requests</button>
               </fieldset>
             )}
             {activity}

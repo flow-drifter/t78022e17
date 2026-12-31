@@ -1,3 +1,4 @@
+import { useDecisions } from "./view-state";
 import { formatNames } from "./feed-files";
 import { ChartTotal, DecisionFilters } from "./chart-filters";
 import { decisionColours } from "./decisions";
@@ -506,8 +507,11 @@ function emptyActivity(props: ActivityProps, shown: readonly string[]) {
 
 export function Activity(props: ActivityProps) {
   const { logs: source, range, size } = props;
-  const [selected, setSelected] = useState<string[]>([]);
   const lookup = size === "lookup";
+  const inAddress = useDecisions();
+  const [ownSelected, setOwnSelected] = useState<string[]>([]);
+  // The charts of lists and Overview are given what is chosen. Lookups have outcomes of their own.
+  const [selected, setSelected] = size === undefined || size === "panel" ? inAddress : [ownSelected, setOwnSelected];
   const logs = selected.length ? source.filter((row) => selected.includes(activityOutcome(row.decision, lookup))) : source;
   const mini = size === "mini";
   const timeline = size === "timeline";

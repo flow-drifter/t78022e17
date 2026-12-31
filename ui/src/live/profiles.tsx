@@ -71,6 +71,7 @@ import { CREATE_ID, fmt, lowerLabel, pages, type Go, type LinkProps, type Select
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
+import { useDecisions } from "../../console/view-state";
 import { Field } from "./field";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
@@ -1661,7 +1662,7 @@ function ProfileEditorForm({
           deleteProfile={deleteProfile}
           onDeleted={() => {
             setDraft(null);
-            go("profiles");
+            go.list();
             notify("Profile deleted");
           }}
         />
@@ -1792,7 +1793,7 @@ function ProfileActivitySection({
   onRangeChange: (next: TimeSpan) => void;
   go: Go;
 }>) {
-  const [selectedDecisions, setSelectedDecisions] = useState<string[]>([]);
+  const [selectedDecisions, setSelectedDecisions] = useDecisions();
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
   const queriesFilters = useMemo(
     () => scopedQueriesFilters(range, selectedDecisions, { profile: profileId }),
@@ -2273,6 +2274,21 @@ function ProfileDraftPanel({
   );
 }
 
+/** What a copy starts from: the profile as it was when the form opened, or null while it is read. */
+function useDuplicateSeed(
+  open: boolean,
+  profile: ProfileDef | undefined,
+  resolved: ReturnType<typeof useProfileResolved>,
+): DuplicateSeed | null {
+  const [seed, setSeed] = useState<DuplicateSeed | null>(null);
+  if (!open && seed) setSeed(null);
+  if (open && !seed && profile && resolved.data) {
+    const { effective, stored } = resolved.data;
+    setSeed({ source: isPlainObject(effective) ? effective : profile, stored });
+  }
+  return open ? seed : null;
+}
+
 export function LiveProfileInspector({
   profileId,
   tab,
@@ -2281,7 +2297,6 @@ export function LiveProfileInspector({
   onRangeChange,
   go,
   dismiss,
-  guard,
 }: Readonly<{
   profileId: string;
   tab: string;
@@ -2290,11 +2305,9 @@ export function LiveProfileInspector({
   onRangeChange: (next: TimeSpan) => void;
   go: Go;
   dismiss: () => void;
-  guard?: (action: () => void) => void;
 }>) {
   const saveName = useRenameEntity("profiles", profileId);
   const isNew = profileId === CREATE_ID;
-  const [duplicateFrom, setDuplicateFrom] = useState<DuplicateSeed | null>(null);
   const profilesQuery = useEntities("profiles");
   const resolvedQuery = useProfileResolved(isNew ? undefined : profileId);
   const groupsQuery = useEntities("upstream-groups");
@@ -2316,7 +2329,8 @@ export function LiveProfileInspector({
     error: hasLookupAttachments ? lookupScopesQuery.error : null,
     onRetry: () => void lookupScopesQuery.refetch(),
   };
-  const usage = isNew ? undefined : usageQuery.data?.find((u) => u.profile === profileId);
+  const duplicateFrom = useDuplicateSeed(tab === "Duplicate", profile, resolvedQuery);
+  const usage = usageQuery.data?.find((u) => u.profile === profileId);
   const groups = useMemo(() => groupsQuery.data ?? [], [groupsQuery.data]);
   const bundles = useMemo(() => bundlesQuery.data ?? [], [bundlesQuery.data]);
   const feeds: FeedDef[] = useMemo(() => feedsQuery.data ?? [], [feedsQuery.data]);
@@ -2366,13 +2380,6 @@ export function LiveProfileInspector({
   };
 
   if (isNew || duplicateFrom) {
-    const closeDraft = duplicateFrom
-      ? () => {
-          const close = () => setDuplicateFrom(null);
-          if (guard) guard(close);
-          else close();
-        }
-      : dismiss;
     return (
       <ProfileDraftPanel
         duplicateFrom={duplicateFrom}
@@ -2386,7 +2393,7 @@ export function LiveProfileInspector({
         providers={providers}
         providersStatus={providersStatus}
         go={go}
-        dismiss={closeDraft}
+        dismiss={duplicateFrom ? () => setTab("Settings") : dismiss}
       />
     );
   }
@@ -2466,15 +2473,7 @@ export function LiveProfileInspector({
       providersStatus={providersStatus}
       lookupScopesCtx={lookupScopesCtx}
       encryptedDnsCtx={encryptedDnsCtx}
-      onDuplicate={() => {
-        const effective = isPlainObject(resolvedQuery.data?.effective)
-          ? (resolvedQuery.data.effective as ProfileDef)
-          : profile;
-        setDuplicateFrom({
-          source: effective,
-          stored: resolvedQuery.data?.stored ?? profile,
-        });
-      }}
+      onDuplicate={() => setTab("Duplicate")}
       go={go}
       dismiss={dismiss}
     />
@@ -2487,7 +2486,8 @@ export function LiveProfileInspector({
       dismiss={dismiss}
     >
       <Panels
-        tab={tab}
+        // Until a copy can start, its settings say what is missing.
+        tab={tab === "Duplicate" ? "Settings" : tab}
         setTab={setTab}
         items={[
           { label: "Overview", content: overview },

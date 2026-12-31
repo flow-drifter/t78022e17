@@ -41,7 +41,7 @@ describe("a client whose assignment Core didn't report", () => {
     const effective = describeClientEffective({ edge: "e1", effective: [] } as unknown as UnifiClientView, [], true);
     expect(effective.tableText).toBe("Unavailable");
     const ctx = { row: {}, connection: {}, allows: {}, effective } as unknown as ClientRowContext;
-    const matches = (over: object) => matchesClientFilters({ ...ctx, ...over }, { ...DEFAULT_CLIENT_FILTERS, profile: "__unassigned__" });
+    const matches = (over: object) => matchesClientFilters({ ...ctx, ...over }, { ...DEFAULT_CLIENT_FILTERS, profile: "none" });
     expect(matches({})).toBe(false);
     expect(matches({ effective: { ...effective, hasEffective: true } })).toBe(true);
   });

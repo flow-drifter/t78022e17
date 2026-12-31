@@ -64,7 +64,7 @@ export function PluginDetails({ plugin, ctx }: Readonly<{ plugin: Data["plugins"
       renderUpload={(close) => <DemoPluginUpload ctx={ctx} replacing={plugin.module} installed={close} close={close} />}
       remove={(providers) => {
         demo.plugins.remove(plugin.module);
-        if (providers.length === 0) go("plugins");
+        if (providers.length === 0) go.list();
         changed(plugin.built_in ? `Picket's own ${plugin.module} runs again` : `Removed ${plugin.name}`);
         return Promise.resolve();
       }}

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, type ReactNode } from "react";
 import {
   Globe,
   MonitorSmartphone,
@@ -64,10 +64,12 @@ import {
   State,
   type FactRow,
 } from "../../console/primitives";
-import { fmt, lowerLabel, pages, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
+import { cleanLiveFilters, fmt, lowerLabel, pages, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, windowTime, type RangeAnswered, type TimeSpan } from "../../console/time-span";
+import { useDecisions } from "../../console/view-state";
+import { readSort, writeSort } from "./sorting";
 import { InspectorShell } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
 import { Loading, loadingFacts, loadingPanels } from "./loading";
@@ -77,7 +79,10 @@ import {
   combineClients,
   compareClientRows,
   countClientTemporaryAccess,
+  clientFiltersOf,
   DEFAULT_CLIENT_FILTERS,
+  routeClientFilters,
+  NONE_PROFILE,
   describeClientConnection,
   describeClientEffective,
   findKnownUnifiDeviceForClientKey,
@@ -262,7 +267,7 @@ function ClientFilterToolbar({
 }>) {
   const profileOptions = [
     { value: "all", label: "All profiles" },
-    { value: "__unassigned__", label: "Unassigned / refused" },
+    { value: NONE_PROFILE, label: "Unassigned / refused" },
     ...profiles
       .filter((p): p is ProfileDef & { id: string } => Boolean(p.id))
       .map(profileChoice),
@@ -529,6 +534,8 @@ function useDeviceCounts(range: TimeSpan) {
   };
 }
 
+const CLIENT_ORDER: ClientSortState = { column: "name", desc: false };
+
 /** A second click turns the order round. Counts start with the largest. */
 function nextClientSort(prev: ClientSortState, column: ClientSortColumn): ClientSortState {
   if (prev.column === column) return { column, desc: !prev.desc };
@@ -541,6 +548,8 @@ export function LiveClientsPage({
   selectRow,
   search,
   onSearchChange,
+  filters: routeFilters,
+  onRouteChange,
   range,
   onRangeChange,
 }: Readonly<{
@@ -549,11 +558,14 @@ export function LiveClientsPage({
   selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
+  filters?: LiveFilters;
+  onRouteChange: (patch: { search?: string; filters?: LiveFilters }) => void;
   range: TimeSpan;
   onRangeChange: (next: TimeSpan) => void;
 }>) {
-  const [sort, setSort] = useState<ClientSortState>({ column: "name", desc: false });
-  const [filters, setFilters] = useState<ClientFilterState>(DEFAULT_CLIENT_FILTERS);
+  const sortKey = routeFilters?.sort;
+  const sort = useMemo<ClientSortState>(() => readSort(sortKey, CLIENT_COLUMNS, CLIENT_ORDER), [sortKey]);
+  const filters = useMemo(() => clientFiltersOf(routeFilters), [routeFilters]);
   const needle = search.trim().toLowerCase();
 
   // Reconcile external inventory reads even when no client inspector is open.
@@ -613,7 +625,7 @@ export function LiveClientsPage({
   const active = visibleContexts.filter(({ row }) => (row.seen?.queries ?? 0) > 0).length;
 
   function toggleSort(column: ClientSortColumn) {
-    setSort((prev) => nextClientSort(prev, column));
+    onRouteChange({ filters: cleanLiveFilters({ ...routeFilters, sort: writeSort(nextClientSort(sort, column), CLIENT_ORDER) }) });
   }
 
   return (
@@ -625,7 +637,7 @@ export function LiveClientsPage({
           search={search}
           onSearchChange={onSearchChange}
           filters={filters}
-          onFiltersChange={setFilters}
+          onFiltersChange={(next) => onRouteChange({ filters: cleanLiveFilters({ ...routeFilters, ...routeClientFilters(next) }) })}
           profiles={profiles}
           profilesPending={profilesQuery.isPending}
           edges={edges}
@@ -1286,7 +1298,7 @@ function ClientActivityTab({
   edgeNames: ReadonlyMap<string, string>;
   go: Go;
 }>) {
-  const [selectedDecisions, setSelectedDecisions] = useState<string[]>([]);
+  const [selectedDecisions, setSelectedDecisions] = useDecisions();
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
   const keepPrevious = Boolean(range.hours);
   const controllerId = row.client.id?.trim() || null;

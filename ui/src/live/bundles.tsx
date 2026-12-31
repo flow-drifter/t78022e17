@@ -1077,7 +1077,7 @@ function BundleSettingsPanel({
     try {
       await deleteBundle.mutateAsync(bundle.id);
       notify(`Deleted ${bundle.name || bundle.id}`);
-      go("bundles");
+      go.list();
     } catch (e) {
       throw new Error(mapWriteError(e).message, { cause: e });
     }
@@ -1539,7 +1539,7 @@ function BundleOverviewTab({
           profiles={profiles}
           go={go}
           onDone={(outcome) => {
-            if (outcome.deleted) go("bundles");
+            if (outcome.deleted) go.list();
           }}
         />
       ))}

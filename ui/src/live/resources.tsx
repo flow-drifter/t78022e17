@@ -7,7 +7,7 @@ export function NotFoundPage({ path, go }: Readonly<{ path: string; go: Go }>) {
       <div className="unavailable-page">
         <h2>Unknown route</h2>
         <p>
-          No live console screen matches <code>{escapeControl(path)}</code>.
+          No page of the console matches <code>{escapeControl(path)}</code>.
         </p>
         <div className="row">
           <a className="action primary" {...go.link("overview")}>

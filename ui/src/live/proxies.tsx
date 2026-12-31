@@ -1098,7 +1098,7 @@ export function LiveProxyInspector({
   async function handleDelete() {
     await deleteProxy.mutateAsync(proxyId);
     notify("Proxy deleted");
-    go("proxies");
+    go.list();
   }
 
   function renderBody() {

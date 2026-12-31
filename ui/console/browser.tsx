@@ -1,5 +1,5 @@
+import { useView } from "./view-state";
 import { encryptedDns } from "../src/features/network/edge-dns";
-import { useState } from "react";
 import { ChevronDown, Download, ListFilter, Puzzle } from "lucide-react";
 import { extensions } from "virtual:review-data";
 import { EdgeAddresses } from "./edge-addresses";
@@ -9,9 +9,10 @@ import { Choice, Note, profileOptions } from "./shared";
 import type { Data } from "./model";
 
 function BrowserLists({ data }: Readonly<{ data: Data }>) {
-  const [selected, setSelected] = useState(() => data.profiles.find((p) => data.browserLists(p))?.id);
-  const [variant, setVariant] = useState<(typeof BROWSER_LIST_VARIANTS)[number]>(BROWSER_LIST_VARIANTS[0]);
-  const profile = data.profiles.find((p) => p.id === selected) ?? data.profiles[0];
+  const [selected, setSelected] = useView("profile");
+  const [list, setList] = useView("list");
+  const variant = BROWSER_LIST_VARIANTS.find((v) => v.kind === list) ?? BROWSER_LIST_VARIANTS[0];
+  const profile = data.profiles.find((p) => p.id === selected) ?? data.profiles.find((p) => data.browserLists(p)) ?? data.profiles[0];
   if (!profile) return <p>Create a profile to get a browser list.</p>;
   const lists = data.browserLists(profile);
   return (
@@ -21,7 +22,7 @@ function BrowserLists({ data }: Readonly<{ data: Data }>) {
         {lists && (
           <fieldset className="segments" aria-label="Browser list">
             {BROWSER_LIST_VARIANTS.map((v) => (
-              <button key={v.kind} aria-pressed={variant.kind === v.kind} onClick={() => setVariant(v)} title={v.name}>
+              <button key={v.kind} aria-pressed={variant.kind === v.kind} onClick={() => setList(v === BROWSER_LIST_VARIANTS[0] ? "" : v.kind)} title={v.name}>
                 {v.kind === "all" ? "Full" : "DNS-pruned"}
               </button>
             ))}

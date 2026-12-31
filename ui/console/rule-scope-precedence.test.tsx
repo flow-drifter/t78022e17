@@ -14,10 +14,10 @@ import { QueryActions, resolvePermanentRuleDestinations } from "./query";
 import { checksFor, defaultSafety, sampleOverlaps } from "./safety";
 
 const noopGo: Go = Object.assign(() => {}, {
-  link: () => ({ href: "#", onClick: () => {} }),
+  link: () => ({ href: "#", onClick: () => {} }), list: () => {},
 });
 const noopTab: SelectTab = Object.assign(() => {}, {
-  link: () => ({ href: "#", onClick: () => {} }),
+  link: () => ({ href: "#", onClick: () => {} }), list: () => {},
 });
 
 function makeCtx(demo: Session, data: Data = demo.read(), changed = vi.fn()): DetailProps {

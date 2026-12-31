@@ -20,6 +20,7 @@ function ToastProbe() {
 
 const noopGo: Go = Object.assign(() => {}, {
   link: () => ({ href: "#", onClick: () => {} }),
+  list: () => {},
 });
 const noopTab: SelectTab = Object.assign(() => {}, {
   link: () => ({ href: "#", onClick: () => {} }),

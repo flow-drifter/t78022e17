@@ -320,16 +320,26 @@ const gapReasons = {
   unreadable: "The gateway could not read a diagnostic file.",
 };
 
-export function Diagnostics({ ctx, source = "core", search, since }: Readonly<{ ctx: Context; source?: string; search: string; since?: string }>) {
+type DiagnosticsChoice = { search?: string; logs?: string; filters?: Selections; listPage?: number };
+
+/** Its source, range, filters and page are the address's. Only Follow isn't in it. */
+export function Diagnostics({ ctx, source = "core", search, since, filters: selected = {}, page = 1, choose, openSource }: Readonly<{
+  ctx: Context;
+  source?: string;
+  search: string;
+  since?: string;
+  filters?: Selections;
+  page?: number;
+  choose: (next: DiagnosticsChoice) => void;
+  openSource: (id: string) => void;
+}>) {
   const { demo, data, go } = ctx;
   const sourceRef = useMemo(() => parseDiagSourceId(source), [source]);
   const sourceValue = diagSourceRouteId(sourceRef);
   const edge = sourceRef.kind === "edge" ? data.edges.find((e) => e.id === sourceRef.id) : undefined;
-  const [range, setRange] = useState<DiagWindow>(WINDOWS.find((w) => w === since) ?? "24h");
-  const [term, setTerm] = useState(search);
-  const [selected, setSelected] = useState<Selections>({});
+  const range: DiagWindow = WINDOWS.find((w) => w === since) ?? "24h";
   const { severity: levels = [], component: components = [] } = selected;
-  const [offset, setOffset] = useState(0);
+  const offset = (page - 1) * limit;
   const [follow, setFollow] = useState(false);
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -364,7 +374,7 @@ export function Diagnostics({ ctx, source = "core", search, since }: Readonly<{ 
     { kind: "severity", options: SEVERITIES.map((id) => ({ id, label: capitalise(id), text: id })) },
     { kind: "component", options: targets.map((id) => ({ id, label: escapeControl(id), text: id })) },
   ];
-  const needle = term.trim().toLowerCase();
+  const needle = search.trim().toLowerCase();
   const rows = records.filter(
     (l) =>
       (!levels.length || levels.includes(l.severity)) &&
@@ -379,15 +389,13 @@ export function Diagnostics({ ctx, source = "core", search, since }: Readonly<{ 
   const focusedTimeRow = activeTime.view === view ? Math.min(activeTime.row, Math.max(0, visibleRows.length - 1)) : 0;
   const setActiveTimeRow = (row: number) => setActiveTime({ view, row });
   const chosen = [...levels.map(capitalise), ...components.map(escapeControl)];
-  function clearFilters() {
-    setSelected({});
-    setOffset(0);
-  }
+  const clearFilters = () => choose({ filters: undefined });
+  const toggleFilter = (kind: FilterGroup["kind"], id: string) => choose({ filters: { ...selected, [kind]: toggle(selected[kind] ?? [], id) } });
   const scroll = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const pane = tablePane(scroll.current);
     if (pane) pane.scrollTop = 0;
-  }, [start, range, selected, term, now]);
+  }, [view, now]);
   function download() {
     // Export only the demo API’s redacted log lines, never the search or configuration.
     saveFile(
@@ -410,7 +418,7 @@ export function Diagnostics({ ctx, source = "core", search, since }: Readonly<{ 
               setFollow(next);
               if (next) {
                 setNow(Date.now());
-                setOffset(0);
+                choose({});
               }
             }}
           />
@@ -422,9 +430,8 @@ export function Diagnostics({ ctx, source = "core", search, since }: Readonly<{ 
           value={range}
           options={WINDOWS.map((w) => ({ value: w, label: diagWindowLabel(w) }))}
           onChange={(r) => {
-            setRange(r as DiagWindow);
             setNow(Date.now());
-            setOffset(0);
+            choose({ logs: r === "24h" ? undefined : r });
           }}
         />
       </div>
@@ -436,26 +443,20 @@ export function Diagnostics({ ctx, source = "core", search, since }: Readonly<{ 
             { value: "core", label: "Picket Core" },
             ...data.edges.map((e) => ({ value: diagEdgeRouteId(e.id), label: <GatewayLabel data={data} edge={e.id} /> })),
           ]}
-          onChange={(id) => go("diagnostics", id)}
+          onChange={openSource}
         />
         {!offline && (
           <>
             <ListSearch
               label="Search logs"
-              value={term}
-              onChange={(e) => {
-                setTerm(e.target.value);
-                setOffset(0);
-              }}
+              value={search}
+              onChange={(e) => choose({ search: e.target.value })}
             />
             <Pop label="Filter" triggerLabel={chosen.length ? "Filter, " + chosen.join(", ") : undefined} active={chosen.length > 0} buttonClass="tool" trigger={<Funnel size={16} />}>
               <FilterPanel
                 groups={groups}
                 selected={selected}
-                onChange={(kind, id) => {
-                  setSelected({ ...selected, [kind]: toggle(selected[kind] ?? [], id) });
-                  setOffset(0);
-                }}
+                onChange={toggleFilter}
                 clear={clearFilters}
               />
             </Pop>
@@ -480,10 +481,7 @@ export function Diagnostics({ ctx, source = "core", search, since }: Readonly<{ 
                 key={kind + id}
                 className="clear-filter"
                 aria-label={"Clear filter " + label}
-                onClick={() => {
-                  setSelected({ ...selected, [kind]: toggle(selected[kind] ?? [], id) });
-                  setOffset(0);
-                }}
+                onClick={() => toggleFilter(kind, id)}
               >
                 {label}
                 <X size={13} />
@@ -524,7 +522,7 @@ export function Diagnostics({ ctx, source = "core", search, since }: Readonly<{ 
             start={start}
             setPage={(n) => {
               setFollow(false);
-              setOffset(n);
+              choose({ listPage: n / limit + 1 });
             }}
             noun={entryNoun}
             empty={

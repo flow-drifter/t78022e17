@@ -1,6 +1,6 @@
+import { useDecisions } from "./view-state";
 import { required } from "../demo/required";
 import { timestamp, relativeTime } from "./time";
-import { useState } from "react";
 import { ChartTotal, DecisionFilters } from "./chart-filters";
 import { ArrowUpRight } from "lucide-react";
 import { AlertIcon, Activity, ChangeChart, Section } from "./shared";
@@ -56,7 +56,7 @@ function recordChanges(data: Data, range: TimeSpan) {
 }
 
 export function Overview({ data, go, range }: Readonly<{ data: Data; go: Go; range: TimeSpan }>) {
-  const [selected, setSelected] = useState<string[]>([]);
+  const [selected, setSelected] = useDecisions();
   const logs = recent(data.queries, range);
   const visible = selected.length ? logs.filter((log) => selected.includes(names[log.decision] ?? log.decision)) : logs;
   const scope = selected.length ? "decisions:" + selected.join(",") : "";

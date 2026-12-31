@@ -10,6 +10,7 @@ import { Choice, FactList, type FactRow, HeaderLink, LinkRow, Note, Section, Sta
 import { fmt, type Go } from "../../console/routes";
 import { CursorPagination, useListPage } from "../../console/table";
 import { relativeTime } from "../../console/time";
+import { useView } from "../../console/view-state";
 import { Loading } from "./loading";
 import { ReadErrorNote } from "./read-note";
 import { RecordEntry, RecordTable } from "./record-table";
@@ -115,7 +116,8 @@ function FindingDetails({ finding, bundleId, names, go }: Readonly<{ finding: Sa
 type FindingKind = "" | "warn" | "allow";
 
 function SafetyFindings({ bundleId, names, go }: Readonly<{ bundleId: string; names: Names; go: Go }>) {
-  const [kind, setKind] = useState<FindingKind>("");
+  const [finding, setFinding] = useView("finding");
+  const kind: FindingKind = finding === "warn" || finding === "allow" ? finding : "";
   const [stack, setStack] = useState<string[]>([]);
   const [expanded, setExpanded] = useState<number | null>(null);
   const top = useRef<HTMLDivElement>(null);
@@ -139,7 +141,7 @@ function SafetyFindings({ bundleId, names, go }: Readonly<{ bundleId: string; na
           label="Finding type"
           value={kind}
           onChange={(next) => {
-            setKind(next as FindingKind);
+            setFinding(next);
             setStack([]);
           }}
           options={[

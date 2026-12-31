@@ -537,7 +537,7 @@ export function LiveTrustStoreInspector({
   async function handleDelete() {
     await deleteStore.mutateAsync(storeId);
     notify("Trust store deleted");
-    go("stores");
+    go.list();
   }
 
   function renderBody() {

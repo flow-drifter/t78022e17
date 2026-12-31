@@ -93,9 +93,62 @@ export const LIVE_FILTER_KEYS = [
   "show",
   "category",
   "purpose",
+  "connection",
+  "temporary",
+  "sort",
 ] as const;
 export type LiveFilterKey = (typeof LIVE_FILTER_KEYS)[number];
 export type LiveFilters = Partial<Record<LiveFilterKey, string>>;
+
+/** Filters that only these pages know: they are neither read nor written on another. */
+const FILTER_PAGES: Partial<Record<LiveFilterKey, readonly Page[]>> = {
+  connection: ["clients"],
+  temporary: ["clients"],
+  sort: ["clients", "networks"],
+};
+
+/**
+ * What a page or a tab of the inspector shows besides the list's filters. Each address holds only what its own
+ * page and tab know, and it goes when another record opens.
+ */
+const VIEW_KEYS = {
+  overview: { Overview: ["decision"] },
+  browser: { Overview: ["profile", "list"] },
+  clients: { Activity: ["decision"] },
+  unifi: { Activity: ["traffic", "decision"] },
+  profiles: { Overview: ["decision"] },
+  feeds: { Records: ["find", "kind"], History: ["update"] },
+  providers: { Files: ["find", "status"] },
+  bundles: { Safety: ["finding"] },
+  upstreams: { Overview: ["source"] },
+  groups: { Overview: ["source"] },
+} as const satisfies Partial<Record<Page, Record<string, readonly string[]>>>;
+type TabKeys<T> = T extends unknown ? T[keyof T] : never;
+export type ViewKey = Extract<TabKeys<(typeof VIEW_KEYS)[keyof typeof VIEW_KEYS]>, readonly unknown[]>[number];
+export type ViewState = Partial<Record<ViewKey, string>>;
+
+/** Pages without records show their view themselves, the others in the inspector. */
+const PAGE_VIEWS = new Set<Page>(["overview", "browser"]);
+
+export function viewKeys(page: Page, id: string | undefined, tab = "Overview"): readonly ViewKey[] {
+  if (!id && !PAGE_VIEWS.has(page)) return [];
+  return (VIEW_KEYS as Partial<Record<Page, Partial<Record<string, readonly ViewKey[]>>>>)[page]?.[tab] ?? [];
+}
+
+export function readView(params: URLSearchParams, keys: readonly ViewKey[]): ViewState | undefined {
+  const found = keys.flatMap((key) => {
+    const value = params.get(key);
+    return value ? [[key, value]] : [];
+  });
+  return found.length > 0 ? (Object.fromEntries(found) as ViewState) : undefined;
+}
+
+export function writeView(params: URLSearchParams, keys: readonly ViewKey[], view: ViewState | undefined) {
+  for (const key of keys) {
+    const value = view?.[key];
+    if (value) params.set(key, value);
+  }
+}
 
 export type LinkProps = { href: string; onClick: MouseEventHandler<HTMLAnchorElement> };
 type Navigation<T extends unknown[]> = ((...args: T) => void) & { link: (...args: T) => LinkProps };
@@ -117,8 +170,11 @@ export type Go = Navigation<
     field?: string,
     filters?: LiveFilters,
   ]
->;
-export type SelectTab = Navigation<[tab: string]>;
+> & {
+  /** Leaves a record that was deleted for its list, as that was. Back doesn't open the record again. */
+  list: () => void;
+};
+export type SelectTab = Navigation<[tab: string, view?: ViewState]>;
 export type SelectCopy = Navigation<[recordId: string | null, replace?: boolean]>;
 
 export const groups: [string, Page[]][] = [
@@ -172,6 +228,8 @@ export const routeModes = new Map<string, string>([
   ["history", "History"],
   ["safety", "Safety"],
   ["assignments", "Assignments"],
+  // The form for a copy of the record, over its settings.
+  ["duplicate", "Duplicate"],
 ]);
 
 export const tabPaths = new Map<string, string>([...routeModes].map(([path, label]) => [label, path]));
@@ -279,6 +337,7 @@ export interface LiveRoute {
   field?: string;
   /** Undefined opens the first copy. Null is an explicit Close copy. */
   copy?: string | null;
+  view?: ViewState;
   notFound?: string;
   range?: TimeSpan;
 }
@@ -297,10 +356,20 @@ function isRangeFilterKey(key: LiveFilterKey): boolean {
   return key === "window" || key === "from" || key === "to";
 }
 
-function readLiveFilters(params: URLSearchParams, skipRangeKeys: boolean): LiveFilters | undefined {
+/** The filters that an address of the page can hold, except for those that its view uses itself. */
+function filterKeys(page: Page, view: readonly ViewKey[]): LiveFilterKey[] {
+  const timeScoped = TIME_SCOPED_PAGES.has(page);
+  return LIVE_FILTER_KEYS.filter(
+    (key) =>
+      !(timeScoped && isRangeFilterKey(key)) &&
+      (FILTER_PAGES[key]?.includes(page) ?? true) &&
+      !(view as readonly string[]).includes(key),
+  );
+}
+
+function readLiveFilters(params: URLSearchParams, keys: readonly LiveFilterKey[]): LiveFilters | undefined {
   const filters: LiveFilters = {};
-  for (const key of LIVE_FILTER_KEYS) {
-    if (skipRangeKeys && isRangeFilterKey(key)) continue;
+  for (const key of keys) {
     const value = params.get(key);
     if (value) filters[key] = value;
   }
@@ -354,13 +423,20 @@ export const PANEL_PAGES: Partial<Record<Page, readonly PanelKind[]>> = {
 };
 const LIVE_STANDALONE_FIELD_PAGES = new Set<Page>(["admin", "ca"]);
 
-function routeQueryState(page: Page, params: URLSearchParams): Pick<LiveRoute, "filters" | "range"> {
-  const timeScoped = TIME_SCOPED_PAGES.has(page);
-  const filters = readLiveFilters(params, timeScoped);
-  const range = timeScoped ? parseRangeSearchOptional(params) : undefined;
+function routeQueryState(
+  page: Page,
+  params: URLSearchParams,
+  id?: string,
+  tab?: string,
+): Pick<LiveRoute, "filters" | "range" | "view"> {
+  const keys = viewKeys(page, id, tab);
+  const filters = readLiveFilters(params, filterKeys(page, keys));
+  const range = TIME_SCOPED_PAGES.has(page) ? parseRangeSearchOptional(params) : undefined;
+  const view = readView(params, keys);
   return {
     ...(filters ? { filters } : {}),
     ...(range ? { range } : {}),
+    ...(view ? { view } : {}),
   };
 }
 
@@ -438,7 +514,7 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
     ...(field ? { field } : {}),
     ...(copy !== undefined ? { copy } : {}),
     search,
-    ...routeQueryState(page, params),
+    ...routeQueryState(page, params, id, tab),
   };
 }
 
@@ -449,18 +525,18 @@ function addressFilters(page: Page, filters: LiveFilters | undefined): LiveFilte
   return window === `${DEFAULT_PRESET_HOURS}h` ? rest : { ...rest, window };
 }
 
-function liveQueryString(page: Page, search?: string, filters?: LiveFilters, range?: TimeSpan, closed = false): string {
+function liveQueryString({ page, id, tab, search, filters, range, view }: LiveRoute, closed: boolean): string {
   const params = new URLSearchParams();
+  const keys = viewKeys(page, id, tab);
   if (search) params.set("q", search);
   if (closed) params.set("copy", "none");
   const shown = addressFilters(page, filters);
-  const timeScoped = TIME_SCOPED_PAGES.has(page);
-  for (const key of LIVE_FILTER_KEYS) {
-    if (timeScoped && isRangeFilterKey(key)) continue;
+  for (const key of filterKeys(page, keys)) {
     const value = shown?.[key];
     if (value) params.set(key, value);
   }
-  if (timeScoped && range) writeRangeSearch(params, range);
+  writeView(params, keys, view);
+  if (TIME_SCOPED_PAGES.has(page) && range) writeRangeSearch(params, range);
   const qs = readable(params.toString());
   return qs ? "?" + qs : "";
 }
@@ -506,9 +582,10 @@ function livePathSegments(
   return [path, id, mode, liveFourthSegment(page, mode, field, copy)];
 }
 
-export function livePathOf({ page, id, deviceResolveId, search, filters, tab, field, copy, range }: LiveRoute): string {
+export function livePathOf(route: LiveRoute): string {
+  const { page, id, deviceResolveId, tab, field, copy } = route;
   const closed = page === "alerts" && tab === "Recorded evidence" && copy === null;
-  const query = liveQueryString(page, search, filters, range, closed);
+  const query = liveQueryString(route, closed);
   if (deviceResolveId) {
     return `/devices/${encodeURIComponent(deviceResolveId)}` + query;
   }

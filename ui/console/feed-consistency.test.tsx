@@ -41,7 +41,7 @@ function makeCtx(params: {
   tab?: string;
   onChanged?: (msg: string) => void;
 }): DetailProps {
-  const noopGo: Go = Object.assign(() => {}, { link: noopLink });
+  const noopGo: Go = Object.assign(() => {}, { link: noopLink, list: () => {} });
   const noopTab: SelectTab = Object.assign(() => {}, { link: noopLink });
   return {
     openTrial: () => {},

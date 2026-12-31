@@ -966,7 +966,7 @@ function AlertOverview({ alert: a, ctx }: Readonly<AlertProps>) {
   const canDelete = !((late || crosscheck) && open);
   function change(action: "resolve" | "reopen" | "delete") {
     demo.updateAlert(a.id, action);
-    if (action === "delete") go("alerts");
+    if (action === "delete") go.list();
     changed(ALERT_CHANGE_MESSAGES[action]);
   }
   return (

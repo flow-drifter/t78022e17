@@ -1,6 +1,6 @@
 // Component tests for redesigned console views: Browser integration, Backup, LAN CA,
 // System status, TimePicker, draft discard prompts, and revealSetting focus handling.
-import { useRef, useState } from "react";
+import { useRef, useState, type ComponentProps } from "react";
 import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
@@ -28,8 +28,14 @@ import { ProfileLabel, TestResult } from "./shared";
 import { SystemStatus } from "./status";
 import { QueueDepthHistory } from "./status-parts";
 
+/** Diagnostics with an address around it. */
+function DiagnosticsPage(props: Pick<ComponentProps<typeof Diagnostics>, "ctx" | "source" | "search">) {
+  const [chosen, choose] = useState<Parameters<ComponentProps<typeof Diagnostics>["choose"]>[0]>({});
+  return <Diagnostics {...props} since={chosen.logs} choose={choose} openSource={() => {}} />;
+}
+
 const noopGo: Go = Object.assign(() => {}, {
-  link: () => ({ href: "#", onClick: () => {} }),
+  link: () => ({ href: "#", onClick: () => {} }), list: () => {},
 });
 
 afterEach(() => {
@@ -1104,7 +1110,7 @@ describe("chart ranges, status windows, and queue labels", () => {
       duplicate: () => ({ href: "#", onClick: () => {} }),
       healthSource: ["", () => {}],
       tab: "Overview",
-      setTab: Object.assign(() => {}, { link: () => ({ href: "#", onClick: () => {} }) }),
+      setTab: Object.assign(() => {}, { link: () => ({ href: "#", onClick: () => {} }), list: () => {} }),
       overridesOnly: false,
       toggleOverrides: () => {},
     };
@@ -1171,7 +1177,7 @@ describe("chart ranges, status windows, and queue labels", () => {
   it("exposes scoped column headers for Diagnostics time, severity, and message", () => {
     const demo = session();
     const data = demo.read();
-    render(<Diagnostics ctx={{ demo, data, changed: () => {}, go: noopGo }} search="" />);
+    render(<DiagnosticsPage ctx={{ demo, data, changed: () => {}, go: noopGo }} search="" />);
 
     const table = screen.getByRole("table", { name: "Diagnostic logs" });
     const headers = within(table).getAllByRole("columnheader");
@@ -1729,7 +1735,7 @@ describe("demo Diagnostics source identity, All kept range, offline gateway link
 
     // 1. Selecting gateway with id "core" via "edge:core" stays distinct from Core.
     const view1 = render(
-      <Diagnostics ctx={{ demo: customDemo, data, changed: () => {}, go }} source="edge:core" search="" />,
+      <DiagnosticsPage ctx={{ demo: customDemo, data, changed: () => {}, go }} source="edge:core" search="" />,
     );
     const sourceTrigger = screen.getByRole("combobox", { name: "Log source" });
     expect(sourceTrigger).toHaveTextContent("Core Gateway");
@@ -1755,7 +1761,7 @@ describe("demo Diagnostics source identity, All kept range, offline gateway link
     view1.unmount();
 
     // 2. Offline gateway links back to the gateway page as well as Core logs.
-    render(<Diagnostics ctx={{ demo: customDemo, data, changed: () => {}, go }} source="edge:e-down" search="" />);
+    render(<DiagnosticsPage ctx={{ demo: customDemo, data, changed: () => {}, go }} source="edge:e-down" search="" />);
     expect(screen.getByRole("link", { name: "Open gateway" })).toHaveAttribute("href", "#unifi/gw-down");
     expect(screen.getByRole("link", { name: "Search Core logs" })).toHaveAttribute("href", "#diagnostics/core/e-down");
   });
@@ -1792,7 +1798,7 @@ describe("input method candidate keys", () => {
       demo, data, go: noopGo, range: preset(24), tab: "Overview", nameDraft: [profile.name, () => {}],
       changed: () => {}, createDependency: () => {}, openTrial: () => {}, healthSource: ["", () => {}],
       duplicate: () => ({ href: "#", onClick: () => {} }), overridesOnly: false, toggleOverrides: () => {},
-      setTab: Object.assign(() => {}, { link: () => ({ href: "#", onClick: () => {} }) }),
+      setTab: Object.assign(() => {}, { link: () => ({ href: "#", onClick: () => {} }), list: () => {} }),
     };
     render(<RecordTitle page="profiles" id={profile.id} saved={profile.name} ctx={ctx}>{profile.name}</RecordTitle>);
     fireEvent.click(screen.getByRole("button", { name: "Rename " + profile.name }));

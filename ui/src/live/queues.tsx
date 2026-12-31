@@ -935,7 +935,7 @@ export function LiveQueueInspector({
   async function handleDelete() {
     await deleteQueue.mutateAsync(queueId);
     notify("SQS queue deleted");
-    go("queues");
+    go.list();
   }
 
   function renderBody() {

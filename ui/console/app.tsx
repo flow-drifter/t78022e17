@@ -6,6 +6,8 @@ import type { Dependency } from "./shared";
 import type { DetailProps } from "./inventory";
 import { NewEdge } from "./edges";
 import { DemoPluginUpload } from "./plugin-details";
+import { NotFoundPage } from "../src/live/resources";
+import { ViewContext } from "./view-state";
 import { NewProfile, FeedSettings, NewBundle } from "./actions";
 import {
   useCallback,
@@ -44,9 +46,13 @@ import {
   hasTable,
   link,
   navigationIndex,
+  readView,
   routeModes,
   shouldResetManageMode,
   tabPaths,
+  viewKeys,
+  writeView,
+  type ViewState,
   titles,
   type LinkProps,
 } from "./routes";
@@ -73,7 +79,10 @@ type Route = {
   tab?: string;
   overrides?: boolean;
   create?: boolean;
+  view?: ViewState;
+  notFound?: string;
 };
+const demoFilters = [...filterKinds, "quick", "decision", "exact", "provider", "served"] as const;
 // Links from a chart or an inspector and filters chosen in Queries share one route state.
 function queryScope(search: string, filters: ListFilters = {}) {
   if (search.startsWith("decisions:")) return { search: "", filters: { ...filters, decision: search.slice(10).split(",") } };
@@ -91,12 +100,24 @@ function routeField(page: string, standalone: boolean, second?: string, third?: 
   return third === "settings" ? fourth : undefined;
 }
 
-function readRouteFilters(params: URLSearchParams) {
+/** Diagnostics separates the values of a filter by commas, as the live console does. */
+const joinsFilters = (page: string) => page === "diagnostics";
+
+function readRouteFilters(page: string, params: URLSearchParams, view: readonly string[]) {
   const filters: ListFilters = {};
-  for (const key of [...filterKinds, "quick", "decision", "exact", "provider", "served"] as const) {
-    if (params.has(key)) filters[key] = params.getAll(key);
+  for (const key of demoFilters) {
+    if (!params.has(key) || view.includes(key)) continue;
+    const values = params.getAll(key);
+    filters[key] = joinsFilters(page) ? values.flatMap((value) => value.split(",")).filter(Boolean) : values;
   }
   return filters;
+}
+
+function writeRouteFilters(page: Page, params: URLSearchParams, filters: ListFilters | undefined, view: readonly string[]) {
+  for (const [kind, selected] of Object.entries(filters ?? {})) {
+    if (view.includes(kind) || !selected.length) continue;
+    for (const value of joinsFilters(page) ? [selected.join(",")] : selected) params.append(kind, value);
+  }
 }
 
 function readListPage(params: URLSearchParams) {
@@ -118,14 +139,18 @@ function readRoute(): Route {
   }
   const params = new URLSearchParams(query);
   const search = params.get("q") || "";
-  const filters = readRouteFilters(params);
+  const tab = diagEdgeId || create ? undefined : modes.get(third ?? "");
+  if (!Object.hasOwn(pages, page)) return { page: "overview", search, notFound: path };
+  const view = viewKeys(page as Page, routeId, tab);
+  const filters = readRouteFilters(page, params, view);
   return {
-    page: Object.hasOwn(pages, page) ? (page as Page) : "clients",
+    page: page as Page,
     id: routeId,
-    tab: diagEdgeId ? undefined : modes.get(third ?? ""),
+    tab,
+    view: readView(params, view),
     field,
     copy: page === "alerts" && third === "evidence" && fourth ? decodeSegment(fourth) : undefined,
-    logs: page === "diagnostics" ? params.get("range") ?? undefined : undefined,
+    logs: page === "diagnostics" ? params.get("window") ?? undefined : undefined,
     overrides: params.has("overrides"),
     listPage: readListPage(params),
     search,
@@ -143,14 +168,15 @@ function routePathSegments(route: Route, mode?: string) {
   return [route.page, route.id, mode, route.field ?? copy];
 }
 function pathOf(route: Route, period: TimeSpan, zoom?: TimeSpan) {
+  if (route.notFound !== undefined) return "#" + route.notFound;
   const { filters, page, search, listPage, tab, overrides, create } = route;
   const params = new URLSearchParams();
   if (overrides) params.set("overrides", "1");
   if (search) params.set("q", search);
-  if (route.logs) params.set("range", route.logs);
-  for (const [kind, selected] of Object.entries(filters ?? {})) {
-    for (const value of selected) params.append(kind, value);
-  }
+  if (route.logs) params.set("window", route.logs);
+  const view = viewKeys(page, route.id, tab);
+  writeRouteFilters(page, params, filters, view);
+  writeView(params, view, route.view);
   if (listPage && listPage > 1) params.set("page", String(listPage));
   if (page === "queries" || (!create && (zoom || period.hours !== 24) && activityPages.has(page))) {
     writeQueryWindow(params, period, zoom);
@@ -644,6 +670,7 @@ function WorkspacePageContent({
   setIds: (ids: string[]) => void;
 }>) {
   const { data, demo, go } = ctx;
+  if (route.notFound !== undefined) return <NotFoundPage path={"#" + route.notFound} go={go} />;
   // Only the pages with a list show it.
   const list = (
     <Collection
@@ -678,7 +705,21 @@ function WorkspacePageContent({
     case "admin":
       return <Administration key={reset} ctx={ctx} />;
     case "diagnostics":
-      return <Diagnostics key={[reset, id, search, route.logs].join("-")} ctx={ctx} source={id} search={search} since={route.logs} />;
+      return (
+        <Diagnostics
+          key={[reset, id].join("-")}
+          ctx={ctx}
+          source={id}
+          search={search}
+          since={route.logs}
+          filters={filters}
+          page={route.listPage}
+          // Another choice starts again at the first page.
+          choose={(next) => navigate({ ...route, listPage: undefined, ...next }, true)}
+          // Core's components are modules, a gateway's are its processes.
+          openSource={(next) => navigate({ ...route, id: next, filters: { ...filters, component: [] }, listPage: undefined })}
+        />
+      );
     case "ids":
       return <IdsIntegration id={id} {...ctx} />;
     case "health":
@@ -710,6 +751,7 @@ function PageHeading({
   periodHours,
   range,
   showClock,
+  notFound,
   navigate,
   applyPeriod,
   setWindow,
@@ -728,11 +770,13 @@ function PageHeading({
   periodHours?: number;
   range: TimeSpan;
   showClock: boolean;
+  notFound: boolean;
   navigate: (next: Route, replace?: boolean) => void;
   applyPeriod: (next: TimeSpan) => void;
   setWindow: (next: { period: TimeSpan; zoom?: TimeSpan }) => void;
   setFollow: (next: boolean) => void;
 }>) {
+  if (notFound) return <div className="page-heading"><h1>Page not found</h1></div>;
   // These pages have their own controls in the heading.
   if (page === "settings" || page === "diagnostics") return null;
   return (
@@ -809,8 +853,10 @@ function inspectorKeyFor(page: Page, id: string | undefined, from: string | unde
   return `${page}:${id}:${from}:${reset}:${generation}`;
 }
 
+/** Where the demo has samples of most upstreams from. */
+const HEALTH_SOURCE = "e-home";
+
 function App() {
-  const [healthSource, setHealthSource] = useState("e-home");
   const [finder, setFinder] = useState(false);
   const [mobileNav, setMobileNav] = useState(false);
   const [searchRun, setSearchRun] = useState(0);
@@ -878,10 +924,14 @@ function App() {
   const {
     tab, list, found, selected, inspectorTitle, kind, createTitle, copyFrom, draftTitle, heading,
   } = resolveRouteView(route, data);
-  const tabRoute = (nextTab: string) => ({ ...route, field: undefined, overrides: false, tab: nextTab === "Overview" ? undefined : nextTab });
-  const setTab: SelectTab = Object.assign((nextTab: string) => navigate(tabRoute(nextTab), true), {
-    link: (nextTab: string) => routeLink(tabRoute(nextTab), true),
+  const tabRoute = (nextTab: string, view?: ViewState) => ({ ...route, field: undefined, overrides: false, tab: nextTab === "Overview" ? undefined : nextTab, view: { ...route.view, ...view } });
+  const setTab: SelectTab = Object.assign((nextTab: string, view?: ViewState) => navigate(tabRoute(nextTab, view), true), {
+    link: (nextTab: string, view?: ViewState) => routeLink(tabRoute(nextTab, view), true),
   });
+  const changeView = (patch: ViewState) => {
+    const current = routeRef.current;
+    navigate({ ...current, view: { ...current.view, ...patch } }, true);
+  };
   const [reset, setReset] = useState(0);
   const [toast, setToast] = useState("");
   const [toastWarning, setToastWarning] = useState(false);
@@ -963,6 +1013,7 @@ function App() {
         const target = queryWindow(next);
         return link(pathOf(next, target.period, target.zoom), () => openDestination(next));
       },
+      list: () => navigate(dismissDestination(route), true),
     },
   );
   function notify(message: string, warning = false) {
@@ -995,6 +1046,7 @@ function App() {
       ...route,
       field: undefined,
       copy: undefined,
+      view: nextId === id ? route.view : undefined,
       create: false,
       from: undefined,
       id: nextId,
@@ -1072,7 +1124,8 @@ function App() {
   });
   const initialLoad = useRef(true);
   useEffect(() => {
-    document.title = (signedOut ? "Signed out" : pages[page]) + " · Picket";
+    const name = route.notFound === undefined ? pages[page] : "Page not found";
+    document.title = (signedOut ? "Signed out" : name) + " · Picket";
     if (panel.current) {
       panel.current.scrollTop = 0;
       if (create) panel.current.querySelector("input")?.focus();
@@ -1082,7 +1135,7 @@ function App() {
       }
     }
     initialLoad.current = false;
-  }, [id, page, signedOut, create]);
+  }, [id, page, route.notFound, signedOut, create]);
   useEffect(() => {
     if (panel.current) {
       panel.current.scrollTop = 0;
@@ -1134,7 +1187,7 @@ function App() {
       setWindow({ period: preset(period.hours ?? 24, Date.now() + 1) });
       go("profiles", profile);
     },
-    healthSource: [healthSource, setHealthSource],
+    healthSource: [route.view?.source || HEALTH_SOURCE, (source) => changeView({ source: source === HEALTH_SOURCE ? "" : source })],
     createDependency: setDependency,
     copy: route.copy,
     selectCopy: (record) => navigate({ ...route, copy: record }, true),
@@ -1153,134 +1206,137 @@ function App() {
   };
   const inspectorKey = inspectorKeyFor(page, id, route.from, reset, data);
   return (
-    <ConsoleShell
-      page={page}
-      go={go}
-      activeAlerts={active}
-      version={data.version}
-      userLabel="Admin"
-      theme={theme}
-      themeChoice={choice}
-      onThemeChange={saveTheme}
-      compact={compact}
-      onCompactChange={setCompact}
-      selected={selected}
-      onOpenFinder={() => setFinder(true)}
-      mobileNav={mobileNav}
-      onMobileNavChange={setMobileNav}
-      manageMode={manageMode}
-      onManageModeChange={setManageMode}
-      onLogOut={() => guard(() => setSignedOut(true))}
-      onSubmitCapture={() => setToast("")}
-      inspectorRef={panel}
-      toast={toast}
-      toastWarning={toastWarning}
-      topExtras={
-        <>
-          <span className="demo" title="Offline sample data. Reload to reset edits.">
-            Demo
-          </span>
-          <div className="separator" />
-        </>
-      }
-      accountMenuExtras={
-        <DemoDataMenu
-          value={dataSet}
-          load={(chosen, message) =>
-            guard(() => {
-              setFollow(false);
-              saveDataSet(chosen);
-              setDataSet(chosen);
-              const next = session(chosen);
-              const nextData = next.read();
-              setDemo(next);
-              setData(nextData);
-              setReset((v) => v + 1);
-              const overview = tabRoute("Overview");
-              const kept = !id || !hasTable(page) || keepsRecord(page, id, data, nextData);
-              navigate(kept ? overview : { ...overview, id: undefined, listPage: undefined }, true);
-              notify(message);
-            })
-          }
+    <ViewContext value={{ view: route.view, change: changeView }}>
+      <ConsoleShell
+        page={page}
+        go={go}
+        activeAlerts={active}
+        version={data.version}
+        userLabel="Admin"
+        theme={theme}
+        themeChoice={choice}
+        onThemeChange={saveTheme}
+        compact={compact}
+        onCompactChange={setCompact}
+        selected={selected}
+        onOpenFinder={() => setFinder(true)}
+        mobileNav={mobileNav}
+        onMobileNavChange={setMobileNav}
+        manageMode={manageMode}
+        onManageModeChange={setManageMode}
+        onLogOut={() => guard(() => setSignedOut(true))}
+        onSubmitCapture={() => setToast("")}
+        inspectorRef={panel}
+        toast={toast}
+        toastWarning={toastWarning}
+        topExtras={
+          <>
+            <span className="demo" title="Offline sample data. Reload to reset edits.">
+              Demo
+            </span>
+            <div className="separator" />
+          </>
+        }
+        accountMenuExtras={
+          <DemoDataMenu
+            value={dataSet}
+            load={(chosen, message) =>
+              guard(() => {
+                setFollow(false);
+                saveDataSet(chosen);
+                setDataSet(chosen);
+                const next = session(chosen);
+                const nextData = next.read();
+                setDemo(next);
+                setData(nextData);
+                setReset((v) => v + 1);
+                const overview = tabRoute("Overview");
+                const kept = !id || !hasTable(page) || keepsRecord(page, id, data, nextData);
+                navigate(kept ? overview : { ...overview, id: undefined, listPage: undefined }, true);
+                notify(message);
+              })
+            }
+          />
+        }
+        inspector={
+          selected && (
+            <aside className="inspector" tabIndex={-1} ref={panel} aria-label={create ? draftTitle : inspectorTitle}>
+              <InspectorContent
+                key={inspectorKey}
+                page={list}
+                id={id}
+                createTitle={create ? draftTitle : ""}
+                heading={heading}
+                context={ctx}
+                dismiss={dismiss}
+                filteredOut={!!found && listed?.page === page && index < 0}
+              />
+            </aside>
+          )
+        }
+        overlays={
+          <>
+            {dependency && <DependencyPanel request={dependency} context={ctx} close={() => setDependency(undefined)} />}
+            {dialog}
+            {finder && (
+              <Finder
+                data={data}
+                range={range}
+                go={go}
+                searchLink={(destPage, destSearch) => {
+                  // The search covers alerts of every status, and so does its list.
+                  const next: Route = { page: destPage, search: destSearch, filters: destPage === "alerts" ? { quick: ["All"] } : undefined };
+                  return link(pathOf(next, period, zoom), () => openDestination(next));
+                }}
+                close={() => setFinder(false)}
+              />
+            )}
+          </>
+        }
+      >
+        <PageHeading
+          page={page}
+          data={data}
+          createTitle={createTitle}
+          kind={kind}
+          createLink={routeLink({ page, search, filters: route.filters, listPage: route.listPage, create: true })}
+          following={following}
+          id={id}
+          search={search}
+          filters={route.filters}
+          listPage={route.listPage}
+          periodHours={period.hours}
+          range={range}
+          showClock={showClock}
+          notFound={route.notFound !== undefined}
+          navigate={navigate}
+          applyPeriod={applyPeriod}
+          setWindow={setWindow}
+          setFollow={setFollow}
         />
-      }
-      inspector={
-        selected && (
-          <aside className="inspector" tabIndex={-1} ref={panel} aria-label={create ? draftTitle : inspectorTitle}>
-            <InspectorContent
-              key={inspectorKey}
-              page={list}
-              id={id}
-              createTitle={create ? draftTitle : ""}
-              heading={heading}
-              context={ctx}
-              dismiss={dismiss}
-              filteredOut={!!found && listed?.page === page && index < 0}
-            />
-          </aside>
-        )
-      }
-      overlays={
-        <>
-          {dependency && <DependencyPanel request={dependency} context={ctx} close={() => setDependency(undefined)} />}
-          {dialog}
-          {finder && (
-            <Finder
-              data={data}
-              range={range}
-              go={go}
-              searchLink={(destPage, destSearch) => {
-                // The search covers alerts of every status, and so does its list.
-                const next: Route = { page: destPage, search: destSearch, filters: destPage === "alerts" ? { quick: ["All"] } : undefined };
-                return link(pathOf(next, period, zoom), () => openDestination(next));
-              }}
-              close={() => setFinder(false)}
-            />
-          )}
-        </>
-      }
-    >
-      <PageHeading
-        page={page}
-        data={data}
-        createTitle={createTitle}
-        kind={kind}
-        createLink={routeLink({ page, search, filters: route.filters, listPage: route.listPage, create: true })}
-        following={following}
-        id={id}
-        search={search}
-        filters={route.filters}
-        listPage={route.listPage}
-        periodHours={period.hours}
-        range={range}
-        showClock={showClock}
-        navigate={navigate}
-        applyPeriod={applyPeriod}
-        setWindow={setWindow}
-        setFollow={setFollow}
-      />
-      <WorkspacePageContent
-        page={page}
-        id={id}
-        search={search}
-        filters={route.filters}
-        reset={reset}
-        searchRun={searchRun}
-        ctx={ctx}
-        period={period}
-        zoom={zoom}
-        range={range}
-        following={following}
-        setFollow={setFollow}
-        setZoom={setZoom}
-        advancePeriod={advancePeriod}
-        rowRoute={rowRoute}
-        selectRow={selectRow}
-        navigate={navigate}
-        route={route}
-        setIds={setIds}
-      />
-    </ConsoleShell>
+        <WorkspacePageContent
+          page={page}
+          id={id}
+          search={search}
+          filters={route.filters}
+          reset={reset}
+          searchRun={searchRun}
+          ctx={ctx}
+          period={period}
+          zoom={zoom}
+          range={range}
+          following={following}
+          setFollow={setFollow}
+          setZoom={setZoom}
+          advancePeriod={advancePeriod}
+          rowRoute={rowRoute}
+          selectRow={selectRow}
+          navigate={navigate}
+          route={route}
+          setIds={setIds}
+        />
+      </ConsoleShell>
+    </ViewContext>
   );
 }
 createRoot(required(document.getElementById("root"), "root element")).render(<App />);

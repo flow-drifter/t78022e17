@@ -58,7 +58,9 @@ import {
   type Page,
   type SelectCopy,
   type SelectTab,
+  type ViewState,
 } from "../../console/routes";
+import { ViewContext } from "../../console/view-state";
 import { revealSetting } from "../../console/setting-focus";
 import { ConsoleShell, overlayBlocksShortcut, SignedOutFrame } from "../../console/shell";
 import { LiveAdministration } from "./administration";
@@ -633,8 +635,6 @@ function LiveInspectorContent({
   onRangeChange,
   go,
   dismiss,
-  onAlertDeleted,
-  guard,
 }: Readonly<{
   page: Page;
   id: string;
@@ -647,8 +647,6 @@ function LiveInspectorContent({
   onRangeChange: (next: TimeSpan) => void;
   go: Go;
   dismiss: () => void;
-  onAlertDeleted: () => void;
-  guard: (action: () => void) => void;
 }>) {
   switch (page) {
     case "queries":
@@ -668,7 +666,6 @@ function LiveInspectorContent({
         <LiveAlertInspector
           key={id}
           alertId={id}
-          onDeleted={onAlertDeleted}
           tab={tab}
           selectedCopy={copy}
           selectCopy={selectCopy}
@@ -716,7 +713,6 @@ function LiveInspectorContent({
           onRangeChange={onRangeChange}
           go={go}
           dismiss={dismiss}
-          guard={guard}
         />
       );
     case "bundles":
@@ -872,6 +868,8 @@ function LivePageContent({
           selectRow={selectRow("clients")}
           search={search}
           onSearchChange={onSearchChange}
+          filters={filters}
+          onRouteChange={updateRoute}
           range={range}
           onRangeChange={onRangeChange}
         />
@@ -1059,7 +1057,9 @@ function freshCarriedRange(range: TimeSpan | undefined): TimeSpan | undefined {
 }
 
 function leavesLiveEditor(current: LiveRoute, next: LiveRoute): boolean {
-  return current.page !== next.page || (current.page !== "settings" && current.id !== next.id);
+  if (current.page !== next.page || (current.page !== "settings" && current.id !== next.id)) return true;
+  // The form for a copy and the record's settings each have a draft of their own.
+  return (current.tab === "Duplicate") !== (next.tab === "Duplicate");
 }
 
 function selectedRowLink() {
@@ -1327,6 +1327,7 @@ function useLiveRouter(
 
   const applyCommittedRoute = useCallback(
     (cur: LiveRoute, next: LiveRoute, replace = false, reveal = false) => {
+      latestRouteRef.current = next;
       if (shouldResetManageMode(cur.page, next.page)) onClearManageMode();
       let nextFallback = queriesFallbackSpan;
       if (
@@ -1400,6 +1401,16 @@ function useLiveRouter(
     [route, applyCommittedRoute],
   );
 
+  // One event can change two values, before the page is drawn with the first.
+  const changeView = useCallback(
+    (patch: ViewState) => {
+      const cur = latestRouteRef.current;
+      applyCommittedRoute(cur, { ...cur, view: { ...cur.view, ...patch } }, true);
+    },
+    [applyCommittedRoute],
+  );
+  const viewRoute = useMemo(() => ({ view: route.view, change: changeView }), [route.view, changeView]);
+
   const replaceDeviceTarget = useCallback(
     (targetPage: "clients" | "unifi", targetId: string, nextRange?: TimeSpan) => {
       const carried = nextRange && nextRange.hours !== DEFAULT_PRESET_HOURS ? nextRange : undefined;
@@ -1454,37 +1465,47 @@ function useLiveRouter(
 
   const carriedRange = range.hours === DEFAULT_PRESET_HOURS ? undefined : range;
 
+  /** The form for a new record keeps its list's search and filters, for when it is cancelled. */
+  const overList = (next: LiveRoute): LiveRoute =>
+    next.page === page && next.id === CREATE_ID ? { ...next, search, filters } : next;
   const go: Go = Object.assign(
     (...args: Parameters<Go>) => {
-      const next = destination(args, freshCarriedRange(carriedRange));
+      const next = overList(destination(args, freshCarriedRange(carriedRange)));
       // A new record takes the place of its form, which Back would only open empty.
-      const created = id === CREATE_ID && next.page === page && Boolean(next.id);
+      const created = (id === CREATE_ID || route.tab === "Duplicate") && next.page === page && Boolean(next.id);
       navigate(next, created, Boolean(next.field));
       onCloseMenus();
     },
     {
       link: (...args: Parameters<Go>) => {
-        const preview = destination(args, carriedRange);
+        const preview = overList(destination(args, carriedRange));
         return link(livePathOf(preview), () => {
-          const next = destination(args, freshCarriedRange(carriedRange));
+          const next = overList(destination(args, freshCarriedRange(carriedRange)));
           navigate(next, false, Boolean(next.field));
           onCloseMenus();
         });
       },
+      // A slow deletion ends when another page may be open.
+      list: () => {
+        const { page: openPage, id: openId } = latestRouteRef.current;
+        if (openPage === page && openId === id) closeInspector(true);
+      },
     },
   );
 
+  const tabRoute = (nextTab: string, view?: ViewState): LiveRoute => ({
+    ...route,
+    field: undefined,
+    copy: undefined,
+    tab: nextTab === "Overview" ? undefined : nextTab,
+    view: view ? { ...route.view, ...view } : route.view,
+  });
   const setTab: SelectTab = Object.assign(
-    (nextTab: string) =>
-      navigate({ ...route, field: undefined, copy: undefined, tab: nextTab === "Overview" ? undefined : nextTab }, true),
+    // Back closes the form for a copy.
+    (nextTab: string, view?: ViewState) => navigate(tabRoute(nextTab, view), nextTab !== "Duplicate"),
     {
-      link: (nextTab: string) => {
-        const next = {
-          ...route,
-          field: undefined,
-          copy: undefined,
-          tab: nextTab === "Overview" ? undefined : nextTab,
-        };
+      link: (nextTab: string, view?: ViewState) => {
+        const next = tabRoute(nextTab, view);
         return link(livePathOf(next), () => navigate(next, true));
       },
     },
@@ -1532,7 +1553,9 @@ function useLiveRouter(
   };
 
   function returnToList(deleted: boolean) {
-    const list = { page, search, filters, range: route.range };
+    // After a slow deletion the list can have another search than when it began.
+    const current = latestRouteRef.current;
+    const list = { page: current.page, search: current.search, filters: current.filters, range: current.range };
     const entry = inspectorListEntry();
     if (!deleted && entry && entry.index < liveHistoryIndex && entry.path === livePathOf(list)) {
       // The discard dialog already guarded this particular traversal.
@@ -1541,7 +1564,7 @@ function useLiveRouter(
       history.go(entry.index - liveHistoryIndex);
     } else {
       // Direct links, deleted records and changed filters have no equivalent list to return to.
-      commitRoute(list, true);
+      applyCommittedRoute(current, list, true);
     }
   }
 
@@ -1556,7 +1579,8 @@ function useLiveRouter(
     page: targetPage,
     id: rowId,
     // Another row opens on the same tab, to look at one thing across several items.
-    tab: targetPage === page && id && id !== CREATE_ID ? route.tab : undefined,
+    tab: targetPage === page && id && id !== CREATE_ID && route.tab !== "Duplicate" ? route.tab : undefined,
+    view: targetPage === page && rowId === id ? route.view : undefined,
     search,
     filters: targetPage === page ? filters : undefined,
     ...(TIME_SCOPED_PAGES.has(targetPage) && route.range ? { range: route.range } : {}),
@@ -1645,10 +1669,10 @@ function useLiveRouter(
     selectCopy,
     createRoutes,
     dismissInspector: () => closeInspector(false),
-    onAlertDeleted: () => closeInspector(true),
     rowLink,
     selectRow,
     updateRoute,
+    viewRoute,
     replaceDeviceTarget,
     shortId,
   };
@@ -1919,10 +1943,10 @@ function LiveAuthenticatedShell({
     setTab,
     selectCopy,
     dismissInspector,
-    onAlertDeleted,
     rowLink,
     selectRow,
     updateRoute,
+    viewRoute,
     replaceDeviceTarget,
     shortId,
     createRoutes,
@@ -1978,21 +2002,21 @@ function LiveAuthenticatedShell({
   let inspectorContent = shortIdPanel(shortId, tab, setTab, go, dismissInspector);
   if (!inspectorContent && inspecting && id) {
     inspectorContent = (
-      <LiveInspectorContent
-        page={page}
-        id={id}
-        tab={tab}
-        copy={route.copy}
-        filters={route.filters}
-        setTab={setTab}
-        selectCopy={selectCopy}
-        range={range}
-        onRangeChange={setRange}
-        go={go}
-        dismiss={dismissInspector}
-        onAlertDeleted={onAlertDeleted}
-        guard={guard}
-      />
+      <ViewContext value={viewRoute}>
+        <LiveInspectorContent
+          page={page}
+          id={id}
+          tab={tab}
+          copy={route.copy}
+          filters={route.filters}
+          setTab={setTab}
+          selectCopy={selectCopy}
+          range={range}
+          onRangeChange={setRange}
+          go={go}
+          dismiss={dismissInspector}
+        />
+      </ViewContext>
     );
   }
 
@@ -2085,21 +2109,23 @@ function LiveAuthenticatedShell({
         <SaveDock value={dock}>
           {/* A panel opens into the console, which is there after the first render. */}
           <CreateRouteContext value={dock ? createRoutes : { ...createRoutes, kind: undefined }}>
-            <LivePageContent
-              route={route}
-              range={range}
-              queriesFallbackSpan={queriesFallbackSpan}
-              queriesFollowing={queriesFollowing}
-              onPauseQueriesFollow={pauseQueriesFollow}
-              onRangeChange={setRange}
-              onPendingRootChange={onPendingRootChange}
-              go={go}
-              rowLink={rowLink}
-              selectRow={selectRow}
-              updateRoute={updateRoute}
-              replaceDeviceTarget={replaceDeviceTarget}
-              onChangePassword={changePassword}
-            />
+            <ViewContext value={viewRoute}>
+              <LivePageContent
+                route={route}
+                range={range}
+                queriesFallbackSpan={queriesFallbackSpan}
+                queriesFollowing={queriesFollowing}
+                onPauseQueriesFollow={pauseQueriesFollow}
+                onRangeChange={setRange}
+                onPendingRootChange={onPendingRootChange}
+                go={go}
+                rowLink={rowLink}
+                selectRow={selectRow}
+                updateRoute={updateRoute}
+                replaceDeviceTarget={replaceDeviceTarget}
+                onChangePassword={changePassword}
+              />
+            </ViewContext>
           </CreateRouteContext>
         </SaveDock>
         <div className="save-dock" ref={setDock} />
