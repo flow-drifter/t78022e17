@@ -4,9 +4,14 @@
 //!
 //! - **HTTPS only,** as core's clients (security.md §4): a request for any other scheme is
 //!   refused, so a secret in a URL never goes out in clear.
+//! - **No user name or password in the URL:** such a request is refused, as by the download client.
 //! - **No redirect is followed:** a 3xx comes back as a response, so credentials never cross one.
-//! - The request's `timeout` bounds the whole exchange, body included; at most `max_body` body
-//!   bytes are read; response headers are bounded (hyper's limits, set below).
+//! - The request's `timeout` bounds the whole exchange, from finding the host's address to the end
+//!   of the body; at most `max_body` body bytes are read; response headers are bounded (hyper's
+//!   limits, set below).
+//! - **Bodies are not decoded:** every request asks for none of the codings (`Accept-Encoding:
+//!   identity`). A body that comes compressed all the same is passed on as it is, with its
+//!   `Content-Encoding`: the module says so where it reads the body, and a status keeps its meaning.
 //! - Host names resolve through the edge's own upstreams, unfiltered; IP literals are used as is.
 //! - Each lookup provider has its own client and so its own connections and TLS sessions. The
 //!   TLS configuration is built for the client's first connection, not before (#44).
@@ -312,14 +317,16 @@ impl EdgeHttpClient {
     async fn connect_direct(&self, o: &Origin, dest: &Dest, deadline: Instant) -> Result<Sender, HttpError> {
         let addrs: Vec<IpAddr> = match dest.ip {
             Some(ip) => vec![ip],
-            None => self
-                .names
-                .lookup_in(&dest.name, self.dns_group.as_deref())
-                .await
-                .map_err(|e| match e {
-                    super::lookups::ResolveError::RouteUnavailable(r) => HttpError::RouteUnavailable(r),
-                    super::lookups::ResolveError::Other(m) => HttpError::Connect(m),
-                })?,
+            None => {
+                let found = self.names.lookup_in(&dest.name, self.dns_group.as_deref());
+                tokio::time::timeout_at(deadline.into(), found)
+                    .await
+                    .map_err(|_| HttpError::Timeout)?
+                    .map_err(|e| match e {
+                        super::lookups::ResolveError::RouteUnavailable(r) => HttpError::RouteUnavailable(r),
+                        super::lookups::ResolveError::Other(m) => HttpError::Connect(m),
+                    })?
+            }
         };
         let addrs = self
             .names
@@ -482,6 +489,11 @@ impl HttpClient for EdgeHttpClient {
                 req.url.scheme()
             )));
         }
+        if !req.url.username().is_empty() || req.url.password().is_some() {
+            return Err(HttpError::Refused(
+                "the URL can't hold a user name or password; use a header with a secret".into(),
+            ));
+        }
         let (Some(host), Some(parsed)) = (req.url.host_str(), req.url.host()) else {
             return Err(HttpError::Refused("no host".into()));
         };
@@ -514,11 +526,19 @@ impl HttpClient for EdgeHttpClient {
                 b = b.header(header::HOST, &authority);
             }
             for (k, v) in req.headers.iter() {
-                if k == header::HOST || k == header::CONNECTION || k == header::TRANSFER_ENCODING {
+                if [
+                    header::HOST,
+                    header::CONNECTION,
+                    header::TRANSFER_ENCODING,
+                    header::ACCEPT_ENCODING,
+                ]
+                .contains(k)
+                {
                     continue;
                 }
                 b = b.header(k, v);
             }
+            b = b.header(header::ACCEPT_ENCODING, "identity");
             if !req.headers.contains_key(header::USER_AGENT) {
                 b = b.header(header::USER_AGENT, picket_lookup::user_agent());
             }
@@ -634,10 +654,10 @@ mod tests {
         );
     }
 
-    /// security.md §4: only HTTPS goes out, as from core's clients; a plain `http://` request
-    /// is refused before any connection.
+    /// Only HTTPS goes out, as from core's clients; a plain `http://` request is refused before any
+    /// connection, and so is a URL with a user name or a password.
     #[tokio::test]
-    async fn plain_http_is_refused() {
+    async fn plain_http_and_user_info_are_refused() {
         let c = EdgeHttpClient::new(Arc::new(UpstreamNames::detached()), None);
         for url in ["http://127.0.0.1:9/v1/x?key=k", "ftp://127.0.0.1/x"] {
             let e = c.send(request(url)).await.unwrap_err();
@@ -646,12 +666,19 @@ mod tests {
                 "{url}: {e:?}"
             );
         }
+        for url in ["https://user@127.0.0.1:9/v1/x", "https://:key@127.0.0.1:9/v1/x"] {
+            let e = c.send(request(url)).await.unwrap_err();
+            assert!(
+                matches!(&e, HttpError::Refused(m) if m.contains("user name or password")),
+                "{url}: {e:?}"
+            );
+        }
         assert_eq!(c.tls_builds(), 0, "a refused request builds no TLS configuration");
     }
 
     /// An HTTPS API at an IP literal, IPv6 included: the certificate is checked against the IP
     /// (the bracketed host text isn't a server name). Requests carry Chrome's `User-Agent`
-    /// unless the provider sets its own.
+    /// unless the provider sets its own, and always ask for an uncompressed body.
     #[tokio::test]
     async fn https_to_ip_literals_checks_the_ip_name() {
         let both: &[&[u8]] = &[b"h2", b"http/1.1"];
@@ -688,8 +715,8 @@ mod tests {
                     let Ok(tls) = acceptor.accept(c).await else {
                         continue;
                     };
-                    // Answers with the request's `User-Agent` fields, one per line, and in a header
-                    // with its version, target and `Host`.
+                    // Answers with the request's `User-Agent` fields, one per line, in a header with
+                    // its version, target and `Host`, and with its `Accept-Encoding` fields.
                     let svc =
                         hyper::service::service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
                             let agents: Vec<&[u8]> = req
@@ -701,7 +728,11 @@ mod tests {
                             let host = req.headers().get(header::HOST).map(|h| h.to_str().unwrap());
                             let line = format!("{:?} {} {host:?}", req.version(), req.uri());
                             let body = Full::new(Bytes::from(agents.join(&b'\n')));
-                            hyper::Response::builder().header("x-request", line).body(body)
+                            let mut resp = hyper::Response::builder().header("x-request", line);
+                            for coding in req.headers().get_all(header::ACCEPT_ENCODING) {
+                                resp = resp.header("x-accept-encoding", coding);
+                            }
+                            resp.body(body)
                         });
                     tokio::spawn(async move {
                         #[expect(
@@ -719,8 +750,12 @@ mod tests {
             // #44: concurrent first requests build the TLS configuration once; later ones reuse it.
             let url = format!("https://{host}:{port}/v1/x");
             let first = futures_util::future::join_all((0..8).map(|_| c.send(request(&url)))).await;
+            let codings = |r: &HttpResponse| -> Vec<http::HeaderValue> {
+                r.headers.get_all("x-accept-encoding").iter().cloned().collect()
+            };
             for r in first.into_iter().chain([c.send(request(&url)).await]) {
                 let r = r.unwrap_or_else(|e| panic!("{host}: {e:?}"));
+                assert_eq!(codings(&r), ["identity"], "{host}");
                 // One field, Chrome's, whichever major the process names now.
                 let agent = String::from_utf8_lossy(&r.body);
                 assert_eq!(r.status, 200, "{host}");
@@ -736,14 +771,17 @@ mod tests {
                 );
             }
             assert_eq!(c.tls_builds(), 1, "{host}");
-            // A provider's own `User-Agent` replaces the default.
+            // A provider's own `User-Agent` replaces the default; its `Accept-Encoding` doesn't.
             let mut own = request(&url);
             own.headers.insert(
                 header::USER_AGENT,
                 http::HeaderValue::from_static("lookup-agent/1"),
             );
+            own.headers
+                .insert(header::ACCEPT_ENCODING, http::HeaderValue::from_static("gzip"));
             let r = c.send(own).await.unwrap_or_else(|e| panic!("{host}: {e:?}"));
             assert_eq!(r.body.as_slice(), b"lookup-agent/1", "{host}");
+            assert_eq!(codings(&r), ["identity"], "{host}");
             server.abort();
         }
     }

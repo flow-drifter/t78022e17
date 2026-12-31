@@ -62,6 +62,29 @@ fn status_table() {
         matches!(v(ok(200, HTML)), Err(LookupError::Failed(_))),
         "not JSON"
     );
+    // A compressed body is named where the body is read; the other statuses keep their meaning.
+    let gzip = |status, h: &[(&str, &str)]| {
+        let h = [&[("content-encoding", "gzip")], h].concat();
+        v(Ok(MockHttp::response(status, &h, b"\x1f\x8b\x08")))
+    };
+    assert!(
+        matches!(gzip(200, &[]), Err(LookupError::Failed(e)) if e.to_string().contains("compressed body"))
+    );
+    assert!(matches!(gzip(401, &[]), Err(LookupError::InvalidCredentials(_))));
+    assert!(matches!(
+        gzip(403, &[("retry-after", "60")]),
+        Err(LookupError::Refused {
+            retry_after: Some(_),
+            ..
+        })
+    ));
+    assert_eq!(gzip(404, &[]).unwrap().verdict, Verdict::Unknown);
+    for status in [429, 503] {
+        assert!(matches!(
+            gzip(status, &[("retry-after", "60")]),
+            Err(LookupError::Rejected { retry_after: Some(_) })
+        ));
+    }
     assert!(v(ok(200, HIGH)).unwrap().detail.is_none());
     // 404: Unknown.
     assert_eq!(v(ok(404, "{}")).unwrap().verdict, Verdict::Unknown);

@@ -376,6 +376,14 @@ impl Config {
     }
 }
 
+/// Whether the body has a content coding that the client didn't undo.
+fn is_encoded(headers: &http::HeaderMap) -> bool {
+    headers
+        .get_all(http::header::CONTENT_ENCODING)
+        .iter()
+        .any(|coding| !coding.as_bytes().trim_ascii().eq_ignore_ascii_case(b"identity"))
+}
+
 /// Maps a response (or the failure to get one) to the module's result, per the status table.
 pub fn interpret(
     cfg: &Config,
@@ -406,8 +414,13 @@ pub fn interpret(
                     "response body over {MAX_BODY} bytes"
                 )));
             }
-            let doc: Value = serde_json::from_slice(&r.body)
-                .map_err(|_| LookupError::Failed(anyhow!("HTTP 200 with a body that isn't JSON")))?;
+            let doc: Value = serde_json::from_slice(&r.body).map_err(|_| {
+                LookupError::Failed(if is_encoded(&r.headers) {
+                    anyhow!("HTTP 200 with a compressed body, which wasn't asked for")
+                } else {
+                    anyhow!("HTTP 200 with a body that isn't JSON")
+                })
+            })?;
             answer(cfg.decide(&doc))
         }
         401 => Err(LookupError::InvalidCredentials(anyhow!("HTTP 401 Unauthorized"))),

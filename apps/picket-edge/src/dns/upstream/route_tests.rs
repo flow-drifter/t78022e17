@@ -886,6 +886,38 @@ async fn an_http_providers_routed_dns_group_fails_with_its_proxy_offline() {
     );
 }
 
+/// Finding an HTTP provider's address counts against the request's deadline: with upstreams that
+/// don't answer, the request times out when its own time is up, not when the lookup gives up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_http_providers_deadline_covers_finding_its_address() {
+    use picket_lookup::HttpClient as _;
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let cfg = edge_config(
+        serde_json::json!({"udp": {
+            "protocol": "udp", "ip": "127.0.0.1", "port": silent.local_addr().unwrap().port(),
+        }}),
+        serde_json::json!({"names": {"upstreams": ["udp"], "strategy": "failover"}}),
+        serde_json::json!({}),
+    );
+    let pool = pool();
+    assert!(pool.configure(&cfg).is_empty());
+    let (_resolver, names) = names(&pool);
+    let client = crate::dns::http_client::EdgeHttpClient::with_trust_store(names, None, false, None)
+        .routed(None, Some("names"));
+    let req = picket_lookup::HttpRequest {
+        method: http::Method::GET,
+        url: url::Url::parse("https://api.example/v1/x").unwrap(),
+        headers: http::HeaderMap::new(),
+        body: None,
+        timeout: Duration::from_millis(100),
+        max_body: 1 << 16,
+    };
+    assert_eq!(
+        client.send(req).await.unwrap_err(),
+        picket_lookup::HttpError::Timeout
+    );
+}
+
 /// A listener that passes each connection on to `to` once `gate` has a permit.
 async fn gated(to: SocketAddr, gate: Arc<tokio::sync::Semaphore>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
