@@ -44,6 +44,8 @@ export interface PluginEdit {
   error?: string;
   /** Only its text differs from what is saved, as while a list gets a new line. A save leaves the setting as it is. */
   same?: boolean;
+  /** What the setting is without a value of its own. */
+  inherited?: unknown;
 }
 export type PluginEdits = Readonly<Record<string, PluginEdit>>;
 
@@ -296,6 +298,13 @@ export function editOf(field: PluginField, raw: PluginRaw, inherited?: unknown):
 /** Whether `edit` stores just what is there already. */
 export const changesNothing = (edit: PluginEdit, saved: unknown) => !edit.error && sameJson(edit.value ?? null, saved ?? null);
 
+/** `value` without the entries that it only inherits: Core merges an object entry by entry, so they follow the default. */
+function ownEntries(value: unknown, inherited: unknown, stored: unknown): unknown {
+  if (!isObject(value) || !isObject(inherited)) return value;
+  const inherits = (name: string, entry: unknown) => Object.hasOwn(inherited, name) && sameJson(entry, inherited[name]) && !(isObject(stored) && Object.hasOwn(stored, name));
+  return Object.fromEntries(Object.entries(value).filter(([name, entry]) => !inherits(name, entry)));
+}
+
 /** `config` with the edits. Everything that wasn't edited stays, also what the schema doesn't know. */
 export function applyPluginEdits(config: Record<string, unknown>, edits: PluginEdits): Record<string, unknown> {
   const next = { ...config };
@@ -303,7 +312,7 @@ export function applyPluginEdits(config: Record<string, unknown>, edits: PluginE
     if (edit.error) throw new Error(edit.error);
     if (edit.same) continue;
     if (edit.value === undefined) Reflect.deleteProperty(next, key);
-    else next[key] = edit.value;
+    else next[key] = ownEntries(edit.value, edit.inherited, config[key]);
   }
   return next;
 }

@@ -254,7 +254,7 @@ function PluginSetting({ described, form }: Readonly<{ described: PluginField; f
     const same = changesNothing(next, saved);
     // A text that only reads the same stays as it is typed: "1.0" can become "1.05".
     const back = same && deepEqual(raw, rawOf(field, saved));
-    onChange({ edits: back ? others : { ...others, [key]: { ...next, same } }, reset: otherResets });
+    onChange({ edits: back ? others : { ...others, [key]: { ...next, same, inherited: baseline } }, reset: otherResets });
   }
 
   function reset() {

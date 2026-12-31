@@ -139,10 +139,15 @@ describe("a lookup provider of a plugin", () => {
     expect(screen.getByLabelText("Fields 1 name")).toHaveValue("lang");
     expect(screen.getByLabelText("Fields 1 name")).toHaveAttribute("readonly");
     expect(screen.queryByRole("button", { name: "Remove Fields 1" })).toBeNull();
-    type("Fields 1 value", "de");
-    fireEvent.click(screen.getByRole("button", { name: "Remove Fields 2" }));
+    // What it only inherits stays so.
+    type("Limits", '{"minimum": 95, "strict": true}');
+    type("Fields 2 value", "2");
     save();
-    await waitFor(() => expect(sent("PUT")[0]?.config).toEqual({ limits: { minimum: 90 }, fields: { lang: "de" } }));
+    await waitFor(() => expect(sent("PUT")[0]?.config).toEqual({ limits: { minimum: 95 }, fields: { mine: "2" } }));
+    type("Fields 1 value", "de");
+    fireEvent.click(await screen.findByRole("button", { name: "Remove Fields 2" }));
+    save();
+    await waitFor(() => expect(sent("PUT")[1]?.config).toEqual({ limits: { minimum: 90 }, fields: { lang: "de" } }));
   });
 
   it("saves and checks no edit of a setting that another build no longer has", async () => {
