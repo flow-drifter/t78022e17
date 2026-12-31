@@ -903,8 +903,13 @@ function LookupSettingsForm({
   const preview = useDebouncedLookupPreview();
   const initialDraft = useMemo(() => lookupIntentFromResolved(provider, resolved), [provider, resolved]);
   const [draftOverride, setDraftOverride] = useState<LookupIntentDraft | null>(null);
-  /** What editing began from: the stored intent, the body that saves the form unchanged, and the settings in use. */
-  const [editBase, setEditBase] = useState<{ stored: Record<string, unknown>; body: LookupProviderDef; config: Record<string, unknown> } | null>(null);
+  /** What editing began from: the stored intent, the body that saves the form unchanged, the settings in use and what they inherit. */
+  const [editBase, setEditBase] = useState<{
+    stored: Record<string, unknown>;
+    body: LookupProviderDef;
+    config: Record<string, unknown>;
+    inherited: Record<string, unknown>;
+  } | null>(null);
   const [staleEntity, setStaleEntity] = useState<StaleEntity<ResolvedView> | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState("");
@@ -919,7 +924,12 @@ function LookupSettingsForm({
 
   function beginEditIfNeeded() {
     if (draftOverride === null) {
-      setEditBase({ stored: comparableLookupStored(resolved.stored), body: buildLookupPayload(providerId, initialDraft), config });
+      setEditBase({
+        stored: comparableLookupStored(resolved.stored),
+        body: buildLookupPayload(providerId, initialDraft),
+        config,
+        inherited: inheritedConfig(resolved),
+      });
     }
     setStaleEntity(null);
     setFieldErrors({});
@@ -1075,8 +1085,8 @@ function LookupSettingsForm({
         onPatchDraft={(patch) => mutateDraft((cur) => ({ ...cur, ...patch }))}
         onTrustStoreChange={(trustStore) => mutateDraft((cur) => ({ ...cur, trustStore }))}
         onClearCachedChange={(clearCachedOnSave) => mutateDraft((cur) => ({ ...cur, clearCachedOnSave }))}
-        config={draftOverride === null ? config : (editBase?.config ?? config)}
-        inherited={inheritedConfig(activeView)}
+        config={editBase?.config ?? config}
+        inherited={editBase?.inherited ?? inheritedConfig(resolved)}
         pluginLink={pluginLink}
       />
     </InlineEdit>
