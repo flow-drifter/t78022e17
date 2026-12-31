@@ -121,6 +121,20 @@ async fn an_end_without_a_result() {
     }
 }
 
+/// The host is done with a list, and removes it, before it looks at the next one.
+#[tokio::test]
+async fn one_list_for_two_files_is_there_for_both() {
+    let bench = Bench::new(|_| Reply::ok("")).await;
+    let ctx = bench.ctx();
+    let both = check("faulty", &ctx, "one for both").await.unwrap();
+    assert_eq!(both.files.len(), 2);
+    for (file, outcome) in both.files {
+        assert_eq!(checked(outcome).1, "half a list\n", "{file}");
+    }
+    drop(ctx);
+    bench.emptied().await;
+}
+
 #[tokio::test]
 async fn something_that_is_not_a_message() {
     let bench = Bench::new(|_| Reply::ok("").held(&CancellationToken::new())).await;

@@ -1139,6 +1139,22 @@ impl StagedFile {
         moved.await.map_err(|e| e.to_string())?
     }
 
+    /// The same list for another file, as a staged file of its own: each owner stores and removes its own.
+    #[cfg(feature = "plugin")]
+    pub async fn linked(&self, ctx: &Ctx) -> Result<Self, String> {
+        let place = ctx.place();
+        let (from, to) = (self.path().to_owned(), place.path());
+        let linked = tokio::task::spawn_blocking(move || {
+            std::fs::hard_link(&from, &to).map(|()| Inner::Temp(TempFile { path: to }))
+        });
+        let linked = linked.await.map_err(|e| e.to_string())?;
+        Ok(Self {
+            inner: linked.map_err(|e| format!("a list that can't be used twice: {e}"))?,
+            room: place.space.kept(),
+            ..self.clone()
+        })
+    }
+
     pub fn blake3(&self) -> &str {
         &self.blake3
     }
