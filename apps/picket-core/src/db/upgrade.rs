@@ -725,6 +725,41 @@ CREATE TABLE settings (json TEXT NOT NULL) STRICT;
         );
     }
 
+    /// Names that wait for a lookup keep their row and its times, whatever they wait for. The step takes a
+    /// column and an index from their table.
+    // until-floor: 1.0.5
+    #[test]
+    fn names_that_wait_for_a_lookup_stay() {
+        let core = &super::super::schema::CORE;
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        super::super::schema::create(&mut c, &core.earlier(120).unwrap()).unwrap();
+        c.execute_batch(
+            r#"INSERT INTO lookup_queue(provider_id, name, reason, first_seen, attempts, next_at, context_json,
+                   trace_key, class, waiting_route) VALUES
+                 ('a', 'new.example', 'after_answer', '2026-12-31T10:00:00.000000Z', 0, '2026-12-31T10:00:00.000000Z',
+                  '{"version":1,"need":{"kind":"after_answer","due_at":"2026-12-31T10:00:00.000000Z"},"rechecks":[],"answered_at":null,"profiles":["default"],"asked":[],"retry_at":null,"last_error":null}',
+                  '0123456789abcdef0123456789abcdef', 1, 0),
+                 ('b', 'new.example', 'after_answer', '2026-12-31T10:00:00.000000Z', 0, '2026-12-31T10:00:30.000000Z',
+                  '{"version":2,"need":{"kind":"after_answer","due_at":"2026-12-31T10:00:00.000000Z"},"rechecks":[],"answered_at":null,"profiles":["default"],"asked":[],"retry_at":null,"last_error":null}',
+                  NULL, 1, 1),
+                 ('a', 'failed.example', 'retry', '2026-12-31T09:00:00.000000Z', 3, '2026-12-31T11:00:00.000000Z',
+                  '{"version":3,"need":{"kind":"retry","due_at":"2026-12-31T09:00:00.000000Z"},"rechecks":[],"answered_at":null,"profiles":["default"],"asked":[],"retry_at":"2026-12-31T11:00:00.000000Z","last_error":"HTTP 503"}',
+                  NULL, 0, 0),
+                 ('b', 'again.example', 'recheck', '2026-12-30T10:00:00.000000Z', 0, '2027-01-02T10:00:00.000000Z',
+                  '{"version":4,"need":null,"rechecks":["2027-01-02T10:00:00.000000Z"],"answered_at":"2026-12-30T10:00:00.000000Z","profiles":["default"],"asked":[],"retry_at":null,"last_error":null}',
+                  NULL, 2, 0)"#,
+        )
+        .unwrap();
+        let all =
+            "SELECT provider_id, name, reason, first_seen, attempts, next_at, context_json, trace_key, class
+                   FROM lookup_queue ORDER BY provider_id, name";
+        let before = rows(&c, all);
+        assert_eq!(before.len(), 4);
+        apply(&mut c, core).unwrap();
+        assert_eq!(rows(&c, all), before);
+    }
+
     /// The steps of the real schemas lead from one version to the next, and each makes the next schema out
     /// of an empty database. `fixtures/releases` has databases with data.
     #[test]
