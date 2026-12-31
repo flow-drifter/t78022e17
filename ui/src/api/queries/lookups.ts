@@ -20,7 +20,6 @@ export function useLookupModules(enabled = true) {
     queryKey: qk.lookupModules,
     queryFn: ({ signal }): Promise<LookupModuleInfo[]> =>
       unwrap(client.GET("/api/ui/v1/lookup-modules", { signal })),
-    staleTime: Infinity,
     enabled,
   });
 }

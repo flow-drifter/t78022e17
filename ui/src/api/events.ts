@@ -365,7 +365,7 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       inv(qk.config("feed-providers"));
       inv(["lookup-providers"]);
       inv(["allow-grants"]);
-      // An uploaded plugin raises an alert, and so does one that can't run.
+      // A plugin that can't run raises an alert.
       inv(qk.plugins);
       inv(qk.downloadModules);
       inv(qk.lookupModules);

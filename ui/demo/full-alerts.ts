@@ -1,7 +1,7 @@
 // An example of each alert kind the Basic demo shows none open of, as Core writes it.
 import minimums from "../../packaging/firmware.json" with { type: "json" };
 import { QUAD9_ID, SQS_QUEUES } from "./connections";
-import { EXAMPLE, OFFICE } from "./plugins";
+import { OFFICE } from "./plugins";
 import { required } from "./required";
 import { hex, iso, RELEASE } from "./seed";
 import { ids, mac } from "./unifi";
@@ -146,7 +146,6 @@ export function alertExamples(now: number): Record<string, AlertExample> {
     plugin_missing: plain(OFFICE, "warning", `Plugin ${OFFICE} can't run: 1 feed provider waits for it`, {
       module: OFFICE, reason: `the plugin "${OFFICE}" isn't there`, count: 1, providers: [{ id: "office-list", name: "Office list" }],
     }),
-    plugin_uploaded: plain(EXAMPLE, "warning", `Plugin ${EXAMPLE} 1.4.0 was uploaded`, { module: EXAMPLE, version: "1.4.0", file: "example_list-1.4.0" }),
     built_in_module: plain("github", "warning", "Picket's own version of github runs instead of the plugin", {
       module: "github", version: "0.0.9", file: "github-0.0.9", runs: "built_in", reason: `Picket ${RELEASE} is newer than the plugin "github" 0.0.9`,
     }),

@@ -1498,7 +1498,7 @@ async function installLiveCoreStub(
       return json(200, []);
     }
     if (apiPath === "/plugins") {
-      return json(200, { uploads_allowed: false, max_size: 209_715_200, items: [LIVE_PLUGIN] });
+      return json(200, { max_size: 209_715_200, items: [LIVE_PLUGIN] });
     }
     if (apiPath === "/plugins/office_lists/log") {
       return json(200, { lines: ["INFO office_lists: checking https://office.example/a-path-that-is-long-enough-to-wrap-in-the-panel"] });

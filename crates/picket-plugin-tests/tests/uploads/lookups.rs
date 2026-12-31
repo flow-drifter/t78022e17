@@ -49,7 +49,7 @@ impl Core {
 #[tokio::test(flavor = "multi_thread")]
 async fn upload_use_replace_and_remove() {
     let srv = server().await;
-    let c = start(options(&srv, true)).await;
+    let c = start(options(&srv)).await;
     let summary = c.upload("faulty_lookup", "1.0.0").await;
     assert_eq!(
         (&summary["kind"], &summary["module"]),
@@ -104,11 +104,11 @@ async fn upload_use_replace_and_remove() {
     until("the old file to go", async || c.files() == (1, 0)).await;
 
     // Removed: its providers wait, through a restart too.
-    let body = json!({"password": c.password, "providers": ["asked", "crash"]});
+    let body = json!({"providers": ["asked", "crash"]});
     let (status, body) = c.send(Method::DELETE, "/plugins/faulty_lookup", body).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     until("the alert", async || c.alert("plugin_missing").await).await;
-    let c = killed_and_started(c, options(&srv, true)).await;
+    let c = killed_and_started(c, options(&srv)).await;
     let removed = "the plugin \"faulty_lookup\" was removed";
     assert_eq!(c.plugin().await["waiting"], removed);
     assert!(c.test("asked").await.to_string().contains("was removed"));
@@ -142,7 +142,7 @@ async fn upload_use_replace_and_remove() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_later_download_module_of_the_same_name() {
     let srv = server().await;
-    let c = start(options(&srv, true)).await;
+    let c = start(options(&srv)).await;
     c.upload("faulty_lookup", "1.0.0").await;
     c.create("asked", json!({"test": "a.test"})).await;
     let mut list = super::provider("https://lists.example/open");
@@ -152,7 +152,7 @@ async fn a_later_download_module_of_the_same_name() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert!(c.checked_after(&Value::Null).await);
 
-    let c = changed_offline(c, options(&srv, true), |dir| {
+    let c = changed_offline(c, options(&srv), |dir| {
         sql(
             dir,
             "UPDATE plugins SET module = 'http', core_release = '0.0.1',
@@ -181,7 +181,7 @@ async fn a_later_download_module_of_the_same_name() {
     let list = c.get("/feed-providers/list").await;
     assert!(c.check().await, "the built-in module checks its list");
 
-    let body = json!({"password": c.password, "providers": ["asked"]});
+    let body = json!({"providers": ["asked"]});
     let (status, body) = c.send(Method::DELETE, "/plugins/http", body).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     assert!(c.test("asked").await.to_string().contains("was removed"));
@@ -192,7 +192,7 @@ async fn a_later_download_module_of_the_same_name() {
 #[tokio::test(flavor = "multi_thread")]
 async fn another_build_brings_its_defaults_and_refusals_for_lookups() {
     let srv = server().await;
-    let c = start(options(&srv, true)).await;
+    let c = start(options(&srv)).await;
     c.upload("faulty_lookup", "1.0.0").await;
     c.create("a", json!({"test": "a.test"})).await;
     c.create("b", json!({"strict": true})).await;
@@ -235,7 +235,7 @@ async fn another_build_brings_its_defaults_and_refusals_for_lookups() {
         assert!(body.to_string().contains(says), "{body}");
     }
     // A restart asks nothing and changes nothing.
-    let c = killed_and_started(c, options(&srv, true)).await;
+    let c = killed_and_started(c, options(&srv)).await;
     assert_eq!(c.lookup_rows().await, rows);
     assert_eq!(c.plugin().await["waiting"], Value::Null);
     assert_eq!(c.plugin().await["process"]["running"], false);
@@ -245,7 +245,7 @@ async fn another_build_brings_its_defaults_and_refusals_for_lookups() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_damaged_lookup_plugin() {
     let srv = server().await;
-    let c = start(options(&srv, true)).await;
+    let c = start(options(&srv)).await;
     c.upload("faulty_lookup", "1.0.0").await;
     c.create("asked", json!({"test": "a.test"})).await;
     c.create("crash", json!({"test": "exit.test"})).await;
@@ -278,7 +278,7 @@ async fn a_damaged_lookup_plugin() {
         Ok::<_, anyhow::Error>(db.execute("UPDATE lookup_providers SET plugin_answer_json = '{'", [])?)
     });
     assert_eq!(damage.await.unwrap(), 2);
-    let c = killed_and_started(c, options(&srv, true)).await;
+    let c = killed_and_started(c, options(&srv)).await;
     let waiting = c.plugin().await["waiting"].clone();
     assert!(waiting.as_str().unwrap().contains("damaged"), "{waiting}");
     let name = |name: &str, test: &str| {
@@ -312,7 +312,7 @@ async fn a_lookup_goes_on_while_its_plugin_is_replaced() {
         reply
     })
     .await;
-    let c = Arc::new(start(options(&srv, true)).await);
+    let c = Arc::new(start(options(&srv)).await);
     c.upload("faulty_lookup", "1.0.0").await;
     c.create("asked", json!({"test": "held.test"})).await;
     let under_way = {

@@ -12,8 +12,7 @@ use picket_lookup::plugin::{ConfigDescription, ModuleDescription, Plugin, Runner
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
-use super::switch::{Changed, Named, Said, Setting, journal, refused, settings, uploaded};
-use crate::alerts::Changes;
+use super::switch::{Changed, Named, Said, Setting, journal, refused, settings};
 use crate::config::model::{LookupProviderDef, Model};
 use crate::config::{Actor, EntityKind, live, validate};
 use crate::error::{CoreError, CoreResult};
@@ -236,16 +235,16 @@ async fn followed(state: &SharedState) {
 /// Stores the plan and changes the registry; `false`, with nothing changed, if the configuration did since.
 async fn commit(state: &SharedState, plan: Plan, upload: &Upload, actor: &Actor) -> CoreResult<bool> {
     let now = state.clock.now();
-    let (upload, actor, alerts) = (upload.clone(), actor.clone(), state.alerts.clone());
+    let (upload, actor) = (upload.clone(), actor.clone());
     let old = state.config.modules.as_of_now();
     let registry = state.config.modules.lookups.clone();
-    let (after_commit, noted) = (plan.plugin.clone(), alerts.clone());
-    let done = state
+    let after_commit = plan.plugin.clone();
+    state
         .config
         .change_settings(
             move |tx| {
                 if crate::config::store::revision(tx)? != plan.revision {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 let before = crate::config::store::load_selected(tx, None, &old).map_err(CoreError::Other)?;
                 let mut after = before.clone();
@@ -270,22 +269,16 @@ async fn commit(state: &SharedState, plan: Plan, upload: &Upload, actor: &Actor)
                 });
                 journal(tx, now, &actor, &upload.module.id, diff)?;
                 crate::config::change::bump_revision(tx)?;
-                let mut changes = Changes::default();
-                let alert = uploaded(&upload.module.id, &upload.version, &upload.file_name);
-                alerts.raise_in(tx, &alert, &mut changes)?;
-                Ok(Some(changes))
+                Ok(true)
             },
             move |done| {
-                let Some(changes) = done else { return Ok(()) };
-                let set = registry.set_plugin(after_commit).map_err(CoreError::Invalid);
-                noted.committed(changes);
-                set
+                if !*done {
+                    return Ok(());
+                }
+                registry.set_plugin(after_commit).map_err(CoreError::Invalid)
             },
         )
-        .await?;
-    let Some(changes) = done else { return Ok(false) };
-    state.alerts.announce(changes);
-    Ok(true)
+        .await
 }
 
 /// Returns the version that was there before.

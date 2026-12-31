@@ -18,7 +18,7 @@ use picket_download::{ConfigDescription, DownloadModule, Plugin, Registry, Runne
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
-use crate::alerts::{Changes, RaiseSpec, Severity};
+use crate::alerts::Changes;
 use crate::config::model::{FeedProviderDef, Model, secret_refs_in};
 use crate::config::{Actor, EntityKind, Issue, feed_live, validate};
 use crate::error::{CoreError, CoreResult};
@@ -453,8 +453,6 @@ async fn commit(
                         "blake3": upload.identity,
                     });
                     journal(tx, now, actor, module, diff)?;
-                    let alert = uploaded(module, version, &upload.file_name);
-                    alerts.raise_in(tx, &alert, &mut changes)?;
                 }
                 let actor = actor.unwrap_or_else(Actor::system);
                 store(tx, now, &actor, &before, &mut after, &plugin, changed).map_err(CoreError::Other)?;
@@ -479,16 +477,6 @@ async fn commit(
     let Some(changes) = done else { return Ok(false) };
     state.alerts.announce(changes);
     Ok(true)
-}
-
-pub(super) fn uploaded(module: &str, version: &str, file: &str) -> RaiseSpec {
-    RaiseSpec::new(
-        "plugin_uploaded",
-        Severity::Warning,
-        format!("plugin_uploaded:{module}"),
-        format!("Plugin {module} {version} was uploaded"),
-        json!({"module": module, "version": version, "file": file}),
-    )
 }
 
 /// Returns the version that was there before.

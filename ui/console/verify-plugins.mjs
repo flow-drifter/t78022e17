@@ -23,9 +23,8 @@ try {
     await panelOf(page).getByRole("combobox", { name: label, exact: true }).click();
     await page.getByRole("option", { name: option, exact: true }).click();
   }
-  async function upload(page, name, password = "example") {
+  async function upload(page, name) {
     await panelOf(page).getByLabel("Plugin file").setInputFiles(program(name));
-    await panelOf(page).getByLabel("Your password").fill(password);
     await button(page, "Upload").click();
   }
   const row = (page, name) => page.locator(".grid tbody tr").filter({ hasText: name });
@@ -45,14 +44,12 @@ try {
   await panelOf(page).getByRole("link", { name: "Open plugin" }).click();
   assert.match(page.url(), /#plugins\/office_lists/);
 
-  // Its replacement: a wrong password, an unusable file, then one that brings it back.
+  // Its replacement: an unusable file, then one that brings it back.
   await button(page, "Replace").click();
-  await upload(page, "office_lists-1.0.0", "wrong");
-  await panelOf(page).getByRole("alert").filter({ hasText: "the password is wrong" }).waitFor();
-  await panelOf(page).locator('input[type="password"]:focus').waitFor();
   await upload(page, "office_lists-broken-1.0.0");
   await panelOf(page).getByRole("progressbar").waitFor();
   await panelOf(page).getByRole("alert").filter({ hasText: "another processor" }).waitFor();
+  await panelOf(page).locator('[aria-label="Choose the plugin"]:focus').waitFor();
   await upload(page, "office_lists-0.9.1");
   await panelOf(page).getByText("Older than the installed one").waitFor();
   assert.equal(await panelOf(page).getByRole("region", { name: "Check before you install" }).evaluate((el) => el === document.activeElement), true);
@@ -68,7 +65,7 @@ try {
   await row(page, "office_lists").filter({ hasText: "1.0.0" }).filter({ hasText: "Running" }).waitFor();
   assert.equal(await panelOf(page).getByText("This plugin can't run").count(), 0);
 
-  // A new plugin, with the keyboard, and the way to the alert that it raised.
+  // A new plugin, with the keyboard.
   await page.getByRole("link", { name: "Upload plugin" }).focus();
   await page.keyboard.press("Enter");
   await upload(page, "example_list-1.4.0");
@@ -113,8 +110,6 @@ try {
   await button(page, "Remove plugin").click();
   const dialog = page.getByRole("dialog", { name: "Remove new_lists?" });
   assert.match(await dialog.innerText(), /This provider will wait[^]*New threats/);
-  assert.equal(await dialog.getByRole("button", { name: "Remove", exact: true }).isDisabled(), true);
-  await dialog.getByLabel("Your password").fill("example");
   await dialog.getByRole("button", { name: "Remove", exact: true }).click();
   await row(page, "new_lists").filter({ hasText: "was removed" }).waitFor();
   await page.locator('.navlink[href="#alerts"]').click();
@@ -134,7 +129,6 @@ try {
   await panelOf(page).getByRole("tab", { name: "Settings" }).click();
   await button(page, "Go back to the built-in version").click();
   const back = page.getByRole("dialog", { name: "Go back to the built-in version?" });
-  await back.getByLabel("Your password").fill("example");
   await back.getByRole("button", { name: "Go back", exact: true }).click();
   await row(page, "github").waitFor({ state: "detached" });
   await page.close();
@@ -161,7 +155,6 @@ try {
   await button(lookups, "Remove plugin").click();
   const removal = lookups.getByRole("dialog", { name: "Remove name_reputation?" });
   assert.match(await removal.innerText(), /These providers will wait[^]*new names aren’t looked up until then/);
-  await removal.getByLabel("Your password").fill("example");
   await removal.getByRole("button", { name: "Remove", exact: true }).click();
   await lookups.locator('.navlink[href="#alerts"]').click();
   await row(lookups, "2 lookup providers wait for it").locator("a").first().click();
@@ -185,24 +178,6 @@ try {
     }
     await phone.close();
   }
-
-  // Where uploads are off, the page says how to switch them on, and the rest still works.
-  const context = await browser.newContext({ viewport: { width: 1366, height: 850 } });
-  await context.addInitScript(() => localStorage.setItem("picket.demo.data-set", "full"));
-  const off = await context.newPage();
-  off.setDefaultTimeout(8000);
-  off.on("pageerror", (e) => errors.push(e.message));
-  await off.goto(base + "#plugins/example_list");
-  await off.getByText("Uploads are switched off", { exact: true }).waitFor();
-  assert.match(await off.locator(".command-block code").innerText(), /Environment=PICKET_ALLOW_PLUGIN_UPLOADS=1/);
-  await off.getByRole("button", { name: "Docker" }).click();
-  assert.equal(await off.locator(".command-block code").innerText(), "-e PICKET_ALLOW_PLUGIN_UPLOADS=1");
-  assert.equal(await off.getByRole("link", { name: "Upload plugin" }).count(), 0);
-  assert.equal(await button(off, "Replace").getAttribute("aria-disabled"), "true");
-  assert.match(await panelOf(off).getByRole("log").innerText(), /started, version 1\.4\.0/);
-  await panelOf(off).getByRole("tab", { name: "Settings" }).click();
-  assert.equal(await button(off, "Remove plugin").isEnabled(), true);
-  await context.close();
 
   assert.deepEqual(errors, []);
 } finally {

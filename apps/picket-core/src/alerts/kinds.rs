@@ -1121,16 +1121,6 @@ pub const KINDS: &[KindDef] = &[
         NotRaised,
     ),
     k(
-        "plugin_uploaded",
-        O,
-        H,
-        "Plugin uploaded",
-        "Somebody uploaded a plugin, a program that can do all that Picket can. If it wasn't you or somebody you know, remove it and change the password.",
-        Now("Raised by each upload that is installed."),
-        ByHand,
-        NotRaised,
-    ),
-    k(
         "built_in_module",
         O,
         H,
@@ -1888,7 +1878,7 @@ mod tests {
             .filter(|d| d.resolves == ByHand)
             .map(|d| d.kind)
             .collect();
-        assert_eq!(by_hand.len(), 23, "{by_hand:?}");
+        assert_eq!(by_hand.len(), 22, "{by_hand:?}");
     }
 
     /// Every edge condition's alert waits for its delay (`edges::status::condition_alerts`

@@ -34,13 +34,12 @@ pub fn program(name: &str, version: &str) -> Vec<u8> {
     file
 }
 
-pub fn options(srv: &TestServer, uploads: bool) -> StartOptions {
+pub fn options(srv: &TestServer) -> StartOptions {
     StartOptions {
         feed_http: picket_download::testkit::http_options(srv),
         any_port: true,
         clock_synced: Some(true),
         disk_watch: false,
-        plugin_uploads: uploads,
         ..Default::default()
     }
 }
@@ -164,7 +163,7 @@ impl Core {
     }
 
     pub async fn permit(&self) -> String {
-        let body = json!({"password": self.password, "size": 50 << 20});
+        let body = json!({"size": 50 << 20});
         let (status, body) = self.send(Method::POST, "/plugin-uploads", body).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         body["id"].as_str().unwrap().to_owned()

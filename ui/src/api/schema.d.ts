@@ -8086,10 +8086,6 @@ export type PluginList = {
      * The largest file, in bytes.
      */
     max_size: number;
-    /**
-     * Plugins may be uploaded: Core was started with `--allow-plugin-uploads`.
-     */
-    uploads_allowed: boolean;
 };
 
 /**
@@ -9685,7 +9681,6 @@ export type ReleaseState = {
  * What a removal takes.
  */
 export type Removal = {
-    password: string;
     /**
      * The ids of the providers that the person was told of: they wait from then on. Another one that uses
      * the plugin stops the removal. Not needed if the module is built in too.
@@ -12225,10 +12220,6 @@ export type UploadPermit = {
  */
 export type UploadRequest = {
     /**
-     * The password of the account that is signed in.
-     */
-    password: string;
-    /**
      * The file's size in bytes.
      */
     size: number;
@@ -13086,7 +13077,7 @@ export type ListAlertsData = {
         /**
          * An alert kind.
          */
-        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'blocked_name_reached' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_name_reader_down' | 'edge_names_skipped' | 'edge_state_not_saved' | 'edge_update_result_unread' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_bundles_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_start_fallback' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profiles_lost' | 'unifi_version_unsupported' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'edge_ap_guard_deploy_failed' | 'edge_ap_guard_left_behind' | 'guard_missing' | 'network_cleanup_failed' | 'dns_redirect_repaired' | 'temporary_allow_refused' | 'dns_redirect_exposure' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'plugin_uploaded' | 'built_in_module' | 'plugin_missing' | 'feed_down' | 'feed_files_failing' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_parser_replay' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'safety_check_incomplete' | 'lookup_provider_down' | 'lookup_provider_auth_failed' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'crosscheck_paused' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'possible_overblock' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
+        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'blocked_name_reached' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_name_reader_down' | 'edge_names_skipped' | 'edge_state_not_saved' | 'edge_update_result_unread' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_bundles_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_start_fallback' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profiles_lost' | 'unifi_version_unsupported' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'edge_ap_guard_deploy_failed' | 'edge_ap_guard_left_behind' | 'guard_missing' | 'network_cleanup_failed' | 'dns_redirect_repaired' | 'temporary_allow_refused' | 'dns_redirect_exposure' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'built_in_module' | 'plugin_missing' | 'feed_down' | 'feed_files_failing' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_parser_replay' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'safety_check_incomplete' | 'lookup_provider_down' | 'lookup_provider_auth_failed' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'crosscheck_paused' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'possible_overblock' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
         /**
          * Items per page (default 100, 1 to 500; else 400).
          */
@@ -19340,10 +19331,6 @@ export type BeginPluginUploadErrors = {
      */
     401: Error;
     /**
-     * `uploads_off`: Core wasn't started with `--allow-plugin-uploads`. `forbidden`: the password is wrong (counted toward the failed-sign-in limit).
-     */
-    403: Error;
-    /**
      * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
@@ -19351,10 +19338,6 @@ export type BeginPluginUploadErrors = {
      * `too_large`: over `max_size`.
      */
     413: Error;
-    /**
-     * `too_many_requests`: too many wrong passwords from this address; Retry-After says when to try again.
-     */
-    429: Error;
     /**
      * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
      */
@@ -19402,7 +19385,7 @@ export type CancelPluginUploadErrors = {
      */
     401: Error;
     /**
-     * `not_found`: the upload has ended: 15 minutes passed, the session or the password changed, or it was installed or dropped, or another upload began.
+     * `not_found`: the upload has ended: 15 minutes passed, the session ended (as it does when the password changes), or it was installed or dropped, or another upload began.
      */
     404: Error;
     /**
@@ -19457,7 +19440,7 @@ export type PutPluginFileErrors = {
      */
     401: Error;
     /**
-     * `not_found`: the upload has ended: 15 minutes passed, the session or the password changed, or it was installed or dropped, or another upload began.
+     * `not_found`: the upload has ended: 15 minutes passed, the session ended (as it does when the password changes), or it was installed or dropped, or another upload began.
      */
     404: Error;
     /**
@@ -19511,7 +19494,7 @@ export type InstallPluginErrors = {
      */
     401: Error;
     /**
-     * `not_found`: the upload has ended: 15 minutes passed, the session or the password changed, or it was installed or dropped, or another upload began.
+     * `not_found`: the upload has ended: 15 minutes passed, the session ended (as it does when the password changes), or it was installed or dropped, or another upload began.
      */
     404: Error;
     /**
@@ -19590,17 +19573,9 @@ export type RemovePluginErrors = {
      */
     401: Error;
     /**
-     * `forbidden`: the password is wrong (counted toward the failed-sign-in limit). Nothing changed.
-     */
-    403: Error;
-    /**
      * `in_use`: a provider that `providers` doesn't name uses it. Nothing changed. `built_in_refuses`: the built-in module refuses the settings of a provider, and why. `configuration_changed`: the secrets of a provider would go to another host than `secrets_to` says. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
-    /**
-     * `too_many_requests`: too many wrong passwords from this address; Retry-After says when to try again.
-     */
-    429: Error;
     /**
      * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
      */

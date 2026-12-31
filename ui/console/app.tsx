@@ -6,7 +6,6 @@ import type { Dependency } from "./shared";
 import type { DetailProps } from "./inventory";
 import { NewEdge } from "./edges";
 import { DemoPluginUpload } from "./plugin-details";
-import { UploadsOff } from "./plugins";
 import { NewProfile, FeedSettings, NewBundle } from "./actions";
 import {
   useCallback,
@@ -686,17 +685,6 @@ function WorkspacePageContent({
       return <SystemStatus demo={demo} data={data} range={range} onRangeChange={advancePeriod} go={go} />;
     case "overview":
       return <Overview data={data} range={range} go={go} />;
-    case "plugins":
-      return (
-        <>
-          {!data.uploadsAllowed && (
-            <div className="log-gap">
-              <UploadsOff />
-            </div>
-          )}
-          {list}
-        </>
-      );
     default:
       return list;
   }
@@ -779,8 +767,8 @@ function PageHeading({
   );
 }
 
-function createTitleOf(page: Page, kind: string | undefined, data: Data) {
-  if (page === "plugins") return data.uploadsAllowed ? "Upload plugin" : "";
+function createTitleOf(page: Page, kind: string | undefined) {
+  if (page === "plugins") return "Upload plugin";
   return kind ? "New " + kind : "";
 }
 
@@ -796,7 +784,7 @@ function resolveRouteView(route: Route, data: Data) {
     create && route.from && canDuplicate(page)
       ? data[page].find((p) => p.id === route.from && !("owner" in p && p.owner))
       : undefined;
-  const createTitle = createTitleOf(page, kind, data);
+  const createTitle = createTitleOf(page, kind);
   return {
     tab,
     list,

@@ -2242,7 +2242,6 @@ function SecurityAlertSection({
 /** The plugin that an alert is about. A failing provider's can be one in the place of a built-in module. */
 const pluginOf = (alert: Alert) =>
   recordedIdOf(alert, "plugin_missing", "module") ??
-  recordedIdOf(alert, "plugin_uploaded", "module") ??
   // Once the built-in module has taken over, there is no plugin any more.
   (asRecord(alert.details).runs === "built_in" ? undefined : recordedIdOf(alert, "built_in_module", "module")) ??
   recordedIdOf(alert, "feed_provider_down", "plugin_in_place_of");

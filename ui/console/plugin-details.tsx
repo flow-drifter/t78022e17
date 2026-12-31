@@ -5,7 +5,7 @@ import { applyPluginEdits, pluginConfigErrors, untouchedSwitches } from "../src/
 import type { DetailProps } from "./inventory";
 import type { Data } from "./model";
 import { PluginSettings, WaitingSettings, type PluginDraft, type SecretPicker } from "./plugin-form";
-import { PluginLogLines, PluginPanels, PluginUploadForm, UploadsOff, type PluginUploads } from "./plugins";
+import { PluginLogLines, PluginPanels, PluginUploadForm, type PluginUploads } from "./plugins";
 import { HeaderLink } from "./primitives";
 import { FieldError } from "./setting-focus";
 
@@ -27,22 +27,19 @@ export function DemoPluginUpload({
 }>) {
   const { demo, changed, go } = ctx;
   const { plugins } = demo;
-  if (!plugins.uploadsAllowed) return <UploadsOff />;
   const uploads: PluginUploads = {
-    begin: (password) => plugins.begin(password),
+    begin: () => plugins.begin(),
     send: (id, file, signal, onProgress) => plugins.send(id, file, signal, onProgress),
     install: (id) => {
       plugins.install(id);
       return Promise.resolve();
     },
     drop: plugins.drop,
-    wrongPassword: (e) => describe(e) === "the password is wrong",
     describe,
   };
   return (
     <PluginUploadForm
       uploads={uploads}
-      user="admin"
       maxSize={plugins.maxSize}
       replacing={replacing}
       onInstalled={({ module, version }: PluginSummary) => {
@@ -60,15 +57,13 @@ export function PluginDetails({ plugin, ctx }: Readonly<{ plugin: Data["plugins"
   return (
     <PluginPanels
       plugin={plugin}
-      uploadsAllowed={demo.plugins.uploadsAllowed}
-      user="admin"
       log={<PluginLogLines module={plugin.module} lines={demo.plugins.log(plugin.module)} />}
       tab={ctx.tab}
       setTab={ctx.setTab}
       go={go}
       renderUpload={(close) => <DemoPluginUpload ctx={ctx} replacing={plugin.module} installed={close} close={close} />}
-      remove={(password, providers) => {
-        demo.plugins.remove(password, plugin.module);
+      remove={(providers) => {
+        demo.plugins.remove(plugin.module);
         if (providers.length === 0) go("plugins");
         changed(plugin.built_in ? `Picket's own ${plugin.module} runs again` : `Removed ${plugin.module}`);
         return Promise.resolve();

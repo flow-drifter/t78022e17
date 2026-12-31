@@ -40,11 +40,11 @@ const summary = (more: Partial<PluginSummary> = {}): PluginSummary => ({
 
 const refusal = (status: number, code: string, message: string) => reply(status, { error: { code, message } });
 
-function setUp({ items = [plugin()], allowed = true, routes = [] }: { items?: PluginView[]; allowed?: boolean; routes?: Route[] } = {}) {
+function setUp({ items = [plugin()], routes = [] }: { items?: PluginView[]; routes?: Route[] } = {}) {
   const uploads = mockUploads();
   const { calls } = mockApi([
     ...routes,
-    { path: "/plugins", body: () => ({ uploads_allowed: allowed, max_size: 200 << 20, items }) },
+    { path: "/plugins", body: () => ({ max_size: 200 << 20, items }) },
     { path: /^\/plugins\/[^/]+\/log$/, body: { lines: ["INFO started", "WARN one line was left out"] } },
     { method: "POST", path: "/plugin-uploads", status: 201, body: { id: "up1", until: "2026-12-31T10:15:00Z" } },
     { method: "PUT", path: "/plugin-uploads/up1", body: summary() },
@@ -61,7 +61,6 @@ const uploadPanel = () => screen.findByRole("dialog", { name: "Upload plugin" })
 /** Fills in the form and sends it. */
 async function sendFile(panel: HTMLElement, file = FILE) {
   fireEvent.change(within(panel).getByLabelText("Plugin file"), { target: { files: [file] } });
-  fireEvent.change(within(panel).getByLabelText("Your password"), { target: { value: "the password" } });
   fireEvent.click(within(panel).getByRole("button", { name: "Upload" }));
   await waitFor(() => expect(within(panel).queryByRole("button", { name: "Upload" })).toBeNull());
 }
@@ -154,24 +153,10 @@ describe("the page Plugins", () => {
     expect(await screen.findByRole("link", { name: "Example threats" })).toHaveAttribute("href", "/feed-providers/threats");
     expect(screen.queryByRole("heading", { name: "Process" })).toBeNull();
   });
-
-  it("says how to switch uploads on while they are off, and still shows and removes plugins", async () => {
-    setUp({ allowed: false });
-    renderLive("/plugins/example_list/settings");
-    expect(await screen.findByText("Uploads are switched off")).toBeInTheDocument();
-    expect(screen.getByText(/Environment=PICKET_ALLOW_PLUGIN_UPLOADS=1/)).toHaveTextContent("systemctl restart picket-core");
-    fireEvent.click(screen.getByRole("button", { name: "Docker" }));
-    expect(screen.getByText("-e PICKET_ALLOW_PLUGIN_UPLOADS=1")).toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: "Upload plugin" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Remove plugin" })).toBeEnabled();
-    fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
-    expect(await screen.findByRole("log")).toHaveTextContent("INFO started");
-    expect(screen.getByRole("button", { name: "Replace" })).toHaveAttribute("aria-disabled", "true");
-  });
 });
 
 describe("uploading a plugin", () => {
-  it("asks for the password, shows the progress, says what changes, and installs", async () => {
+  it("shows the progress, says what changes, and installs", async () => {
     const providers = [
       { id: "a", name: "Stays" },
       { id: "b", name: "Changes" },
@@ -201,7 +186,7 @@ describe("uploading a plugin", () => {
 
     await sendFile(panel);
     const upload = await begun(uploads);
-    expect(made("POST", "/plugin-uploads")[0]?.body).toEqual({ password: "the password", size: FILE.size });
+    expect(made("POST", "/plugin-uploads")[0]?.body).toEqual({ size: FILE.size });
     expect(upload.url).toBe("/api/ui/v1/plugin-uploads/up1?file_name=example_list-1.5.0");
     expect(upload.file).toBe(FILE);
     expect(upload.headers.get("X-Picket-UI")).toBe("1");
@@ -277,7 +262,6 @@ describe("uploading a plugin", () => {
   it.each([
     [413, "too_large", "a plugin's file has at most 200 MiB"],
     [507, "no_room", "there isn't enough free space on Picket's drive for this file"],
-    [403, "uploads_off", "uploading plugins is switched off where this Picket is started"],
   ])("shows a refusal before anything is sent (%i %s)", async (status, code, message) => {
     const { uploads } = setUp({ routes: [{ method: "POST", path: "/plugin-uploads", body: () => refusal(status, code, message) }] });
     renderLive("/new/plugins");
@@ -285,33 +269,9 @@ describe("uploading a plugin", () => {
     await sendFile(panel).catch(() => undefined);
     expect(await within(panel).findByRole("alert")).toHaveTextContent(message);
     expect(uploads).toHaveLength(0);
-    // The file and the password are still there for another try.
+    // The file is still there for another try.
     expect(within(panel).getByText(/example_list-1\.5\.0/)).toBeInTheDocument();
-    expect(within(panel).getByLabelText("Your password")).toHaveValue("the password");
-  });
-
-  it("shows a wrong password at its field, empties it, and says when to try again after too many", async () => {
-    let status = 403;
-    setUp({
-      routes: [
-        {
-          method: "POST",
-          path: "/plugin-uploads",
-          headers: { "Retry-After": "120" },
-          body: () => (status === 403 ? refusal(403, "forbidden", "the password is wrong") : refusal(429, "too_many_requests", "too many wrong passwords")),
-        },
-      ],
-    });
-    renderLive("/new/plugins");
-    const panel = await uploadPanel();
-    await sendFile(panel).catch(() => undefined);
-    expect(await within(panel).findByRole("alert")).toHaveTextContent("the password is wrong");
-    const password = within(panel).getByLabelText("Your password");
-    expect(password).toHaveValue("");
-    await waitFor(() => expect(password).toHaveFocus());
-    status = 429;
-    await sendFile(panel).catch(() => undefined);
-    expect(await within(panel).findByText(/too many wrong passwords\. Try again in/)).toBeInTheDocument();
+    expect(within(panel).getByRole("region", { name: "Choose the plugin" })).toHaveFocus();
   });
 
   it.each([
@@ -328,7 +288,7 @@ describe("uploading a plugin", () => {
   });
 
   it.each([
-    [404, "not_found", "this upload has ended: start again with the password"],
+    [404, "not_found", "this upload has ended: start again"],
     [409, "configuration_changed", "the configuration kept changing while the plugin checked it: try again"],
   ])("goes back to the start when the installation is refused (%i %s)", async (status, code, message) => {
     const { uploads } = setUp({ routes: [{ method: "POST", path: "/plugin-uploads/up1/install", body: () => refusal(status, code, message) }] });
@@ -340,8 +300,7 @@ describe("uploading a plugin", () => {
     const alert = await within(panel).findByRole("alert");
     expect(alert).toHaveTextContent("Not installed");
     expect(alert).toHaveTextContent(message);
-    // The password was used up with the upload.
-    expect(within(panel).getByLabelText("Your password")).toHaveValue("");
+    expect(within(panel).getByRole("button", { name: "Upload" })).toBeEnabled();
   });
 
   it("says in plain words that a broken connection can be tried again", async () => {
@@ -440,7 +399,6 @@ describe("a plugin in the place of a built-in module", () => {
     renderLive("/plugins/github/settings");
     fireEvent.click(await screen.findByRole("button", { name: "Go back to the built-in version" }));
     const dialog = await screen.findByRole("dialog", { name: "Go back to the built-in version?" });
-    fireEvent.change(within(dialog).getByLabelText("Your password"), { target: { value: "the password" } });
     await waitFor(() => expect(dialog).toHaveTextContent("Picket’s own github, version 1.0.4, takes the place of this plugin."));
     return { made, dialog, submit: within(dialog).getByRole("button", { name: "Go back" }) };
   }
@@ -453,7 +411,7 @@ describe("a plugin in the place of a built-in module", () => {
     expect(dialog).toHaveTextContent("It is checked again with:Mode: fast → not set");
     fireEvent.click(submit);
     await waitFor(() => expect(window.location.pathname).toBe("/plugins"));
-    expect(made("DELETE", "/plugins/github")[0]?.body).toEqual({ password: "the password", providers: [], secrets_to: { threats: "lists.example" } });
+    expect(made("DELETE", "/plugins/github")[0]?.body).toEqual({ providers: [], secrets_to: { threats: "lists.example" } });
   });
 
   it("doesn't go it while the built-in module refuses a provider", async () => {
@@ -500,11 +458,9 @@ describe("removing a plugin", () => {
     renderLive("/plugins/example_list/settings");
     const dialog = await openRemoval();
     expect(dialog).toHaveTextContent("These providers will wait until the plugin is uploaded again: First, Second and Third.");
-    expect(within(dialog).getByRole("button", { name: "Remove" })).toBeDisabled();
-    fireEvent.change(within(dialog).getByLabelText("Your password"), { target: { value: "the password" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Remove example_list?" })).toBeNull());
-    expect(made("DELETE", "/plugins/example_list")[0]?.body).toEqual({ password: "the password", providers: ["a", "b", "c"], secrets_to: {} });
+    expect(made("DELETE", "/plugins/example_list")[0]?.body).toEqual({ providers: ["a", "b", "c"], secrets_to: {} });
     // Its providers wait for it, so its page stays.
     expect(window.location.pathname).toBe("/plugins/example_list/settings");
   });
@@ -512,7 +468,7 @@ describe("removing a plugin", () => {
   it("goes back to the list when nobody uses it", async () => {
     let items = [plugin({ providers: [] })];
     mockApi([
-      { path: "/plugins", body: () => ({ uploads_allowed: true, max_size: 200 << 20, items }) },
+      { path: "/plugins", body: () => ({ max_size: 200 << 20, items }) },
       {
         method: "DELETE",
         path: "/plugins/example_list",
@@ -525,7 +481,6 @@ describe("removing a plugin", () => {
     renderLive("/plugins/example_list/settings");
     const dialog = await openRemoval();
     expect(dialog).toHaveTextContent("No provider uses this plugin.");
-    fireEvent.change(within(dialog).getByLabelText("Your password"), { target: { value: "the password" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
     await waitFor(() => expect(window.location.pathname).toBe("/plugins"));
     expect(await screen.findByText(/No plugins yet\./)).toBeInTheDocument();
@@ -534,7 +489,7 @@ describe("removing a plugin", () => {
   it("shows why it was refused, and the provider that uses it by now", async () => {
     let items = [plugin()];
     mockApi([
-      { path: "/plugins", body: () => ({ uploads_allowed: true, max_size: 200 << 20, items }) },
+      { path: "/plugins", body: () => ({ max_size: 200 << 20, items }) },
       {
         method: "DELETE",
         path: "/plugins/example_list",
@@ -547,7 +502,6 @@ describe("removing a plugin", () => {
     renderLive("/plugins/example_list/settings");
     const dialog = await openRemoval();
     expect(dialog).toHaveTextContent("This provider will wait until the plugin is uploaded again: Example threats.");
-    fireEvent.change(within(dialog).getByLabelText("Your password"), { target: { value: "the password" } });
     await act(async () => {
       fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
       await Promise.resolve();

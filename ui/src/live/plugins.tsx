@@ -21,7 +21,6 @@ import {
   PluginPanels,
   PluginState,
   PluginUploadForm,
-  UploadsOff,
   type PluginUploads,
 } from "../../console/plugins";
 import { ListSearch, Note, Panels } from "../../console/primitives";
@@ -50,7 +49,6 @@ const uploads: PluginUploads = {
   },
   // Core drops it by itself after 15 minutes.
   drop: (id) => void dropPluginUpload(id).catch(() => undefined),
-  wrongPassword: (e) => e instanceof ApiError && e.status === 403 && e.code === "forbidden",
   describe: (e) => escapeControl(mapWriteError(e).message),
 };
 
@@ -69,14 +67,13 @@ function UploadForm({
   close: () => void;
 }>) {
   const qc = useQueryClient();
-  const { account, notify } = useLiveSession();
+  const { notify } = useLiveSession();
   return (
     <PluginUploadForm
       uploads={{
         ...uploads,
         install: (id) => uploads.install(id).finally(() => invalidatePlugins(qc)),
       }}
-      user={account?.user ?? "admin"}
       maxSize={maxSize}
       replacing={replacing}
       onInstalled={({ module, version }: PluginSummary) => {
@@ -89,10 +86,10 @@ function UploadForm({
   );
 }
 
-/** Opens at `/new/plugins`. */
-function NewPlugin({ allowed, maxSize, go }: Readonly<{ allowed: boolean; maxSize: number; go: Go }>) {
+/** Opens at `/new/plugins`, once the largest size of a file is known. */
+function NewPlugin({ maxSize, go }: Readonly<{ maxSize: number | undefined; go: Go }>) {
   const { open, link, close } = useCreateRoute();
-  if (!allowed) return null;
+  if (maxSize === undefined) return null;
   return (
     <>
       <a className="action primary" {...link}>
@@ -134,18 +131,11 @@ export function LivePluginsPage({
       tools={
         <>
           <ListSearch label="Search plugins" value={search} onChange={(e) => onSearchChange(e.target.value)} />
-          <NewPlugin allowed={query.data?.uploads_allowed ?? false} maxSize={query.data?.max_size ?? 0} go={go} />
+          <NewPlugin maxSize={query.data?.max_size} go={go} />
         </>
       }
       notes={
-        <>
-          <PageReadNote query={query} severity="critical" title="Could not load plugins" />
-          {query.data?.uploads_allowed === false && (
-            <div className="log-gap">
-              <UploadsOff />
-            </div>
-          )}
-        </>
+        <PageReadNote query={query} severity="critical" title="Could not load plugins" />
       }
       columns={[
         "Plugin",
@@ -205,16 +195,16 @@ export function LivePluginInspector({
   go,
   dismiss,
 }: Readonly<{ module: string; tab: string; setTab: SelectTab; go: Go; dismiss: () => void }>) {
-  const { account, notify } = useLiveSession();
+  const { notify } = useLiveSession();
   const query = usePlugins();
   const removal = useRemovePlugin(module);
   // The panel stays while the list is read again without the plugin that was removed here.
   const [removed, setRemoved] = useState(false);
   const plugin = query.data?.items.find((p) => p.module === module);
 
-  async function remove(password: string, providers: string[], secretsTo: Record<string, string> = {}) {
+  async function remove(providers: string[], secretsTo: Record<string, string> = {}) {
     try {
-      await removal.mutateAsync({ password, providers, secrets_to: secretsTo });
+      await removal.mutateAsync({ providers, secrets_to: secretsTo });
     } catch (e) {
       throw new Error(uploads.describe(e), { cause: e });
     }
@@ -237,8 +227,6 @@ export function LivePluginInspector({
       return (
         <PluginPanels
           plugin={plugin}
-          uploadsAllowed={query.data?.uploads_allowed ?? false}
-          user={account?.user ?? "admin"}
           log={plugin.set_aside ? <PluginLogLines module={module} lines={[]} /> : <PluginLog module={module} />}
           tab={tab}
           setTab={setTab}

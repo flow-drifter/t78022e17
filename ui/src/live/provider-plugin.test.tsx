@@ -267,7 +267,6 @@ describe("the way from a provider or an alert to the plugin", () => {
 
   it.each([
     ["plugin_missing", "Plugin example_list can't run", { module: "example_list", reason: "its file is damaged", count: 1, providers: [] }, "its file is damaged"],
-    ["plugin_uploaded", "Plugin example_list 1.5.0 was uploaded", { module: "example_list", version: "1.5.0", file: "example_list-1.5.0" }, "example_list-1.5.0"],
     ["built_in_module", "Plugin example_list 1.5.0 stays", { module: "example_list", version: "1.5.0", file: "example_list-1.5.0", runs: "plugin", reason: "it refuses a provider" }, "it refuses a provider"],
     ["feed_provider_down", "Feed provider List: every check is failing", { plugin_in_place_of: "example_list", last_error: "no answer" }, /open it and go back to the\s+built-in version/],
   ])("links the alert %s to the plugin", async (kind, title, details, fact) => {
@@ -297,7 +296,7 @@ describe("the way from a provider or an alert to the plugin", () => {
     mockApi([
       { path: "/alerts", body: { items: [alert], next_cursor: null } },
       { path: "/alerts/7", body: { alert, history: [] } },
-      { path: "/plugins", body: { uploads_allowed: true, max_size: 1, items: [{ module: "x", kind, version: "1.0.0", file_name: "x", size: 1, uploaded_at: "2026-12-30T10:00:00Z", removed: false, providers: [] }] } },
+      { path: "/plugins", body: { max_size: 1, items: [{ module: "x", kind, version: "1.0.0", file_name: "x", size: 1, uploaded_at: "2026-12-30T10:00:00Z", removed: false, providers: [] }] } },
       { path: "/lookup-providers", body: named },
       { path: "/feed-providers", body: named },
     ]);

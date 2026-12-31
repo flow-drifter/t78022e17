@@ -1,14 +1,13 @@
-// What both consoles show of plugins: the upload in its steps, a plugin's panel, and how to allow uploads.
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+// What both consoles show of plugins: the upload in its steps and a plugin's panel.
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Puzzle, RefreshCw, Trash2, Undo2 } from "lucide-react";
 import type { PluginGoBack, PluginSummary, PluginView } from "../src/api/types";
 import { formatBytes } from "../src/lib/format";
 import { nameAsLabel } from "../src/lib/plugin-config";
-import { ALLOW_UPLOADS_CONTAINER, ALLOW_UPLOADS_SERVICE, settingText, tooLargeText, whyWaiting } from "../src/lib/plugins";
+import { settingText, tooLargeText, whyWaiting } from "../src/lib/plugins";
 import { escapeControl } from "../src/lib/text";
 import { CreatePanel } from "../src/live/create-panel";
 import { Field } from "../src/live/field";
-import { CommandBlock, InstallationSelector } from "../src/live/offline-command";
 import {
   Action,
   FactList,
@@ -20,7 +19,6 @@ import {
   QuickActions,
   Section,
   State,
-  UnavailableAction,
 } from "./primitives";
 import type { Go, SelectTab } from "./routes";
 import { RelatedList } from "./table";
@@ -28,17 +26,13 @@ import { relativeTime, timestamp } from "./time";
 
 /** The steps of an upload, as Core takes them. A refusal is an error that says why. */
 export interface PluginUploads {
-  begin: (password: string, size: number) => Promise<{ id: string }>;
+  begin: (size: number) => Promise<{ id: string }>;
   send: (id: string, file: File, signal: AbortSignal, onProgress: (sent: number, total: number) => void) => Promise<PluginSummary>;
   install: (id: string) => Promise<unknown>;
   /** Drops what was uploaded. */
   drop: (id: string) => void;
-  /** Whether the refusal is about the password. */
-  wrongPassword: (error: unknown) => boolean;
   describe: (error: unknown) => string;
 }
-
-const OFF = "Uploads are switched off. The page Plugins says how to switch them on.";
 
 export function PluginState({ plugin }: Readonly<{ plugin: Pick<PluginView, "waiting" | "set_aside"> }>) {
   if (plugin.set_aside) return <State tone="amber">Built-in version runs</State>;
@@ -52,28 +46,6 @@ export function PluginInPlace({ module }: Readonly<{ module: string }>) {
       The plugin {escapeControl(module)} runs in the place of Picket&rsquo;s own version. If it is at fault, open it and go back to the
       built-in version. Until then the feeds keep their last version.
     </p>
-  );
-}
-
-/** Says how to switch uploads on, which can't be done in the console. */
-export function UploadsOff() {
-  const [container, setContainer] = useState(false);
-  return (
-    <Note title="Uploads are switched off">
-      <p>Plugins that are installed keep running. To upload one, switch uploads on where Picket is started:</p>
-      <InstallationSelector container={container} onSelectContainer={setContainer} />
-      {container ? (
-        <>
-          <p>Add this option to the <code>docker run</code> command. Then create the container again with it.</p>
-          <CommandBlock label="Copy the Docker option" value={ALLOW_UPLOADS_CONTAINER} />
-        </>
-      ) : (
-        <>
-          <p>Run this on the machine that Picket runs on. It adds the setting to the service and restarts it.</p>
-          <CommandBlock label="Copy the Systemd commands" value={ALLOW_UPLOADS_SERVICE} />
-        </>
-      )}
-    </Note>
   );
 }
 
@@ -215,23 +187,7 @@ function SummaryView({ summary, replacing }: Readonly<{ summary: PluginSummary; 
   );
 }
 
-function ChooseFile({
-  file,
-  password,
-  user,
-  passwordError,
-  passwordInput,
-  onFile,
-  onPassword,
-}: Readonly<{
-  file: File | undefined;
-  password: string;
-  user: string;
-  passwordError: string;
-  passwordInput: RefObject<HTMLInputElement | null>;
-  onFile: (file: File | undefined) => void;
-  onPassword: (password: string) => void;
-}>) {
+function ChooseFile({ file, onFile }: Readonly<{ file: File | undefined; onFile: (file: File | undefined) => void }>) {
   return (
     <>
       <p>A plugin can do everything that Picket can. Only upload a file that you trust.</p>
@@ -243,24 +199,6 @@ function ChooseFile({
           {escapeControl(file.name)} · {formatBytes(file.size)}
         </p>
       )}
-      <PasswordField user={user} value={password} error={passwordError} input={passwordInput} onChange={onPassword} />
-    </>
-  );
-}
-
-function PasswordField({
-  user,
-  value,
-  error,
-  input,
-  onChange,
-}: Readonly<{ user: string; value: string; error?: string; input?: RefObject<HTMLInputElement | null>; onChange: (next: string) => void }>) {
-  return (
-    <>
-      <input type="text" name="username" autoComplete="username" value={user} readOnly className="sr" tabIndex={-1} aria-hidden="true" />
-      <Field label="Your password" error={error}>
-        <input ref={input} type="password" autoComplete="current-password" value={value} onChange={(e) => onChange(e.target.value)} />
-      </Field>
     </>
   );
 }
@@ -280,17 +218,15 @@ function submitLabel(step: Step): string {
   return step.at === "installing" ? "Installing…" : "Install";
 }
 
-/** Uploads a plugin: the file and the password, then what it is and changes, then the installation. */
+/** Uploads a plugin: the file, then what it is and changes, then the installation. */
 export function PluginUploadForm({
   uploads,
-  user,
   maxSize,
   replacing,
   onInstalled,
   close,
 }: Readonly<{
   uploads: PluginUploads;
-  user: string;
   maxSize: number;
   /** The plugin that this was opened from. The file decides which one is replaced. */
   replacing?: string;
@@ -298,11 +234,8 @@ export function PluginUploadForm({
   close: () => void;
 }>) {
   const [file, setFile] = useState<File>();
-  const [password, setPassword] = useState("");
   const [step, setStep] = useState<Step>({ at: "choose" });
   const [error, setError] = useState({ title: "Not uploaded", text: "" });
-  const [passwordError, setPasswordError] = useState("");
-  const passwordInput = useRef<HTMLInputElement>(null);
   const heading = useRef<HTMLDivElement>(null);
   /** The upload that Core holds, or that is on its way. It is dropped when the user leaves. */
   const running = useRef<{ stop: AbortController; id?: string } | null>(null);
@@ -326,27 +259,21 @@ export function PluginUploadForm({
     };
   }, []);
 
-  // Each step takes the place of the one before, with its controls, so the focus goes to the new one: to its
-  // password, if that was refused.
+  // Each step takes the place of the one before, with its controls, so the focus goes to the new one.
   const at = step.at === "installing" ? "confirm" : step.at;
   const shown = useRef(at);
   useEffect(() => {
     if (shown.current === at) return;
     shown.current = at;
-    (passwordError ? passwordInput : heading).current?.focus();
-  }, [at, passwordError]);
+    heading.current?.focus();
+  }, [at]);
 
   const clearError = () => setError({ title: "Not uploaded", text: "" });
 
   function refused(e: unknown, title = "Not uploaded") {
     running.current = null;
     setStep({ at: "choose" });
-    if (uploads.wrongPassword(e)) {
-      setPassword("");
-      setPasswordError(uploads.describe(e));
-    } else {
-      setError({ title, text: uploads.describe(e) });
-    }
+    setError({ title, text: uploads.describe(e) });
   }
 
   async function upload(chosen: File) {
@@ -355,7 +282,7 @@ export function PluginUploadForm({
     const current = () => running.current === run;
     setStep({ at: "sending", sent: 0, total: chosen.size });
     try {
-      const { id } = await uploads.begin(password, chosen.size);
+      const { id } = await uploads.begin(chosen.size);
       if (!current()) {
         uploads.drop(id);
         return;
@@ -365,7 +292,6 @@ export function PluginUploadForm({
         if (current()) setStep({ at: "sending", sent, total });
       });
       if (!current()) return;
-      setPassword("");
       if (summary.already_installed) {
         running.current = null;
         setStep({ at: "nothing", summary });
@@ -396,13 +322,11 @@ export function PluginUploadForm({
 
   function submit() {
     clearError();
-    setPasswordError("");
     if (step.at === "nothing") close();
     else if (step.at === "confirm") void install(step.id, step.summary);
     else if (step.at === "choose") {
       if (!file) throw new Error("Choose the plugin’s file.");
       if (file.size > maxSize) throw new Error(tooLargeText(maxSize));
-      if (!password) throw new Error("Enter your password.");
       void upload(file);
     }
   }
@@ -419,7 +343,7 @@ export function PluginUploadForm({
   return (
     <InlineEdit
       dirty
-      unsaved={step.at === "sending" || step.at === "confirm" || (step.at === "choose" && (file !== undefined || password !== ""))}
+      unsaved={step.at === "sending" || step.at === "confirm" || (step.at === "choose" && file !== undefined)}
       submit={submitLabel(step)}
       submitDisabled={step.at === "sending" || step.at === "installing"}
       saving={step.at === "installing"}
@@ -435,17 +359,9 @@ export function PluginUploadForm({
           {step.at === "choose" && (
             <ChooseFile
               file={file}
-              password={password}
-              user={user}
-              passwordError={passwordError}
-              passwordInput={passwordInput}
               onFile={(next) => {
                 setFile(next);
                 clearError();
-              }}
-              onPassword={(next) => {
-                setPassword(next);
-                setPasswordError("");
               }}
             />
           )}
@@ -489,10 +405,8 @@ function RemovePlugin({
   module,
   kind,
   providers,
-  user,
   remove,
-}: Readonly<{ module: string; kind: PluginView["kind"]; providers: readonly Named[]; user: string; remove: (password: string, providers: string[]) => Promise<void> }>) {
-  const [password, setPassword] = useState("");
+}: Readonly<{ module: string; kind: PluginView["kind"]; providers: readonly Named[]; remove: (providers: string[]) => Promise<void> }>) {
   return (
     <div className="delete-row">
       <Action
@@ -502,9 +416,7 @@ function RemovePlugin({
         label="Remove plugin"
         title={`Remove ${escapeControl(module)}?`}
         submit="Remove"
-        submitDisabled={!password}
-        onOpenChange={() => setPassword("")}
-        apply={() => remove(password, providers.map((p) => p.id))}
+        apply={() => remove(providers.map((p) => p.id))}
       >
         {providers.length > 0 ? (
           <p>
@@ -515,7 +427,6 @@ function RemovePlugin({
         ) : (
           <p>No provider uses this plugin.</p>
         )}
-        <PasswordField user={user} value={password} onChange={setPassword} />
       </Action>
     </div>
   );
@@ -524,18 +435,15 @@ function RemovePlugin({
 /** Back to the module that Picket has itself. It says what that changes, and whether it can. */
 function GoBackToBuiltIn({
   module,
-  user,
   lookBack,
   remove,
-}: Readonly<{ module: string; user: string; lookBack: () => Promise<PluginGoBack>; remove: (password: string, secretsTo: Record<string, string>) => Promise<void> }>) {
-  const [password, setPassword] = useState("");
+}: Readonly<{ module: string; lookBack: () => Promise<PluginGoBack>; remove: (secretsTo: Record<string, string>) => Promise<void> }>) {
   const [effect, setEffect] = useState<PluginGoBack | Error>();
   const asked = useRef(0);
   const look = effect instanceof Error ? undefined : effect;
   const refused = look?.refused[0];
 
   function opened(open: boolean) {
-    setPassword("");
     setEffect(undefined);
     const now = ++asked.current;
     if (!open) return;
@@ -554,10 +462,10 @@ function GoBackToBuiltIn({
         label="Go back to the built-in version"
         title="Go back to the built-in version?"
         submit="Go back"
-        submitDisabled={!password || !look || refused !== undefined}
+        submitDisabled={!look || refused !== undefined}
         onOpenChange={opened}
         // Those of which the note below tells.
-        apply={() => remove(password, Object.fromEntries((look?.moved ?? []).filter((p) => p.secrets.length > 0).map((p) => [p.id, p.to])))}
+        apply={() => remove(Object.fromEntries((look?.moved ?? []).filter((p) => p.secrets.length > 0).map((p) => [p.id, p.to])))}
       >
         <p>
           Picket&rsquo;s own {escapeControl(module)}{look && <>, version {escapeControl(look.version)},</>} takes the place of this plugin. The
@@ -578,7 +486,6 @@ function GoBackToBuiltIn({
             {(look.changed.length > 0 || look.moved.length > 0) && <ProviderEffects summary={look} />}
           </>
         )}
-        <PasswordField user={user} value={password} onChange={setPassword} />
       </Action>
     </div>
   );
@@ -620,8 +527,6 @@ function ProcessSection({ process, waiting }: Readonly<{ process: NonNullable<Pl
 /** A plugin's panel. `log` shows its last lines. */
 export function PluginPanels({
   plugin,
-  uploadsAllowed,
-  user,
   log,
   tab,
   setTab,
@@ -631,15 +536,13 @@ export function PluginPanels({
   lookBack,
 }: Readonly<{
   plugin: PluginView;
-  uploadsAllowed: boolean;
-  user: string;
   log: ReactNode;
   tab: string;
   setTab: SelectTab;
   go: Go;
   /** The form of an upload that replaces this plugin. */
   renderUpload: (close: () => void) => ReactNode;
-  remove: (password: string, providers: string[], secretsTo?: Record<string, string>) => Promise<void>;
+  remove: (providers: string[], secretsTo?: Record<string, string>) => Promise<void>;
   /** What going back to the built-in module does, for a plugin with the name of one. */
   lookBack: () => Promise<PluginGoBack>;
 }>) {
@@ -667,13 +570,7 @@ export function PluginPanels({
                 </Note>
               )}
               <QuickActions>
-                {uploadsAllowed ? (
-                  <ReplacePlugin module={module}>{renderUpload}</ReplacePlugin>
-                ) : (
-                  <UnavailableAction reason={OFF}>
-                    <RefreshCw /> Replace
-                  </UnavailableAction>
-                )}
+                <ReplacePlugin module={module}>{renderUpload}</ReplacePlugin>
               </QuickActions>
               <Section title="Providers that use it">
                 {providers.length === 0 && <p>No provider uses this plugin.</p>}
@@ -712,9 +609,9 @@ export function PluginPanels({
                 />
               </Section>
               {plugin.built_in ? (
-                <GoBackToBuiltIn module={module} user={user} lookBack={lookBack} remove={(password, secretsTo) => remove(password, [], secretsTo)} />
+                <GoBackToBuiltIn module={module} lookBack={lookBack} remove={(secretsTo) => remove([], secretsTo)} />
               ) : (
-                !plugin.removed && <RemovePlugin module={module} kind={kind} providers={providers} user={user} remove={remove} />
+                !plugin.removed && <RemovePlugin module={module} kind={kind} providers={providers} remove={remove} />
               )}
             </>
           ),

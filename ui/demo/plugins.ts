@@ -95,7 +95,7 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /** `providersOf` names the providers of a module as they are then. */
-export function demoPlugins(now: number, uploadsAllowed: boolean, providersOf: (module: string) => Named[]) {
+export function demoPlugins(now: number, providersOf: (module: string) => Named[]) {
   let stored = seeded(now);
   const logs = new Map([[EXAMPLE, LOG]]);
   const uploads = new Map<string, PluginSummary>();
@@ -121,14 +121,12 @@ export function demoPlugins(now: number, uploadsAllowed: boolean, providersOf: (
   }
 
   return {
-    uploadsAllowed,
     maxSize: MAX_SIZE,
     schema: (module: string) => (find(module)?.kind === "lookup" ? LOOKUP_SCHEMA : SCHEMA),
     list: (): PluginView[] => stored.map((p) => ({ ...p, providers: providersOf(p.module) })),
     waiting: (module: string) => find(module)?.waiting ?? null,
     log: (module: string) => logs.get(module) ?? [],
-    begin(password: string) {
-      if (password === "wrong") return Promise.reject(new Error("the password is wrong"));
+    begin() {
       const id = `upload-${++next}`;
       return Promise.resolve({ id });
     },
@@ -156,8 +154,7 @@ export function demoPlugins(now: number, uploadsAllowed: boolean, providersOf: (
     drop: (id: string) => {
       uploads.delete(id);
     },
-    remove(password: string, module: string) {
-      if (password === "wrong") throw new Error("the password is wrong");
+    remove(module: string) {
       logs.delete(module);
       if (builtIn(module) || providersOf(module).length === 0) stored = stored.filter((p) => p.module !== module);
       else stored = stored.map((p) => (p.module === module ? { ...p, waiting: `the plugin "${module}" was removed`, removed: true, last_error: null, process: null } : p));

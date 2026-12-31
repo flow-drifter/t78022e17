@@ -6,6 +6,7 @@ mod instance;
 #[path = "uploads/lookups.rs"]
 mod lookups;
 
+use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,18 +14,17 @@ use instance::{
     Core, answer, changed_offline, killed_and_started, options, program, provider, server, session, sql,
     start, until,
 };
+use reqwest::header::HeaderName;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+
+const PICKET_UI: HeaderName = HeaderName::from_static("x-picket-ui");
 
 #[tokio::test(flavor = "multi_thread")]
 async fn upload_use_replace_remove_and_upload_again() {
     let srv = server().await;
-    let c = start(options(&srv, true)).await;
-    let empty = c.get("/plugins").await;
-    assert_eq!(
-        (&empty["uploads_allowed"], &empty["items"]),
-        (&json!(true), &json!([]))
-    );
+    let c = start(options(&srv)).await;
+    assert_eq!(c.get("/plugins").await["items"], json!([]));
     let summary = c.upload("example_list", "1.0.0").await;
     assert_eq!(
         (&summary["module"], &summary["version"]),
@@ -100,18 +100,18 @@ async fn upload_use_replace_remove_and_upload_again() {
     until("the old file to go", async || c.files() == (1, 0)).await;
 
     // Removed: the provider waits, through a restart too, until it is uploaded again.
-    let body = json!({"password": c.password});
+    let body = json!({});
     let (status, body) = c.send(Method::DELETE, "/plugins/example_list", body).await;
     assert_eq!(
         (status, &body["error"]["code"]),
         (StatusCode::CONFLICT, &json!("in_use")),
         "{body}"
     );
-    let body = json!({"password": c.password, "providers": ["list"]});
+    let body = json!({"providers": ["list"]});
     let (status, body) = c.send(Method::DELETE, "/plugins/example_list", body).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     until("the file to go", async || c.files().0 == 0).await;
-    let c = killed_and_started(c, options(&srv, true)).await;
+    let c = killed_and_started(c, options(&srv)).await;
     assert_eq!(
         c.plugin().await["waiting"],
         "the plugin \"example_list\" was removed"
@@ -134,9 +134,9 @@ async fn upload_use_replace_remove_and_upload_again() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn installed_plugins_run_on_without_the_option() {
+async fn a_removed_plugin_goes_with_its_last_provider() {
     let srv = server().await;
-    let c = start(options(&srv, true)).await;
+    let c = start(options(&srv)).await;
     c.upload("example_list", "1.0.0").await;
     let (status, body) = c
         .send(
@@ -150,23 +150,8 @@ async fn installed_plugins_run_on_without_the_option() {
         !c.state.feeds.is_checking("list") && c.state.feeds.last_check("list").is_some()
     })
     .await;
-    let c = killed_and_started(c, options(&srv, false)).await;
-    assert_eq!(c.get("/plugins").await["uploads_allowed"], false);
-    assert_eq!(c.plugin().await["waiting"], Value::Null);
-    assert!(c.check().await);
-    let (status, body) = c
-        .send(
-            Method::POST,
-            "/plugin-uploads",
-            json!({"password": c.password, "size": 1}),
-        )
-        .await;
-    assert_eq!(
-        (status, &body["error"]["code"]),
-        (StatusCode::FORBIDDEN, &json!("uploads_off"))
-    );
     c.get("/plugins/example_list/log").await;
-    let body = json!({"password": c.password, "providers": ["list"]});
+    let body = json!({"providers": ["list"]});
     let (status, _) = c.send(Method::DELETE, "/plugins/example_list", body).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(c.plugin().await["removed"], true);
@@ -185,15 +170,7 @@ async fn installed_plugins_run_on_without_the_option() {
 #[tokio::test(flavor = "multi_thread")]
 async fn what_is_wrong_with_an_upload_changes_nothing() {
     let srv = server().await;
-    let c = Arc::new(start(options(&srv, true)).await);
-    let (status, body) = c
-        .send(
-            Method::POST,
-            "/plugin-uploads",
-            json!({"password": "wrong", "size": 1}),
-        )
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let c = Arc::new(start(options(&srv)).await);
     let mut other = program("example_list", "1.0.0");
     // The machine in the program's header.
     other[18] = if cfg!(target_arch = "aarch64") { 62 } else { 183 };
@@ -235,11 +212,14 @@ async fn what_is_wrong_with_an_upload_changes_nothing() {
         assert_eq!(got, StatusCode::NOT_FOUND);
         assert_eq!(c.files(), (0, 0), "{why}");
     }
-    let huge = json!({"password": c.password, "size": (200 << 20) + 1});
+    let huge = json!({"size": (200 << 20) + 1});
     let (status, body) = c.send(Method::POST, "/plugin-uploads", huge).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
-    // Another session doesn't hold the permit.
+    // The newest permit counts, and another session doesn't hold it.
+    let older = c.permit().await;
     let permit = c.permit().await;
+    let (status, _) = c.put(&older, b"a file".to_vec()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = c.put(&permit, program("example_list", "1.0.0")).await;
     assert_eq!(status, StatusCode::OK);
     // A small one: Core answers before it reads it, and the sending of a large one can break off.
@@ -279,7 +259,7 @@ async fn stored(c: &Core) -> Vec<(String, String, Option<String>, i64)> {
 #[tokio::test(flavor = "multi_thread")]
 async fn another_build_brings_its_defaults_and_refusals() {
     let srv = server().await;
-    let c = start(options(&srv, true)).await;
+    let c = start(options(&srv)).await;
     c.upload("versions", "1.0.0").await;
     let secret = json!({"value": "the key"});
     let (status, _) = c.send(Method::PUT, "/secrets/list-key", secret).await;
@@ -334,7 +314,7 @@ async fn another_build_brings_its_defaults_and_refusals() {
     assert_eq!(now[1..], one[1..], "the others keep all");
 
     // A restart asks nothing and changes nothing.
-    let c = killed_and_started(c, options(&srv, true)).await;
+    let c = killed_and_started(c, options(&srv)).await;
     assert_eq!(stored(&c).await, now);
     assert_eq!(c.plugin().await["waiting"], Value::Null);
 
@@ -361,9 +341,101 @@ async fn another_build_brings_its_defaults_and_refusals() {
     let six = c.upload("versions", "6.0.0").await;
     assert_eq!(six["changed"], json!([]), "{six}");
     assert!(six["kept"][0]["reason"].as_str().unwrap().contains("64 KiB"));
-    let c = killed_and_started(c, options(&srv, true)).await;
+    let c = killed_and_started(c, options(&srv)).await;
     assert_eq!(c.plugin().await["waiting"], Value::Null);
     assert_eq!(stored(&c).await[0].1, r#"{"part":"new"}"#);
+}
+
+/// The session is all that an upload and a removal ask for, so each of their steps does.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_signed_in_console_uploads_and_removes() {
+    let srv = server().await;
+    let c = start(options(&srv)).await;
+    c.upload("example_list", "1.0.0").await;
+    let permit = c.permit().await;
+    let (file, install) = (
+        format!("/plugin-uploads/{permit}?file_name=example"),
+        format!("/plugin-uploads/{permit}/install"),
+    );
+    let upload = format!("/plugin-uploads/{permit}");
+    let steps = [
+        (Method::POST, "/plugin-uploads", Some(json!({"size": 1}))),
+        (Method::PUT, &*file, None),
+        (Method::POST, &*install, Some(json!({}))),
+        (Method::DELETE, &*upload, Some(json!({}))),
+        (Method::DELETE, "/plugins/example_list", Some(json!({}))),
+    ];
+    let ended = session(&c.state);
+    let (status, body) = answer(c.request_as(&ended, Method::DELETE, "/session")).await;
+    assert!(status.is_success(), "{status} {body}");
+    let refused = async |request: &dyn Fn(Method, &str) -> reqwest::RequestBuilder,
+                         wanted: StatusCode,
+                         files: (usize, usize)| {
+        for (method, path, body) in &steps {
+            let request = request(method.clone(), path);
+            let request = match body {
+                Some(body) => request.json(body),
+                None => request
+                    .header("content-type", "application/octet-stream")
+                    .body("a file"),
+            };
+            let (status, body) = answer(request).await;
+            assert_eq!(status, wanted, "{method} {path}: {body}");
+            assert_eq!(c.files(), files, "{method} {path}: nothing staged or removed");
+        }
+        assert_eq!(c.plugin().await["version"], "1.0.0");
+    };
+    let nobody = |m, p: &str| c.request_as("", m, p);
+    let gone = |m, p: &str| c.request_as(&ended, m, p);
+    // Another site that a signed-in browser has open.
+    let foreign = |m, p: &str| c.request(m, p).header("origin", "https://other.example");
+    let no_console = |m, p: &str| {
+        c.request(m, p)
+            .headers([(PICKET_UI, "".parse().unwrap())].into_iter().collect())
+    };
+    refused(&nobody, StatusCode::UNAUTHORIZED, (1, 0)).await;
+    refused(&gone, StatusCode::UNAUTHORIZED, (1, 0)).await;
+    refused(&foreign, StatusCode::FORBIDDEN, (1, 0)).await;
+    refused(&no_console, StatusCode::FORBIDDEN, (1, 0)).await;
+    // The permit still counts for the one who got it. What they sent waits for them alone.
+    let (status, body) = c.put(&permit, program("example_list", "2.0.0")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    refused(&nobody, StatusCode::UNAUTHORIZED, (1, 1)).await;
+    refused(&gone, StatusCode::UNAUTHORIZED, (1, 1)).await;
+    refused(&foreign, StatusCode::FORBIDDEN, (1, 1)).await;
+    refused(&no_console, StatusCode::FORBIDDEN, (1, 1)).await;
+    let (status, body) = c.send(Method::POST, &install, json!({})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+/// The sending takes its time. A file whose session ended meanwhile isn't started.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_whose_session_ends_while_it_is_sent_never_runs() {
+    let srv = server().await;
+    let c = start(options(&srv)).await;
+    let (permit, file) = (c.permit().await, program("example_list", "1.0.0"));
+    let head = format!(
+        "PUT /api/ui/v1/plugin-uploads/{permit}?file_name=example HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Cookie: picket-session={}\r\nX-Picket-UI: 1\r\nContent-Type: application/octet-stream\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        c.session,
+        file.len()
+    );
+    let mut sending = std::net::TcpStream::connect(("127.0.0.1", c.info.web.admin.port())).unwrap();
+    sending.write_all(head.as_bytes()).unwrap();
+    sending.write_all(&file[..1000]).unwrap();
+    until("the file to arrive", async || c.files() == (0, 1)).await;
+    let (status, body) = answer(c.request(Method::DELETE, "/session")).await;
+    assert!(status.is_success(), "{status} {body}");
+    let answered = tokio::task::spawn_blocking(move || {
+        sending.write_all(&file[1000..]).unwrap();
+        let mut answered = String::new();
+        sending.read_to_string(&mut answered).unwrap();
+        answered
+    });
+    let answered = answered.await.unwrap();
+    assert!(answered.starts_with("HTTP/1.1 404"), "{answered}");
+    assert_eq!(c.files(), (0, 0));
 }
 
 /// A permit ends with the session, the password and the time: what was uploaded can't be installed then.
@@ -371,7 +443,7 @@ async fn another_build_brings_its_defaults_and_refusals() {
 async fn a_permit_ends_with_the_password_and_the_time() {
     let srv = server().await;
     let time = picket_core::clock::ManualTime::new();
-    let mut opts = options(&srv, true);
+    let mut opts = options(&srv);
     opts.time = Some(time.clone());
     let mut c = start(opts).await;
     let permit = c.permit().await;
@@ -380,9 +452,13 @@ async fn a_permit_ends_with_the_password_and_the_time() {
     let change = json!({"current": c.password, "new": "another password for the test"});
     let (status, body) = c.send(Method::POST, "/account/password", change).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let install = format!("/plugin-uploads/{permit}/install");
+    assert_eq!(
+        c.send(Method::POST, &install, json!({})).await.0,
+        StatusCode::UNAUTHORIZED
+    );
     c.password = "another password for the test".into();
     c.session = session(&c.state);
-    let install = format!("/plugin-uploads/{permit}/install");
     assert_eq!(
         c.send(Method::POST, &install, json!({})).await.0,
         StatusCode::NOT_FOUND
@@ -404,7 +480,7 @@ async fn a_permit_ends_with_the_password_and_the_time() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_after_a_kill_or_a_damaged_disk() {
     let srv = server().await;
-    let c = start(options(&srv, true)).await;
+    let c = start(options(&srv)).await;
     c.upload("example_list", "1.0.0").await;
     let (status, body) = c
         .send(
@@ -425,7 +501,7 @@ async fn a_start_after_a_kill_or_a_damaged_disk() {
         program("example_list", "2.0.0"),
     )
     .unwrap();
-    let c = killed_and_started(c, options(&srv, true)).await;
+    let c = killed_and_started(c, options(&srv)).await;
     assert_eq!(c.files(), (1, 0));
     assert_eq!(c.plugin().await["version"], "1.0.0");
     assert!(c.check().await);
@@ -451,13 +527,13 @@ async fn a_start_after_a_kill_or_a_damaged_disk() {
     // After a start the provider waits.
     std::fs::remove_file(&file).unwrap();
     std::fs::write(&file, "damaged").unwrap();
-    let c = killed_and_started(c, options(&srv, true)).await;
+    let c = killed_and_started(c, options(&srv)).await;
     let waiting = c.plugin().await["waiting"].as_str().unwrap().to_owned();
     assert!(
         waiting.contains("damaged") && waiting.contains("version 1.0.0, example"),
         "{waiting}"
     );
-    let c = changed_offline(c, options(&srv, true), |dir| {
+    let c = changed_offline(c, options(&srv), |dir| {
         let file = dir.join("plugins").join(file.file_name().unwrap());
         std::fs::remove_file(&file).unwrap();
         std::fs::write(&file, program("example_list", "1.0.0")).unwrap();
@@ -471,7 +547,7 @@ async fn a_start_after_a_kill_or_a_damaged_disk() {
     assert_eq!(again["already_installed"], false);
     assert!(c.check().await);
     std::fs::remove_dir_all(c.dir.path().join("plugins")).unwrap();
-    let c = killed_and_started(c, options(&srv, true)).await;
+    let c = killed_and_started(c, options(&srv)).await;
     let waiting = c.plugin().await["waiting"].as_str().unwrap().to_owned();
     assert!(waiting.contains("isn't there"), "{waiting}");
 }
@@ -479,10 +555,10 @@ async fn a_start_after_a_kill_or_a_damaged_disk() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_drive_takes_no_plugin() {
     let srv = server().await;
-    let mut opts = options(&srv, true);
+    let mut opts = options(&srv);
     opts.disk_space = |_| Ok((100 << 20, 1 << 40));
     let c = start(opts).await;
-    let begin = json!({"password": c.password, "size": 50 << 20});
+    let begin = json!({"size": 50 << 20});
     let (status, body) = c.send(Method::POST, "/plugin-uploads", begin).await;
     assert_eq!(
         (status, &body["error"]["code"]),

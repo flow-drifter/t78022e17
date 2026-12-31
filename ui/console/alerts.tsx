@@ -760,7 +760,7 @@ function collectRelatedLinkTitles(params: {
 
 /** The plugin that an alert is about, and the providers that wait for it. */
 function pluginAlert({ kind, details }: Data["alerts"][number]) {
-  if (kind !== "plugin_missing" && kind !== "plugin_uploaded" && kind !== "built_in_module") return { plugin: undefined, waiting: [] };
+  if (kind !== "plugin_missing" && kind !== "built_in_module") return { plugin: undefined, waiting: [] };
   const { module, runs, providers = [] } = details as { module: string; runs?: string; providers?: { id: string; name: string }[] };
   // The built-in module has taken over: there is no plugin any more.
   if (runs === "built_in") return { plugin: undefined, waiting: [] };

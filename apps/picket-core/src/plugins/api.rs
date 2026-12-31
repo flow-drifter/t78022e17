@@ -3,7 +3,6 @@
 use axum::Json;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use picket_download::ctx::Ctx;
 use picket_download::{HttpError, StagedFile};
@@ -17,12 +16,11 @@ use crate::config::Actor;
 use crate::error::CoreResult;
 use crate::modules::plugins::Kind;
 use crate::state::SharedState;
-use crate::web::auth::Refused;
 use crate::web::error::{ApiError, ApiJson, ApiPath, ApiQuery, ApiResult};
 use crate::web::media;
 use crate::web::openapi::{Components, Op, Routes};
 use crate::web::protect::PeerAddr;
-use crate::web::session::{self, Authenticated};
+use crate::web::session::Authenticated;
 
 /// A plugin.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
@@ -69,8 +67,6 @@ pub struct LastError {
 
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct PluginList {
-    /// Plugins may be uploaded: Core was started with `--allow-plugin-uploads`.
-    pub uploads_allowed: bool,
     /// The largest file, in bytes.
     pub max_size: u64,
     pub items: Vec<PluginView>,
@@ -135,7 +131,6 @@ async fn list(State(s): State<SharedState>) -> ApiResult<Json<PluginList>> {
         })
         .collect();
     Ok(Json(PluginList {
-        uploads_allowed: s.plugins.allowed(),
         max_size: MAX_FILE,
         items,
     }))
@@ -165,21 +160,11 @@ async fn built_in(
 
 /// What an upload begins with. A refusal before the file is sent can be read; one while it is sent often
 /// can't, as the connection breaks.
-#[derive(Clone, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UploadRequest {
-    /// The password of the account that is signed in.
-    pub password: String,
     /// The file's size in bytes.
     pub size: u64,
-}
-
-impl std::fmt::Debug for UploadRequest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UploadRequest")
-            .field("size", &self.size)
-            .finish_non_exhaustive()
-    }
 }
 
 type Who = Option<axum::Extension<Authenticated>>;
@@ -197,20 +182,6 @@ async fn to_its_end<T: Send + 'static>(
     Ok(tokio::spawn(change).await.map_err(anyhow::Error::from)??)
 }
 
-/// Checks the password as a sign-in does, with its limit on wrong ones.
-async fn confirm(s: &SharedState, who: &Authenticated, peer: &Peer, password: &str) -> Result<(), Response> {
-    let ip = peer
-        .as_ref()
-        .map_or(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), |p| {
-            p.0.0.ip()
-        });
-    match s.auth.verify(ip, &who.identity.subject, password).await {
-        Ok(_) => Ok(()),
-        Err(Refused::Failed) => Err(ApiError::forbidden("the password is wrong").into_response()),
-        Err(r) => Err(session::refused(r)),
-    }
-}
-
 fn actor(peer: Peer) -> Actor {
     crate::web::api::actor(peer)
 }
@@ -225,32 +196,14 @@ pub struct UploadPermit {
 
 async fn begin(
     State(s): State<SharedState>,
-    peer: Peer,
     who: Who,
     ApiJson(body): ApiJson<UploadRequest>,
-) -> Result<Response, ApiError> {
+) -> ApiResult<(StatusCode, Json<UploadPermit>)> {
     let who = signed_in(who)?;
-    if !s.plugins.allowed() {
-        return Err(off());
-    }
-    if let Err(refused) = confirm(&s, &who, &peer, &body.password).await {
-        return Ok(refused);
-    }
     check_room(&s, body.size).await?;
     let (id, until) = super::begin(&s, who.key)?;
-    let permit = UploadPermit {
-        id,
-        until: crate::util::ts(&until),
-    };
-    Ok((StatusCode::CREATED, Json(permit)).into_response())
-}
-
-fn off() -> ApiError {
-    ApiError::new(
-        StatusCode::FORBIDDEN,
-        "uploads_off",
-        "uploading plugins is switched off where this Picket is started",
-    )
+    let until = crate::util::ts(&until);
+    Ok((StatusCode::CREATED, Json(UploadPermit { id, until })))
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -385,10 +338,9 @@ async fn cancel(
 }
 
 /// What a removal takes.
-#[derive(Clone, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Removal {
-    pub password: String,
     /// The ids of the providers that the person was told of: they wait from then on. Another one that uses
     /// the plugin stops the removal. Not needed if the module is built in too.
     #[serde(default)]
@@ -399,30 +351,19 @@ pub struct Removal {
     pub secrets_to: super::switch::Told,
 }
 
-impl std::fmt::Debug for Removal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Removal")
-            .field("providers", &self.providers)
-            .finish_non_exhaustive()
-    }
-}
-
 async fn remove(
     State(s): State<SharedState>,
     peer: Peer,
     who: Who,
     ApiPath(module): ApiPath<String>,
     ApiJson(body): ApiJson<Removal>,
-) -> Result<Response, ApiError> {
-    let who = signed_in(who)?;
-    if let Err(refused) = confirm(&s, &who, &peer, &body.password).await {
-        return Ok(refused);
-    }
+) -> ApiResult<StatusCode> {
+    signed_in(who)?;
     to_its_end(
         async move { super::remove(&s, &module, &body.providers, &body.secrets_to, &actor(peer)).await },
     )
     .await?;
-    Ok(StatusCode::NO_CONTENT.into_response())
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn plugin_file(c: &mut Components) -> Value {
@@ -435,16 +376,12 @@ fn plugin_file(c: &mut Components) -> Value {
     })
 }
 
-const WRONG: &str =
-    "`forbidden`: the password is wrong (counted toward the failed-sign-in limit). Nothing changed.";
-const LIMIT: &str =
-    "`too_many_requests`: too many wrong passwords from this address; Retry-After says when to try again.";
-const ENDED: &str = "`not_found`: the upload has ended: 15 minutes passed, the session or the password changed, or it was installed or dropped, or another upload began.";
+const ENDED: &str = "`not_found`: the upload has ended: 15 minutes passed, the session ended (as it does when the password changes), or it was installed or dropped, or another upload began.";
 
 pub fn routes() -> Routes {
     Routes::new()
         .route(
-            Op::get("/plugins", "listPlugins", "The plugins, and whether one may be uploaded", "feeds")
+            Op::get("/plugins", "listPlugins", "The plugins", "feeds")
                 .ok::<PluginList>(),
             list,
         )
@@ -460,16 +397,14 @@ pub fn routes() -> Routes {
             Op::post(
                 "/plugin-uploads",
                 "beginPluginUpload",
-                "Allow the upload of one plugin, for 15 minutes and this session. The password is checked like a sign-in: a plugin can do all that Core can",
+                "Allow the upload of one plugin, for 15 minutes and this session. A plugin can do all that Core can",
                 "feeds",
             )
             .body::<UploadRequest>()
             .status("201")
             .ok::<UploadPermit>()
-            .err("403", "`uploads_off`: Core wasn't started with `--allow-plugin-uploads`. `forbidden`: the password is wrong (counted toward the failed-sign-in limit).")
             .err("413", "`too_large`: over `max_size`.")
-            .err("507", "`no_room`: not enough free space on the data drive.")
-            .err("429", LIMIT),
+            .err("507", "`no_room`: not enough free space on the data drive."),
             begin,
         )
         .route_with(
@@ -515,9 +450,7 @@ pub fn routes() -> Routes {
             )
             .body::<Removal>()
             .no_content()
-            .err("403", WRONG)
-            .err("409", "`in_use`: a provider that `providers` doesn't name uses it. Nothing changed. `built_in_refuses`: the built-in module refuses the settings of a provider, and why. `configuration_changed`: the secrets of a provider would go to another host than `secrets_to` says. Nothing changed.")
-            .err("429", LIMIT),
+            .err("409", "`in_use`: a provider that `providers` doesn't name uses it. Nothing changed. `built_in_refuses`: the built-in module refuses the settings of a provider, and why. `configuration_changed`: the secrets of a provider would go to another host than `secrets_to` says. Nothing changed."),
             remove,
         )
 }
