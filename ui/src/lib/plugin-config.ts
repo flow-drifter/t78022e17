@@ -308,14 +308,16 @@ function ownEntries(value: unknown, inherited: unknown, stored: unknown): unknow
 /** `config` with the edits. Everything that wasn't edited stays, also what the schema doesn't know. */
 export function applyPluginEdits(config: Record<string, unknown>, edits: PluginEdits): Record<string, unknown> {
   const next = { ...config };
-  for (const [key, edit] of Object.entries(edits)) {
+  for (const [key, edit] of Object.entries(changingEdits(edits))) {
     if (edit.error) throw new Error(edit.error);
-    if (edit.same) continue;
     if (edit.value === undefined) Reflect.deleteProperty(next, key);
     else next[key] = ownEntries(edit.value, edit.inherited, config[key]);
   }
   return next;
 }
+
+/** The edits that a save stores. */
+export const changingEdits = (edits: PluginEdits): PluginEdits => Object.fromEntries(Object.entries(edits).filter(([, edit]) => !edit.same));
 
 /** The edits of settings that `schema` has: another build of the plugin can have come since they were made. */
 export const knownEdits = (schema: unknown, edits: PluginEdits): PluginEdits => pickKeys(edits, pluginFields(schema).map((f) => f.key));

@@ -53,7 +53,7 @@ import type {
 import { at, keysOf, put } from "@/features/lists/inherit";
 import { FEED_FORMATS, formatOptionKeys, moduleFormats } from "@/lib/feed-formats";
 import { parseTime, timeOrder } from "@/lib/format";
-import { untouchedSwitches } from "@/lib/plugin-config";
+import { changingEdits, untouchedSwitches } from "@/lib/plugin-config";
 import { WaitsForPlugin } from "../../console/plugins";
 import { formSchema, moduleChoices, moduleLabel, startConfig } from "@/lib/plugins";
 import { generateEntityId } from "@/lib/ids";
@@ -3284,7 +3284,7 @@ function ProviderSettingsForm({
       return;
     }
     try {
-      const sourceConfigChanged = isSourceDraftDirty(source);
+      const sourceConfigChanged = isSourceDraftDirty({ ...source, plugin: source.plugin && changingEdits(source.plugin) });
       const sourceEdited =
         sourceConfigChanged ||
         Boolean(draft.detached) ||
