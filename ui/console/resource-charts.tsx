@@ -6,6 +6,7 @@ import {
   type CoreResourceSummary,
   type EdgePerformanceSummary,
   type PluginPerformanceSummary,
+  type ResourcePart,
   type ResourceSample,
 } from "../src/features/status/metrics";
 import type { DiskAlertSummary } from "../src/features/status/catalogue";
@@ -109,8 +110,10 @@ export function ResourceCharts({
             const note = [reading.note, capacity].filter(Boolean).join(" · ");
             return { time, end, total: reading.total, parts: reading.parts, note };
           }
-          const source = reading.measured ?? reading.parts;
-          const parts = source.filter(([, , partLabel]) => selected.includes(partLabel));
+          const chosen = (from: readonly ResourcePart[]) => from.filter(([, , partLabel]) => selected.includes(partLabel));
+          // Several together stay within the host's reading, where there is one.
+          const stack = selected.length > 1 ? chosen(reading.parts) : [];
+          const parts = stack.length === selected.length ? stack : chosen(reading.measured ?? reading.parts);
           if (parts.length !== selected.length) return { time, end, total: null, parts: [] };
           const total = Math.round(parts.reduce((sum, [, n]) => sum + n, 0) * 100) / 100;
           return { time, end, total, parts, note: capacity };

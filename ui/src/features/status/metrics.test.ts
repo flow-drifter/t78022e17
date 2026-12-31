@@ -235,6 +235,15 @@ describe("CPU, memory, disk normalisation and breakdown rules", () => {
       ["blue-fill", 27.66, "Other"],
     ]);
 
+    // The most that the plugins used in the step can be more than the host's last reading has room for.
+    // It is cut to fit in a stack only.
+    expect(resourceUsage("core", 40, 30, 25)).toEqual({
+      total: 40,
+      parts: [["mint", 30, "Picket Core"], ["violet", 10, "Plugins"], ["blue-fill", 0, "Other"]],
+      measured: [["mint", 30, "Picket Core"], ["violet", 25, "Plugins"], ["blue-fill", 0, "Other"]],
+    });
+    expect(resourceUsage("core", 40, 30, 10).measured).toBeUndefined();
+
     // Edge valid breakdown: Router 50%, Edge 12%, Helper 3% -> Other 35%.
     const edge = resourceUsage("edge", 50, 12, 3);
     expect(edge.total).toBe(50);
