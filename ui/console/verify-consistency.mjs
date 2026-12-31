@@ -1,3 +1,4 @@
+import { KIDS_BUNDLE, KIDS_SOCIAL } from "../demo/ids.ts";
 import assert from "node:assert/strict";
 import { chromium, firefox } from "playwright-core";
 
@@ -184,12 +185,12 @@ try {
   await open("profiles/kids/settings");
   await multi("Allow bundles", "Common allows");
   await apply();
-  await open("bundles/block-kids/settings");
+  await open(`bundles/${KIDS_BUNDLE}/settings`);
   await multi("Source feeds", "Manual allow");
   await apply();
-  // Kids has no allow bundle now, and an exception in Manual allow lifts none of kids-social's blocks.
+  // Kids has no allow bundle now, and an exception in Manual allow lifts none of the blocks of Social networks.
   const record = async () => {
-    await open("feeds/kids-social/records");
+    await open(`feeds/${KIDS_SOCIAL}/records`);
     await panel.locator("tr").filter({ hasText: "messages.example.social" }).locator(".record-info-trigger").click();
     await p.locator(".record-info").waitFor();
   };

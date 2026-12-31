@@ -1,3 +1,4 @@
+import { SOCIAL_TRIAL } from "../demo/ids.ts";
 // Reproduce the independent review findings against the offline build.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -169,7 +170,7 @@ try {
   const trialCount = async () => assert.ok((await at(".workspace").innerText()).includes(hits + " queries"));
   await trialCount();
   const report = await exportQueries();
-  assert.deepEqual(report.filters, { trial: [{ profile: "default", bundle: "block-social-trial" }] });
+  assert.deepEqual(report.filters, { trial: [{ profile: "default", bundle: SOCIAL_TRIAL }] });
   assert.equal(report.queries.length, hits);
   assert.equal(Date.parse(report.range.to) - Date.parse(report.range.from), 24 * 3_600_000);
   for (const log of report.queries) {
@@ -177,7 +178,7 @@ try {
     assert.ok(Array.isArray(log.answers));
     assert.equal(log.decision, "allow");
     assert.equal(log.profile, "default");
-    assert.ok(log.trials.some((hit) => hit.bundle === "block-social-trial" && hit.feed && hit.rule));
+    assert.ok(log.trials.some((hit) => hit.bundle === SOCIAL_TRIAL && hit.feed && hit.rule));
   }
   await click("Filter");
   assert.equal(await trial.getAttribute("aria-pressed"), "true");

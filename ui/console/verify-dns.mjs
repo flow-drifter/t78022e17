@@ -1,3 +1,4 @@
+import { KIDS_BUNDLE } from "../demo/ids.ts";
 import assert from "node:assert/strict";
 import { chromium, firefox } from "playwright-core";
 
@@ -167,7 +168,7 @@ try {
   };
   await checkRecord(false);
   await checkProfile("default", /Allowed/);
-  await open("bundles/block-kids/settings");
+  await open(`bundles/${KIDS_BUNDLE}/settings`);
   await multi("Source feeds", "Manual block");
   await apply();
   await checkRecord(true);

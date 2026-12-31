@@ -1,3 +1,4 @@
+import { EDGE_HOME } from "../demo/ids";
 import { required } from "../src/lib/required";
 import { hasDraft, useDiscardPrompt } from "./drafts";
 import { canDuplicate } from "./layers";
@@ -854,7 +855,7 @@ function inspectorKeyFor(page: Page, id: string | undefined, from: string | unde
 }
 
 /** Where the demo has samples of most upstreams from. */
-const HEALTH_SOURCE = "e-home";
+const HEALTH_SOURCE = EDGE_HOME;
 
 function App() {
   const [finder, setFinder] = useState(false);

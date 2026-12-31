@@ -1,3 +1,4 @@
+import { EDGE_HOME, EDGE_OFFICE } from "../demo/ids";
 // Regression tests for issue #1014:
 // - Pending controller changes and inventory warnings staying visible in EdgeSettings Overrides only.
 // - Explicit client additional profiles counted and shown in Overrides only, including pending removals.
@@ -184,7 +185,7 @@ function readNetworkRows() {
 
 describe("EdgeSettings Overrides only with pending controller changes (#1014)", () => {
   it("keeps a connected gateway's pending controller change and inventory warning visible until Apply or Cancel while hiding inherited fields", () => {
-    render(<EdgeHarness edgeId="e-home" />);
+    render(<EdgeHarness edgeId={EDGE_HOME} />);
 
     // Core does not support disconnecting a configured controller, so a connected gateway omits "Not connected".
     fireEvent.click(screen.getByRole("combobox", { name: "API key secret" }));
@@ -272,7 +273,7 @@ describe("EdgeSettings Overrides only with pending controller changes (#1014)", 
   });
 
   it("keeps a standalone gateway's pending controller draft visible in Overrides only until cancelled", () => {
-    render(<EdgeHarness edgeId="e-office" />);
+    render(<EdgeHarness edgeId={EDGE_OFFICE} />);
 
     fireEvent.change(screen.getByLabelText("Console URL"), { target: { value: "https://192.0.2.99" } });
     fireEvent.click(screen.getByRole("button", { name: "0 overrides" }));
@@ -431,10 +432,10 @@ describe("Networks table DNS column sorting (#1014)", () => {
   it("orders all four DNS states (Paused, Pending, Redirected, UniFi) in both directions", () => {
     const demo = session();
     const initialData = demo.read();
-    const homeEdge = initialData.edges.find((e) => e.id === "e-home")!;
+    const homeEdge = initialData.edges.find((e) => e.id === EDGE_HOME)!;
     const existing = homeEdge.connection!.controller;
-    // Replacing e-home's controller marks Home and Guest Wi-Fi as Paused (controller_changed).
-    demo.connect("e-home", {
+    // Replacing the controller of Home gateway marks Home and Guest Wi-Fi as Paused (controller_changed).
+    demo.connect(EDGE_HOME, {
       url: "https://console-replacement.example",
       api_key_secret: existing.api_key_secret,
       trust_store: existing.trust_store ?? null,

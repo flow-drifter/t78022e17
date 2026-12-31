@@ -1,3 +1,4 @@
+import { EDGE_HOME, EDGE_OFFICE, KIDS_SOCIAL } from "../demo/ids";
 // Regression tests aligning demo/console query logging, IPv6 resolver identity,
 // DNS lookup EDE validation, and retention day serialization with Core and Edge.
 import { useState } from "react";
@@ -154,7 +155,7 @@ describe("query logging admission alignment with Edge query_admitted", () => {
     const runCycle = (mode: "all" | "blocked_and_problems", withTrial: boolean) => {
       const demo = session();
       demo.editProfile("guests", { query_log: mode });
-      if (withTrial) demo.startTrial("guests", "kids-social");
+      if (withTrial) demo.startTrial("guests", KIDS_SOCIAL);
       // Step through one full 24h replay cycle.
       for (let i = 0; i < 600; i++) demo.followQuery();
       return demo.read().queries.filter((q) => q.profile === "guests" && q.id.startsWith("live-"));
@@ -222,13 +223,13 @@ describe("canonical IPv6 upstream observations and route eligibility", () => {
     expect(screen.getByText("27")).toBeInTheDocument();
     expect(screen.getByText("19.3 ms")).toBeInTheDocument();
 
-    // On an IPv4-only gateway (Home gateway / e-home), both spellings and Quad9 IPv6 are skipped for missing IPv6 route.
+    // On an IPv4-only gateway (Home gateway), both spellings and Quad9 IPv6 are skipped for missing IPv6 route.
     for (const item of [
       compressedItem,
       expandedItem,
       upstreamItem({ transport: "DoT", ip: expandedQuad9V6, port: "853", host: "dns.quad9.net" }, "u-q9"),
     ]) {
-      rerender(<EndpointHealth item={item} ctx={makeCtx(demo, data, { healthSource: ["e-home", () => {}] })} />);
+      rerender(<EndpointHealth item={item} ctx={makeCtx(demo, data, { healthSource: [EDGE_HOME, () => {}] })} />);
       expect(screen.getByText("Skipped · No IPv6 route from this gateway.")).toBeInTheDocument();
     }
 
@@ -242,13 +243,13 @@ describe("canonical IPv6 upstream observations and route eligibility", () => {
     rerender(<ServerList item={group} ctx={makeCtx(demo, dataWithCustom, { healthSource: ["core", () => {}] })} />);
     expect(screen.getByText("Healthy")).toBeInTheDocument();
 
-    rerender(<ServerList item={group} ctx={makeCtx(demo, dataWithCustom, { healthSource: ["e-home", () => {}] })} />);
+    rerender(<ServerList item={group} ctx={makeCtx(demo, dataWithCustom, { healthSource: [EDGE_HOME, () => {}] })} />);
     expect(screen.getByText("No IPv6 route from this gateway.")).toBeInTheDocument();
     expect(screen.getByText("Skipped")).toBeInTheDocument();
 
     // Non-WAN IPv6 (e.g. ULA) is not treated as an Internet WAN address on the IPv4-only gateway.
     const ulaItem = upstreamItem({ transport: "DoT", ip: "fd00:0000:0000:0000:0000:0000:0000:0001", port: "853", host: "one.one.one.one" });
-    rerender(<EndpointHealth item={ulaItem} ctx={makeCtx(demo, data, { healthSource: ["e-home", () => {}] })} />);
+    rerender(<EndpointHealth item={ulaItem} ctx={makeCtx(demo, data, { healthSource: [EDGE_HOME, () => {}] })} />);
     expect(screen.getByText("No recorded queries for this endpoint.")).toBeInTheDocument();
   });
 
@@ -276,26 +277,26 @@ describe("canonical IPv6 upstream observations and route eligibility", () => {
         hasObservation: false,
       },
       {
-        label: "wrong sender for IPv6 (e-office instead of core)",
-        source: "e-office",
+        label: `wrong sender for IPv6 (${EDGE_OFFICE} instead of core)`,
+        source: EDGE_OFFICE,
         values: { transport: "DoT", ip: expandedV6, port: "853", host: "one.one.one.one" },
         hasObservation: false,
       },
       {
-        label: "wrong sender for IPv4 (core instead of e-home)",
+        label: `wrong sender for IPv4 (core instead of ${EDGE_HOME})`,
         source: "core",
         values: { transport: "DoT", ip: "1.1.1.1", port: "853", host: "one.one.one.one" },
         hasObservation: false,
       },
       {
-        label: "DoH default path matches on e-home",
-        source: "e-home",
+        label: `DoH default path matches on ${EDGE_HOME}`,
+        source: EDGE_HOME,
         values: { transport: "DoH", ip: "1.1.1.1", port: "443", host: "cloudflare-dns.com", path: "/dns-query" },
         hasObservation: true,
       },
       {
         label: "DoH non-default path rejected",
-        source: "e-home",
+        source: EDGE_HOME,
         values: { transport: "DoH", ip: "1.1.1.1", port: "443", host: "cloudflare-dns.com", path: "/custom" },
         hasObservation: false,
       },

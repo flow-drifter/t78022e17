@@ -1,3 +1,4 @@
+import { EDGE_CABIN, EDGE_HOME, EDGE_OFFICE } from "./ids";
 import { required } from "./required";
 // The demo's System area (DESIGN §10, area 5): what Overview, Status and Settings read and save, in
 // core's shapes. Settings are kept per stored key the way core keeps them; storing a secret
@@ -291,8 +292,8 @@ function offlineCutoffOf(entry: DemoState["edges"][number] | undefined): number 
 }
 
 function edgePhase(edge: string) {
-  if (edge === "e-home") return 0;
-  if (edge === "e-office") return 4;
+  if (edge === EDGE_HOME) return 0;
+  if (edge === EDGE_OFFICE) return 4;
   return 11;
 }
 
@@ -389,23 +390,23 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState
   ...split("core_host_swap_size", "backing", { disk: [2_048 * MIB, flat(0)], zram: [1_024 * MIB, flat(0)] }),
   ...split("store_bytes", "part", { segments: [310 * MIB, growing(0.03)], downloads: [120 * MIB, growing(0.02)], blobs: [260 * MIB, growing(0.04)], key_sets: [45 * MIB, growing(0.02)], staging: [8 * MIB, seldom(40)] }),
   ...split("analysis_skipped", "work", { trial_pending: [0, flat(0)], metric_outbox: [0, flat(0)] }),
-  ...split("retro_hits", "feed", { "hagezi-tif": [2, seldom(40)] }),
+  ...split("retro_hits", "feed", { "hagezi-adblock-tif": [2, seldom(40)] }),
   ...split("dnssec_dropped", "reason", { full: [0, flat(0)] }),
   ...split("dnssec_results", "outcome", { secure: [9, flat(0.4)], insecure: [21, flat(0.3, 1)], bogus: [1, seldom(52)], indeterminate: [1, seldom(30)] }),
   dnssec_fallback: (q, now) => [line("dnssec_fallback", {}, q, now, 2, flat(0.6))],
-  dnssec_answers: (q, now) => [perEdge("dnssec_answers", "e-home", q, now, 36, flat(0.3))],
-  dnssec_coverage: (q, now) => AUDITED.map(([cls, outcome, base]) => perEdge("dnssec_coverage", "e-home", q, now, base, flat(0.3), { class: cls, outcome })),
+  dnssec_answers: (q, now) => [perEdge("dnssec_answers", EDGE_HOME, q, now, 36, flat(0.3))],
+  dnssec_coverage: (q, now) => AUDITED.map(([cls, outcome, base]) => perEdge("dnssec_coverage", EDGE_HOME, q, now, base, flat(0.3), { class: cls, outcome })),
   // Cabin's spool filled while it was away, and some of Office's records came without their answer.
-  log_dropped: (q, now) => [perEdge("log_dropped", "e-home", q, now, 0, flat(0), { reason: "store_failed" })],
+  log_dropped: (q, now) => [perEdge("log_dropped", EDGE_HOME, q, now, 0, flat(0), { reason: "store_failed" })],
   "logs.dropped": (q, now, s) =>
-    s.edges.filter((e) => e.def.id === "e-cabin").map(() => perEdge("logs.dropped", "e-cabin", q, now, 40, seldom(20), { reason: "evicted" })),
-  log_answer_missing: (q, now) => [perEdge("log_answer_missing", "e-office", q, now, 1, seldom(25))],
-  wire_mismatch: (q, now) => ["cname", "answers", "targets"].map((kind) => perEdge("wire_mismatch", "e-office", q, now, 1, (i, n) => (n - i === 28 ? 1 : 0), { kind })),
+    s.edges.filter((e) => e.def.id === EDGE_CABIN).map(() => perEdge("logs.dropped", EDGE_CABIN, q, now, 40, seldom(20), { reason: "evicted" })),
+  log_answer_missing: (q, now) => [perEdge("log_answer_missing", EDGE_OFFICE, q, now, 1, seldom(25))],
+  wire_mismatch: (q, now) => ["cname", "answers", "targets"].map((kind) => perEdge("wire_mismatch", EDGE_OFFICE, q, now, 1, (i, n) => (n - i === 28 ? 1 : 0), { kind })),
   evidence_bytes: (q, now) => [line("evidence_bytes", {}, q, now, 44 * MIB, growing(0.12))],
   // The log pipeline: records core took from each edge, and the names sent only for its checks
   // (#186: queries of profiles that do not log them; Office logs blocked and problem queries only).
-  log_records: (q, now) => [perEdge("log_records", "e-home", q, now, 5_400, flat(0.3)), perEdge("log_records", "e-office", q, now, 310, flat(0.4, 1))],
-  log_checks: (q, now) => [perEdge("log_checks", "e-home", q, now, 140, flat(0.5, 2)), perEdge("log_checks", "e-office", q, now, 1_250, flat(0.35, 3))],
+  log_records: (q, now) => [perEdge("log_records", EDGE_HOME, q, now, 5_400, flat(0.3)), perEdge("log_records", EDGE_OFFICE, q, now, 310, flat(0.4, 1))],
+  log_checks: (q, now) => [perEdge("log_checks", EDGE_HOME, q, now, 140, flat(0.5, 2)), perEdge("log_checks", EDGE_OFFICE, q, now, 1_250, flat(0.35, 3))],
   // The last maintenance of core.db, in bytes (retention.rs): it frees down to the reserve.
   core_db_maintenance: (q, now) =>
     (
@@ -472,7 +473,7 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState
         return [line("feed_checks", { feed, result: "ok" }, q, now, 1, (i) => i % 2), line("feed_checks", { feed, result: "failed" }, q, now, failed, (i, n) => (n - i === 18 || n - i === 20 ? 1 : 0))];
       }),
   feed_parse_errors: (q, now, s) => providerFeeds(s).map((feed) => line("feed_parse_errors", { feed }, q, now, 0, flat(0))),
-  feed_held_runs: (q, now) => [line("feed_held_runs", { feed: "hagezi-pro" }, q, now, 1, (i, n) => (n - i === 8 ? 1 : 0))],
+  feed_held_runs: (q, now) => [line("feed_held_runs", { feed: "hagezi-adblock-pro" }, q, now, 1, (i, n) => (n - i === 8 ? 1 : 0))],
   feed_hits: (q, now, s) =>
     s.feeds.map((f) => {
       const made = line("feed_hits", { feed: f.id ?? "", role: "decisive" }, q, now, 0, flat(0));

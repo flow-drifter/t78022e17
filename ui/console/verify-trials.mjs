@@ -1,3 +1,4 @@
+import { KIDS_BUNDLE, KIDS_SOCIAL, KIDS_VIDEO } from "../demo/ids.ts";
 // Offline feed trials use the same profile, bundle and log screens as ordinary trials.
 import { readFile } from "node:fs/promises";
 import assert from "node:assert/strict";
@@ -24,7 +25,7 @@ try {
     await page.waitForURL((url) => url.hash.startsWith("#" + hash));
   };
   async function start() {
-    await go("feeds/kids-video");
+    await go(`feeds/${KIDS_VIDEO}`);
     await button("Start trial").click();
     await choice("Profile", "Guests");
     assert.match(await panel.innerText(), /even when ordinary allowed queries aren't logged/);
@@ -49,7 +50,7 @@ try {
     assert.equal(await badge.count(), 0);
   }
 
-  await go("bundles/block-kids");
+  await go(`bundles/${KIDS_BUNDLE}`);
   await at(".identity").getByText("Rebuild pending").waitFor();
   await page.getByText("Check a name", { exact: true }).last().click();
   await page.getByLabel("Domain name").last().fill("messages.example.social");
@@ -67,7 +68,7 @@ try {
   await choice("Block bundle", "Common blocks");
   assert.deepEqual(await panel.locator(".profile").allInnerTexts(), ["Default", "Kids", "Guests"]);
   await button("Enforce", panel).click();
-  await go("feeds/kids-video");
+  await go(`feeds/${KIDS_VIDEO}`);
   await at(".linkrow").filter({ hasText: "Common blocks" }).first().waitFor();
   assert.equal(await badge.count(), 0);
 
@@ -97,7 +98,7 @@ try {
   await go("bundles");
   await page.reload();
   await at(".grid tbody").getByText("Common blocks").waitFor();
-  await go("feeds/kids-social");
+  await go(`feeds/${KIDS_SOCIAL}`);
   await button("Start trial").click();
   await choice("Profile", "Guests");
   await button("Start trial", panel).click();

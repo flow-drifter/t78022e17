@@ -1,3 +1,4 @@
+import { EDGE_CABIN } from "../demo/ids";
 // Every GET route the simulator answers, against Core's OpenAPI document: missing, wrong and unknown fields, and
 // numbers, addresses and list lengths out of bounds. The widths of whole numbers and `uniqueItems` are left out.
 import fixtures from "virtual:review-data";
@@ -75,7 +76,7 @@ const SIMULATED = [
   "/unifi/network-policies", "/unifi/networks", "/unifi/status",
 ] as const;
 /** The answers that aren't a 200: an offline edge has no live diagnostics. */
-const REFUSED: Record<string, number> = { "/diagnostics/edges/e-cabin": 503 };
+const REFUSED: Record<string, number> = { [`/diagnostics/edges/${EDGE_CABIN}`]: 503 };
 
 type Answer = ReturnType<typeof handle>;
 

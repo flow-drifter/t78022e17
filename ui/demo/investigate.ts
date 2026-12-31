@@ -1,3 +1,4 @@
+import { EDGE_CABIN, EDGE_HOME, EDGE_OFFICE, KIDS_BUNDLE, KIDS_VIDEO } from "./ids";
 import { required } from "./required";
 // The demo's Investigate area (DESIGN §10, area 1): what Alerts, an alert's page and its evidence,
 // Temporary allows, the DNSSEC audit, a query record's context and Check a name read and change,
@@ -121,14 +122,14 @@ export function recordId(ts: number, edge: string, seq: number) {
 
 function fallbackLogTemplate(s: DemoState, deviceKey: string, now: number): LogRecord {
   const dev = s.devices.find((d) => d.key === deviceKey);
-  const edgeId = dev?.edge ?? s.edges[0]?.def.id ?? "e-home";
+  const edgeId = dev?.edge ?? s.edges[0]?.def.id ?? EDGE_HOME;
   return {
     id: recordId(now, edgeId, 0),
     ts: iso(now),
     edge: edgeId,
     boot: "b-demo",
     seq: 0,
-    ...(edgeId === "e-office" ? { listener: "dns", proto: "udp" } : { listener: "doh", proto: "doh" }),
+    ...(edgeId === EDGE_OFFICE ? { listener: "dns", proto: "udp" } : { listener: "doh", proto: "doh" }),
     source_addr: dev?.addresses[0] ?? "192.0.2.1",
     device: dev?.key ?? deviceKey,
     ctag: "picket_default",
@@ -237,8 +238,8 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
   const tvRecords = addRecords(s, now, { device: tv, qname: "c2.malware-hub.example", decision: "block", bundle: "block-common", minutesAgo: [14, 22, 31, 40] });
   const blocked = s.alerts.find((a) => a.kind === "category_blocked");
   if (blocked && tvRecords[0]) {
-    blocked.details = { source_addr: "192.0.2.27", device: tv, domain: "malware-hub.example", name: "c2.malware-hub.example", edge: "e-home", profile: "default", feeds: [{ category: "security", feed: "hagezi-tif" }], record: tvRecords[0].id };
-    blocked.dedupe_key = `category_blocked:e-home/mac:${tv}:malware-hub.example`;
+    blocked.details = { source_addr: "192.0.2.27", device: tv, domain: "malware-hub.example", name: "c2.malware-hub.example", edge: EDGE_HOME, profile: "default", feeds: [{ category: "security", feed: "hagezi-adblock-tif" }], record: tvRecords[0].id };
+    blocked.dedupe_key = `category_blocked:${EDGE_HOME}/mac:${tv}:malware-hub.example`;
     blocked.last_seen = tvRecords[0].ts;
   }
 
@@ -275,11 +276,11 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
         type: "security",
         severity: "warning",
         title: "Kids console got an answer for badcdn.example, which feed HaGeZi Threat Intelligence now blocks",
-        edge: "e-home",
-        feed: "hagezi-tif",
-        dedupe_key: `category_answered:feed:hagezi-tif:e-home:e-home/mac:${KIDS}:badcdn.example`,
+        edge: EDGE_HOME,
+        feed: "hagezi-adblock-tif",
+        dedupe_key: `category_answered:feed:hagezi-adblock-tif:${EDGE_HOME}:${EDGE_HOME}/mac:${KIDS}:badcdn.example`,
         count: 2,
-        details: { source: "feed", feed: "hagezi-tif", category: "security", domain: "badcdn.example", name: "telemetry.badcdn.example", stage: "query", value: "telemetry.badcdn.example", rule: "||telemetry.badcdn.example^", run: 11, added_at: iso(now - 10 * MIN), answered_at: earlier.ts, source_addr: earlier.source_addr, device: KIDS, edge: "e-home", profile: "kids", record: earlier.id, matches: 2 },
+        details: { source: "feed", feed: "hagezi-adblock-tif", category: "security", domain: "badcdn.example", name: "telemetry.badcdn.example", stage: "query", value: "telemetry.badcdn.example", rule: "||telemetry.badcdn.example^", run: 11, added_at: iso(now - 10 * MIN), answered_at: earlier.ts, source_addr: earlier.source_addr, device: KIDS, edge: EDGE_HOME, profile: "kids", record: earlier.id, matches: 2 },
       },
       10 * MIN,
       10 * MIN,
@@ -291,7 +292,7 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
         severity: "critical",
         title: "DNSSEC validation failed for dnssec-failed.example (EDE 7 Signature Expired)",
         dedupe_key: "dnssec_bogus:dnssec-failed.example",
-        edge: "e-home",
+        edge: EDGE_HOME,
         details: {
           zone: "dnssec-failed.example",
           ede: 7,
@@ -300,8 +301,8 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
           validator_group: "cloudflare",
           validator_answered_by: [{ group: "cloudflare", upstream: "cloudflare--dot-v4a", ip: "1.1.1.1", port: 853, tls_host: "one.one.one.one", operator: "cloudflare", route: "direct" }],
           check: "logged answer, with the chain from the validator group's view",
-          names: [{ name: "www.dnssec-failed.example", qtype: "A", kind: "answer", edges: ["e-home"], clients: [TABLET], groups: ["cloudflare"], resolved_by: [{ edge: "e-home", client: TABLET, group: "cloudflare" }] }],
-          edges: ["e-home"],
+          names: [{ name: "www.dnssec-failed.example", qtype: "A", kind: "answer", edges: [EDGE_HOME], clients: [TABLET], groups: ["cloudflare"], resolved_by: [{ edge: EDGE_HOME, client: TABLET, group: "cloudflare" }] }],
+          edges: [EDGE_HOME],
         },
       },
       50 * MIN,
@@ -310,10 +311,10 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
       {
         kind: "wire_mismatch",
         severity: "warning",
-        dedupe_key: `wire_mismatch:e-office:${RUNNING["e-office"]}`,
-        title: `Edge Office (${RUNNING["e-office"]}): core's decode of a logged answer disagrees with what the edge logged`,
-        edge: "e-office",
-        details: { answer_id: "4575132879dd0098", edge: "e-office", kinds: ["cname", "answers", "targets"], qname: "www.example.com", release: RUNNING["e-office"] },
+        dedupe_key: `wire_mismatch:${EDGE_OFFICE}:${RUNNING["${EDGE_OFFICE}"]}`,
+        title: `Edge Office (${RUNNING["${EDGE_OFFICE}"]}): core's decode of a logged answer disagrees with what the edge logged`,
+        edge: EDGE_OFFICE,
+        details: { answer_id: "4575132879dd0098", edge: EDGE_OFFICE, kinds: ["cname", "answers", "targets"], qname: "www.example.com", release: RUNNING[EDGE_OFFICE] },
       },
       7 * HOUR,
     ),
@@ -348,22 +349,22 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
       40 * MIN,
     ),
     // Resolved ones, so the list has a past to show.
-    alert({ kind: "feed_down", severity: "warning", title: "Feed HaGeZi Threat Intelligence: every check is failing", feed: "hagezi-tif", feed_provider: "hagezi", state: "resolved", details: { since: iso(now - 31 * HOUR), last_error: "the server answered 503 Service Unavailable", file_gone: false, provider: "hagezi" } }, 30 * HOUR, 27 * HOUR),
+    alert({ kind: "feed_down", severity: "warning", title: "Feed HaGeZi Threat Intelligence: every check is failing", feed: "hagezi-adblock-tif", feed_provider: "hagezi", state: "resolved", details: { since: iso(now - 31 * HOUR), last_error: "the server answered 503 Service Unavailable", file_gone: false, provider: "hagezi" } }, 30 * HOUR, 27 * HOUR),
     alert(
       {
         kind: "category_blocked",
         type: "security",
         severity: "warning",
         title: "Family tablet was blocked from malware-hub.example by a feed its profile alerts on",
-        dedupe_key: `category_blocked:e-home/mac:${TABLET}:malware-hub.example`,
-        edge: "e-home",
+        dedupe_key: `category_blocked:${EDGE_HOME}/mac:${TABLET}:malware-hub.example`,
+        edge: EDGE_HOME,
         state: "resolved",
-        details: { source_addr: "192.0.2.24", device: TABLET, domain: "malware-hub.example", name: "c2.malware-hub.example", edge: "e-home", profile: "kids", feeds: [{ category: "security", feed: "hagezi-tif" }] },
+        details: { source_addr: "192.0.2.24", device: TABLET, domain: "malware-hub.example", name: "c2.malware-hub.example", edge: EDGE_HOME, profile: "kids", feeds: [{ category: "security", feed: "hagezi-adblock-tif" }] },
       },
       49 * HOUR,
       48 * HOUR,
     ),
-    alert({ kind: "bundle_guardrail", severity: "warning", title: "Feed Video sites in bundle Kids: video and social blocks major sites: example.com, example.org", dedupe_key: "bundle_guardrail:block-kids:major_site:kids-video", bundle: "block-kids", feed: "kids-video", state: "resolved", details: { bundle: "block-kids", warning: "major_site", feed: "kids-video", count: 2, sites: [{ name: "example.com", rule: "||example.com^", line: 30 }, { name: "example.org", rule: "||example.org^", line: 31 }] } }, 52 * HOUR, 50 * HOUR),
+    alert({ kind: "bundle_guardrail", severity: "warning", title: "Feed Video sites in bundle Kids: video and social blocks major sites: example.com, example.org", dedupe_key: `bundle_guardrail:${KIDS_BUNDLE}:major_site:${KIDS_VIDEO}`, bundle: KIDS_BUNDLE, feed: KIDS_VIDEO, state: "resolved", details: { bundle: KIDS_BUNDLE, warning: "major_site", feed: KIDS_VIDEO, count: 2, sites: [{ name: "example.com", rule: "||example.com^", line: 30 }, { name: "example.org", rule: "||example.org^", line: 31 }] } }, 52 * HOUR, 50 * HOUR),
   );
 
   captureQueries(s);
@@ -388,16 +389,16 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
   });
   const allows: Allow[] = [
     // The allow the query log's "temporary allow" answers name (demo/seed.ts: a-19).
-    allow({ edge: "e-home", allow_id: "a-19", source_addr: "192.0.2.24", device: TABLET, kind: "dns", target: "videos.example.tv", profile: "kids", state: "active", madeAgo: 25 * MIN, expiresIn: 35 * MIN }),
-    allow({ edge: "e-home", allow_id: "a-20", source_addr: "192.0.2.23", device: KIDS, kind: "dns", target: "chat.example.social", profile: "kids", state: "active", madeAgo: 8 * MIN, expiresIn: 112 * MIN }),
+    allow({ edge: EDGE_HOME, allow_id: "a-19", source_addr: "192.0.2.24", device: TABLET, kind: "dns", target: "videos.example.tv", profile: "kids", state: "active", madeAgo: 25 * MIN, expiresIn: 35 * MIN }),
+    allow({ edge: EDGE_HOME, allow_id: "a-20", source_addr: "192.0.2.23", device: KIDS, kind: "dns", target: "chat.example.social", profile: "kids", state: "active", madeAgo: 8 * MIN, expiresIn: 112 * MIN }),
     // The office workstation's, a name and an address: an address's allow has no profile.
-    allow({ edge: "e-home", allow_id: "a-21", source_addr: "192.0.2.20", device: mac(20), kind: "dns", target: "telemetry.vendor.example", profile: "default", state: "active", madeAgo: 12 * MIN, expiresIn: 48 * MIN }),
-    allow({ edge: "e-home", allow_id: "a-22", source_addr: "192.0.2.20", device: mac(20), kind: "ip", target: "203.0.113.80", profile: null, state: "active", madeAgo: 11 * MIN, expiresIn: 49 * MIN }),
+    allow({ edge: EDGE_HOME, allow_id: "a-21", source_addr: "192.0.2.20", device: mac(20), kind: "dns", target: "telemetry.vendor.example", profile: "default", state: "active", madeAgo: 12 * MIN, expiresIn: 48 * MIN }),
+    allow({ edge: EDGE_HOME, allow_id: "a-22", source_addr: "192.0.2.20", device: mac(20), kind: "ip", target: "203.0.113.80", profile: null, state: "active", madeAgo: 11 * MIN, expiresIn: 49 * MIN }),
     // On the offline edge: as it last reported. A revoke waits for the edge to come back.
-    allow({ edge: "e-cabin", allow_id: "a-3", source_addr: "192.168.7.12", device: mac(51), kind: "ip", target: "203.0.113.77", profile: null, state: "active", madeAgo: 4 * HOUR, expiresIn: 4 * HOUR }),
-    allow({ edge: "e-home", allow_id: "a-18", source_addr: "192.0.2.24", device: TABLET, kind: "dns", target: "videos.example.tv", profile: "kids", state: "revoked", madeAgo: 5 * HOUR, expiresIn: -4 * HOUR, ackedAgo: 4 * HOUR + 30 * MIN }),
-    allow({ edge: "e-home", allow_id: "a-17", source_addr: "192.0.2.23", device: KIDS, kind: "dns", target: "videos.example.tv", profile: "kids", state: "ended", madeAgo: 22 * HOUR, expiresIn: -21 * HOUR, endedAgo: 21 * HOUR }),
-    allow({ edge: "e-home", allow_id: "a-16", source_addr: "192.0.2.20", device: mac(20), kind: "ip", target: "198.51.100.20", profile: null, state: "expired", madeAgo: 9 * HOUR, expiresIn: -8 * HOUR, endedAgo: 8 * HOUR }),
+    allow({ edge: EDGE_CABIN, allow_id: "a-3", source_addr: "192.168.7.12", device: mac(51), kind: "ip", target: "203.0.113.77", profile: null, state: "active", madeAgo: 4 * HOUR, expiresIn: 4 * HOUR }),
+    allow({ edge: EDGE_HOME, allow_id: "a-18", source_addr: "192.0.2.24", device: TABLET, kind: "dns", target: "videos.example.tv", profile: "kids", state: "revoked", madeAgo: 5 * HOUR, expiresIn: -4 * HOUR, ackedAgo: 4 * HOUR + 30 * MIN }),
+    allow({ edge: EDGE_HOME, allow_id: "a-17", source_addr: "192.0.2.23", device: KIDS, kind: "dns", target: "videos.example.tv", profile: "kids", state: "ended", madeAgo: 22 * HOUR, expiresIn: -21 * HOUR, endedAgo: 21 * HOUR }),
+    allow({ edge: EDGE_HOME, allow_id: "a-16", source_addr: "192.0.2.20", device: mac(20), kind: "ip", target: "198.51.100.20", profile: null, state: "expired", madeAgo: 9 * HOUR, expiresIn: -8 * HOUR, endedAgo: 8 * HOUR }),
   ];
 
   const result = (n: number, name: string, qtype: string, outcome: string, agoMs: number, more: Rec = {}): Rec => ({
@@ -411,7 +412,7 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
     ede_text: null,
     proof: null,
     group: "cloudflare",
-    edges: ["e-home"],
+    edges: [EDGE_HOME],
     clients: [TABLET],
     groups: ["cloudflare"],
     answer_id: hex(`answer:${n}`, 16),
@@ -421,11 +422,11 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
   });
   const results = [
     result(12, "www.dnssec-failed.example", "A", "bogus", 50 * MIN, { zone: "dnssec-failed.example", ede: 7, ede_text: "Signature Expired", proof: DNSSEC_PROOF }),
-    result(11, "portal.broken-chain.example", "AAAA", "bogus", 3 * HOUR, { kind: "fallback", zone: "broken-chain.example", ede: 9, ede_text: "DNSKEY Missing, or a key too short to check", proof: "No DNSKEY matches the DS record at the parent.", received_at: null, edges: ["e-office"], clients: ["10.20.0.31"] }),
-    result(10, "slow-ns.example.net", "A", "indeterminate", 4 * HOUR, { proof: "The zone's name servers did not answer the DNSKEY query.", edges: ["e-home", "e-office"], clients: [TABLET, "10.20.0.5"] }),
+    result(11, "portal.broken-chain.example", "AAAA", "bogus", 3 * HOUR, { kind: "fallback", zone: "broken-chain.example", ede: 9, ede_text: "DNSKEY Missing, or a key too short to check", proof: "No DNSKEY matches the DS record at the parent.", received_at: null, edges: [EDGE_OFFICE], clients: ["10.20.0.31"] }),
+    result(10, "slow-ns.example.net", "A", "indeterminate", 4 * HOUR, { proof: "The zone's name servers did not answer the DNSKEY query.", edges: [EDGE_HOME, EDGE_OFFICE], clients: [TABLET, "10.20.0.5"] }),
     result(9, "www.example.com", "A", "insecure", 5 * HOUR),
     result(8, "cdn.example.net", "A", "insecure", 6 * HOUR, { clients: [KIDS, "02:00:00:00:00:1b"] }),
-    result(7, "mail.example.org", "A", "secure", 6 * HOUR + 10 * MIN, { edges: ["e-office"], clients: ["10.20.0.31"] }),
+    result(7, "mail.example.org", "A", "secure", 6 * HOUR + 10 * MIN, { edges: [EDGE_OFFICE], clients: ["10.20.0.31"] }),
     result(6, "docs.example.dev", "AAAA", "secure", 8 * HOUR),
     result(5, "time.example.pool", "A", "secure", 11 * HOUR, { kind: "fallback", received_at: null }),
   ];
@@ -437,7 +438,7 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
     // An exception inside a block list: it passes over that bundle only.
     { feed: "manual-block", text: "@@||cdn.tracker.example.com^", line: 5, name: "cdn.tracker.example.com", does: "allow" },
     // A replaced answer: the safe variant of a search site.
-    { feed: "kids-video", text: "||search.example.com^$dnsrewrite=NOERROR;CNAME;safe.search.example.com", line: 21, name: "search.example.com", does: "rewrite", cname: "safe.search.example.com" },
+    { feed: KIDS_VIDEO, text: "||search.example.com^$dnsrewrite=NOERROR;CNAME;safe.search.example.com", line: 21, name: "search.example.com", does: "rewrite", cname: "safe.search.example.com" },
     // A name a lookup provider is never asked about (the scope bundle lookup-exclude).
     { feed: "lookup-exclude", text: "||bank.example.com^", line: 1, name: "bank.example.com", does: "block" },
   ];

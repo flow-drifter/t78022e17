@@ -1,3 +1,4 @@
+import { PARTNER_THREATS } from "../demo/ids.ts";
 // Exercise the same forms when opened directly and from a parent draft.
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -28,7 +29,7 @@ try {
     await page.getByRole("option", { name: value, exact: true }).click();
   };
   const auth = () => panel.locator("summary").filter({ hasText: "Authentication and routing" }).click();
-  await open("providers/partner-threats/settings");
+  await open(`providers/${PARTNER_THREATS}/settings`);
   await field("Name").fill("Private feeds");
   await auth();
   const parentBody = page.locator(".inspector").first().locator(".tab-body");
@@ -82,7 +83,7 @@ try {
   assert.equal(await parentBody.evaluate((el) => el.scrollTop), scrollBefore);
   assert.equal(await field("Proxy").innerText(), "Office proxy");
   assert.equal(await field("Name").inputValue(), "Private feeds");
-  assert.equal(new URL(page.url()).hash, "#providers/partner-threats/settings");
+  assert.equal(new URL(page.url()).hash, `#providers/${PARTNER_THREATS}/settings`);
   // Cancelling parent keeps the independently created proxy in the catalogue.
   await button("Cancel").click();
   assert.equal(await field("Proxy").innerText(), "Direct");
@@ -485,7 +486,7 @@ try {
     await button("Export evidence").click();
     const raw = JSON.parse(await readFile(await (await download).path(), "utf8"));
     assert.equal(raw.evidence.items[0].response, "invalid-base64!");
-    await open("providers/partner-threats", file);
+    await open(`providers/${PARTNER_THREATS}`, file);
     await panel.locator("summary").filter({ hasText: "Previous checks" }).click();
     assert.equal(await panel.getByText(String.raw`Timeout\u{202e}\x85`, { exact: true }).count(), 3);
     await open("providers/hagezi/files", file);

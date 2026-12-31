@@ -1,3 +1,4 @@
+import { EDGE_HOME } from "../demo/ids.ts";
 // Simulate Core retaining an inventory snapshot while withholding its assignment.
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -26,7 +27,7 @@ const result = await build({
         export function uniFi(...args) {
           const response = request(...args);
           if (["clients", "devices"].includes(args[2][1])) {
-            for (const row of response.body) if (row.edge === "e-home") row.effective = [];
+            for (const row of response.body) if (row.edge === "${EDGE_HOME}") row.effective = [];
           }
           return response;
         }`;

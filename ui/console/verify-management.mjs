@@ -1,3 +1,4 @@
+import { EDGE_CABIN } from "../demo/ids.ts";
 // Follow real links and the shared right panel in the standalone build.
 import { createHash, X509Certificate } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -225,7 +226,7 @@ try {
     await btn("Component");
     await btn("Gateways");
     await page.keyboard.press("Escape");
-    await fill("Search logs", "e-cabin");
+    await fill("Search logs", EDGE_CABIN);
     assert.equal(await at(".log-lines tbody tr").count(), 1);
     const download = page.waitForEvent("download");
     await btn("Download matching logs");
@@ -249,7 +250,7 @@ try {
     await page.keyboard.press("Escape");
     await choose("Log source", "Offline Cabin gateway");
     await followLink("Search Core logs");
-    assert.equal(await field("Search logs").inputValue(), "e-cabin");
+    assert.equal(await field("Search logs").inputValue(), EDGE_CABIN);
     await page
       .getByRole("link", { name: /^Alerts,/ })
       .first()
@@ -257,7 +258,7 @@ try {
     await row("Edge Cabin is offline");
     await page.getByRole("tab", { name: "History" }).click();
     await followLink("View logs");
-    assert.equal(await field("Search logs").inputValue(), "e-cabin");
+    assert.equal(await field("Search logs").inputValue(), EDGE_CABIN);
     await nav("Feeds");
     await page.reload();
     console.log("Administration and diagnostics passed");

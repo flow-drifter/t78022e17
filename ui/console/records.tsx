@@ -1,3 +1,4 @@
+import { slugFromName } from "../src/lib/ids";
 import { useView, useViewList } from "./view-state";
 import { Popover } from "@base-ui/react/popover";
 import { escapeControl } from "../src/lib/text";
@@ -49,7 +50,7 @@ function recordTextAt(
   if (i < lines.length) return lines[i]?.text ?? "";
   if (feed.format === "suricata") return `Sample signature ${i + 1}`;
   const offset = i - lines.length;
-  if (offset < placeholderDns) return `||${feed.id}-${i + 1}.example^`;
+  if (offset < placeholderDns) return `||${slugFromName(feed.name)}-${i + 1}.example^`;
   if (offset < placeholderDns + placeholderIp) return "192.0.2.0/24";
   return `example.org##.promo-${offset - placeholderDns - placeholderIp + 1}`;
 }

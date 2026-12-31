@@ -1,3 +1,4 @@
+import { EDGE_CABIN, EDGE_HOME, EDGE_OFFICE, OFFICE_LIST } from "./ids";
 // An example of each alert kind the Basic demo shows none open of, as Core writes it.
 import minimums from "../../packaging/firmware.json" with { type: "json" };
 import { QUAD9_ID, SQS_QUEUES } from "./connections";
@@ -27,15 +28,15 @@ const minNetwork = minimum("UniFi Network");
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
-const home = { id: "e-home", name: "Home gateway" };
-const office = { id: "e-office", name: "Office" };
-const cabin = { id: "e-cabin", name: "Cabin" };
+const home = { id: EDGE_HOME, name: "Home gateway" };
+const office = { id: EDGE_OFFICE, name: "Office" };
+const cabin = { id: EDGE_CABIN, name: "Cabin" };
 const common = { id: "block-common", name: "Common blocks" };
 /** The one profile that blocks with the bundle, which the manual feed is in. */
 const profile = { id: "office-001", name: "Office DNS profile office-001" };
 export const bundle = { id: "bundle-002", name: "Office blocklist 002" };
 export const feed = { id: "list-008", name: "Supplementary manual feed list-008" };
-const downloaded = { id: "hagezi-light", name: "HaGeZi Light" };
+const downloaded = { id: "hagezi-adblock-light", name: "HaGeZi Light" };
 const provider = { id: "hagezi", name: "HaGeZi" };
 const accessPoint = { mac: mac(3), name: "Hall access point" };
 const formerAccessPoint = { mac: "02:00:00:02:00:29", name: "Access point 041" };
@@ -144,7 +145,7 @@ export function alertExamples(now: number): Record<string, AlertExample> {
       since: ago(9 * HOUR), last_error: "404 Not Found", files: ["adblock/example-one.txt", "adblock/example-two.txt"], count: 2,
     }),
     plugin_missing: plain(OFFICE, "warning", `Plugin ${OFFICE} can't run: 1 feed provider waits for it`, {
-      module: OFFICE, reason: `the plugin "${OFFICE}" isn't there`, count: 1, providers: [{ id: "office-list", name: "Office list" }],
+      module: OFFICE, reason: `the plugin "${OFFICE}" isn't there`, count: 1, providers: [{ id: OFFICE_LIST, name: "Office list" }],
     }),
     built_in_module: plain("github", "warning", "Picket's own version of github runs instead of the plugin", {
       module: "github", version: "0.0.9", file: "github-0.0.9", runs: "built_in", reason: `Picket ${RELEASE} is newer than the plugin "github" 0.0.9`,

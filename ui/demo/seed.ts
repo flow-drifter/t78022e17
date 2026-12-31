@@ -1,3 +1,4 @@
+import { EDGE_CABIN, EDGE_HOME, EDGE_OFFICE, KIDS_BUNDLE, KIDS_SOCIAL, KIDS_VIDEO, PARTNER_THREATS, SOCIAL_TRIAL } from "./ids";
 import type { FeedStatusPage, QueueJob, RunRow, TypeCounts } from "../src/api/schema";
 import { required } from "./required";
 // Seeded demo data (DESIGN §10): a small household-and-office install with enough going on to
@@ -58,7 +59,7 @@ export interface DemoEdge {
 
 /** The release the demo's core offers, and what each edge runs: Office was updated by hand, ahead of core. */
 export const RELEASE = "0.1.0";
-export const RUNNING: Record<string, string> = { "e-home": RELEASE, "e-office": "0.1.1", "e-cabin": "0.0.9" };
+export const RUNNING: Record<string, string> = { [EDGE_HOME]: RELEASE, [EDGE_OFFICE]: "0.1.1", [EDGE_CABIN]: "0.0.9" };
 
 /** The keys of the two named devices: their MACs. */
 export const TABLET = "02:00:00:00:00:18";
@@ -238,12 +239,12 @@ const HOUR = 60 * MIN;
 
 /** Names the demo's lists decide, by bundle: what `explain` and the generated queries agree on. */
 export const LISTED: Record<string, { bundle: string; feed: string; rule: string; line: number }> = {
-  "ads.example.net": { bundle: "block-common", feed: "hagezi-light", rule: "||ads.example.net^", line: 1042 },
-  "tracker.example.com": { bundle: "block-common", feed: "hagezi-light", rule: "||tracker.example.com^", line: 2210 },
+  "ads.example.net": { bundle: "block-common", feed: "hagezi-adblock-light", rule: "||ads.example.net^", line: 1042 },
+  "tracker.example.com": { bundle: "block-common", feed: "hagezi-adblock-light", rule: "||tracker.example.com^", line: 2210 },
   "telemetry.vendor.example": { bundle: "block-common", feed: "manual-block", rule: "||telemetry.vendor.example^", line: 3 },
-  "c2.malware-hub.example": { bundle: "block-common", feed: "hagezi-tif", rule: "||c2.malware-hub.example^", line: 88213 },
-  "videos.example.tv": { bundle: "block-kids", feed: "kids-video", rule: "||videos.example.tv^", line: 14 },
-  "chat.example.social": { bundle: "block-kids", feed: "kids-social", rule: "||chat.example.social^", line: 7 },
+  "c2.malware-hub.example": { bundle: "block-common", feed: "hagezi-adblock-tif", rule: "||c2.malware-hub.example^", line: 88213 },
+  "videos.example.tv": { bundle: KIDS_BUNDLE, feed: KIDS_VIDEO, rule: "||videos.example.tv^", line: 14 },
+  "chat.example.social": { bundle: KIDS_BUNDLE, feed: KIDS_SOCIAL, rule: "||chat.example.social^", line: 7 },
 };
 
 /** What a network device asks for itself. */
@@ -325,7 +326,7 @@ export function nextProviderRunId(s: DemoState, f: FeedDef): number {
   const latest = s.providerRuns.get(id)?.[0]?.id ?? 0;
   const ended = s.ended[id];
   const acceptedRun = ended?.how === "accepted" ? ended.run : 0;
-  const base = id === "hagezi-pro" || id === "hagezi-fake" ? 12 : 11;
+  const base = id === "hagezi-adblock-pro" || id === "hagezi-adblock-fake" ? 12 : 11;
   return Math.max(base, acceptedRun, latest) + 1;
 }
 
@@ -452,7 +453,7 @@ export function startBuild(s: DemoState, b: DemoBundle, now: number, config = fa
 }
 
 function feed(template: FeedDef, id: string, name: string, provider: string | null, category: "security" | "privacy" | "mixed"): FeedDef {
-  const file = provider ? `adblock/${id.replace(provider + "-", "")}.txt` : null;
+  const file = provider ? id.replace(provider + "-adblock-", "adblock/") + ".txt" : null;
   return { ...template, id, name, provider, category, update_gates: provider ? { ...providerGates } : template.update_gates, system: false, rule_policy: provider ? { redirects: null, client_rules: null, browser_changes: null } : template.rule_policy, file } as FeedDef;
 }
 
@@ -486,7 +487,7 @@ const AAAA_ANSWERS: Record<string, string> = { "203.0.113.10": "2001:db8::10", "
 
 /** One logged query. `plain` asks over plain DNS; every query of Office does. */
 function logQuery(rand: Rand, dev: SeenDevice, i: number, ts: number, prof: string | null, { qname, decision, reason, answers }: Sample, plain: boolean): LogRecord {
-  const edgeId = dev.edge ?? "e-home";
+  const edgeId = dev.edge ?? EDGE_HOME;
   const qtype = rand() < 0.8 ? "A" : "AAAA";
   // An answer that failed is one no upstream gave in time.
   const upstream = {
@@ -503,7 +504,7 @@ function logQuery(rand: Rand, dev: SeenDevice, i: number, ts: number, prof: stri
     edge: edgeId,
     boot: "b-demo",
     seq: i,
-    ...(plain || edgeId === "e-office" ? { listener: "dns", proto: "udp" } : { listener: "doh", proto: "doh" }),
+    ...(plain || edgeId === EDGE_OFFICE ? { listener: "dns", proto: "udp" } : { listener: "doh", proto: "doh" }),
     source_addr: dev.addresses[0],
     device: dev.key,
     ctag: prof && "picket_" + prof.replaceAll("-", "_"),
@@ -621,22 +622,22 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
   const bundleDefs = items<BundleDef>("/bundles");
 
   const edges = [
-    edge(edgeT, "e-home", "Home gateway", true, now - 20_000, {
+    edge(edgeT, EDGE_HOME, "Home gateway", true, now - 20_000, {
       firewall: { ack_wait_ms: 20 },
       unifi: { networks: structuredClone(homePolicies) },
     }),
-    edge(edgeT, "e-office", "Office", true, now - 35_000, { firewall: { ack_wait_ms: 20 } }),
-    edge(edgeT, "e-cabin", "Cabin", false, now - 3 * HOUR - 12 * MIN, { unifi: {}, firewall: { ack_wait_ms: 20 } }),
+    edge(edgeT, EDGE_OFFICE, "Office", true, now - 35_000, { firewall: { ack_wait_ms: 20 } }),
+    edge(edgeT, EDGE_CABIN, "Cabin", false, now - 3 * HOUR - 12 * MIN, { unifi: {}, firewall: { ack_wait_ms: 20 } }),
   ];
 
   const temporary_allows = { ...profileT.temporary_allows, self_service: true };
   const profiles = [
-    profile(profileT, { id: "default", colour: "teal", temporary_allows: { ...temporary_allows, ips: true }, name: "Default", block: ["block-common"], allow: ["allow-common"], trial_bundles: ["block-social-trial"], forward_zones: ["home-lan"] }),
+    profile(profileT, { id: "default", colour: "teal", temporary_allows: { ...temporary_allows, ips: true }, name: "Default", block: ["block-common"], allow: ["allow-common"], trial_bundles: [SOCIAL_TRIAL], forward_zones: ["home-lan"] }),
     profile(profileT, {
       id: "kids",
       name: "Kids",
       colour: "orange",
-      block: ["block-common", "block-kids"],
+      block: ["block-common", KIDS_BUNDLE],
       allow: ["allow-common"],
       trial_bundles: [],
       temporary_allows,
@@ -646,18 +647,18 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
 
   const feeds = [
     ...items<FeedDef>("/feeds"),
-    feed(feedT, "hagezi-light", "HaGeZi Light", "hagezi", "privacy"),
-    feed(feedT, "hagezi-tif", "HaGeZi Threat Intelligence", "hagezi", "security"),
-    feed(feedT, "hagezi-pro", "HaGeZi Pro", "hagezi", "privacy"),
+    feed(feedT, "hagezi-adblock-light", "HaGeZi Light", "hagezi", "privacy"),
+    feed(feedT, "hagezi-adblock-tif", "HaGeZi Threat Intelligence", "hagezi", "security"),
+    feed(feedT, "hagezi-adblock-pro", "HaGeZi Pro", "hagezi", "privacy"),
     // Three files the provider's pattern began to match: new feeds, on and in no bundle yet.
-    feed(feedT, "hagezi-ultimate", "HaGeZi Ultimate", "hagezi", "privacy"),
-    feed(feedT, "hagezi-fake", "HaGeZi Fake", "hagezi", "security"),
-    feed(feedT, "hagezi-popupads", "HaGeZi Pop-up Ads", "hagezi", "privacy"),
+    feed(feedT, "hagezi-adblock-ultimate", "HaGeZi Ultimate", "hagezi", "privacy"),
+    feed(feedT, "hagezi-adblock-fake", "HaGeZi Fake", "hagezi", "security"),
+    feed(feedT, "hagezi-adblock-popupads", "HaGeZi Pop-up Ads", "hagezi", "privacy"),
     { ...feed(feedT, "oisd-big", "OISD big", "oisd-big", "mixed"), file: "abp_big.txt" } as FeedDef,
     // From the provider that is checked when an SQS message arrives (demo/lists.ts).
-    { ...feed(feedT, "partner-threats", "Partner threat list", "partner-threats", "security"), file: "response" } as FeedDef,
-    feed(feedT, "kids-video", "Video sites", null, "mixed"),
-    feed(feedT, "kids-social", "Social networks", null, "mixed"),
+    { ...feed(feedT, PARTNER_THREATS, "Partner threat list", PARTNER_THREATS, "security"), file: "response" } as FeedDef,
+    feed(feedT, KIDS_VIDEO, "Video sites", null, "mixed"),
+    feed(feedT, KIDS_SOCIAL, "Social networks", null, "mixed"),
   ];
 
   const bundleOf = (def: BundleDef, builtAgo: number): DemoBundle => {
@@ -666,21 +667,21 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
   const blockT = bundleDefs.find((b) => b.id === "block-common") ?? bundleDefs[0];
   const bundles = [
     ...bundleDefs.map((b) =>
-      bundleOf(b.id === "block-common" ? { ...b, feeds: [{ feed: "manual-block" }, { feed: "canaries" }, { feed: "hagezi-light" }, { feed: "hagezi-tif" }, { feed: "hagezi-pro" }, { feed: "partner-threats" }] } : b, 5 * HOUR),
+      bundleOf(b.id === "block-common" ? { ...b, feeds: [{ feed: "manual-block" }, { feed: "canaries" }, { feed: "hagezi-adblock-light" }, { feed: "hagezi-adblock-tif" }, { feed: "hagezi-adblock-pro" }, { feed: PARTNER_THREATS }] } : b, 5 * HOUR),
     ),
-    bundleOf({ ...blockT, id: "block-kids", name: "Kids: video and social", system: false, feeds: [{ feed: "kids-video" }, { feed: "kids-social" }] }, 26 * HOUR),
-    bundleOf({ ...blockT, id: "block-social-trial", name: "Social networks (trial)", system: false, feeds: [{ feed: "kids-social" }] }, 30 * HOUR),
+    bundleOf({ ...blockT, id: KIDS_BUNDLE, name: "Kids: video and social", system: false, feeds: [{ feed: KIDS_VIDEO }, { feed: KIDS_SOCIAL }] }, 26 * HOUR),
+    bundleOf({ ...blockT, id: SOCIAL_TRIAL, name: "Social networks (trial)", system: false, feeds: [{ feed: KIDS_SOCIAL }] }, 30 * HOUR),
   ];
 
   const devices: SeenDevice[] = [
-    { key: TABLET, mac: "02:00:00:00:00:18", macs: ["02:00:00:00:00:18"], addresses: ["192.0.2.24"], dhcp_name: "family-tablet", edge: "e-home", last_seen: iso(now - 4 * MIN), queries: 0, blocked: 0 },
-    { key: KIDS, mac: "02:00:00:00:00:17", macs: ["02:00:00:00:00:17"], addresses: ["192.0.2.23"], dhcp_name: "kids-console", edge: "e-home", last_seen: iso(now - 50 * MIN), queries: 0, blocked: 0 },
-    { key: "02:00:00:00:00:1b", mac: "02:00:00:00:00:1b", macs: ["02:00:00:00:00:1b"], addresses: ["192.0.2.27"], dhcp_name: "living-room-tv", edge: "e-home", last_seen: iso(now - 2 * MIN), queries: 0, blocked: 0 },
-    { key: "02:00:00:00:00:4d", mac: "02:00:00:00:00:4d", macs: ["02:00:00:00:00:4d"], addresses: ["192.0.2.77", "192.0.2.78"], edge: "e-home", last_seen: iso(now - 11 * MIN), queries: 0, blocked: 0 },
-    { key: "10.20.0.5", mac: null, macs: [], addresses: ["10.20.0.5"], edge: "e-office", last_seen: iso(now - 26 * MIN), queries: 0, blocked: 0 },
-    { key: "10.20.0.31", mac: null, macs: ["02:00:00:00:00:3c"], addresses: ["10.20.0.31"], edge: "e-office", last_seen: iso(now - 90_000), queries: 0, blocked: 0 },
-    { key: "198.51.100.23", mac: null, macs: [], addresses: ["198.51.100.23"], edge: "e-home", last_seen: iso(now - 6 * HOUR), queries: 0, blocked: 0 },
-    { key: mac(51), mac: mac(51), macs: [mac(51)], addresses: ["192.168.7.12"], edge: "e-cabin", last_seen: iso(now - 3 * HOUR - 20 * MIN), queries: 0, blocked: 0 },
+    { key: TABLET, mac: "02:00:00:00:00:18", macs: ["02:00:00:00:00:18"], addresses: ["192.0.2.24"], dhcp_name: "family-tablet", edge: EDGE_HOME, last_seen: iso(now - 4 * MIN), queries: 0, blocked: 0 },
+    { key: KIDS, mac: "02:00:00:00:00:17", macs: ["02:00:00:00:00:17"], addresses: ["192.0.2.23"], dhcp_name: "kids-console", edge: EDGE_HOME, last_seen: iso(now - 50 * MIN), queries: 0, blocked: 0 },
+    { key: "02:00:00:00:00:1b", mac: "02:00:00:00:00:1b", macs: ["02:00:00:00:00:1b"], addresses: ["192.0.2.27"], dhcp_name: "living-room-tv", edge: EDGE_HOME, last_seen: iso(now - 2 * MIN), queries: 0, blocked: 0 },
+    { key: "02:00:00:00:00:4d", mac: "02:00:00:00:00:4d", macs: ["02:00:00:00:00:4d"], addresses: ["192.0.2.77", "192.0.2.78"], edge: EDGE_HOME, last_seen: iso(now - 11 * MIN), queries: 0, blocked: 0 },
+    { key: "10.20.0.5", mac: null, macs: [], addresses: ["10.20.0.5"], edge: EDGE_OFFICE, last_seen: iso(now - 26 * MIN), queries: 0, blocked: 0 },
+    { key: "10.20.0.31", mac: null, macs: ["02:00:00:00:00:3c"], addresses: ["10.20.0.31"], edge: EDGE_OFFICE, last_seen: iso(now - 90_000), queries: 0, blocked: 0 },
+    { key: "198.51.100.23", mac: null, macs: [], addresses: ["198.51.100.23"], edge: EDGE_HOME, last_seen: iso(now - 6 * HOUR), queries: 0, blocked: 0 },
+    { key: mac(51), mac: mac(51), macs: [mac(51)], addresses: ["192.168.7.12"], edge: EDGE_CABIN, last_seen: iso(now - 3 * HOUR - 20 * MIN), queries: 0, blocked: 0 },
   ];
   const profileOf: Record<string, string> = {
     [TABLET]: "kids",
@@ -695,7 +696,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
   const profileLogLevel = (id: string | null) => profiles.find((p) => p.id === id)?.query_log;
   for (let i = 0; i < SEEN_QUERIES; i++) {
     const dev = pick(rand, devices);
-    const offline = dev.edge === "e-cabin";
+    const offline = dev.edge === EDGE_CABIN;
     const ts = now - Math.floor((offline ? 3 * HOUR + 20 * MIN : 0) + rand() ** 1.6 * 26 * HOUR) - i * 137;
     const prof = profileOf[dev.key] ?? "default";
     const record = logQuery(rand, dev, i, ts, prof, sampleQuery(rand, prof === "kids"), false);
@@ -738,12 +739,12 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
       ...a,
     }) as Alert;
   const alerts = [
-    alert({ kind: "edge_offline", severity: "warning", title: "Edge Cabin is offline", edge: "e-cabin", details: { edge: "e-cabin", last_seen: iso(now - 3 * HOUR - 12 * MIN) } }, 3 * HOUR + 7 * MIN),
-    alert({ kind: "feed_held", severity: "warning", title: "Feed HaGeZi Pro: a run was held by an update gate", feed: "hagezi-pro", details: { run: 12, status: "held", gate: "change_ratio", reason: HELD_REASON } }, 2 * HOUR),
-    alert({ kind: "category_blocked", severity: "warning", title: "Living room TV was blocked from malware-hub.example by a feed its profile alerts on", edge: "e-home", count: 4 }, 40 * MIN),
-    alert({ kind: "feed_added", severity: "info", title: "New feed HaGeZi Ultimate: review it for bundles", feed_provider: "hagezi", feed: "hagezi-ultimate", details: { provider: "hagezi", file: "adblock/ultimate.txt" } }, 9 * HOUR),
-    alert({ kind: "feed_added", severity: "info", title: "New feed HaGeZi Fake: review it for bundles", feed_provider: "hagezi", feed: "hagezi-fake", details: { provider: "hagezi", file: "adblock/fake.txt" } }, 9 * HOUR),
-    alert({ kind: "feed_added", severity: "info", title: "New feed HaGeZi Pop-up Ads: review it for bundles", feed_provider: "hagezi", feed: "hagezi-popupads", details: { provider: "hagezi", file: "adblock/popupads.txt" } }, 9 * HOUR),
+    alert({ kind: "edge_offline", severity: "warning", title: "Edge Cabin is offline", edge: EDGE_CABIN, details: { edge: EDGE_CABIN, last_seen: iso(now - 3 * HOUR - 12 * MIN) } }, 3 * HOUR + 7 * MIN),
+    alert({ kind: "feed_held", severity: "warning", title: "Feed HaGeZi Pro: a run was held by an update gate", feed: "hagezi-adblock-pro", details: { run: 12, status: "held", gate: "change_ratio", reason: HELD_REASON } }, 2 * HOUR),
+    alert({ kind: "category_blocked", severity: "warning", title: "Living room TV was blocked from malware-hub.example by a feed its profile alerts on", edge: EDGE_HOME, count: 4 }, 40 * MIN),
+    alert({ kind: "feed_added", severity: "info", title: "New feed HaGeZi Ultimate: review it for bundles", feed_provider: "hagezi", feed: "hagezi-adblock-ultimate", details: { provider: "hagezi", file: "adblock/ultimate.txt" } }, 9 * HOUR),
+    alert({ kind: "feed_added", severity: "info", title: "New feed HaGeZi Fake: review it for bundles", feed_provider: "hagezi", feed: "hagezi-adblock-fake", details: { provider: "hagezi", file: "adblock/fake.txt" } }, 9 * HOUR),
+    alert({ kind: "feed_added", severity: "info", title: "New feed HaGeZi Pop-up Ads: review it for bundles", feed_provider: "hagezi", feed: "hagezi-adblock-popupads", details: { provider: "hagezi", file: "adblock/popupads.txt" } }, 9 * HOUR),
     alert({ kind: "feed_added", severity: "info", title: "New feed OISD big: review it for bundles", feed_provider: "oisd-big", feed: "oisd-big", details: { provider: "oisd-big", file: "abp_big.txt" } }, 30 * HOUR),
     // Files past the provider's feed cap got no feed: core keeps the first names with one alert.
     alert(
@@ -767,7 +768,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
   const held = required(alerts.find((a) => a.kind === "feed_held"), "held update's alert");
   (held.details as { pending_update?: unknown }).pending_update = feedStatus(state, required(feeds.find((f) => f.id === held.feed), "held feed"), now).status.pending_update;
   // The first manual runs must predate both the kids’ bundle and the trial build.
-  for (const id of ["kids-video", "kids-social"]) {
+  for (const id of [KIDS_VIDEO, KIDS_SOCIAL]) {
     recordManualRun(state, id, now - 36 * HOUR, { dns: rules.filter((r) => r.feed === id).length });
   }
   for (const b of bundles) {

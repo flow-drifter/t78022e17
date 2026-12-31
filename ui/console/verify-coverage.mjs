@@ -1,3 +1,4 @@
+import { EDGE_OFFICE } from "../demo/ids.ts";
 import assert from "node:assert/strict";
 import { chromium, firefox } from "playwright-core";
 
@@ -14,7 +15,7 @@ try {
   const click = (name) => p.getByRole("button", { name, exact: true }).click();
   const choose = (name) => p.getByRole("option", { name, exact: true }).click();
   const panel = p.locator(".inspector");
-  await open("diagnostics/e-office");
+  await open(`diagnostics/${EDGE_OFFICE}`);
   assert.match(await p.locator(".log-gap").innerText(), /Log retention.*Older entries have expired/s);
   assert.doesNotMatch(await p.locator(".log-gap").innerText(), /Helper/);
   await field("Search logs").fill("nonexistent-message");
@@ -82,11 +83,11 @@ try {
   const label = await p.locator("#settings-resolver .field-source").boundingBox();
   const control = await resolver.boundingBox();
   assert.ok(control.width > 220 && control.y >= label.y + label.height);
-  await open("feeds/hagezi-light/records");
+  await open("feeds/hagezi-adblock-light/records");
   await panel.locator("tr").filter({ hasText: "ocsp.digicert.com" }).locator(".record-info-trigger").click();
   await p.getByText(/Aggregate keeps it for 7d/).waitFor();
   await p.keyboard.press("Escape");
-  await open("feeds/hagezi-tif/records");
+  await open("feeds/hagezi-adblock-tif/records");
   await p.locator(".record-info-trigger").nth(1).click();
   const popup = p.locator(".record-info");
   assert.match(await popup.innerText(), /Block name and subdomains/);

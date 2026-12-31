@@ -1,3 +1,4 @@
+import { EDGE_HOME, EDGE_OFFICE, PARTNER_THREATS } from "../demo/ids.ts";
 import assert from "node:assert/strict";
 import { chromium, firefox } from "playwright-core";
 
@@ -23,7 +24,7 @@ try {
     ["unifi", "Home", "Gateways", "type=Gateway"],
     ["alerts", "Living", "Open", "type=security"],
     ["feeds", "HaGeZi", "Provider", "category=privacy"],
-    ["bundles", "Common", "Block", "feed=hagezi-pro"],
+    ["bundles", "Common", "Block", "feed=hagezi-adblock-pro"],
   ]) {
     await show(list + "?q=" + term + "&" + filter);
     assert.equal(await at('.navlink[href="#' + list + '"]').getAttribute("aria-current"), "page");
@@ -81,9 +82,9 @@ try {
     ["diagnostics/core", pick("Log range", "Last hour"), "diagnostics/core?window=1h"],
     ["diagnostics/core", type("Search logs", "feed"), "diagnostics/core?q=feed"],
     ["diagnostics/core?q=feed", filter(/^Filter/, "Info"), "diagnostics/core?q=feed&severity=info"],
-    ["diagnostics/core?severity=info&window=72h", pick("Log source", "Home gateway"), "diagnostics/edges/e-home?window=72h&severity=info"],
+    ["diagnostics/core?severity=info&window=72h", pick("Log source", "Home gateway"), `diagnostics/edges/${EDGE_HOME}?window=72h&severity=info`],
     ["feeds/manual-block/records", type("Search records", "vendor"), "feeds/manual-block/records?find=vendor"],
-    ["feeds/partner-threats/records", filter("Filter records", "Browser"), "feeds/partner-threats/records?kind=Browser"],
+    [`feeds/${PARTNER_THREATS}/records`, filter("Filter records", "Browser"), `feeds/${PARTNER_THREATS}/records?kind=Browser`],
     ["providers/hagezi/files", type("Search files", "light"), "providers/hagezi/files?find=light"],
     ["providers/hagezi/files", filter("Filter files", "Ignored"), "providers/hagezi/files?status=Ignored"],
     ["groups/cloudflare", pick("Health source", "Picket Core"), "groups/cloudflare?source=core"],
@@ -111,7 +112,7 @@ try {
   assert.equal(await page.getByRole("searchbox", { name: "Search logs" }).inputValue(), "run");
   await page.getByRole("combobox", { name: "Log source" }).click();
   await page.getByRole("option", { name: "Office" }).click();
-  await page.waitForURL((url) => url.hash === "#diagnostics/edges/e-office?q=run");
+  await page.waitForURL((url) => url.hash === `#diagnostics/edges/${EDGE_OFFICE}?q=run`);
   await show("nowhere/else");
   await page.getByRole("heading", { name: "Page not found", level: 1 }).waitFor();
   // Verify management active indicator and pagination across reload, middle-click, selection and Back.

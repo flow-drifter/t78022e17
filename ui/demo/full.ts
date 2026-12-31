@@ -1,3 +1,4 @@
+import { KIDS_BUNDLE } from "./ids";
 // The demo's Full records: more of each type than a page holds, long names, several addresses each, every
 // alert kind and the rare states the console can show. Made by rule, so every load is the same.
 import { alertExamples, bundle, feed, workstation, type AlertExample } from "./full-alerts";
@@ -51,7 +52,7 @@ function fillLists(s: DemoState, now: number) {
   })));
   many(FEEDS, (n, id) => recordManualRun(s, "list-" + id, now - n * HOUR, { dns: 40 + (FEEDS - n) * 137 }));
   const list = (n: number) => ({ feed: "list-" + pad(((n - 1) % FEEDS) + 1) });
-  const block = sample(s.bundles, (b) => b.def.id === "block-kids");
+  const block = sample(s.bundles, (b) => b.def.id === KIDS_BUNDLE);
   const bundles = many(BUNDLES, (n, id) => ({
     ...structuredClone(block),
     def: { ...block.def, id: "bundle-" + id, name: `Office blocklist ${id}${long(n)}`, feeds: many(1 + (n % 9), (i) => list(n * 3 + i)) },

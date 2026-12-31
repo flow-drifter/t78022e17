@@ -1,3 +1,4 @@
+import { EDGE_HOME, KIDS_VIDEO } from "../demo/ids";
 // What the demo's figures, checks, alerts and queries say about each other.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { nextRuns } from "../src/lib/cron";
@@ -41,7 +42,7 @@ describe("lists and builds", () => {
 
   it("counts no DNS rules for a source that gives only IP rules", () => {
     const demo = start();
-    demo.createBundle({ id: "only-ip", name: "Only IP rules", purpose: "block", feeds: [{ feed: "kids-video", rule_types: ["ip"] }] });
+    demo.createBundle({ id: "only-ip", name: "Only IP rules", purpose: "block", feeds: [{ feed: KIDS_VIDEO, rule_types: ["ip"] }] });
     vi.setSystemTime(sampleTime + BUILD_MS);
     expect(bundleOf(demo, "only-ip").keys).toBe(0);
   });
@@ -61,7 +62,7 @@ describe("lists and builds", () => {
 describe("alerts and queries", () => {
   it("records resolving and reopening a Full alert", () => {
     const demo = start(true);
-    const key = "blocked_name_reached:e-home:02:00:00:01:00:01:tracker-001.example.net";
+    const key = `blocked_name_reached:${EDGE_HOME}:02:00:00:01:00:01:tracker-001.example.net`;
     const find = () => demo.read().alerts.find((a) => a.dedupe_key === key)!;
     const { id } = find();
     demo.updateAlert(id, "resolve");

@@ -1,3 +1,4 @@
+import { KIDS_SOCIAL, KIDS_VIDEO, LOCAL_IDS } from "../demo/ids";
 import { describe, expect, it } from "vitest";
 import { handle } from "../demo/api";
 import { iso, seed } from "../demo/seed";
@@ -11,8 +12,8 @@ import { session } from "./model";
 
 describe("manual feed status", () => {
   it.each([
-    ["kids-social", 1, 0, 0],
-    ["kids-video", 1, 1, 0],
+    [KIDS_SOCIAL, 1, 0, 0],
+    [KIDS_VIDEO, 1, 1, 0],
     ["manual-block", 1, 0, 1],
     ["new-list", 0, 0, 0],
   ] as const)("returns the same complete %s status before and after a save", (id, blocks, rewrites, exceptions) => {
@@ -61,7 +62,7 @@ describe("manual feed status", () => {
       "rule_policy.client_rules": { applies: false, reason: "The feed drops its DNS rules" },
       "rule_policy.browser_changes": { applies: true, reason: null },
     });
-    expect(feeds.find((f) => f.id === "local-ids")!.status).toMatchObject({
+    expect(feeds.find((f) => f.id === LOCAL_IDS)!.status).toMatchObject({
       original_signatures: 4, active_by_kind: { dns_subdomains: 1, dns_regex: 1, ip_range: 1 },
       applicable: { "modes.suricata": { applies: true } },
     });

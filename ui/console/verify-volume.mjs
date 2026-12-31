@@ -1,3 +1,4 @@
+import { KIDS_BUNDLE } from "../demo/ids.ts";
 // The Full demo data: long inventories, related records and narrow pages.
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -76,7 +77,7 @@ try {
         await page.waitForURL(/#profiles\/office-060/);
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
       }
-      await page.goto(file.href + "#bundles/block-kids/settings");
+      await page.goto(file.href + `#bundles/${KIDS_BUNDLE}/settings`);
       const feeds = page.locator('.multi-choice[data-label="Source feeds"] .multi-trigger');
       await feeds.press("Enter");
       const options = page.locator(".multi-options [role=listbox]");
