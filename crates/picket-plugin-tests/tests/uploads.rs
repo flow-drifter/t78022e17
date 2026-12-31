@@ -478,7 +478,8 @@ async fn what_is_wrong_with_an_upload_changes_nothing() {
     let permit = c.permit().await;
     let (status, _) = c.put(&permit, program("example_list", "1.0.0")).await;
     assert_eq!(status, StatusCode::OK);
-    let (status, _) = c.put(&permit, program("example_list", "2.0.0")).await;
+    // A small one: Core answers before it reads it, and the sending of a large one can break off.
+    let (status, _) = c.put(&permit, b"another file".to_vec()).await;
     assert_eq!(status, StatusCode::CONFLICT, "a permit is for one file");
     let theirs = session(&c.state);
     let path = format!("/plugin-uploads/{permit}/install");
