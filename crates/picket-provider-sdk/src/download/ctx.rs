@@ -27,6 +27,7 @@ use super::http::{self, HttpClient, HttpError, Req, Resp};
 use super::sqs::{SqsDelivery, SqsMessage};
 use super::store::{NoStore, Store};
 use super::{CheckError, OverDownloadLimit};
+use crate::http::HttpError as Fault;
 use crate::{Clock, SystemClock};
 
 /// A blob in the store, with what `manual_files` records for it.
@@ -436,14 +437,14 @@ impl Ctx {
                     .await
                     .map_err(std::io::Error::other)
                     .and_then(|r| r)
-                    .map_err(|e| HttpError::Staging("create the folder for", e))
+                    .map_err(|e| HttpError::Staging("create the folder for".into(), e))
             })
             .await
     }
 
     /// Downloads a source file, which the module makes its lists from, into the check's scratch folder.
     /// `max` is its limit in bytes ([`MAX_SOURCE_BYTES`] at most), whatever
-    /// `feeds.max_download_mib` is. [`HttpError::TooLarge`] if it is larger, before the download when the
+    /// `feeds.max_download_mib` is. [`TooLarge`](crate::http::HttpError::TooLarge) if it is larger, before the download when the
     /// server gives the size.
     pub async fn download(&self, resp: Resp, max: u64) -> Result<SourceFile, HttpError> {
         self.download_checked(resp, max, |_, _| Ok(())).await
@@ -463,7 +464,7 @@ impl Ctx {
             max: max.min(MAX_SOURCE_BYTES),
             ..self.place()
         };
-        let mut w = StageWriter::create(place, HttpError::TooLarge).await?;
+        let mut w = StageWriter::create(place, |max| Fault::TooLarge(max).into()).await?;
         self.receive(resp, &mut w, check).await?;
         // Nothing outlasts the check, so it needn't be on the disk.
         let file = w.close(false).await?;
@@ -481,9 +482,10 @@ impl Ctx {
         mut check: impl FnMut(&[u8], u64) -> Result<(), HttpError> + Send,
     ) -> Result<(), HttpError> {
         if resp.is_html() {
-            return Err(HttpError::Refused(
+            return Err(Fault::Refused(
                 "the server answered with text/html (a captive portal or an error page)".into(),
-            ));
+            )
+            .into());
         }
         if let Some(size) = resp.content_length() {
             w.expect(size)?;
@@ -709,7 +711,7 @@ impl SourceFile {
         .await
         .map_err(std::io::Error::other)
         .and_then(|r| r)
-        .map_err(|e| HttpError::Staging("move", e))
+        .map_err(|e| HttpError::Staging("move".into(), e))
     }
 }
 
@@ -739,8 +741,8 @@ impl StageWriter {
             options.open(&path).map(|file| (file, TempFile { path }))
         })
         .await
-        .map_err(|e| HttpError::Transport(format!("cannot open staging: {e}")))?
-        .map_err(|e| HttpError::Staging("create", e))?;
+        .map_err(|e| Fault::Transport(format!("cannot open staging: {e}")))?
+        .map_err(|e| HttpError::Staging("create".into(), e))?;
         Ok(Self {
             path: std::mem::take(&mut temp.path),
             file: Some(tokio::fs::File::from_std(file)),
@@ -776,10 +778,10 @@ impl StageWriter {
         let f = self
             .file
             .as_mut()
-            .ok_or_else(|| HttpError::Transport("the staged file is closed".into()))?;
+            .ok_or_else(|| Fault::Transport("the staged file is closed".into()))?;
         f.write_all(chunk)
             .await
-            .map_err(|e| HttpError::Staging("write", e))
+            .map_err(|e| HttpError::Staging("write".into(), e))
     }
 
     /// Bytes written so far.
@@ -796,10 +798,14 @@ impl StageWriter {
         let mut f = self
             .file
             .take()
-            .ok_or_else(|| HttpError::Transport("the staged file is closed".into()))?;
-        f.flush().await.map_err(|e| HttpError::Staging("write", e))?;
+            .ok_or_else(|| Fault::Transport("the staged file is closed".into()))?;
+        f.flush()
+            .await
+            .map_err(|e| HttpError::Staging("write".into(), e))?;
         if sync {
-            f.sync_all().await.map_err(|e| HttpError::Staging("sync", e))?;
+            f.sync_all()
+                .await
+                .map_err(|e| HttpError::Staging("sync".into(), e))?;
         }
         drop(f);
         let path = std::mem::take(&mut self.path);
@@ -829,7 +835,7 @@ async fn ask(room: Room, more: u64) -> Result<(), HttpError> {
         .await
         .map_err(std::io::Error::other)
         .and_then(|r| r)
-        .map_err(|e| HttpError::Staging("write", e))
+        .map_err(|e| HttpError::Staging("write".into(), e))
 }
 
 /// [`StageWriter`] for blocking code.
@@ -1213,7 +1219,10 @@ mod tests {
         assert_eq!(&ctx.bytes_limited(resp, 10).await.unwrap()[..], b"0123456789");
         let resp = ctx.send(get("whole")).await.unwrap();
         let over = ctx.bytes_limited(resp, 9).await;
-        assert!(matches!(over, Err(HttpError::TooLarge(9))), "{over:?}");
+        assert!(
+            matches!(over, Err(HttpError::Http(Fault::TooLarge(9)))),
+            "{over:?}"
+        );
 
         cancel_while_reading(&mut ctx, |resp| resp.url.path() == "/stalled");
         let resp = ctx.send(get("stalled")).await.unwrap();
@@ -1265,12 +1274,15 @@ mod tests {
                 "{e}"
             );
             let e = ctx.download(get(path).await, 2999).await.unwrap_err();
-            assert!(matches!(e, HttpError::TooLarge(2999)), "{e}");
+            assert!(matches!(e, HttpError::Http(Fault::TooLarge(2999))), "{e}");
             assert!(!e.to_string().contains("max_download_mib"), "{e}");
         }
         // No module can go past the largest source file.
         let e = ctx.download(get("huge").await, u64::MAX).await.unwrap_err();
-        assert!(matches!(e, HttpError::TooLarge(MAX_SOURCE_BYTES)), "{e}");
+        assert!(
+            matches!(e, HttpError::Http(Fault::TooLarge(MAX_SOURCE_BYTES))),
+            "{e}"
+        );
         let source = ctx.download(get("whole").await, 3000).await.unwrap();
         assert_eq!(source.size(), 3000);
         assert!(!ctx.scratch_given(), "the module has nothing of its own there");
@@ -1351,13 +1363,17 @@ mod tests {
         assert_eq!(written, 48);
         assert_eq!(taken(), [ROOM_STEP, ROOM_AHEAD, ROOM_AHEAD, ROOM_AHEAD]);
 
-        let mut w = StageWriter::create(place(), HttpError::TooLarge).await.unwrap();
+        let mut w = StageWriter::create(place(), |max| Fault::TooLarge(max).into())
+            .await
+            .unwrap();
         w.expect(2 << 20).unwrap();
         w.write(&mib).await.unwrap();
         w.write(&mib).await.unwrap();
         let mut small = w.finish().await.unwrap();
         assert_eq!(taken(), [2 << 20]);
-        let mut w = StageWriter::create(place(), HttpError::TooLarge).await.unwrap();
+        let mut w = StageWriter::create(place(), |max| Fault::TooLarge(max).into())
+            .await
+            .unwrap();
         w.expect(40 << 20).unwrap();
         for _ in 0..40 {
             w.write(&mib).await.unwrap();

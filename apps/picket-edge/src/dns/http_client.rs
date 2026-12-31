@@ -41,7 +41,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::ClientConfig;
 use tokio::net::TcpStream;
 
-use picket_lookup::{HttpClient, HttpError, HttpRequest, HttpResponse};
+use picket_lookup::{Head, HttpClient, HttpError, HttpRequest, HttpResponse};
 
 use super::lookups::{UpstreamNames, error_text};
 use super::upstream::route::{Opened, Route};
@@ -51,6 +51,11 @@ const MAX_HEADER_BYTES: usize = 64 << 10;
 const MAX_H1_HEADERS: usize = 100;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_IDLE_H1: usize = 4;
+
+/// The request's time is up without a whole answer.
+fn unanswered() -> HttpError {
+    HttpError::Timeout("waiting for the answer".into())
+}
 
 /// A connection pool key: the URL's host as it appears in the authority (an IPv6 literal in
 /// brackets) and its port.
@@ -321,7 +326,7 @@ impl EdgeHttpClient {
                 let found = self.names.lookup_in(&dest.name, self.dns_group.as_deref());
                 tokio::time::timeout_at(deadline.into(), found)
                     .await
-                    .map_err(|_| HttpError::Timeout)?
+                    .map_err(|_| unanswered())?
                     .map_err(|e| match e {
                         super::lookups::ResolveError::RouteUnavailable(r) => HttpError::RouteUnavailable(r),
                         super::lookups::ResolveError::Other(m) => HttpError::Connect(m),
@@ -346,7 +351,7 @@ impl EdgeHttpClient {
                         continue;
                     }
                     Err(_) => {
-                        last = HttpError::Timeout;
+                        last = unanswered();
                         continue;
                     }
                 };
@@ -366,7 +371,7 @@ impl EdgeHttpClient {
                     last = HttpError::Connect(format!("TLS: {}", error_text(e)));
                     continue;
                 }
-                Err(_) => return Err(HttpError::Timeout),
+                Err(_) => return Err(unanswered()),
             };
             let is_h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
             return if is_h2 {
@@ -415,7 +420,7 @@ impl EdgeHttpClient {
             tokio_rustls::TlsConnector::from(Arc::clone(tls)).connect(dest.tls.clone(), tunnel),
         )
         .await
-        .map_err(|_| HttpError::Timeout)?
+        .map_err(|_| unanswered())?
         .map_err(|e| HttpError::Connect(format!("TLS: {}", error_text(e))))?;
         let sender = if stream.get_ref().1.alpn_protocol() == Some(b"h2") {
             h2(stream, deadline).await
@@ -438,7 +443,7 @@ where
             .handshake(TokioIo::new(io)),
     )
     .await
-    .map_err(|_| HttpError::Timeout)?
+    .map_err(|_| unanswered())?
     .map_err(|e| HttpError::Connect(error_text(e)))?;
     tokio::spawn(async move {
         #[expect(
@@ -464,7 +469,7 @@ where
             .handshake(TokioIo::new(io)),
     )
     .await
-    .map_err(|_| HttpError::Timeout)?
+    .map_err(|_| unanswered())?
     .map_err(|e| HttpError::Connect(error_text(e)))?;
     tokio::spawn(async move {
         #[expect(
@@ -514,7 +519,7 @@ impl HttpClient for EdgeHttpClient {
             443 => origin.host.clone(),
             _ => format!("{}:{}", origin.host, port),
         };
-        let body = Bytes::from(req.body.clone().unwrap_or_default());
+        let body = req.body.clone().unwrap_or_default();
         let build = |h2: bool| {
             let uri = if h2 {
                 format!("https://{authority}{path}")
@@ -525,21 +530,21 @@ impl HttpClient for EdgeHttpClient {
             if !h2 {
                 b = b.header(header::HOST, &authority);
             }
-            for (k, v) in req.headers.iter() {
+            for h in &req.headers {
                 if [
                     header::HOST,
                     header::CONNECTION,
                     header::TRANSFER_ENCODING,
                     header::ACCEPT_ENCODING,
                 ]
-                .contains(k)
+                .contains(&h.name)
                 {
                     continue;
                 }
-                b = b.header(k, v);
+                b = b.header(&h.name, &h.value);
             }
             b = b.header(header::ACCEPT_ENCODING, "identity");
-            if !req.headers.contains_key(header::USER_AGENT) {
+            if req.header_value(&header::USER_AGENT).is_none() {
                 b = b.header(header::USER_AGENT, picket_lookup::user_agent());
             }
             b.body(Full::new(body.clone()))
@@ -565,7 +570,7 @@ impl HttpClient for EdgeHttpClient {
             }
         };
         let resp = match first {
-            Err(_) => return Err(HttpError::Timeout),
+            Err(_) => return Err(unanswered()),
             Ok(Ok(resp)) => resp,
             Ok(Err(e)) if e.is_closed() || e.is_canceled() => {
                 // A pooled connection that went away: once more on a fresh one.
@@ -579,24 +584,26 @@ impl HttpClient for EdgeHttpClient {
                     }
                 };
                 match again {
-                    Err(_) => return Err(HttpError::Timeout),
+                    Err(_) => return Err(unanswered()),
                     Ok(Ok(resp)) => resp,
                     Ok(Err(e)) => return Err(HttpError::Transport(error_text(e))),
                 }
             }
             Ok(Err(e)) => return Err(HttpError::Transport(error_text(e))),
         };
-        let status = resp.status().as_u16();
-        let headers = resp.headers().clone();
+        let head = Head {
+            status: resp.status(),
+            headers: resp.headers().clone(),
+        };
         let collected = tokio::time::timeout_at(
             deadline.into(),
             Limited::new(resp.into_body(), req.max_body).collect(),
         )
         .await
-        .map_err(|_| HttpError::Timeout)?
+        .map_err(|_| unanswered())?
         .map_err(|e| {
             if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
-                HttpError::BodyTooLarge { limit: req.max_body }
+                HttpError::TooLarge(req.max_body as u64)
             } else {
                 HttpError::Transport(error_text(e))
             }
@@ -606,9 +613,8 @@ impl HttpClient for EdgeHttpClient {
         }
         self.give_back(&origin, sender, tag);
         Ok(HttpResponse {
-            status,
-            headers,
-            body: collected.to_bytes().to_vec(),
+            head,
+            body: collected.to_bytes(),
         })
     }
 }
@@ -619,10 +625,7 @@ mod tests {
 
     fn request(url: &str) -> HttpRequest {
         HttpRequest {
-            method: http::Method::GET,
-            url: url::Url::parse(url).unwrap(),
-            headers: http::HeaderMap::new(),
-            body: None,
+            request: picket_lookup::Request::new(http::Method::GET, url::Url::parse(url).unwrap()),
             timeout: Duration::from_secs(5),
             max_body: 1 << 16,
         }
@@ -773,14 +776,13 @@ mod tests {
             assert_eq!(c.tls_builds(), 1, "{host}");
             // A provider's own `User-Agent` replaces the default; its `Accept-Encoding` doesn't.
             let mut own = request(&url);
-            own.headers.insert(
-                header::USER_AGENT,
-                http::HeaderValue::from_static("lookup-agent/1"),
-            );
-            own.headers
-                .insert(header::ACCEPT_ENCODING, http::HeaderValue::from_static("gzip"));
+            own.request = own
+                .request
+                .header("user-agent", "lookup-agent/1")
+                .and_then(|r| r.header("accept-encoding", "gzip"))
+                .unwrap();
             let r = c.send(own).await.unwrap_or_else(|e| panic!("{host}: {e:?}"));
-            assert_eq!(r.body.as_slice(), b"lookup-agent/1", "{host}");
+            assert_eq!(&r.body[..], b"lookup-agent/1", "{host}");
             assert_eq!(codings(&r), ["identity"], "{host}");
             server.abort();
         }
@@ -962,7 +964,7 @@ mod tests {
         };
         let c = routed("p");
         let r = c.send(request(&url)).await.unwrap();
-        assert_eq!((r.status, r.body.as_slice()), (200, &b"ok"[..]));
+        assert_eq!((r.status.as_u16(), &r.body[..]), (200, &b"ok"[..]));
         assert_eq!(
             *seen.lock().unwrap(),
             [format!("CONNECT api.example:{} HTTP/1.1", api_addr.port())]
@@ -1054,7 +1056,7 @@ mod tests {
             None,
         );
         let url = format!("https://127.0.0.1:{port}/v1/x");
-        let by = async |c: &EdgeHttpClient| c.send(request(&url)).await.map(|r| r.body);
+        let by = async |c: &EdgeHttpClient| c.send(request(&url)).await.map(|r| r.body.to_vec());
         assert_eq!(by(&c).await.unwrap(), b"1");
         assert_eq!(by(&c).await.unwrap(), b"1", "the connection is reused");
         let short = HttpRequest {
@@ -1062,7 +1064,7 @@ mod tests {
             ..request(&url)
         };
         silent.store(1, SeqCst);
-        assert_eq!(c.send(short).await.unwrap_err(), HttpError::Timeout);
+        assert!(matches!(c.send(short).await, Err(HttpError::Timeout(_))));
         assert_eq!(by(&c).await.unwrap(), b"2", "a new connection after the timeout");
         silent.store(2, SeqCst);
         tokio::time::timeout(Duration::from_millis(200), c.send(request(&url)))

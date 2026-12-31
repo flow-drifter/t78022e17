@@ -61,6 +61,7 @@ use picket_provider_sdk::download::{
     MAX_SOURCE_BYTES, Normalized, OverDownloadLimit, ProviderCheck, SourceFile, config_of, dates,
     parse_config, schema_of,
 };
+use picket_provider_sdk::http::HttpError as Fault;
 
 /// How much of a list's head the `range` rung reads.
 pub const HEAD_BYTES: u64 = 4096;
@@ -226,7 +227,7 @@ async fn full_from(
     let over_list = OverDownloadLimit(ctx.max_download);
     let over_archive = || {
         let limit = cfg.archive_limits.compressed_bytes;
-        HttpError::Refused(archive::compressed_too_large(limit).to_string())
+        Fault::Refused(archive::compressed_too_large(limit).to_string())
     };
     // Its first bytes tell whether it is a list or an archive, which have limits of their own.
     let within_limit = |chunk: &[u8], total: u64| {
@@ -241,7 +242,7 @@ async fn full_from(
         };
         let size = size.max(total);
         if archive && size > cfg.archive_limits.compressed_bytes {
-            return Err(over_archive());
+            return Err(over_archive().into());
         }
         if !archive && size > ctx.max_download {
             return Err(over_list.into());
@@ -255,8 +256,8 @@ async fn full_from(
         _ => (cfg.archive_limits.compressed_bytes, true),
     };
     let file = match ctx.download_checked(resp, limit, within_limit).await {
-        Err(HttpError::TooLarge(_)) if archive => return Err(over_archive().into()),
-        Err(HttpError::TooLarge(_)) => return Err(CheckError::OverDownloadLimit(over_list)),
+        Err(HttpError::Http(Fault::TooLarge(_))) if archive => return Err(over_archive().into()),
+        Err(HttpError::Http(Fault::TooLarge(_))) => return Err(CheckError::OverDownloadLimit(over_list)),
         r => r?,
     };
     let kind = match cfg.archive {

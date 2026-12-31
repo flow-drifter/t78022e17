@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::client::{Http, HttpError, HttpOptions, HttpRoute, OnRedirect, Req, RouteGuard};
+use crate::client::{Fault, Http, HttpError, HttpOptions, HttpRoute, OnRedirect, Req, RouteGuard};
 use crate::testkit::TestRelay;
 use picket_provider_sdk::testkit::{Reply, TestServer};
 
@@ -105,7 +105,7 @@ async fn a_host_the_relays_origin_does_not_serve_fails_its_certificate_check() {
     for url in ["https://cdn.example/x", "https://feed.example/list"] {
         let err = http.send(Req::get(url.parse().unwrap())).await.unwrap_err();
         assert!(
-            matches!(&err, HttpError::Transport(t) if t.contains("certificate")),
+            matches!(&err, HttpError::Http(Fault::Transport(t)) if t.contains("certificate")),
             "{url}: {err}"
         );
     }
@@ -163,7 +163,7 @@ async fn a_content_encoded_body_is_refused_rather_than_read_as_the_body() {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, HttpError::Transport(t) if t.contains("content-encoded")),
+            matches!(&err, HttpError::Http(Fault::Transport(t)) if t.contains("content-encoded")),
             "{path}: {err}"
         );
     }

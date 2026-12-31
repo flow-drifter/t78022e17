@@ -31,7 +31,8 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use picket_api::edge_config::UpstreamProtocol;
 use picket_lookup::{
-    Connections, DnsClientError, DnsServer, DnsServerClient, HttpClient, HttpError, HttpRequest, HttpResponse,
+    Connections, DnsClientError, DnsServer, DnsServerClient, Head, HttpClient, HttpError, HttpRequest,
+    HttpResponse,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -491,14 +492,14 @@ impl CoreHttp {
             }
         }
         let mut sending = reqwest::Request::new(req.method.clone(), req.url.clone());
-        for (k, v) in req.headers.iter() {
-            sending.headers_mut().append(k.clone(), v.clone());
+        for h in &req.headers {
+            sending.headers_mut().append(h.name.clone(), h.value.clone());
         }
         sending
             .headers_mut()
             .entry(http::header::USER_AGENT)
             .or_insert_with(picket_provider_sdk::user_agent);
-        if let Some(b) = req.body {
+        if let Some(b) = req.body.clone() {
             *sending.body_mut() = Some(b.into());
         }
         let sent = built.client.execute(sending);
@@ -518,7 +519,7 @@ impl CoreHttp {
                 HttpError::Transport(text)
             }
         })?;
-        let status = resp.status().as_u16();
+        let status = resp.status();
         let mut headers = http::HeaderMap::new();
         for (k, v) in resp.headers().iter().take(MAX_HEADERS) {
             headers.append(k.clone(), v.clone());
@@ -528,14 +529,13 @@ impl CoreHttp {
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| HttpError::Transport(reqwest_text(e)))?;
             if body.len() + chunk.len() > req.max_body {
-                return Err(HttpError::BodyTooLarge { limit: req.max_body });
+                return Err(HttpError::TooLarge(req.max_body as u64));
             }
             body.extend_from_slice(&chunk);
         }
         Ok(HttpResponse {
-            status,
-            headers,
-            body,
+            head: Head { status, headers },
+            body: body.into(),
         })
     }
 }
@@ -551,7 +551,7 @@ impl HttpClient for CoreHttp {
         };
         let r = tokio::time::timeout(req.timeout, Self::exchange(&built, req)).await;
         pending.ended = r.is_ok();
-        r.map_err(|_| HttpError::Timeout)?
+        r.map_err(|_| HttpError::Timeout("waiting for the answer".into()))?
     }
 }
 
@@ -938,6 +938,7 @@ pub fn factory(live: Arc<LiveOptions>) -> picket_lookup::ConnectionFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use picket_lookup::Request;
 
     /// #72: a server that takes the connection and never finishes the TLS handshake (or a
     /// firewall that drops the packets) is unreachable once `CONNECT_TIMEOUT` runs out, not a
@@ -1149,10 +1150,7 @@ mod tests {
         let h = CoreHttp::new(&HttpOptions::default()).unwrap();
         let r = h
             .send(HttpRequest {
-                method: http::Method::GET,
-                url: url::Url::parse("http://example.org/").unwrap(),
-                headers: http::HeaderMap::new(),
-                body: None,
+                request: Request::new(http::Method::GET, url::Url::parse("http://example.org/").unwrap()),
                 timeout: Duration::from_secs(1),
                 max_body: 1024,
             })
@@ -1167,15 +1165,13 @@ mod tests {
         let srv = TestServer::start(&["lookup.example"], |_| Reply::ok("{}")).await;
         let h = CoreHttp::new(&picket_download::testkit::http_options(&srv)).unwrap();
         let req = |agent: Option<&'static str>| {
-            let mut headers = http::HeaderMap::new();
+            let url = url::Url::parse("https://lookup.example/v1/x").unwrap();
+            let mut request = Request::new(http::Method::GET, url);
             if let Some(a) = agent {
-                headers.insert(http::header::USER_AGENT, http::HeaderValue::from_static(a));
+                request = request.header("user-agent", a).unwrap();
             }
             HttpRequest {
-                method: http::Method::GET,
-                url: url::Url::parse("https://lookup.example/v1/x").unwrap(),
-                headers,
-                body: None,
+                request,
                 timeout: Duration::from_secs(5),
                 max_body: 1024,
             }
@@ -1209,10 +1205,10 @@ mod tests {
         let live = Arc::new(LiveOptions::new(opts("127.0.0.1")));
         let h = CoreHttp::following(live.clone(), "p", None, false);
         let req = || HttpRequest {
-            method: http::Method::GET,
-            url: url::Url::parse(&format!("https://lookup.example:{port}/")).unwrap(),
-            headers: http::HeaderMap::new(),
-            body: None,
+            request: Request::new(
+                http::Method::GET,
+                url::Url::parse(&format!("https://lookup.example:{port}/")).unwrap(),
+            ),
             timeout: Duration::from_secs(2),
             max_body: 1024,
         };
@@ -1284,20 +1280,20 @@ mod tests {
         let h = CoreHttp::following(Arc::new(LiveOptions::new(opts.clone())), "p", None, false);
         let get = async |timeout| {
             h.send(HttpRequest {
-                method: http::Method::GET,
-                url: url::Url::parse(&format!("https://lookup.example:{}/", addr.port())).unwrap(),
-                headers: http::HeaderMap::new(),
-                body: None,
+                request: Request::new(
+                    http::Method::GET,
+                    url::Url::parse(&format!("https://lookup.example:{}/", addr.port())).unwrap(),
+                ),
                 timeout,
                 max_body: 1024,
             })
             .await
-            .map(|r| r.body)
+            .map(|r| r.body.to_vec())
         };
         assert_eq!(get(long).await.unwrap(), b"1");
         assert_eq!(get(long).await.unwrap(), b"1", "the connection is reused");
         silent.store(1, SeqCst);
-        assert_eq!(get(short).await, Err(HttpError::Timeout));
+        assert!(matches!(get(short).await, Err(HttpError::Timeout(_))));
         assert_eq!(
             get(long).await.unwrap(),
             b"2",

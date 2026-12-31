@@ -32,7 +32,9 @@ use futures_util::{StreamExt, future::BoxFuture};
 use url::Url;
 
 use picket_provider_sdk::download::http::{Body, HttpClient, redirect, refuse_user_info};
-pub use picket_provider_sdk::download::http::{Header, HttpError, OnRedirect, Req, Resp};
+pub use picket_provider_sdk::download::http::{HttpError, OnRedirect, Req, Resp};
+use picket_provider_sdk::http::Head;
+pub use picket_provider_sdk::http::{Header, HttpError as Fault};
 pub use picket_proxy::{
     Socks5,
     http::{HttpRoute, ProxyTrust, valid_tls_name},
@@ -260,10 +262,10 @@ fn from_reqwest(e: reqwest::Error) -> HttpError {
 fn from_send(e: SendError) -> HttpError {
     {
         if let Some(skip) = e.route_unavailable() {
-            return HttpError::RouteUnavailable(skip.description().into());
+            return Fault::RouteUnavailable(skip.description().into()).into();
         }
         if matches!(&e, SendError::Reqwest(e) if e.is_timeout()) {
-            return HttpError::Timeout("waiting for the server");
+            return Fault::Timeout("waiting for the server".into()).into();
         }
         let mut src: Option<&(dyn std::error::Error + 'static)> = match &e {
             SendError::Reqwest(e) => std::error::Error::source(e),
@@ -272,18 +274,18 @@ fn from_send(e: SendError) -> HttpError {
         while let Some(s) = src {
             match s.downcast_ref::<HttpError>() {
                 Some(HttpError::RouteChanged) => return HttpError::RouteChanged,
-                Some(HttpError::RouteUnavailable(reason)) => {
-                    return HttpError::RouteUnavailable(reason.clone());
+                Some(HttpError::Http(e @ (Fault::RouteUnavailable(_) | Fault::Refused(_)))) => {
+                    return e.clone().into();
                 }
-                Some(HttpError::Refused(reason)) => return HttpError::Refused(reason.clone()),
                 _ => {}
             }
             src = s.source();
         }
-        HttpError::Transport(picket_provider_sdk::sanitize_for_message(
+        Fault::Transport(picket_provider_sdk::sanitize_for_message(
             &picket_provider_sdk::secrets::redact_resolved(&e.text()),
             400,
         ))
+        .into()
     }
 }
 
@@ -559,12 +561,12 @@ impl Http {
 
     fn validate_destination(&self, url: &Url) -> Result<(), HttpError> {
         if url.scheme() != "https" {
-            return Err(HttpError::Refused("downloads are HTTPS only".into()));
+            return Err(Fault::Refused("downloads are HTTPS only".into()).into());
         }
         if let Some(route) = &self.opts.proxy {
             route
                 .validate_http_destination(url)
-                .map_err(|e| HttpError::Refused(e.to_string()))?;
+                .map_err(|e| Fault::Refused(e.to_string()))?;
         }
         Ok(())
     }
@@ -585,7 +587,7 @@ impl Http {
                     .and_then(|r| r.check_proxy(proxy.address().ip(), true).skip_reason())
             };
             if let Some(skip) = skip {
-                return Err(HttpError::RouteUnavailable(skip.description().into()));
+                return Err(Fault::RouteUnavailable(skip.description().into()).into());
             }
         } else if let Some(routes) = &self.opts.routes {
             let host_ip = match req.url().host() {
@@ -596,7 +598,7 @@ impl Http {
             if let Some(ip) = host_ip
                 && let Some(skip) = routes.check(ip).skip_reason()
             {
-                return Err(HttpError::RouteUnavailable(skip.description().into()));
+                return Err(Fault::RouteUnavailable(skip.description().into()).into());
             }
         }
         let sent = self.client.execute(req);
@@ -639,7 +641,7 @@ impl Http {
             let head_by = self.opts.response_timeout + resolver::lookup_budget(self.opts.resolver.as_ref());
             let resp = tokio::time::timeout(head_by, exchange)
                 .await
-                .map_err(|_| HttpError::Timeout("waiting for the response"))??;
+                .map_err(|_| Fault::Timeout("waiting for the response".into()))??;
             let status = resp.status();
             let location = resp
                 .headers()
@@ -665,8 +667,10 @@ impl Http {
                 continue;
             }
             return Ok(Resp {
-                status,
-                headers: resp.headers().clone(),
+                head: Head {
+                    status,
+                    headers: resp.headers().clone(),
+                },
                 url,
                 redirects,
                 body: body_of(resp, self.opts.idle_timeout, self.opts.body_deadline),
@@ -694,7 +698,7 @@ fn body_of(resp: reqwest::Response, idle: Duration, deadline: Duration) -> Body 
             let by = by.unwrap_or(now + deadline);
             let wait = by.min(now + idle);
             match tokio::time::timeout_at(wait, stream.next()).await {
-                Err(_) => Some((Err(HttpError::Timeout("reading the body")), None)),
+                Err(_) => Some((Err(Fault::Timeout("reading the body".into()).into()), None)),
                 Ok(None) => None,
                 Ok(Some(Err(e))) => Some((Err(from_reqwest(e)), None)),
                 Ok(Some(Ok(chunk))) => Some((Ok(chunk), Some((stream, Some(by))))),
@@ -1613,7 +1617,7 @@ mod tests {
                 if valid {
                     Ok(())
                 } else {
-                    Err(HttpError::Refused("route retired".into()))
+                    Err(Fault::Refused("route retired".into()).into())
                 }
             }
         }));
@@ -1621,7 +1625,7 @@ mod tests {
         assert!(matches!(
             http.send(Req::get("https://feed.example/first".parse().unwrap()))
                 .await,
-            Err(HttpError::Refused(_))
+            Err(HttpError::Http(Fault::Refused(_)))
         ));
         assert_eq!(
             server.seen().iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
@@ -1816,7 +1820,7 @@ mod tests {
                         assert_eq!(seen.len(), 1, "{case}: {seen:?}");
                         assert_eq!(
                             (seen[0].method.as_str(), &seen[0].body),
-                            (sent.method.as_str(), &sent.body.unwrap_or_default()),
+                            (sent.method.as_str(), &sent.body.clone().unwrap_or_default()),
                             "{case}"
                         );
                     }
@@ -2007,7 +2011,7 @@ mod tests {
             .await
             .unwrap();
         let e = resp.bytes_limited(1 << 20).await.unwrap_err();
-        assert!(matches!(e, HttpError::Timeout(_)), "{e:?}");
+        assert!(matches!(e, HttpError::Http(Fault::Timeout(_))), "{e:?}");
     }
 
     /// A download may take an hour, as long as something arrives every 30 seconds. An answer kept in
@@ -2027,8 +2031,7 @@ mod tests {
             let began = tokio::time::Instant::now();
             let r = if answer {
                 let resp = Resp {
-                    status: http::StatusCode::OK,
-                    headers: Default::default(),
+                    head: Default::default(),
                     url: "https://lists.example/a".parse().unwrap(),
                     redirects: 0,
                     body,
@@ -2044,7 +2047,7 @@ mod tests {
                     }
                 }
             };
-            let timed_out = matches!(r, Err(HttpError::Timeout("reading the body")));
+            let timed_out = matches!(&r, Err(HttpError::Http(Fault::Timeout(t))) if t == "reading the body");
             (r.ok(), timed_out, began.elapsed().as_secs())
         };
         assert_eq!(read(177, 20, false).await, (Some(177), false, 59 * 60));
@@ -2124,7 +2127,7 @@ mod tests {
             .await
             .unwrap_err();
         let took = started.elapsed();
-        assert!(!matches!(e, HttpError::Timeout(_)), "{e}");
+        assert!(!matches!(e, HttpError::Http(Fault::Timeout(_))), "{e}");
         assert!(e.to_string().contains("no answer within"), "{e}");
         assert!(took >= resolver::MEMBER_TIMEOUT, "{took:?}");
     }

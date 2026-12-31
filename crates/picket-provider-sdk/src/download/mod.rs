@@ -17,13 +17,14 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use crate::http::{Header, LITERAL_HEADERS};
 pub use crate::secrets::is_secret_ref;
 pub use crate::{parse_config, sanitize_for_message, schema_of};
 pub use ctx::{
     BlobFile, CooldownGate, Ctx, MAX_SOURCE_BYTES, NewFiles, Scratch, SourceFile, StageWriter, StagedFile,
     SyncStageWriter, WaitSlot,
 };
-pub use http::{Header, HttpClient, HttpError, OnRedirect, Req, Resp};
+pub use http::{HttpClient, HttpError, OnRedirect, Req, Resp};
 pub use sqs::{SqsAttribute, SqsAttributeValue, SqsBodyError, SqsDelivery, SqsMessage};
 
 pub use crate::{HISTORY_CHANGES, HISTORY_DAYS};
@@ -59,17 +60,6 @@ impl FeedFormat {
         }
     }
 }
-
-/// Header names whose value may be written in clear in a provider's header map; any other
-/// header takes only `${secret:…}` references. Matched without case, as written (no trimming).
-pub const LITERAL_HEADERS: &[&str] = &[
-    "accept",
-    "accept-language",
-    "cache-control",
-    "content-type",
-    "pragma",
-    "user-agent",
-];
 
 /// The module's own notion of one file's version, as its previous run left it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -265,10 +255,18 @@ impl From<anyhow::Error> for CheckError {
     }
 }
 
+impl From<crate::http::HttpError> for CheckError {
+    fn from(e: crate::http::HttpError) -> Self {
+        http::HttpError::from(e).into()
+    }
+}
+
 impl From<http::HttpError> for CheckError {
     fn from(e: http::HttpError) -> Self {
         match e {
-            http::HttpError::RouteUnavailable(reason) => Self::RouteUnavailable(reason),
+            http::HttpError::Http(crate::http::HttpError::RouteUnavailable(reason)) => {
+                Self::RouteUnavailable(reason)
+            }
             http::HttpError::OverDownloadLimit(over) => Self::OverDownloadLimit(over),
             other => Self::Failed(anyhow::Error::new(other)),
         }

@@ -24,38 +24,33 @@
 //! [`Ctx::http`]: super::Ctx::http
 //! [`Ctx::stage`]: super::Ctx::stage
 
+use std::borrow::Cow;
+use std::ops::Deref;
 use std::pin::Pin;
 
 use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt};
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use http::{Method, StatusCode};
 use jiff::Timestamp;
 use url::Url;
 
 use super::{CheckError, OverDownloadLimit, dates};
+use crate::http::{Head, HttpError as Fault, Request};
 
-/// An HTTP failure, without any URL or secret in its text.
+/// Why a download failed: what can happen to any request ([`crate::http::HttpError`]), or to a download
+/// alone. No text holds a URL or a secret.
 #[derive(Debug, thiserror::Error)]
 pub enum HttpError {
-    #[error("{0}")]
-    Transport(String),
-    #[error("timed out {0}")]
-    Timeout(&'static str),
-    #[error("{0}")]
-    Refused(String),
-    #[error("{0}")]
-    RouteUnavailable(String),
+    #[error(transparent)]
+    Http(#[from] crate::http::HttpError),
     #[error("provider route changed")]
     RouteChanged,
-    /// A body over the size its reader allows ([`Resp::bytes_limited`], [`super::Ctx::download`]).
-    #[error("the body is larger than {0} bytes")]
-    TooLarge(u64),
     /// A staged file over the download limit.
     #[error(transparent)]
     OverDownloadLimit(#[from] OverDownloadLimit),
     /// The host's own file for a body: what it was doing, and why it couldn't.
     #[error("cannot {0} the staged file: {1}")]
-    Staging(&'static str, #[source] std::io::Error),
+    Staging(Cow<'static, str>, #[source] std::io::Error),
     #[error("cancelled")]
     Cancelled,
 }
@@ -66,24 +61,6 @@ pub trait HttpClient: Send + Sync {
     /// Sends `req`, following redirects as the module docs say unless [`Req::on_redirect`] turns
     /// that off, and returns once the final response's head arrived.
     async fn send(&self, req: Req) -> Result<Resp, HttpError>;
-}
-
-/// One request header. Its `Debug` leaves the value out (it may hold a secret).
-#[derive(Clone)]
-pub struct Header {
-    pub name: HeaderName,
-    pub value: HeaderValue,
-    /// Sent only with the first request, never after a redirect.
-    pub credential: bool,
-}
-
-impl std::fmt::Debug for Header {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Header")
-            .field("name", &self.name)
-            .field("credential", &self.credential)
-            .finish_non_exhaustive()
-    }
 }
 
 /// What the client does with a redirect that answers a request.
@@ -97,51 +74,40 @@ pub enum OnRedirect {
     Return,
 }
 
-/// A request. Its `Debug` leaves out the URL's query and user info, header values and the body,
-/// and redacts every resolved secret value from the rest (README §2 Secrets).
-#[derive(Clone)]
+/// A download's request: a [`Request`], whose fields it reads as its own, and what the client does with
+/// a redirect.
+#[derive(Clone, Debug)]
 pub struct Req {
-    pub method: Method,
-    pub url: Url,
-    pub headers: Vec<Header>,
-    pub body: Option<Bytes>,
+    pub request: Request,
     pub on_redirect: OnRedirect,
 }
 
-impl std::fmt::Debug for Req {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        crate::secrets::debug_redacted(f, |f| {
-            f.debug_struct("Req")
-                .field("method", &self.method)
-                .field("url", &crate::url_for_logs(&self.url))
-                .field(
-                    "headers",
-                    &self.headers.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
-                )
-                .finish_non_exhaustive()
-        })
+impl From<Request> for Req {
+    fn from(request: Request) -> Self {
+        Self {
+            request,
+            on_redirect: OnRedirect::default(),
+        }
+    }
+}
+
+impl Deref for Req {
+    type Target = Request;
+
+    fn deref(&self) -> &Request {
+        &self.request
     }
 }
 
 impl Req {
     pub fn get(url: Url) -> Self {
-        Self {
-            method: Method::GET,
-            url,
-            headers: vec![],
-            body: None,
-            on_redirect: OnRedirect::default(),
-        }
+        Request::new(Method::GET, url).into()
     }
 
     pub fn post(url: Url, body: Bytes) -> Self {
-        Self {
-            method: Method::POST,
-            url,
-            headers: vec![],
-            body: Some(body),
-            on_redirect: OnRedirect::default(),
-        }
+        let mut request = Request::new(Method::POST, url);
+        request.body = Some(body);
+        request.into()
     }
 
     /// Sets what the client does with a redirect; without it, the client follows.
@@ -150,32 +116,17 @@ impl Req {
         self
     }
 
-    /// Adds a header; values that aren't valid header text are refused.
+    /// As [`Request::header`].
     pub fn header(mut self, name: &str, value: &str) -> Result<Self, HttpError> {
-        self.headers.push(make_header(name, value, false)?);
+        self.request = self.request.header(name, value)?;
         Ok(self)
     }
 
-    /// Adds a credential header (never sent across a redirect).
+    /// As [`Request::credential`].
     pub fn credential(mut self, name: &str, value: &str) -> Result<Self, HttpError> {
-        let mut h = make_header(name, value, true)?;
-        h.value.set_sensitive(true);
-        self.headers.push(h);
+        self.request = self.request.credential(name, value)?;
         Ok(self)
     }
-}
-
-fn make_header(name: &str, value: &str, credential: bool) -> Result<Header, HttpError> {
-    let n = HeaderName::from_bytes(name.as_bytes())
-        .map_err(|_| HttpError::Refused(format!("{name:?} is not a header name")))?;
-    // The value is never quoted: it may hold a secret.
-    let v = HeaderValue::from_str(value)
-        .map_err(|_| HttpError::Refused(format!("the value of header {n} is not valid header text")))?;
-    Ok(Header {
-        name: n,
-        value: v,
-        credential,
-    })
 }
 
 /// A response body: decoded chunks, each within the client's deadlines. The host's client fails
@@ -186,12 +137,11 @@ pub type Body = Pin<Box<dyn Stream<Item = Result<Bytes, HttpError>> + Send>>;
 /// The longest that an answer kept in memory may take ([`Resp::bytes_limited`]).
 pub const ANSWER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
-/// A response whose head has arrived; the body is read with
+/// A response whose [`Head`] has arrived, whose fields it reads as its own; the body is read with
 /// [`Ctx::bytes_limited`](super::Ctx::bytes_limited), [`Ctx::stage`](super::Ctx::stage) (a list) or
 /// [`Ctx::download`](super::Ctx::download) (a source file).
 pub struct Resp {
-    pub status: StatusCode,
-    pub headers: HeaderMap,
+    pub head: Head,
     /// The URL that answered (after redirects).
     pub url: Url,
     /// Redirects followed.
@@ -208,27 +158,19 @@ impl std::fmt::Debug for Resp {
     }
 }
 
-impl Resp {
-    /// A header as text.
-    pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.get(name).and_then(|v| v.to_str().ok())
-    }
+impl Deref for Resp {
+    type Target = Head;
 
+    fn deref(&self) -> &Head {
+        &self.head
+    }
+}
+
+impl Resp {
     /// The size of the decoded body, when the server gives it: the client leaves `Content-Length` out
     /// where it decodes.
     pub fn content_length(&self) -> Option<u64> {
         self.header("content-length")?.trim().parse().ok()
-    }
-
-    /// The media type, lowercased, without parameters.
-    pub fn media_type(&self) -> Option<String> {
-        self.header("content-type")
-            .map(|v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
-    }
-
-    /// True for `text/html` (captive portals, error pages): a failed check (providers.md §2).
-    pub fn is_html(&self) -> bool {
-        self.media_type().as_deref() == Some("text/html")
     }
 
     /// Reads the whole (decoded) body, at most `max` bytes. It doesn't notice a cancelled check: a
@@ -241,7 +183,7 @@ impl Resp {
             while let Some(chunk) = self.body.next().await {
                 let chunk = chunk?;
                 if out.len() + chunk.len() > max {
-                    return Err(HttpError::TooLarge(max as u64));
+                    return Err(Fault::TooLarge(max as u64).into());
                 }
                 out.extend_from_slice(&chunk);
             }
@@ -249,7 +191,7 @@ impl Resp {
         };
         tokio::time::timeout(ANSWER_DEADLINE, read)
             .await
-            .unwrap_or(Err(HttpError::Timeout("reading the body")))
+            .unwrap_or(Err(Fault::Timeout("reading the body".into()).into()))
     }
 
     /// Drops the body unread (a probe that didn't want it).
@@ -359,9 +301,9 @@ pub fn origin_scope(url: &str) -> String {
 /// redirect (README §2 Secrets). The client checks every request with it.
 pub fn refuse_user_info(url: &Url) -> Result<(), HttpError> {
     if has_user_info(url) {
-        return Err(HttpError::Refused(
-            "a URL with a user name or password; use a header with a secret".into(),
-        ));
+        return Err(
+            Fault::Refused("a URL with a user name or password; use a header with a secret".into()).into(),
+        );
     }
     Ok(())
 }
@@ -395,16 +337,14 @@ pub fn redirect(
         return Ok(None);
     }
     if max_redirects == 0 {
-        return Err(HttpError::Refused("redirects are not allowed".into()));
+        return Err(Fault::Refused("redirects are not allowed".into()).into());
     }
     let Some(loc) = location else {
-        return Err(HttpError::Refused(format!(
-            "a {status} redirect without a Location"
-        )));
+        return Err(Fault::Refused(format!("a {status} redirect without a Location")).into());
     };
     let mut next = url
         .join(loc)
-        .map_err(|_| HttpError::Refused("a redirect to an unreadable Location".into()))?;
+        .map_err(|_| Fault::Refused("a redirect to an unreadable Location".into()))?;
     // No credentials across a redirect (README §2 Secrets): a Location's user info is dropped.
     #[expect(
         clippy::let_underscore_must_use,
@@ -417,18 +357,18 @@ pub fn redirect(
     )]
     let _ = next.set_password(None);
     if next.scheme() != "https" {
-        return Err(HttpError::Refused("a redirect away from HTTPS".into()));
+        return Err(Fault::Refused("a redirect away from HTTPS".into()).into());
     }
     if redirects + 1 > max_redirects {
-        return Err(HttpError::Refused(format!("more than {max_redirects} redirects")));
+        return Err(Fault::Refused(format!("more than {max_redirects} redirects")).into());
     }
     let to_get = status == StatusCode::SEE_OTHER
         || ((status == StatusCode::MOVED_PERMANENTLY || status == StatusCode::FOUND)
             && method == Method::POST);
     if !to_get && body.is_some_and(|b| !b.is_empty()) && next.origin() != url.origin() {
-        return Err(HttpError::Refused(
-            "a redirect that would send the request's body to another origin".into(),
-        ));
+        return Err(
+            Fault::Refused("a redirect that would send the request's body to another origin".into()).into(),
+        );
     }
     Ok(Some(Redirect {
         url: next,
@@ -440,16 +380,19 @@ pub fn redirect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::{HeaderMap, HeaderName, HeaderValue};
 
     #[test]
     fn a_last_modified_before_1970_is_none() {
         let of = |date: &'static str| {
             last_modified_of(&Resp {
-                status: StatusCode::OK,
-                headers: HeaderMap::from_iter([(
-                    HeaderName::from_static("last-modified"),
-                    HeaderValue::from_static(date),
-                )]),
+                head: Head {
+                    status: StatusCode::OK,
+                    headers: HeaderMap::from_iter([(
+                        HeaderName::from_static("last-modified"),
+                        HeaderValue::from_static(date),
+                    )]),
+                },
                 url: "https://lists.example/a".parse().unwrap(),
                 redirects: 0,
                 body: Box::pin(futures_util::stream::empty()),

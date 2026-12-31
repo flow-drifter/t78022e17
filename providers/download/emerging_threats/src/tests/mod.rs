@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use jiff::Timestamp;
 use serde_json::json;
 
+use picket_provider_sdk::download::HttpError;
 use picket_provider_sdk::download::archive::ArchiveRefusal;
 use picket_provider_sdk::download::{
     ChangeTime, CheckError, CheckOutcome, Ctx, DownloadModule, FeedFormat, FileCheck, HttpClient, LastRun,

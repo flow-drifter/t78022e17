@@ -33,13 +33,14 @@ use url::Url;
 
 use picket_provider_sdk::download::archive::{self, Format, Limits};
 use picket_provider_sdk::download::http::{
-    self as sdk_http, HEAD_COST, HttpError, Req, Resp, bad_status, check_url, etag_of, last_modified_of,
-    origin_scope, url_key, url_key_digest,
+    self as sdk_http, HEAD_COST, Req, Resp, bad_status, check_url, etag_of, last_modified_of, origin_scope,
+    url_key, url_key_digest,
 };
 use picket_provider_sdk::download::{
     CheckError, CheckOutcome, Ctx, DownloadModule, FeedFormat, FileCheck, Listing, Normalized, ProviderCheck,
     config_of, parse_config, schema_of,
 };
+use picket_provider_sdk::http::HttpError as Fault;
 
 /// Proofpoint's published ET Open rules host.
 pub const DEFAULT_BASE_URL: &str = "https://rules.emergingthreats.net";
@@ -282,7 +283,7 @@ impl Module {
             }),
             http::StatusCode::OK => {
                 if resp.is_html() {
-                    return Err(CheckError::from(HttpError::Refused(
+                    return Err(CheckError::from(Fault::Refused(
                         "the server answered version.txt with text/html (a captive portal or an error page)"
                             .into(),
                     )));
@@ -326,7 +327,7 @@ impl Module {
             return Err(bad_status(&resp));
         }
         if resp.is_html() {
-            return Err(CheckError::from(HttpError::Refused(
+            return Err(CheckError::from(Fault::Refused(
                 "the server answered .md5 with text/html (a captive portal or an error page)".into(),
             )));
         }

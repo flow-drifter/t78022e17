@@ -7,7 +7,7 @@
 //!   archive readers ([`download::archive`]), conditional requests, date lines, `files` globs.
 //! - [`lookup`]: [`lookup::LookupModule`] and [`lookup::LookupCtx`] (HTTP client, DNS server
 //!   client, per-provider state, clock).
-//! - Shared: [`secrets`] (`${secret:name}` references), [`Clock`], [`Category`], module ids,
+//! - Shared: [`mod@http`] (requests, response heads and why a request failed), [`secrets`] (`${secret:name}` references), [`Clock`], [`Category`], module ids,
 //!   [`cron`] schedules, [`json_match`] (JSONPath conditions), [`time`] (Picket's timestamp
 //!   forms), [`upstream`] (DNS server addressing) and [`mod@user_agent`] (the `User-Agent` hosts send
 //!   to outside servers).
@@ -41,6 +41,8 @@ pub const HISTORY_CHANGES: usize = 20;
 pub mod cron;
 #[cfg(feature = "download")]
 pub mod download;
+#[cfg(feature = "lookup")]
+pub mod http;
 #[cfg(feature = "lookup")]
 pub mod json_match;
 #[cfg(feature = "lookup")]

@@ -14,7 +14,7 @@ use crate::config::model::ProxyDef;
 use crate::config::trust::Roots;
 use crate::error::CoreError;
 use crate::modules::download::client::{
-    Http, HttpError, HttpOptions, HttpRoute, ProxyTrust, ProxyWatch, RouteGuard,
+    Fault, Http, HttpError, HttpOptions, HttpRoute, ProxyTrust, ProxyWatch, RouteGuard,
 };
 use crate::settings::ResolverGroup;
 use crate::state::SharedState;
@@ -196,7 +196,7 @@ impl ProviderRoute {
                 match current {
                     Ok(true) if resolver_matches => Ok(()),
                     Ok(_) => Err(HttpError::RouteChanged),
-                    Err(_) => Err(HttpError::Refused("provider route is unavailable".into())),
+                    Err(_) => Err(Fault::Refused("provider route is unavailable".into()).into()),
                 }
             }
         })
@@ -297,7 +297,7 @@ impl Feeds {
                 match current {
                     Ok(true) if resolver_matches => Ok(()),
                     Ok(_) => Err(HttpError::RouteChanged),
-                    Err(_) => Err(HttpError::Refused("SQS queue route is unavailable".into())),
+                    Err(_) => Err(Fault::Refused("SQS queue route is unavailable".into()).into()),
                 }
             }
         });

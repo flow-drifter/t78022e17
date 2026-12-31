@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use super::TestServer;
 use crate::download::Ctx;
 use crate::download::http::{HttpClient, HttpError, OnRedirect, Req, Resp, redirect, refuse_user_info};
+use crate::http::{Head, HttpError as Fault};
 
 /// A client for one [`TestServer`].
 #[derive(Clone, Debug)]
@@ -100,9 +101,9 @@ impl<F: Fn(&Resp) -> bool + Send + Sync> HttpClient for CancelWhileReading<F> {
 
 fn transport(e: reqwest::Error) -> HttpError {
     if e.is_timeout() {
-        HttpError::Timeout("reading the body")
+        Fault::Timeout("reading the body".into()).into()
     } else {
-        HttpError::Transport(e.without_url().to_string())
+        Fault::Transport(e.without_url().to_string()).into()
     }
 }
 
@@ -116,7 +117,7 @@ impl HttpClient for TestClient {
         let mut redirects = 0usize;
         loop {
             if url.scheme() != "https" {
-                return Err(HttpError::Refused("downloads are HTTPS only".into()));
+                return Err(Fault::Refused("downloads are HTTPS only".into()).into());
             }
             let mut rb = self.client.request(method.clone(), url.clone());
             for h in &req.headers {
@@ -130,7 +131,7 @@ impl HttpClient for TestClient {
             }
             let resp = tokio::time::timeout(self.idle, rb.send())
                 .await
-                .map_err(|_| HttpError::Timeout("waiting for the response"))?
+                .map_err(|_| Fault::Timeout("waiting for the response".into()))?
                 .map_err(transport)?;
             let status = resp.status();
             let location = resp
@@ -162,15 +163,14 @@ impl HttpClient for TestClient {
             let stream = futures_util::stream::unfold(Some(resp.bytes_stream()), move |state| async move {
                 let mut stream = state?;
                 match tokio::time::timeout(idle, stream.next()).await {
-                    Err(_) => Some((Err(HttpError::Timeout("reading the body")), None)),
+                    Err(_) => Some((Err(Fault::Timeout("reading the body".into()).into()), None)),
                     Ok(None) => None,
                     Ok(Some(Err(e))) => Some((Err(transport(e)), None)),
                     Ok(Some(Ok(chunk))) => Some((Ok(chunk), Some(stream))),
                 }
             });
             return Ok(Resp {
-                status,
-                headers,
+                head: Head { status, headers },
                 url,
                 redirects,
                 body: Box::pin(stream),

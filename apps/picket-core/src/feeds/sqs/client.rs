@@ -25,7 +25,7 @@ use picket_provider_sdk::download::sqs::{
 use tracing::instrument::WithSubscriber;
 
 use super::{DELETE_BATCH, DeleteRound, MessageIds, PollOwner, Received, SqsError, WAIT_SECONDS};
-use crate::modules::download::client::{Http, HttpError, Req};
+use crate::modules::download::client::{Fault, Http, HttpError, Req};
 use crate::state::SharedState;
 
 const MAX_RECEIVE_MESSAGES: u8 = 10;
@@ -83,16 +83,15 @@ impl QueueClient {
     pub(super) fn for_core(state: &SharedState, owner: Arc<PollOwner>, region: String) -> Option<Self> {
         let queue_url = owner.queue.queue_url.clone();
         let (http_state, http_owner) = (state.clone(), Arc::clone(&owner));
-        let http_provider: HttpProvider = Arc::new(move || {
-            let (state, owner) = (http_state.clone(), Arc::clone(&http_owner));
-            Box::pin(async move {
-                state
-                    .feeds
-                    .queue_http(&state, owner)
-                    .await
-                    .map_err(|err| HttpError::Refused(format!("cannot build the SQS HTTP client: {err}")))
-            })
-        });
+        let http_provider: HttpProvider =
+            Arc::new(move || {
+                let (state, owner) = (http_state.clone(), Arc::clone(&http_owner));
+                Box::pin(async move {
+                    state.feeds.queue_http(&state, owner).await.map_err(|err| {
+                        Fault::Refused(format!("cannot build the SQS HTTP client: {err}")).into()
+                    })
+                })
+            });
         let creds_state = state.clone();
         let creds_provider: CredsProvider = Arc::new(move || {
             let (state, owner) = (creds_state.clone(), Arc::clone(&owner));
@@ -170,12 +169,12 @@ impl HttpConnector for Transport {
 fn build_request(endpoint: &url::Url, request: &HttpRequest) -> Result<Req, HttpError> {
     // Check the SDK's destination against the validated queue before sending any credentials.
     if request.uri() != endpoint.as_str() || request.method() != "POST" {
-        return Err(HttpError::Refused("unexpected SQS destination or method".into()));
+        return Err(Fault::Refused("unexpected SQS destination or method".into()).into());
     }
     let body = request
         .body()
         .bytes()
-        .ok_or_else(|| HttpError::Refused("expected a buffered SQS request".into()))?;
+        .ok_or_else(|| Fault::Refused("expected a buffered SQS request".into()))?;
     let mut req = Req::post(endpoint.clone(), bytes::Bytes::copy_from_slice(body));
     for (name, value) in request.headers().iter() {
         req = req.credential(name, value)?;
@@ -191,7 +190,7 @@ impl Transport {
         let mut resp = http.send_with_redirect_limit(req, 0).await?;
         let mut out = http::Response::new(());
         *out.status_mut() = resp.status;
-        *out.headers_mut() = std::mem::take(&mut resp.headers);
+        *out.headers_mut() = std::mem::take(&mut resp.head.headers);
         let limit = if is_receive && resp.status.is_success() {
             RECEIVE_REPLY_LIMIT
         } else {
@@ -199,7 +198,7 @@ impl Transport {
         };
         let body = resp.bytes_limited(limit).await?;
         HttpResponse::try_from(out.map(|()| SdkBody::from(body)))
-            .map_err(|_| HttpError::Refused("invalid SQS response headers".into()))
+            .map_err(|_| Fault::Refused("invalid SQS response headers".into()).into())
     }
 }
 
@@ -223,7 +222,7 @@ fn error<E: ProvideErrorMetadata + Error + 'static>(e: SdkError<E>) -> SqsError 
     while let Some(err) = cause {
         if let Some(own) = err.downcast_ref::<HttpError>() {
             return match own {
-                HttpError::RouteUnavailable(why) => SqsError::RouteUnavailable(why.clone()),
+                HttpError::Http(Fault::RouteUnavailable(why)) => SqsError::RouteUnavailable(why.clone()),
                 other => SqsError::Failed(other.to_string()),
             };
         }
@@ -456,7 +455,7 @@ mod tests {
         bad_host.set_uri("https://evil.example/").unwrap();
         assert!(matches!(
             build_request(&endpoint, &bad_host),
-            Err(HttpError::Refused(_))
+            Err(HttpError::Http(Fault::Refused(_)))
         ));
 
         let mut bad_path = HttpRequest::new(SdkBody::from(b"{}".as_slice()));
@@ -466,7 +465,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             build_request(&endpoint, &bad_path),
-            Err(HttpError::Refused(_))
+            Err(HttpError::Http(Fault::Refused(_)))
         ));
 
         let mut bad_method = HttpRequest::new(SdkBody::from(b"{}".as_slice()));
@@ -474,7 +473,7 @@ mod tests {
         bad_method.set_uri(endpoint.as_str()).unwrap();
         assert!(matches!(
             build_request(&endpoint, &bad_method),
-            Err(HttpError::Refused(_))
+            Err(HttpError::Http(Fault::Refused(_)))
         ));
 
         let mut unbuffered = HttpRequest::new(SdkBody::taken());
@@ -482,7 +481,7 @@ mod tests {
         unbuffered.set_uri(endpoint.as_str()).unwrap();
         assert!(matches!(
             build_request(&endpoint, &unbuffered),
-            Err(HttpError::Refused(_))
+            Err(HttpError::Http(Fault::Refused(_)))
         ));
     }
 
@@ -537,7 +536,7 @@ mod tests {
         );
 
         let http_err = SdkError::<TestServiceError>::dispatch_failure(ConnectorError::io(Box::new(
-            HttpError::Refused("redirects are not allowed".into()),
+            HttpError::from(Fault::Refused("redirects are not allowed".into())),
         )));
         assert_eq!(error(http_err).to_string(), "redirects are not allowed");
     }

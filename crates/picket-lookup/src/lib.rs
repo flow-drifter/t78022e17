@@ -33,6 +33,7 @@ pub use client::{
     LateSink, LookupClient, ProviderSpec, Role, SetRecord, Source, StoredVerdict, SyncOutcome, SyncRequest,
     SyncResult, UpdateEffect, VerdictSet,
 };
+pub use picket_provider_sdk::http::{Head, Header, Request};
 pub use picket_provider_sdk::lookup::{
     Answer, BatchSettings, Category, Connections, DETAIL_MAX, DnsClientError, DnsServer, DnsServerClient,
     Expect, HttpClient, HttpError, HttpRequest, HttpResponse, LookupCtx, LookupError, LookupModule,

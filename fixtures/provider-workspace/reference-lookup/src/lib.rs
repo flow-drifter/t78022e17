@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 use std::time::Duration;
 
+use picket_provider_sdk::http::Request;
 use picket_provider_sdk::lookup::{
     Answer, Expect, HttpRequest, LookupCtx, LookupError, LookupModule, SelfTest, Verdict,
 };
@@ -82,15 +83,11 @@ impl LookupModule for Example {
         let url = format!("{}{name}", c.url)
             .parse()
             .map_err(|_| failed("bad url".into()))?;
-        let mut headers = http::HeaderMap::new();
-        let mut key = http::HeaderValue::from_str(&c.key).map_err(|_| failed("bad key".into()))?;
-        key.set_sensitive(true);
-        headers.insert("x-api-key", key);
+        let request = Request::new(http::Method::GET, url)
+            .credential("x-api-key", &c.key)
+            .map_err(|e| failed(e.to_string()))?;
         let req = HttpRequest {
-            method: http::Method::GET,
-            url,
-            headers,
-            body: None,
+            request,
             timeout: Duration::from_secs(5),
             max_body: 4096,
         };
@@ -104,7 +101,7 @@ impl LookupModule for Example {
             return Err(LookupError::Rejected { retry_after: None });
         }
         if resp.status != 200 {
-            return Err(failed(format!("HTTP {}", resp.status)));
+            return Err(failed(format!("HTTP {}", resp.status.as_u16())));
         }
         let reply: Reply = serde_json::from_slice(&resp.body).map_err(|e| failed(e.to_string()))?;
         let verdict = match reply.verdict.as_str() {
@@ -165,7 +162,8 @@ mod tests {
         let test = Example.self_test(&cfg).unwrap();
         let answer = Example.lookup(&ctx, &cfg, &test.name).await.unwrap();
         assert!(matches!(answer.verdict, Verdict::Block { .. }));
-        assert_eq!(http.sent()[0].headers["x-api-key"], "k");
+        assert_eq!(http.sent()[0].headers[0].name, "x-api-key");
+        assert_eq!(http.sent()[0].headers[0].value, "k");
     }
 
     /// A URL that ends at its host would let the name extend the host and take the key there.
