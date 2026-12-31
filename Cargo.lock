@@ -557,6 +557,9 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "bytes-utils"
@@ -2548,6 +2551,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "schemars",
@@ -2560,6 +2564,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "tracing-subscriber",
  "url",
 ]
 

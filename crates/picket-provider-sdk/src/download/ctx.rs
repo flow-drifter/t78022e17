@@ -9,6 +9,7 @@
 //! A [`StagedFile`] is either a temporary file in `staging/` (deleted when dropped unless core
 //! adopts it into the blob store) or a blob already in the store (a manual feed's saved file).
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -99,7 +100,9 @@ pub struct Ctx {
     scratch: tokio::sync::OnceCell<Scratch>,
     /// The module has the scratch folder's path ([`Ctx::scratch`]).
     scratch_given: AtomicBool,
+    tell_scratch: Option<Box<dyn Fn() + Send + Sync>>,
     uncounted: Uncounted,
+    log_end: LogEnd,
 }
 
 /// The files no feed reads yet that the host takes from a check that has their contents anyway.
@@ -109,6 +112,55 @@ pub struct NewFiles {
     pub wanted: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     /// The most files it takes.
     pub most: usize,
+}
+
+/// The last lines that a module in another process has written to its log. As text it is the end of an
+/// error's sentence, or nothing.
+#[derive(Clone, Debug, Default)]
+pub struct LogEnd(Arc<std::sync::Mutex<VecDeque<String>>>);
+
+impl LogEnd {
+    const LINES: usize = 5;
+    /// Core records 500 characters of an error.
+    const LENGTH: usize = 350;
+
+    fn lines(&self) -> std::sync::MutexGuard<'_, VecDeque<String>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Adds a line, without secrets.
+    pub fn push(&self, line: String) {
+        let mut lines = self.lines();
+        lines.push_back(line);
+        if lines.len() > Self::LINES {
+            lines.pop_front();
+        }
+    }
+
+    /// Whether one of the lines is what `wanted` looks for.
+    pub fn any(&self, wanted: impl Fn(&str) -> bool) -> bool {
+        self.lines().iter().any(|l| wanted(l))
+    }
+}
+
+impl std::fmt::Display for LogEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The last lines say most.
+        let mut end = String::new();
+        for line in self.lines().iter().rev() {
+            if end.is_empty() {
+                end = crate::sanitize_for_message(line, Self::LENGTH);
+            } else if end.len() + line.len() < Self::LENGTH {
+                end = format!("{line} / {end}");
+            } else {
+                break;
+            }
+        }
+        if end.is_empty() {
+            return Ok(());
+        }
+        write!(f, ". Its log ends with: {end}")
+    }
 }
 
 /// Core's side of a check's server cooldowns (providers.md §2): the provider's pause scope as
@@ -158,13 +210,46 @@ impl Ctx {
             room: None,
             scratch: tokio::sync::OnceCell::new(),
             scratch_given: AtomicBool::new(false),
+            tell_scratch: None,
             uncounted: Uncounted::default(),
+            log_end: LogEnd::default(),
         }
     }
 
     /// Asks `room` before files grow in `staging/`, so that a check ends before the disk is full.
     pub fn with_room(mut self, room: Room) -> Self {
         self.room = Some(room);
+        self
+    }
+
+    /// The end of the module's log, if it runs in another process, for the errors of the host.
+    pub fn log_end(&self) -> &LogEnd {
+        &self.log_end
+    }
+
+    /// What the writers ask for room, for a host that runs the module in another process: they ask from
+    /// there.
+    pub fn room(&self) -> Option<&Room> {
+        self.room.as_ref()
+    }
+
+    /// The host's wall clock.
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    /// The module has the scratch folder from now on ([`Ctx::scratch_given`]).
+    pub fn note_scratch(&self) {
+        self.scratch_given.store(true, Ordering::Relaxed);
+        if let Some(tell) = &self.tell_scratch {
+            tell();
+        }
+    }
+
+    /// For a module in another process: `tell` lets the host know of [`Ctx::note_scratch`].
+    #[cfg(feature = "plugin")]
+    pub(crate) fn telling_scratch(mut self, tell: impl Fn() + Send + Sync + 'static) -> Self {
+        self.tell_scratch = Some(Box::new(tell));
         self
     }
 
@@ -351,7 +436,8 @@ impl Ctx {
     }
 
     /// Runs the transfer of a file, for which the host may give the check's slots to others.
-    async fn downloading<T: Send>(&self, fut: impl Future<Output = T> + Send) -> T {
+    /// [`Ctx::stage`] and [`Ctx::download`] do it themselves.
+    pub async fn downloading<T: Send>(&self, fut: impl Future<Output = T> + Send) -> T {
         let _uncounted = self.uncounted.start();
         let Some(slot) = &self.slot else {
             return fut.await;
@@ -423,11 +509,13 @@ impl Ctx {
         if let Some(room) = &self.room {
             ask(room.clone(), ROOM_AHEAD).await?;
         }
-        self.scratch_given.store(true, Ordering::Relaxed);
+        self.note_scratch();
         self.scratch_dir().await.cloned()
     }
 
-    async fn scratch_dir(&self) -> Result<&Scratch, HttpError> {
+    /// [`Ctx::scratch`] for a host that runs the module in another process, whose working directory it is:
+    /// the module hasn't asked for it yet ([`Ctx::note_scratch`]).
+    pub async fn scratch_dir(&self) -> Result<&Scratch, HttpError> {
         self.scratch
             .get_or_try_init(|| async {
                 let dir = self
@@ -1019,6 +1107,38 @@ impl StagedFile {
         }
     }
 
+    /// Moves a list that a module in another process staged in `ctx`'s scratch folder, and handed over, to
+    /// where `ctx` stages its own. The error says what is wrong with it.
+    #[cfg(feature = "plugin")]
+    pub async fn take_over(self, ctx: &Ctx) -> Result<Self, String> {
+        let hash = |h: &str| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let name = self.path();
+        // One name in the folder, not a way out of it.
+        if name.file_name() != Some(name.as_os_str()) || !hash(&self.blake3) || !hash(&self.sha256) {
+            return Err("a list without a proper name or hash".into());
+        }
+        if self.size > ctx.max_download {
+            return Err("a list over the limit for one list".into());
+        }
+        let scratch = ctx.scratch_dir().await.map_err(|e| e.to_string())?;
+        let place = ctx.place();
+        let (from, to) = (scratch.path().join(name), place.path());
+        let moved = tokio::task::spawn_blocking(move || {
+            let found =
+                std::fs::symlink_metadata(&from).map_err(|e| format!("a list that can't be read: {e}"))?;
+            if !found.is_file() || found.len() != self.size {
+                return Err("a list that isn't a file of the size it says".into());
+            }
+            std::fs::rename(&from, &to).map_err(|e| format!("a list that can't be moved: {e}"))?;
+            Ok(Self {
+                inner: Inner::Temp(TempFile { path: to }),
+                room: place.space.kept(),
+                ..self
+            })
+        });
+        moved.await.map_err(|e| e.to_string())?
+    }
+
     pub fn blake3(&self) -> &str {
         &self.blake3
     }
@@ -1108,6 +1228,46 @@ impl StagedFile {
             std::fs::remove_file(path)?;
         }
         Ok(())
+    }
+}
+
+/// A staged file as a module in another process hands it over: its name in the check's scratch folder,
+/// with its hashes and size. The host makes it its own with [`StagedFile::take_over`].
+pub(super) mod handed_over {
+    use std::path::PathBuf;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{Inner, Space, StagedFile};
+
+    #[derive(Serialize, Deserialize)]
+    struct File {
+        name: PathBuf,
+        blake3: String,
+        sha256: String,
+        size: u64,
+    }
+
+    pub fn serialize<S: Serializer>(f: &StagedFile, s: S) -> Result<S::Ok, S::Error> {
+        File {
+            name: f.path().file_name().unwrap_or_default().into(),
+            blake3: f.blake3.clone(),
+            sha256: f.sha256.clone(),
+            size: f.size,
+        }
+        .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<StagedFile, D::Error> {
+        let f = File::deserialize(d)?;
+        Ok(StagedFile {
+            inner: Inner::Blob(f.name),
+            gz: None,
+            room: Space::default(),
+            blake3: f.blake3,
+            sha256: f.sha256,
+            size: f.size,
+        })
     }
 }
 

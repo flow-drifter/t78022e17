@@ -47,6 +47,8 @@ pub mod http;
 pub mod json_match;
 #[cfg(feature = "lookup")]
 pub mod lookup;
+#[cfg(feature = "plugin")]
+pub mod plugin;
 #[cfg(feature = "lookup")]
 pub mod secrets;
 #[cfg(feature = "testkit")]

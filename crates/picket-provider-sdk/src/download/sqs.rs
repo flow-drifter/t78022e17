@@ -18,6 +18,7 @@ use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
 use base64::{Engine as _, alphabet};
 use bytes::Bytes;
 use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Maximum decoded SQS message size (body plus message attribute names, types, and values): 1 MiB.
@@ -61,7 +62,7 @@ pub fn parse_document(body: &str) -> Result<Value, SqsBodyError> {
 }
 
 /// The typed value of one SQS or SNS message attribute.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SqsAttributeValue {
     /// `String`, `String.*`, `Number`, or `Number.*` attribute values.
     String(String),
@@ -72,7 +73,7 @@ pub enum SqsAttributeValue {
 /// One SQS or SNS `MessageAttributes` entry.
 ///
 /// [`fmt::Debug`] prints `data_type` and byte length only, never the attribute value.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqsAttribute {
     pub data_type: String,
     pub value: SqsAttributeValue,
@@ -146,17 +147,19 @@ impl SqsAttribute {
 /// One matched SQS message delivered to [`super::DownloadModule::check`].
 ///
 /// [`fmt::Debug`] omits `body` and attribute values.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqsMessage {
     /// SQS `MessageId`.
     pub id: String,
     /// Raw UTF-8 SQS message body (may be JSON, an SNS Notification envelope, or plain text).
     pub body: String,
     /// SQS `SentTimestamp` system attribute, when provided by the queue.
+    #[serde(default, with = "crate::time::autosi_opt")]
     pub sent_at: Option<Timestamp>,
     /// SQS FIFO `MessageGroupId` system attribute, when present.
     pub message_group_id: Option<String>,
     /// Host wall-clock time when the message was received and persisted.
+    #[serde(with = "crate::time::autosi")]
     pub received_at: Timestamp,
     /// SQS transport `MessageAttributes` returned by `ReceiveMessage`.
     ///
@@ -311,7 +314,7 @@ impl SqsMessage {
 /// SQS messages accumulated for this check since the previous clean check.
 ///
 /// [`fmt::Debug`] prints message count, `truncated`, and message IDs only.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqsDelivery {
     /// Matched messages in receive order (oldest first).
     pub messages: Vec<SqsMessage>,

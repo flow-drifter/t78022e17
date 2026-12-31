@@ -11,6 +11,7 @@ use std::fmt;
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 /// The request headers whose value a provider's config may hold in clear. Any other holds only
@@ -26,7 +27,7 @@ pub const LITERAL_HEADERS: &[&str] = &[
 
 /// Why no response, or no whole one, came back. The texts hold no URL and no header's value; the host
 /// also removes every resolved secret from a text before it shows it.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
 pub enum HttpError {
     /// What the client waited for, as in "timed out reading the body".
     #[error("timed out {0}")]

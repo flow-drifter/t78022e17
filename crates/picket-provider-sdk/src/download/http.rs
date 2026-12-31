@@ -32,6 +32,7 @@ use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt};
 use http::{Method, StatusCode};
 use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 use super::{CheckError, OverDownloadLimit, dates};
@@ -39,7 +40,7 @@ use crate::http::{Head, HttpError as Fault, Request};
 
 /// Why a download failed: what can happen to any request ([`crate::http::HttpError`]), or to a download
 /// alone. No text holds a URL or a secret.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, Serialize, Deserialize)]
 pub enum HttpError {
     #[error(transparent)]
     Http(#[from] crate::http::HttpError),
@@ -50,9 +51,27 @@ pub enum HttpError {
     OverDownloadLimit(#[from] OverDownloadLimit),
     /// The host's own file for a body: what it was doing, and why it couldn't.
     #[error("cannot {0} the staged file: {1}")]
-    Staging(Cow<'static, str>, #[source] std::io::Error),
+    Staging(
+        Cow<'static, str>,
+        #[source]
+        #[serde(with = "io_error")]
+        std::io::Error,
+    ),
     #[error("cancelled")]
     Cancelled,
+}
+
+/// An I/O error as its number and text.
+mod io_error {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(e: &std::io::Error, s: S) -> Result<S::Ok, S::Error> {
+        (e.raw_os_error(), e.to_string()).serialize(s)
+    }
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<std::io::Error, D::Error> {
+        let (os, text) = <(Option<i32>, String)>::deserialize(d)?;
+        Ok(os.map_or_else(|| std::io::Error::other(text), std::io::Error::from_raw_os_error))
+    }
 }
 
 /// The download HTTP client a check gets ([`super::Ctx::http`]); the host implements it.
@@ -64,7 +83,7 @@ pub trait HttpClient: Send + Sync {
 }
 
 /// What the client does with a redirect that answers a request.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OnRedirect {
     /// Follows it, within the limits in the module docs.
     #[default]

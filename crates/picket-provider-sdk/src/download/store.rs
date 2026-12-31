@@ -19,6 +19,7 @@
 use std::time::Duration;
 
 use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
 
 /// The longest name of a secret or a task.
 pub const MAX_NAME: usize = 64;
@@ -35,7 +36,7 @@ pub const MAX_RETRY: Duration = Duration::from_secs(3600);
 
 /// A secret's value and its version. The version changes at each write; compare it for equality
 /// only. `Debug` leaves the value out.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Secret {
     pub value: String,
     pub version: u64,
@@ -51,7 +52,7 @@ impl std::fmt::Debug for Secret {
 
 /// What a write expects to find: a write whose expectation fails changes nothing and returns
 /// [`StoreError::Conflict`] with the version found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Expect {
     /// Whatever is there.
     Any,
@@ -79,8 +80,9 @@ impl Expect {
 
 /// When a task runs: at `at` (at once when it is past), then, for a repeating task, `every`
 /// after each run that succeeds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Schedule {
+    #[serde(with = "crate::time::autosi")]
     pub at: Timestamp,
     pub every: Option<Duration>,
 }
@@ -102,7 +104,7 @@ impl Schedule {
 
 /// A scheduled task. `failures` counts the runs that failed in a row (the one under way among
 /// them): a module can give a task up by cancelling it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
     pub name: String,
     pub schedule: Schedule,
@@ -110,7 +112,7 @@ pub struct Task {
 }
 
 /// Why a store call failed. Never holds a value.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
 pub enum StoreError {
     /// The secret changed since it was read: `found` is its version now (`None`: deleted).
     #[error("the secret changed (now at version {found:?})")]
