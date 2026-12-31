@@ -8,7 +8,8 @@ import { acceptsFeed, appendSource, ruleValue, sourceRows, writeSource, parseLis
 import { groupServers, layerFor } from "./layers";
 import { isProfileId } from "../src/lib/ids";
 import { fillCatalog, fillState, truncateTimings } from "../demo/full";
-import { demoPlugins, EXAMPLE, OFFICE, PLUGIN_NAMES, REPUTATION } from "../demo/plugins";
+import { EXAMPLE, OFFICE, REPUTATION } from "../demo/plugin-ids";
+import { demoPlugins, PLUGIN_NAMES } from "../demo/plugins";
 import { lookupsOf as sampleLookups } from "../demo/trace";
 import type { DataSet } from "./data-set";
 import { FieldError } from "./setting-focus";
@@ -771,8 +772,11 @@ function validateCorePortCollisions(
   }
 }
 
+/** A gateway's lines have no area. */
+type DiagLine = Omit<DiagRecord, "area" | "plugin"> & Partial<Pick<DiagRecord, "area" | "plugin">>;
+
 function appendFirewallDiagnosticLogs(
-  records: DiagRecord[],
+  records: DiagLine[],
   firewallReports: readonly { at: number; observed: number; reports: number }[],
   since: number,
   process: string,
@@ -789,7 +793,7 @@ function appendFirewallDiagnosticLogs(
   }
 }
 
-function fetchDiagnosticPages(api: ApiCall, path: string, process: string, q: URLSearchParams, gaps: Set<EdgeDiagGap>, records: DiagRecord[]) {
+function fetchDiagnosticPages(api: ApiCall, path: string, process: string, q: URLSearchParams, gaps: Set<EdgeDiagGap>, records: DiagLine[]) {
   for (;;) {
     const result = api(path, "GET", undefined, q) as DiagPage | EdgeDiagPage;
     if ("gaps" in result) {
@@ -1564,7 +1568,7 @@ export function session(dataSet: DataSet = "basic") {
         q.set("from", new Date(since).toISOString());
       }
       const path = ref.kind === "core" ? "/diagnostics/core" : "/diagnostics/edges/" + encodeURIComponent(ref.id);
-      const records: DiagRecord[] = [];
+      const records: DiagLine[] = [];
       if (ref.kind === "edge" && ref.id === "e-home" && process === "edge") {
         appendFirewallDiagnosticLogs(records, firewallReports, since ?? 0, process);
       }
@@ -1629,11 +1633,11 @@ export function session(dataSet: DataSet = "basic") {
       const latest = feed.status.latest_run;
       return (latest && !page.items.some((r) => r.id === latest.id) ? [latest, ...page.items] : page.items).slice(0, 10);
     },
-    performance(edge: string, range: TimeSpan) {
+    performance(edge: string, range: TimeSpan, series: readonly string[] = EDGE_PERFORMANCE_SERIES) {
       const params = new URLSearchParams({
         edge,
         ...metricsRangeParams(range),
-        series: EDGE_PERFORMANCE_SERIES.join(","),
+        series: series.join(","),
       });
       const reply = handle(state, "GET", "/metrics", params, undefined, Math.max(Date.now(), range.to));
       if (reply.status >= 400) return emptyChart(range);

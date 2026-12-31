@@ -140,6 +140,8 @@ export interface LogDeliverySummary {
 const CORE_RESOURCE_SERIES = [
   "core_rss",
   "core_cpu_ms",
+  "plugin_mem",
+  "plugin_cpu_ms",
   "core_host_cpu_busy_ratio",
   "core_host_cpu_count",
   "core_host_mem_size",
@@ -195,6 +197,7 @@ const GIB = 1024 * 1024 * 1024;
 const OTHER_KEY = { id: "Other", colour: "blue", bar: "blue-fill" } as const;
 export const CORE_RESOURCE_KEYS = [
   { id: "Picket Core", colour: "green", bar: "mint" },
+  { id: "Plugins", colour: "violet", bar: "violet" },
   OTHER_KEY,
 ] as const;
 export const EDGE_RESOURCE_KEYS = [
@@ -368,6 +371,30 @@ function unsplitResourceReading(rounded: number, hostLabel: "Host" | "Router"): 
   };
 }
 
+function coreResourceUsage(
+  total: number,
+  rounded: number,
+  process: number | null,
+  plugins: number | null,
+): ResourceReading {
+  if (!isValidReading(process) || isInvalidReading(plugins) || process > total) {
+    return unsplitResourceReading(rounded, "Host");
+  }
+  const first = Math.min(Math.round(process * 100), rounded);
+  // Without plugins there is no such reading. Their memory is the most of the step and the host's its last, so it
+  // is held to what is left beside Core.
+  const second = Math.min(Math.round((plugins ?? 0) * 100), rounded - first);
+  const remainder = Math.max(0, rounded - first - second);
+  return {
+    total: rounded / 100,
+    parts: [
+      ["mint", first / 100, "Picket Core"],
+      ...(plugins === null ? [] : [["violet", second / 100, "Plugins"] satisfies ResourcePart]),
+      ["blue-fill", remainder / 100, "Other"],
+    ],
+  };
+}
+
 function edgeResourceUsage(
   total: number,
   rounded: number,
@@ -438,8 +465,8 @@ export function resourceUsage(
     if (isValidReading(process)) {
       measured.push(["mint", round2(process), isCore ? "Picket Core" : "Picket Edge"]);
     }
-    if (!isCore && isValidReading(helper)) {
-      measured.push(["violet", round2(helper), "Firewall helper"]);
+    if (isValidReading(helper)) {
+      measured.push(["violet", round2(helper), isCore ? "Plugins" : "Firewall helper"]);
     }
     return measured.length > 0 ? { total: null, parts: [], measured } : { total: null, parts: [] };
   }
@@ -447,21 +474,9 @@ export function resourceUsage(
     return { total: null, parts: [] };
   }
   const rounded = Math.round(total * 100);
-  if (isCore) {
-    if (!isValidReading(process) || process > total) {
-      return unsplitResourceReading(rounded, "Host");
-    }
-    const first = Math.min(Math.round(process * 100), rounded);
-    const remainder = Math.max(0, rounded - first);
-    return {
-      total: rounded / 100,
-      parts: [
-        ["mint", first / 100, "Picket Core"],
-        ["blue-fill", remainder / 100, "Other"],
-      ],
-    };
-  }
-  return edgeResourceUsage(total, rounded, process, helper);
+  return isCore
+    ? coreResourceUsage(total, rounded, process, helper)
+    : edgeResourceUsage(total, rounded, process, helper);
 }
 
 /** Returns the newest finite non-null reading of `name` whose step falls inside `intervals`. */
@@ -522,12 +537,16 @@ function indexSeries(lines: readonly ChartLine[], predicate: (line: ChartLine) =
   return map;
 }
 
+type ResourceChart = Pick<Chart, "step_s" | "series" | "boundaries">;
+
 /** Computes aligned Core CPU, memory (with container limit metadata), and disk resource series. */
 export function buildCoreResources(
-  chart: Pick<Chart, "step_s" | "series" | "boundaries">,
+  chart: ResourceChart,
   intervals: readonly StepInterval[],
 ): CoreResourceSummary {
   const lines = indexSeries(chart.series, (s) => s.name.startsWith("core_"));
+  const pluginCpu = sumLinesByStep(chart.series, "plugin_cpu_ms");
+  const pluginMemory = sumLinesByStep(chart.series, "plugin_mem");
   const points: ResourceSample[] = intervals.map(({ time, end }) => {
     const value = (name: string) => lines.get(name)?.get(time / 1000) ?? null;
     const busy = value("core_host_cpu_busy_ratio");
@@ -543,13 +562,19 @@ export function buildCoreResources(
     return {
       time,
       end,
-      cpu: resourceUsage("core", hostCpuPercent(busy), normalizeProcessCpuPercent(cpuMs, end - time, cores)),
+      cpu: resourceUsage(
+        "core",
+        hostCpuPercent(busy),
+        normalizeProcessCpuPercent(cpuMs, end - time, cores),
+        normalizeProcessCpuPercent(pluginCpu.get(time / 1000) ?? null, end - time, cores),
+      ),
       hostMemTotalBytes: memTotal,
       hostMemAvailableBytes: memAvail,
       memory: resourceUsage(
         "core",
         hostUsedMemoryMib(memTotal, memAvail),
         rss === null || rss < 0 ? null : rss / MIB,
+        mib(pluginMemory.get(time / 1000)),
       ),
       disk: resourceUsage(
         "core",
@@ -582,6 +607,41 @@ export function buildCoreResources(
   };
 }
 
+const mib = (bytes: number | null | undefined) => (bytes === null || bytes === undefined ? null : bytes / MIB);
+
+/** What the Performance tab of a plugin reads. The number of cores is that of Core's host. */
+export const PLUGIN_PERFORMANCE_SERIES = ["plugin_cpu_ms", "plugin_mem", "core_host_cpu_count"] as const;
+
+export interface PluginPerformanceSummary {
+  cpu: ChartSample[];
+  memory: ChartSample[];
+  memoryLimitBytes: number | null;
+}
+
+type ChartSample = { time: number; end: number; total: number | null; parts: ResourcePart[] };
+
+/** What the processes of one plugin used: its share of the CPU, and the most memory in each step. */
+export function buildPluginPerformance(
+  chart: ResourceChart,
+  module: string,
+  intervals: readonly StepInterval[],
+): PluginPerformanceSummary {
+  const lines = indexSeries(chart.series, (s) => s.name === "core_host_cpu_count" || s.labels.module === module);
+  const samples = (reading: (value: (name: string) => number | null, ms: number) => number | null) =>
+    intervals.map(({ time, end }): ChartSample => {
+      const total = reading((name) => lines.get(name)?.get(time / 1000) ?? null, end - time);
+      if (!isValidReading(total)) return { time, end, total: null, parts: [] };
+      // Most use hundredths of a percent.
+      const shown = Number(total.toPrecision(3));
+      return { time, end, total: shown, parts: [["mint", shown, "Plugin"]] };
+    });
+  return {
+    cpu: samples((value, ms) => normalizeProcessCpuPercent(value("plugin_cpu_ms"), ms, value("core_host_cpu_count"))),
+    memory: samples((value) => mib(value("plugin_mem"))),
+    memoryLimitBytes: boundaryLimitBytes(chart, "plugin_mem", null),
+  };
+}
+
 function emptyEdgeDnsPoint(time: number, end: number): EdgeDnsPoint {
   return {
     time,
@@ -605,7 +665,7 @@ function edgeProcessCpuPercent(rawMs: number | null, spanMs: number, cores: numb
 
 /** Computes aligned gateway DNS cache hit rate, latency, CPU, and memory (with container limit). */
 export function buildEdgePerformance(
-  chart: Pick<Chart, "step_s" | "series" | "boundaries"> & { range?: Partial<Chart["range"]> },
+  chart: ResourceChart & { range?: Partial<Chart["range"]> },
   edgeId: string,
   intervals: readonly StepInterval[],
   opts: { tail?: boolean; lastSeenMs?: number | null } = {},

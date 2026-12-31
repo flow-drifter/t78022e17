@@ -44,6 +44,26 @@ try {
   await panelOf(page).getByRole("link", { name: "Open plugin" }).click();
   assert.match(page.url(), /#plugins\/office_lists/);
 
+  // What each kind of plugin used, with bars. The series and the page have to mean the same plugin.
+  for (const id of ["example_list", "name_reputation"]) {
+    const usage = await start(`plugins/${id}/performance`);
+    for (const label of ["CPU", "Memory"]) {
+      const chart = panelOf(usage).getByRole("slider", { name: "Plugin " + label, exact: true });
+      await chart.waitFor();
+      const bars = chart.locator(".bar-stack");
+      assert.ok(await bars.count() > 0, `${id} has no bars for ${label}`);
+    }
+    await usage.close();
+  }
+
+  // Its log is Core's, with only its lines.
+  const logs = await start("plugins/example_list");
+  await panelOf(logs).getByRole("link", { name: "Plugin logs" }).click();
+  await logs.getByText("entries, 12 new").first().waitFor();
+  assert.deepEqual([...new Set(await logs.locator(".log-lines tbody small").allTextContents())], ["Example list · plugin"]);
+  assert.match(decodeURIComponent(logs.url()), /component=plugin:example_list/);
+  await logs.close();
+
   // Its replacement: an unusable file, then one that brings it back.
   await button(page, "Replace").click();
   await upload(page, "office_lists-broken-1.0.0");

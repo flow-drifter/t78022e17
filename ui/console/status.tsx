@@ -322,7 +322,7 @@ export function SystemStatus({
             <strong>
               <SettingLabel
                 label="Resource usage"
-                help="Select Picket Core or Other to isolate its share across all three charts. CPU is a share of all cores. Core memory is resident memory and disk usage estimates the size of Core’s data directory. Grey bars show totals without a breakdown."
+                help="Select Picket Core, Plugins or Other to isolate its share. CPU is a share of all cores. Core memory is resident memory, and that of the plugins together is the most in each step and disk usage estimates the size of Core’s data directory. Grey bars show totals without a breakdown."
               />
             </strong>
             <small>{rangeLabel(range)}</small>

@@ -1,4 +1,6 @@
 import { nextTimeRowIndex, timestamp } from "./time";
+import { LOG_AREAS, componentLabel, componentsIn, pluginComponent } from "../src/lib/log-components";
+import { moduleChoices, moduleLabel } from "../src/lib/plugins";
 import { escapeControl, escapeControlKeepLines } from "../src/lib/text";
 import { hasControlCharacter, PASSWORD_CONTROL_HINT, validateNewPassword } from "../src/lib/password";
 import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -338,7 +340,13 @@ export function Diagnostics({ ctx, source = "core", search, since, filters: sele
   const sourceValue = diagSourceRouteId(sourceRef);
   const edge = sourceRef.kind === "edge" ? data.edges.find((e) => e.id === sourceRef.id) : undefined;
   const range: DiagWindow = WINDOWS.find((w) => w === since) ?? "24h";
-  const { severity: levels = [], component: components = [] } = selected;
+  const { severity: levels = [], component: chosenComponents = [] } = selected;
+  const isCore = sourceRef.kind === "core";
+  // An address can name what this version doesn't know.
+  const components = isCore ? componentsIn(chosenComponents.join(",")) : chosenComponents;
+  const pluginLabels = new Map(moduleChoices(data.plugins.map((p) => ({ id: p.module, name: p.name, plugin: true }))).map((c) => [c.value, c.label]));
+  const pluginLabel = (module: string) => pluginLabels.get(module) ?? escapeControl(moduleLabel(module, true));
+  const labelOf = (component: string) => (isCore ? componentLabel(component, pluginLabel) : escapeControl(component));
   const offset = (page - 1) * limit;
   const [follow, setFollow] = useState(false);
   const [now, setNow] = useState(Date.now);
@@ -351,12 +359,16 @@ export function Diagnostics({ ctx, source = "core", search, since, filters: sele
   const { records, gaps } = useMemo(() => {
     if (offline) return { records: [], gaps: [] };
     const since = range === "all" ? null : now - WINDOW_SECONDS[range] * 1000;
-    // Core supplies a module per line. Each gateway process has its own log.
+    // Core sorts its lines into areas and plugins. Each gateway process has its own log.
     const logs = (sourceRef.kind === "core" ? ["edge"] : PROCESSES).map((process) => {
       const { records, gaps } = demo.logs(sourceRef, process, since);
       const component = sourceRef.kind === "core" ? "" : capitalise(process);
       return {
-        records: component ? records.map((line) => ({ ...line, target: component })) : records,
+        records: records.map((line) =>
+          component
+            ? { ...line, target: component, component }
+            : { ...line, component: line.plugin ? pluginComponent(line.plugin) : (line.area ?? "") },
+        ),
         gaps: Array.from(gaps, (reason) => ({ component, reason })),
       };
     });
@@ -366,19 +378,19 @@ export function Diagnostics({ ctx, source = "core", search, since, filters: sele
     };
   }, [demo, offline, sourceRef, now, range]);
   const missing = gaps.filter((g) => !g.component || !components.length || components.includes(g.component));
-  // Keep a selection visible if its last entry ages out of the time window.
-  const targets = edge
-    ? PROCESSES.map(capitalise)
-    : [...new Set([...components, ...records.map((line) => line.target).filter(Boolean)])].sort((a, b) => a.localeCompare(b));
+  // A chosen plugin can have been removed: its lines are still there.
+  const offered = isCore
+    ? [...new Set([...Object.keys(LOG_AREAS), ...data.plugins.map((p) => pluginComponent(p.module)), ...components])]
+    : PROCESSES.map(capitalise);
   const groups: FilterGroup[] = [
     { kind: "severity", options: SEVERITIES.map((id) => ({ id, label: capitalise(id), text: id })) },
-    { kind: "component", options: targets.map((id) => ({ id, label: escapeControl(id), text: id })) },
+    { kind: "component", options: offered.map((id) => ({ id, label: labelOf(id), text: labelOf(id) })) },
   ];
   const needle = search.trim().toLowerCase();
   const rows = records.filter(
     (l) =>
       (!levels.length || levels.includes(l.severity)) &&
-      (!components.length || components.includes(l.target)) &&
+      (!components.length || components.includes(l.component)) &&
       [l.text, l.target, l.severity].some((part) => part.toLowerCase().includes(needle)),
   );
   const start = offset >= rows.length ? 0 : offset;
@@ -388,7 +400,7 @@ export function Diagnostics({ ctx, source = "core", search, since, filters: sele
   const [activeTime, setActiveTime] = useState({ view, row: 0 });
   const focusedTimeRow = activeTime.view === view ? Math.min(activeTime.row, Math.max(0, visibleRows.length - 1)) : 0;
   const setActiveTimeRow = (row: number) => setActiveTime({ view, row });
-  const chosen = [...levels.map(capitalise), ...components.map(escapeControl)];
+  const chosen = [...levels.map(capitalise), ...components.map(labelOf)];
   const clearFilters = () => choose({ filters: undefined });
   const toggleFilter = (kind: FilterGroup["kind"], id: string) => choose({ filters: { ...selected, [kind]: toggle(selected[kind] ?? [], id) } });
   const scroll = useRef<HTMLDivElement>(null);
@@ -400,7 +412,7 @@ export function Diagnostics({ ctx, source = "core", search, since, filters: sele
     // Export only the demo API’s redacted log lines, never the search or configuration.
     saveFile(
       "picket-logs.txt",
-      rows.map((l) => [l.at, l.severity, l.target, l.text].filter(Boolean).join(" ")).join("\n"),
+      rows.map((l) => [l.at, l.severity, l.plugin ? l.component : l.target, l.text].filter(Boolean).join(" ")).join("\n"),
       "text/plain",
     );
   }
@@ -475,7 +487,7 @@ export function Diagnostics({ ctx, source = "core", search, since, filters: sele
       {!offline && chosen.length > 0 && (
         <div className="filter-chips">
           {(["severity", "component"] as const).flatMap((kind) => (selected[kind] ?? []).map((id) => {
-            const label = kind === "severity" ? capitalise(id) : escapeControl(id);
+            const label = kind === "severity" ? capitalise(id) : labelOf(id);
             return (
               <button
                 key={kind + id}
@@ -558,7 +570,7 @@ export function Diagnostics({ ctx, source = "core", search, since, filters: sele
                   <td className={logTone[l.severity]}>{capitalise(l.severity)}</td>
                   <td>
                     {escapeControlKeepLines(l.text)}
-                    {l.target && <small>{escapeControl(l.target)}</small>}
+                    {(l.plugin || l.target) && <small>{l.plugin ? pluginLabel(l.plugin) : escapeControl(l.target)}</small>}
                   </td>
                 </tr>
               ))}

@@ -1041,4 +1041,40 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     await chooseOption("Log source", "Unknown reason gateway");
     expect(await screen.findByText(/2 lines lost since it started/i)).toBeInTheDocument();
   });
+
+  it("filters Core's lines by component, in the address, the request and the export", async () => {
+    const line = (id: string, text: string, more: Record<string, unknown>) => diagRow(id, "2026-12-19T12:00:00Z", text, "info", more);
+    const { calls } = mockApi([
+      { path: "/diagnostics/sources", body: [coreSource()] },
+      { path: "/plugins", body: { max_size: 1, items: [{ module: "name_reputation", name: "Example reputation", kind: "lookup", version: "1", file_name: "f", size: 1, uploaded_at: "2026-12-01T00:00:00Z", waiting: null, removed: false, built_in: null, set_aside: false, providers: [], process: null }] } },
+      {
+        path: "/diagnostics/core",
+        body: {
+          items: [
+            line("p1", "a call failed", { target: "", area: "plugin", plugin: "example_list" }),
+            line("c1", "a check", { target: "picket_core::feeds::check", area: "feeds", plugin: null }),
+          ],
+          next_cursor: null,
+          gap: null,
+        },
+      },
+    ]);
+    // A plugin that isn't there any more, and a component that this version doesn't know.
+    renderLive("/diagnostics/core?component=plugin%3Aexample_list,unheard_of");
+    expect(await screen.findByText("a call failed")).toBeInTheDocument();
+    const asked = () => calls.filter((c) => c.path === "/diagnostics/core").at(-1)?.query.get("component");
+    expect(asked()).toBe("plugin:example_list");
+    expect(screen.getByRole("button", { name: "Clear filter example_list · plugin" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Filter, example_list · plugin" }));
+    // By its name, for one that has one.
+    expect(await screen.findByRole("button", { name: "Example reputation · plugin" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Lookups" }));
+    await waitFor(() => expect(asked()).toBe("plugin:example_list,lookups"));
+    expect(decodeURIComponent(window.location.search)).toContain("component=plugin:example_list,lookups");
+
+    const save = vi.spyOn(http, "download").mockResolvedValue(undefined);
+    fireEvent.click(screen.getByRole("button", { name: "Download logs" }));
+    await waitFor(() => expect(save.mock.calls[0]?.[1]).toMatchObject({ component: "plugin:example_list,lookups" }));
+  });
 });

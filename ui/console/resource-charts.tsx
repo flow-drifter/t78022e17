@@ -5,10 +5,11 @@ import {
   EDGE_RESOURCE_KEYS,
   type CoreResourceSummary,
   type EdgePerformanceSummary,
+  type PluginPerformanceSummary,
   type ResourceSample,
 } from "../src/features/status/metrics";
 import type { DiskAlertSummary } from "../src/features/status/catalogue";
-import { ChartBars, type ChartThreshold } from "./charts";
+import { ChartBars, type ChartPoint, type ChartThreshold } from "./charts";
 import { ChartFilters } from "./chart-filters";
 import { Section, SettingLabel } from "./primitives";
 import { fmt } from "./routes";
@@ -22,9 +23,9 @@ export type ResourceMetric = "cpu" | "memory" | "disk";
 export type MetricThresholdSet = Partial<Record<ResourceMetric, { total?: ChartThreshold; process?: ChartThreshold }>>;
 
 const RESOURCE_META = {
-  cpu: { label: "CPU", unit: "%" },
-  memory: { label: "Memory", unit: " MiB" },
-  disk: { label: "Disk used", unit: " GiB" },
+  cpu: { label: "CPU", inText: "CPU", unit: "%" },
+  memory: { label: "Memory", inText: "memory", unit: " MiB" },
+  disk: { label: "Disk used", inText: "disk used", unit: " GiB" },
 } as const;
 
 /** Readings on one line, which breaks between them and not inside one. */
@@ -77,7 +78,8 @@ export function ResourceCharts({
   notes?: Partial<Record<ResourceMetric, string>>;
 }>) {
   const [selected, setSelected] = useState<string[]>([]);
-  const metrics: ResourceMetric[] = host === "Host" ? ["cpu", "memory", "disk"] : ["cpu", "memory"];
+  // Nothing says how much of the disk is the plugins'.
+  const metrics: ResourceMetric[] = host === "Host" && !selected.includes("Plugins") ? ["cpu", "memory", "disk"] : ["cpu", "memory"];
   const processLabel = host === "Host" ? "Picket Core" : "Picket Edge";
   const isolatingProcess = selected.length === 1 && selected[0] === processLabel;
   return (
@@ -97,7 +99,6 @@ export function ResourceCharts({
         )}
       </ChartFilters>
       {metrics.map((key) => {
-        const { label, unit } = RESOURCE_META[key];
         const samples = points.map((point) => {
           const { time, end, [key]: reading, hostMemAvailableBytes, hostMemTotalBytes } = point;
           if (!reading) return { time, end, total: null, parts: [] };
@@ -114,36 +115,66 @@ export function ResourceCharts({
           const total = Math.round(parts.reduce((sum, [, n]) => sum + n, 0) * 100) / 100;
           return { time, end, total, parts, note: capacity };
         });
-        const latest = samples.findLast((sample) => sample.total !== null);
         const metricThreshold = activeThreshold(thresholds, key, selected.length, isolatingProcess);
         const detail = notes?.[key];
         return (
-          <div className="edge-metric" key={key}>
-            <div className="section-title">
-              <strong>{label}</strong>
-              {latest?.total != null && <strong>{timestamp(latest.time, fmt(latest.total) + unit)}</strong>}
-            </div>
-            {detail && <small className="muted">{detail}</small>}
-            {latest ? (
-              <>
-                <ChartBars
-                  summary={(selected.join(" + ") || host) + " " + label}
-                  className="resource-bars"
-                  peak={0.01}
-                  threshold={metricThreshold}
-                  unit={label + " (" + unit.trim() + ")"}
-                  empty={"0" + unit}
-                  points={samples}
-                />
-                {ticks}
-              </>
-            ) : (
-              <p>No {label.toLowerCase()} readings in this time range.</p>
-            )}
-          </div>
+          <MetricChart
+            key={key}
+            metric={key}
+            samples={samples}
+            threshold={metricThreshold}
+            detail={detail}
+            of={selected.join(" + ") || host}
+            ticks={ticks}
+          />
         );
       })}
     </>
+  );
+}
+
+/** One metric's bars, with its latest reading. */
+function MetricChart({
+  metric,
+  samples,
+  threshold,
+  detail,
+  of,
+  ticks,
+}: Readonly<{
+  metric: ResourceMetric;
+  samples: ChartPoint[];
+  threshold?: ChartThreshold;
+  detail?: string;
+  of: string;
+  ticks: ReactNode;
+}>) {
+  const { label, inText, unit } = RESOURCE_META[metric];
+  const latest = samples.findLast((sample) => sample.total !== null);
+  return (
+    <div className="edge-metric">
+      <div className="section-title">
+        <strong>{label}</strong>
+        {latest?.total != null && <strong>{timestamp(latest.time, fmt(latest.total) + unit)}</strong>}
+      </div>
+      {detail && <small className="muted">{detail}</small>}
+      {latest ? (
+        <>
+          <ChartBars
+            summary={of + " " + label}
+            className="resource-bars"
+            peak={0.01}
+            threshold={threshold}
+            unit={label + " (" + unit.trim() + ")"}
+            empty={"0" + unit}
+            points={samples}
+          />
+          {ticks}
+        </>
+      ) : (
+        <p>No {inText} readings in this time range.</p>
+      )}
+    </div>
   );
 }
 
@@ -214,6 +245,41 @@ export function CorePerformance({
           )}
         </div>
       }
+    />
+  );
+}
+
+/** What a plugin's processes used. */
+export function PluginPerformanceView({ perf, range }: Readonly<{ perf: PluginPerformanceSummary; range: TimeSpan }>) {
+  const tick = tickTime(range);
+  const limit = perf.memoryLimitBytes;
+  const ticks = (
+    <div className="ticks">
+      {[perf.cpu[0]?.time, perf.cpu.at(-1)?.end].map(
+        (t) => t != null && <span key={t}>{timestamp(t, tick(t), { inline: true })}</span>,
+      )}
+    </div>
+  );
+  return (
+    <Section title={<PluginResourceTitle />} action={<small>{rangeLabel(range)}</small>}>
+      <MetricChart metric="cpu" samples={perf.cpu} of="Plugin" ticks={ticks} />
+      <MetricChart
+        metric="memory"
+        samples={perf.memory}
+        of="Plugin"
+        detail={limit === null ? undefined : `Limit ${formatBytes(limit)} for each process`}
+        threshold={limit === null ? undefined : { value: Math.round(limit / MIB), label: `Memory limit (${formatBytes(limit)})`, tone: "blue" }}
+        ticks={ticks}
+      />
+    </Section>
+  );
+}
+
+export function PluginResourceTitle() {
+  return (
+    <SettingLabel
+      label="Resource usage"
+      help="CPU is a share of all cores of the machine that Picket Core runs on. Memory is the most that the plugin was seen with in each step. Both are 0 while it doesn't run: a plugin for feeds runs during a check only."
     />
   );
 }

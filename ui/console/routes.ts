@@ -74,6 +74,7 @@ export const LIVE_FILTER_KEYS = [
   "area",
   "window",
   "process",
+  "component",
   "from",
   "to",
   "parentFrom",
@@ -282,7 +283,7 @@ export function link(href: string, activate: MouseEventHandler<HTMLAnchorElement
   };
 }
 
-export const TIME_SCOPED_PAGES = new Set<Page>(["overview", "health", "unifi", "clients", "profiles"]);
+export const TIME_SCOPED_PAGES = new Set<Page>(["overview", "health", "unifi", "clients", "profiles", "plugins"]);
 
 /** Pages whose address says more than their short name in code. */
 const PAGE_PATHS: Partial<Record<Page, string>> = {

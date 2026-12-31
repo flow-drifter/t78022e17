@@ -62,7 +62,7 @@ import { DeviceLabel, ProfileLabel, FeedIcon, AlertIcon, Toggle } from "./shared
 import { Administration, Diagnostics } from "./administration";
 import "./styles.css";
 
-const activityPages = new Set<Page>(["overview", "clients", "unifi", "profiles", "queries", "lookups", "health"]);
+const activityPages = new Set<Page>(["overview", "clients", "unifi", "profiles", "queries", "lookups", "health", "plugins"]);
 const modes = routeModes;
 type Route = {
   page: Page;
@@ -995,8 +995,9 @@ function App() {
     return link(pathOf(next, period, zoom), () => navigate(next, replace));
   }
   function destination([destPage, destId, destSearch = "", destTab, destField, destFilters]: Parameters<Go>): Route {
-    const { profile, device, window: logs } = destFilters ?? {};
-    const filters = profile || device ? { ...(profile && { profile: [profile] }), ...(device && { device: [device] }) } : undefined;
+    const { profile, device, component, window: logs } = destFilters ?? {};
+    const chosen = { ...(profile && { profile: [profile] }), ...(device && { device: [device] }), ...(component && { component: component.split(",") }) };
+    const filters = Object.keys(chosen).length > 0 ? chosen : undefined;
     return { page: destPage, id: destId, tab: destTab, field: destField, logs, ...(destPage === "queries" ? queryScope(destSearch, filters) : { search: destSearch, filters }) };
   }
   function openDestination(next: Route) {

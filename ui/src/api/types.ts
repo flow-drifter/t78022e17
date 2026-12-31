@@ -39,6 +39,7 @@ export type ControllerView = S["ControllerView"];
 export type Coverage = S["Coverage"];
 export type DecodedMessage = S["DecodedMessage"];
 export type DiagPage = S["DiagPage"];
+export type DiagArea = S["DiagArea"];
 export type DiagSource = S["DiagSource"];
 export type EdgeDef = S["EdgeDef"];
 export type EdgeDiagPage = S["EdgeDiagPage"];

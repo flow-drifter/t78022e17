@@ -20,6 +20,8 @@ const stripPercentile = (name: string) => name.replace(/\.(p50|p99)$/, "");
 const CORE_STATUS_SERIES = new Set([
   "core_rss",
   "core_cpu_ms",
+  "plugin_mem",
+  "plugin_cpu_ms",
   "core_host_cpu_busy_ratio",
   "core_host_cpu_count",
   "core_host_mem_size",

@@ -1413,23 +1413,23 @@ describe("chart ranges, status windows, and queue labels", () => {
 
     // Combined Picket Edge + Firewall helper must NOT treat absent helper as 0.
     fireEvent.click(helperBtn);
-    expect(screen.getByText("No cpu readings in this time range.")).toBeInTheDocument();
+    expect(screen.getByText("No CPU readings in this time range.")).toBeInTheDocument();
     expect(screen.getByText("No memory readings in this time range.")).toBeInTheDocument();
 
     // Helper-only shows no readings.
     fireEvent.click(edgeBtn);
-    expect(screen.getByText("No cpu readings in this time range.")).toBeInTheDocument();
+    expect(screen.getByText("No CPU readings in this time range.")).toBeInTheDocument();
     expect(screen.getByText("No memory readings in this time range.")).toBeInTheDocument();
 
     // Other-only shows no readings.
     fireEvent.click(helperBtn);
     fireEvent.click(otherBtn);
-    expect(screen.getByText("No cpu readings in this time range.")).toBeInTheDocument();
+    expect(screen.getByText("No CPU readings in this time range.")).toBeInTheDocument();
     expect(screen.getByText("No memory readings in this time range.")).toBeInTheDocument();
 
     // Combined Picket Edge + Other must NOT treat unmeasured Other as 0.
     fireEvent.click(edgeBtn);
-    expect(screen.getByText("No cpu readings in this time range.")).toBeInTheDocument();
+    expect(screen.getByText("No CPU readings in this time range.")).toBeInTheDocument();
     expect(screen.getByText("No memory readings in this time range.")).toBeInTheDocument();
 
     cleanup();

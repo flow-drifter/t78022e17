@@ -1,9 +1,11 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PluginSummary, PluginView } from "@/api/types";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { mockUploads, type MockUpload } from "@/test/mock-xhr";
 import { renderLive } from "./queries-test-helpers";
+
+afterEach(() => vi.useRealTimers());
 
 const EMPTY = { items: [], next_cursor: null };
 const FILE = new File(["a program"], "example_list-1.5.0");
@@ -17,7 +19,6 @@ const plugin = (more: Partial<PluginView> = {}): PluginView => ({
   uploaded_at: "2026-12-30T10:00:00Z",
   waiting: null, removed: false, built_in: null, set_aside: false,
   providers: [{ id: "threats", name: "Example threats" }],
-  last_error: null,
   ...more,
 });
 
@@ -45,7 +46,6 @@ function setUp({ items = [plugin()], routes = [] }: { items?: PluginView[]; rout
   const { calls } = mockApi([
     ...routes,
     { path: "/plugins", body: () => ({ max_size: 200 << 20, items }) },
-    { path: /^\/plugins\/[^/]+\/log$/, body: { lines: ["INFO started", "WARN one line was left out"] } },
     { method: "POST", path: "/plugin-uploads", status: 201, body: { id: "up1", until: "2026-12-31T10:15:00Z" } },
     { method: "PUT", path: "/plugin-uploads/up1", body: summary() },
     { method: "POST", path: "/plugin-uploads/up1/install", status: 204 },
@@ -88,17 +88,42 @@ describe("the page Plugins", () => {
     expect(screen.getByText("Showing 1 of 2 plugins")).toBeInTheDocument();
   });
 
-  it("shows a plugin's providers as links, its last error, its log and its file", async () => {
-    setUp({ items: [plugin({ last_error: { at: "2026-12-31T09:00:00Z", message: "the server answered 503" } })] });
+  it("shows a plugin's providers as links, the way to its log, and its file", async () => {
+    setUp();
     renderLive("/plugins/example_list");
     expect(await screen.findByRole("link", { name: "Example threats" })).toHaveAttribute("href", "/feed-providers/threats");
-    expect(screen.getByText("the server answered 503")).toBeInTheDocument();
-    const log = await screen.findByRole("log", { name: "Log of example_list" });
-    expect(log).toHaveTextContent("INFO started WARN one line was left out");
-    expect(log).toHaveAttribute("tabindex", "0");
+    const logs = decodeURIComponent(screen.getByRole("link", { name: "Plugin logs" }).getAttribute("href") ?? "");
+    expect(logs).toBe("/diagnostics/core?component=plugin:example_list");
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     expect(await screen.findByText("example_list-1.4.0")).toBeInTheDocument();
     expect(screen.getByText("9.0 MiB")).toBeInTheDocument();
+  });
+
+  it("charts what a plugin used, with its limit", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-31T12:00:00Z") });
+    const t = Date.parse("2026-12-31T10:00:00Z") / 1000;
+    const points = (values: (number | null)[]) => values.map((v, i) => [t + i * 900, v]);
+    setUp({
+      routes: [{
+        path: "/metrics",
+        body: {
+          step_s: 900,
+          range: { from: new Date(t * 1000).toISOString(), to: new Date((t + 2700) * 1000).toISOString(), clipped: false },
+          series: [
+            { name: "core_host_cpu_count", labels: {}, edge: null, points: points([2, 2, 2]) },
+            { name: "plugin_cpu_ms", labels: { module: "example_list" }, edge: null, points: points([0, 18_000, 36_000]) },
+            { name: "plugin_mem", labels: { module: "example_list" }, edge: null, points: points([0, 0, 64 * 2 ** 20]) },
+            { name: "plugin_mem", labels: { module: "other" }, edge: null, points: points([0, 0, 999 * 2 ** 20]) },
+          ],
+          boundaries: [{ series: "plugin_mem", kind: "limit", label: "Memory limit", direction: "above", value: 512 * 2 ** 20, unit: "bytes", edge: null, alert_kind: null, delay_s: null, recovers: null, source: "plugin", as_of: "current" }],
+        },
+      }],
+    });
+    renderLive("/plugins/example_list/performance");
+    // 36 s of 900 s on two cores.
+    expect(await screen.findByText("2%")).toBeInTheDocument();
+    expect(screen.getByText("64 MiB")).toBeInTheDocument();
+    expect(screen.getByText("Limit 512 MiB for each process")).toBeInTheDocument();
   });
 
   it("offers no removal of a plugin that was removed", async () => {

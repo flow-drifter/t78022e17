@@ -492,7 +492,7 @@ export function LiveSystemStatus({
             <strong>
               <SettingLabel
                 label="Resource usage"
-                help="Select Picket Core or Other to isolate its share across all three charts. CPU is a share of all cores. Core memory is resident memory. Disk used is filesystem capacity minus free space (including reserved blocks), and Picket Core estimates Core’s data directory. Grey bars show totals without a breakdown."
+                help="Select Picket Core, Plugins or Other to isolate its share. CPU is a share of all cores. Core memory is resident memory, and that of the plugins together is the most in each step. Disk used is filesystem capacity minus free space (including reserved blocks), and Picket Core estimates Core’s data directory. Grey bars show totals without a breakdown."
               />
             </strong>
             <small>{rangeLabel(range, chart?.range)}</small>

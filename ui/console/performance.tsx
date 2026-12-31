@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
-import { buildEdgePerformance, chartIntervals } from "../src/features/status/metrics";
+import { PLUGIN_PERFORMANCE_SERIES, buildEdgePerformance, buildPluginPerformance, chartIntervals } from "../src/features/status/metrics";
 import type { Data, Session, TimeSpan } from "./model";
-import { EdgePerformanceView } from "./resource-charts";
+import { EdgePerformanceView, PluginPerformanceView } from "./resource-charts";
 
 export { CorePerformance } from "./resource-charts";
 
@@ -41,4 +41,10 @@ export function EdgePerformance({
       onTailChange={setTail}
     />
   );
+}
+
+export function PluginPerformance({ module, demo, range }: Readonly<{ module: string; demo: Session; range: TimeSpan }>) {
+  const chart = demo.performance("all", range, PLUGIN_PERFORMANCE_SERIES);
+  const intervals = chartIntervals(chart, range, { completedOnly: true, now: Math.min(Date.now(), range.to) });
+  return <PluginPerformanceView perf={buildPluginPerformance(chart, module, intervals)} range={range} />;
 }

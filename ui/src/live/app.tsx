@@ -736,7 +736,18 @@ function LiveInspectorContent({
     case "queues":
       return <LiveQueueInspector key={id} queueId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
     case "plugins":
-      return <LivePluginInspector key={id} module={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
+      return (
+        <LivePluginInspector
+          key={id}
+          module={id}
+          tab={tab}
+          setTab={setTab}
+          go={go}
+          dismiss={dismiss}
+          range={range}
+          onRangeChange={onRangeChange}
+        />
+      );
     default:
       return <LiveLookupInspector key={id} providerId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
   }

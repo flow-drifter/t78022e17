@@ -9,6 +9,7 @@ import type { components } from "../src/api/schema";
 import { feedEntries, hex, iso, lastSeenOf, type DemoState } from "./seed";
 import { feedBlocks } from "./lists";
 import { parseCoreDuration } from "../src/lib/duration";
+import { EXAMPLE, REPUTATION } from "./plugin-ids";
 import { rangeOf } from "./window";
 import { rotateControllersForSecret } from "./unifi";
 import openapi from "../src/api/openapi.json";
@@ -353,6 +354,8 @@ const split = (name: string, label: string, values: Record<string, [base: number
 });
 /** Once or twice a day. */
 const seldom = (at: number) => (i: number) => (i % 60 === at ? 1 : 0);
+/** In the steps of a day, which are 15 minutes. */
+const everyThreeHours: Shape = (i) => (i % 12 === 4 ? 1 : 0);
 /** What the DNSSEC audit made of Home's answers, by class; Office's queries are not logged whole. */
 const AUDITED: [cls: string, outcome: string, base: number][] = [["secure", "", 9], ["insecure", "", 21], ["bogus", "", 0], ["fallback", "secure", 2], ["forward_zone", "", 1], ["edge", "", 1]];
 
@@ -364,6 +367,9 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState
     const step = parsed.ok ? parsed.range.stepS : 900;
     return [line("core_cpu_ms", {}, q, now, Math.round((4_200 * step) / 900), flat(0.5))];
   },
+  // A feed plugin runs for seconds at a time; a lookup plugin stays.
+  ...split("plugin_mem", "module", { [EXAMPLE]: [41 * MIB, everyThreeHours], [REPUTATION]: [22 * MIB, flat(0.1)] }),
+  ...split("plugin_cpu_ms", "module", { [EXAMPLE]: [1_900, everyThreeHours], [REPUTATION]: [640, flat(0.4)] }),
   core_disk_used: (q, now) => [line("core_disk_used", {}, q, now, 2_300 * MIB, growing(0.03))],
   core_disk_free: (q, now) => [line("core_disk_free", {}, q, now, 41_000 * MIB, growing(-0.002))],
   db_bytes: (q, now) => [line("db_bytes", { db: "core" }, q, now, 38 * MIB, growing(0.01)), line("db_bytes", { db: "metrics" }, q, now, 410 * MIB, growing(0.02)), line("db_bytes", { db: "logs" }, q, now, 1_640 * MIB, growing(0.04))],
@@ -570,6 +576,8 @@ export function withSystem(inner: Inner): Inner {
             boundaries.push({ series: name, kind: "limit", label: "Disk size", direction: "above", value: DEMO_CORE_DISK_SIZE, unit: "bytes", edge: null, alert_kind: null, delay_s: null, recovers: null, source: "disk_size", as_of: "current" });
           } else if (name === "core_rss") {
             boundaries.push({ series: name, kind: "limit", label: "Memory limit", direction: "above", value: DEMO_CORE_CGROUP_LIMIT, unit: "bytes", edge: null, alert_kind: null, delay_s: null, recovers: null, source: "cgroup", as_of: "current" });
+          } else if (name === "plugin_mem") {
+            boundaries.push({ series: name, kind: "limit", label: "Memory limit", direction: "above", value: 512 * MIB, unit: "bytes", edge: null, alert_kind: null, delay_s: null, recovers: null, source: "plugin", as_of: "current" });
           } else if (name === "core_host_mem_available") {
             boundaries.push({ series: name, kind: "limit", label: "Host memory", direction: "above", value: DEMO_CORE_HOST_MEM, unit: "bytes", edge: null, alert_kind: null, delay_s: null, recovers: null, source: "host", as_of: "current" });
           } else if ((name === "rss" || name === "cgroup_mem.unit") && edgeVal) {
