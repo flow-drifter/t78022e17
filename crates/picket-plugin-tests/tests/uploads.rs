@@ -772,3 +772,14 @@ async fn an_upload_runs_or_stays_off_as_somebody_was_told() {
         until("the files to go", async || c.files() == (0, 0)).await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pre_release_is_older_than_its_release() {
+    let srv = server().await;
+    let c = start(options(&srv)).await;
+    for name in ["example_list", "faulty_lookup"] {
+        assert_eq!(c.upload(name, "1.2.3-rc.1").await["older"], false, "{name}");
+        assert_eq!(c.upload(name, "1.2.3").await["older"], false, "{name}");
+        assert_eq!(c.upload(name, "1.2.3-rc.1").await["older"], true, "{name}");
+    }
+}
