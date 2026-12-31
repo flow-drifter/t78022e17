@@ -290,10 +290,7 @@ impl FakeEdge {
     pub async fn report_modules(&self, core: &Core) {
         let info = picket_core::edges::hub::HelloInfo {
             edge_version: picket_api::VERSION.into(),
-            lookup_modules: picket_core::modules::lookup::builtin()
-                .ids()
-                .map(str::to_string)
-                .collect(),
+            lookup_modules: picket_core::modules::lookup::builtin().ids(),
             ..Default::default()
         };
         let key = self.fingerprint.clone();
@@ -331,7 +328,7 @@ impl FakeEdge {
 pub fn hello(boot: &str) -> Value {
     json!({"ts": picket_api::time::format_micros(&Timestamp::now()), "edge_version": picket_api::VERSION, "arch": "x86_64", "os": "unifi", "kernel": "6.1",
            "boot": boot, "updates_enabled": true,
-           "lookup_modules": picket_core::modules::lookup::builtin().ids().collect::<Vec<_>>(),
+           "lookup_modules": picket_core::modules::lookup::builtin().ids(),
            "have": {}, "starts": 0, "conditions": [], "applied": {}})
 }
 

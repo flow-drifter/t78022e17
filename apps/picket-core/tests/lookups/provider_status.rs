@@ -91,7 +91,7 @@ async fn lookup_provider_status_follows_core_db_at_once() {
             let mut def: picket_core::config::model::LookupProviderDef =
                 serde_json::from_value(http_json("p2"))?;
             def.cache_generation = "00000000000000aa".into();
-            picket_core::config::store::write_provider(&tx, &def)?;
+            picket_core::config::store::write_provider(&tx, &Default::default(), &def)?;
             tx.execute(
                 "UPDATE lookup_providers SET cache_generation = '00000000000000bb' WHERE id = 'p1'",
                 [],
@@ -171,7 +171,7 @@ async fn test_now_tests_the_committed_config() {
             let tx = db.transaction()?;
             let def: picket_core::config::model::LookupProviderDef =
                 serde_json::from_value(http_json("unseen"))?;
-            picket_core::config::store::write_provider(&tx, &def)?;
+            picket_core::config::store::write_provider(&tx, &Default::default(), &def)?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(())
         })

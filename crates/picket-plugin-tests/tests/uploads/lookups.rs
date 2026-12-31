@@ -1,0 +1,330 @@
+//! Plugins with a lookup module.
+
+use super::*;
+use picket_provider_sdk::testkit::{Reply, ReplyBody, TestServer};
+use tokio_util::sync::CancellationToken;
+
+fn provider(id: &str, config: Value) -> Value {
+    json!({"id": id, "name": "The service", "module": "faulty_lookup", "config": config})
+}
+
+impl Core {
+    async fn create(&self, id: &str, config: Value) {
+        let body = provider(id, config);
+        let (status, body) = self.send(Method::POST, "/lookup-providers", body).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    /// The provider's self-test, which asks about the name in its settings.
+    async fn test(&self, id: &str) -> Value {
+        let path = format!("/lookup-providers/{id}/test");
+        let (status, body) = self.send(Method::POST, &path, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
+    async fn alert(&self, kind: &str) -> bool {
+        let key = format!("{kind}:faulty_lookup");
+        let alert = self.state.alerts.get_by_key(&key).await.unwrap();
+        alert.is_some_and(|a| a.resolved_at.is_none())
+    }
+
+    /// A provider's settings and the build that its answer is from.
+    async fn lookup_rows(&self) -> Vec<(String, String, bool)> {
+        let sql = "SELECT p.id, p.config_json, p.plugin_identity IS (SELECT identity FROM plugins)
+                AND p.plugin_answer_json IS NOT NULL FROM lookup_providers p ORDER BY p.id";
+        let read = self.state.db.read(move |c| {
+            let mut st = c.prepare(sql)?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok::<_, anyhow::Error>(out)
+        });
+        read.await.unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_use_replace_and_remove() {
+    let srv = server().await;
+    let c = start(options(&srv, true)).await;
+    let summary = c.upload("faulty_lookup", "1.0.0").await;
+    assert_eq!(
+        (&summary["kind"], &summary["module"]),
+        (&json!("lookup"), &json!("faulty_lookup"))
+    );
+    let modules = c.get("/lookup-modules").await;
+    let known = |id: &str| modules.as_array().unwrap().iter().any(|m| m["id"] == id);
+    assert!(known("faulty_lookup") && known("dns"));
+    let idle = json!({"running": false, "crashes": 0, "memory": null});
+    assert_eq!(c.plugin().await["process"], idle, "nothing uses it yet");
+
+    c.create("asked", json!({"test": "a.test"})).await;
+    assert_eq!(c.test("asked").await["result"], "pass");
+    let plugin = c.plugin().await;
+    assert_eq!(plugin["process"]["running"], true);
+    assert!(
+        plugin["process"]["memory"].as_u64().unwrap() > 100_000,
+        "{plugin}"
+    );
+    assert_eq!(
+        plugin["providers"],
+        json!([{"id": "asked", "name": "The service"}])
+    );
+
+    // The gateway doesn't run it.
+    let mut profile = c.get("/profiles/default").await;
+    let attached = |timing: &str| json!([{"provider": "asked", "timing": timing}]);
+    profile["lookup_providers"] = attached("before_answer");
+    let (status, body) = c.send(Method::PUT, "/profiles/default", profile.clone()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.to_string().contains("plugin_before_answer"), "{body}");
+    profile["lookup_providers"] = attached("after_answer");
+    let (status, body) = c.send(Method::PUT, "/profiles/default", profile).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A crash fails its lookup and says so. The next build begins without the pause.
+    c.create("crash", json!({"test": "exit.test"})).await;
+    let crash = c.test("crash").await;
+    assert!(crash.to_string().contains("exit status: 3"), "{crash}");
+    let plugin = c.plugin().await;
+    assert_eq!(plugin["process"]["crashes"], 1);
+    let error = plugin["last_error"]["message"].as_str().unwrap();
+    assert!(error.contains("exit status: 3"), "{error}");
+    // Each build tests all providers at once, and this one would take the others with it.
+    let harmless = provider("crash", json!({"test": "b.test"}));
+    let (status, body) = c.send(Method::PUT, "/lookup-providers/crash", harmless).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let summary = c.upload("faulty_lookup", "1.0.1").await;
+    assert_eq!(summary["replaces"], "1.0.0");
+    assert_eq!(c.test("asked").await["result"], "pass");
+    assert_eq!(c.plugin().await["process"]["crashes"], 0);
+    until("the old file to go", async || c.files() == (1, 0)).await;
+
+    // Removed: its providers wait, through a restart too.
+    let body = json!({"password": c.password, "providers": ["asked", "crash"]});
+    let (status, body) = c.send(Method::DELETE, "/plugins/faulty_lookup", body).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    until("the alert", async || c.alert("plugin_missing").await).await;
+    let c = killed_and_started(c, options(&srv, true)).await;
+    let removed = "the plugin \"faulty_lookup\" was removed";
+    assert_eq!(c.plugin().await["waiting"], removed);
+    assert!(c.test("asked").await.to_string().contains("was removed"));
+    let (status, body) = c
+        .send(
+            Method::PUT,
+            "/lookup-providers/asked",
+            provider("asked", json!({"test": "b.test"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.to_string().contains("was removed"), "{body}");
+    c.upload("faulty_lookup", "1.0.0").await;
+    assert_eq!(c.test("asked").await["result"], "pass");
+    until("the alert to end", async || !c.alert("plugin_missing").await).await;
+
+    // It can't take the place of a built-in module, of either kind.
+    for (name, says) in [
+        ("http_json", "a built-in lookup module"),
+        ("lookup_as_http", "a built-in download module"),
+    ] {
+        let permit = c.permit().await;
+        let (status, body) = c.put(&permit, program(name, "99.0.0")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.to_string().contains(says), "{body}");
+    }
+}
+
+/// Another release of Picket can have a download module of a lookup plugin's name. Neither takes the other's
+/// place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_download_module_of_the_same_name() {
+    let srv = server().await;
+    let c = start(options(&srv, true)).await;
+    c.upload("faulty_lookup", "1.0.0").await;
+    c.create("asked", json!({"test": "a.test"})).await;
+    let mut list = super::provider("https://lists.example/open");
+    list["module"] = "http".into();
+    list.as_object_mut().unwrap().remove("files");
+    let (status, body) = c.send(Method::POST, "/feed-providers", list).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(c.checked_after(&Value::Null).await);
+
+    let c = changed_offline(c, options(&srv, true), |dir| {
+        sql(
+            dir,
+            "UPDATE plugins SET module = 'http', core_release = '0.0.1',
+                    description_json = json_set(description_json, '$.id', 'http');
+             UPDATE lookup_providers SET module = 'http';",
+        );
+    })
+    .await;
+    let plugin = c.plugin().await;
+    assert_eq!(
+        json!([
+            plugin["kind"],
+            plugin["waiting"],
+            plugin["built_in"],
+            plugin["set_aside"]
+        ]),
+        json!(["lookup", null, null, false])
+    );
+    assert_eq!(
+        plugin["providers"],
+        json!([{"id": "asked", "name": "The service"}])
+    );
+    assert_eq!(c.test("asked").await["result"], "pass");
+    let (status, _) = c.send(Method::GET, "/plugins/http/built-in", Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let list = c.get("/feed-providers/list").await;
+    assert!(c.check().await, "the built-in module checks its list");
+
+    let body = json!({"password": c.password, "providers": ["asked"]});
+    let (status, body) = c.send(Method::DELETE, "/plugins/http", body).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(c.test("asked").await.to_string().contains("was removed"));
+    assert_eq!(c.get("/feed-providers/list").await["config"], list["config"]);
+    assert!(c.check().await, "and goes on after the plugin");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_build_brings_its_defaults_and_refusals_for_lookups() {
+    let srv = server().await;
+    let c = start(options(&srv, true)).await;
+    c.upload("faulty_lookup", "1.0.0").await;
+    c.create("a", json!({"test": "a.test"})).await;
+    c.create("b", json!({"strict": true})).await;
+    c.create("c", json!({"part": "own"})).await;
+    let part = |rows: &[(String, String, bool)], n: usize| {
+        assert!(rows[n].2, "the build that is installed answered: {rows:?}");
+        serde_json::from_str::<Value>(&rows[n].1).unwrap()["part"].clone()
+    };
+    assert_eq!(part(&c.lookup_rows().await, 0), "old");
+
+    let three = c.upload("faulty_lookup", "3.0.0").await;
+    let setting = json!({"key": "part", "old": "old", "new": "new"});
+    assert_eq!(
+        three["changed"],
+        json!([{"id": "a", "name": "The service", "settings": [setting]}])
+    );
+    assert_eq!(three["kept"][0]["id"], "b", "{three}");
+    let rows = c.lookup_rows().await;
+    let parts = [0, 1, 2].map(|n| part(&rows, n));
+    assert_eq!(parts, ["new", "old", "own"]);
+    // The value that it keeps is its own from now on, so that its next save isn't refused for the new default.
+    let kept = c.get("/lookup-providers/b/resolved").await["stored"]["config"].clone();
+    assert_eq!(kept, json!({"strict": true, "part": "old"}));
+    let mut renamed = provider("b", kept);
+    renamed["name"] = "Another name".into();
+    let (status, body) = c.send(Method::PUT, "/lookup-providers/b", renamed).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = c.lookup_rows().await;
+    let answer = c.test("a").await;
+    assert_eq!(answer["result"], "pass");
+
+    for (version, says) in [("4.0.0", "version 4"), ("5.0.0", "config.part is a secret")] {
+        let permit = c.permit().await;
+        let (status, body) = c.put(&permit, program("faulty_lookup", version)).await;
+        assert_eq!(
+            (status, &body["error"]["code"]),
+            (StatusCode::CONFLICT, &json!("plugin_refuses")),
+            "{body}"
+        );
+        assert!(body.to_string().contains(says), "{body}");
+    }
+    // A restart asks nothing and changes nothing.
+    let c = killed_and_started(c, options(&srv, true)).await;
+    assert_eq!(c.lookup_rows().await, rows);
+    assert_eq!(c.plugin().await["waiting"], Value::Null);
+    assert_eq!(c.plugin().await["process"]["running"], false);
+}
+
+/// What is damaged on the disk makes only its plugin wait, or fail. Core starts, and says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_lookup_plugin() {
+    let srv = server().await;
+    let c = start(options(&srv, true)).await;
+    c.upload("faulty_lookup", "1.0.0").await;
+    c.create("asked", json!({"test": "a.test"})).await;
+    c.create("crash", json!({"test": "exit.test"})).await;
+    // The file goes while core runs. The process goes on until it ends.
+    let folder = c.dir.path().join("plugins");
+    let file = std::fs::read_dir(&folder)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::remove_file(&file).unwrap();
+    let gone = "the plugin's file isn't there";
+    until("the next start", async || {
+        c.test("crash").await;
+        c.test("asked").await.to_string().contains(gone)
+    })
+    .await;
+    let error = c.plugin().await["last_error"]["message"].clone();
+    assert!(error.as_str().unwrap().contains(gone), "{error}");
+    let summary = c.upload("faulty_lookup", "1.0.0").await;
+    assert_eq!(summary["already_installed"], false, "it is repaired");
+    until("the end of the pause", async || {
+        c.test("asked").await["result"] == "pass"
+    })
+    .await;
+
+    // Its answer about the provider's settings.
+    let damage = c.state.db.write(|db| {
+        Ok::<_, anyhow::Error>(db.execute("UPDATE lookup_providers SET plugin_answer_json = '{'", [])?)
+    });
+    assert_eq!(damage.await.unwrap(), 2);
+    let c = killed_and_started(c, options(&srv, true)).await;
+    let waiting = c.plugin().await["waiting"].clone();
+    assert!(waiting.as_str().unwrap().contains("damaged"), "{waiting}");
+    let name = |name: &str, test: &str| {
+        let mut body = provider("asked", json!({"test": test}));
+        body["name"] = name.into();
+        body
+    };
+    let path = "/lookup-providers/asked";
+    let (status, body) = c.send(Method::PUT, path, name("Another name", "a.test")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = c.send(Method::PUT, path, name("Another name", "b.test")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    c.upload("faulty_lookup", "1.0.0").await;
+    until("a lookup that no crash ends", async || {
+        c.test("asked").await["result"] == "pass"
+    })
+    .await;
+}
+
+/// A lookup under way when the plugin is replaced gets its answer from the build that it began with.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lookup_goes_on_while_its_plugin_is_replaced() {
+    let release = CancellationToken::new();
+    let gate = release.clone();
+    let srv = TestServer::start(&["api.example"], move |_| {
+        let mut reply = Reply::ok("");
+        reply.body = ReplyBody::Gated {
+            chunk: bytes::Bytes::new(),
+            release: gate.clone(),
+        };
+        reply
+    })
+    .await;
+    let c = Arc::new(start(options(&srv, true)).await);
+    c.upload("faulty_lookup", "1.0.0").await;
+    c.create("asked", json!({"test": "held.test"})).await;
+    let under_way = {
+        let c = c.clone();
+        tokio::spawn(async move { c.test("asked").await })
+    };
+    until("the lookup's request", async || !srv.seen().is_empty()).await;
+    c.upload("faulty_lookup", "2.0.0").await;
+    assert_eq!(c.plugin().await["version"], "2.0.0");
+    assert_eq!(c.files().0, 2, "the old build still answers");
+    assert!(!under_way.is_finished());
+    release.cancel();
+    assert_eq!(under_way.await.unwrap()["result"], "pass");
+    until("the old build to go", async || c.files() == (1, 0)).await;
+}

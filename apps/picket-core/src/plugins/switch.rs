@@ -24,7 +24,7 @@ use crate::config::{Actor, EntityKind, Issue, feed_live, validate};
 use crate::error::{CoreError, CoreResult};
 use crate::modules::Catalogues;
 use crate::modules::built_in;
-use crate::modules::plugins::removed;
+use crate::modules::plugins::{Kind, removed};
 use crate::modules::programs::Installed;
 use crate::state::SharedState;
 
@@ -429,7 +429,7 @@ async fn commit(
                 let (version, module) = (&d.version, &d.module.id);
                 let had: Option<(String, String)> = tx
                     .query_row(
-                        "SELECT version, identity FROM plugins WHERE module = ?1",
+                        "SELECT version, identity FROM plugins WHERE module = ?1 AND kind = 'download'",
                         [module],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
@@ -453,7 +453,8 @@ async fn commit(
                         "blake3": upload.identity,
                     });
                     journal(tx, now, actor, module, diff)?;
-                    alerts.raise_in(tx, &uploaded(&upload), &mut changes)?;
+                    let alert = uploaded(module, version, &upload.file_name);
+                    alerts.raise_in(tx, &alert, &mut changes)?;
                 }
                 let actor = actor.unwrap_or_else(Actor::system);
                 store(tx, now, &actor, &before, &mut after, &plugin, changed).map_err(CoreError::Other)?;
@@ -480,14 +481,13 @@ async fn commit(
     Ok(true)
 }
 
-fn uploaded(upload: &Upload) -> RaiseSpec {
-    let (module, version) = (&upload.described.module.id, &upload.described.version);
+pub(super) fn uploaded(module: &str, version: &str, file: &str) -> RaiseSpec {
     RaiseSpec::new(
         "plugin_uploaded",
         Severity::Warning,
         format!("plugin_uploaded:{module}"),
         format!("Plugin {module} {version} was uploaded"),
-        json!({"module": module, "version": version, "file": upload.file_name}),
+        json!({"module": module, "version": version, "file": file}),
     )
 }
 
@@ -585,7 +585,9 @@ async fn take_back(state: &SharedState) {
         vec![]
     });
     for row in rows {
-        let aside = downloads.has_built_in(&row.module) && downloads.plugin(&row.module).is_none();
+        let aside = row.kind == Kind::Download
+            && downloads.has_built_in(&row.module)
+            && downloads.plugin(&row.module).is_none();
         let (true, Some(module)) = (aside && built_in::goes_first(&row), row.description.clone()) else {
             continue;
         };
@@ -765,27 +767,7 @@ pub async fn remove(
                     .filter(|p| p.module == id)
                     .map(Named::of)
                     .collect();
-                if let Some(p) = providers.iter().find(|p| !expected.contains(&p.id)) {
-                    return Err(CoreError::ConflictCode(
-                        "in_use",
-                        format!("the provider {:?} uses the plugin too: look at it again", p.name),
-                    ));
-                }
-                let version: Option<String> = tx
-                    .query_row(
-                        "SELECT version FROM plugins WHERE module = ?1 AND NOT removed",
-                        [&id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let version = version.ok_or_else(|| CoreError::NotFound(format!("no plugin {id:?}")))?;
-                if providers.is_empty() {
-                    tx.execute("DELETE FROM plugins WHERE module = ?1", [&id])?;
-                } else {
-                    tx.execute("UPDATE plugins SET removed = 1 WHERE module = ?1", [&id])?;
-                }
-                journal(tx, now, &actor, &id, json!({"op": "delete", "version": version}))?;
-                crate::config::change::bump_revision(tx)?;
+                remove_row(tx, now, &actor, &id, &providers, &expected)?;
                 Ok((providers, id))
             },
             move |(providers, id)| {
@@ -803,9 +785,49 @@ pub async fn remove(
     Ok(providers)
 }
 
+/// Takes the program from the row of `module`, which `providers` use; the row stays while there are any.
+pub(super) fn remove_row(
+    tx: &Transaction<'_>,
+    now: jiff::Timestamp,
+    actor: &Actor,
+    module: &str,
+    providers: &[Named],
+    expected: &[String],
+) -> CoreResult<()> {
+    if let Some(p) = providers.iter().find(|p| !expected.contains(&p.id)) {
+        return Err(CoreError::ConflictCode(
+            "in_use",
+            format!("the provider {:?} uses the plugin too: look at it again", p.name),
+        ));
+    }
+    let version: Option<String> = tx
+        .query_row(
+            "SELECT version FROM plugins WHERE module = ?1 AND NOT removed",
+            [module],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let version = version.ok_or_else(|| CoreError::NotFound(format!("no plugin {module:?}")))?;
+    if providers.is_empty() {
+        tx.execute("DELETE FROM plugins WHERE module = ?1", [module])?;
+    } else {
+        tx.execute("UPDATE plugins SET removed = 1 WHERE module = ?1", [module])?;
+    }
+    journal(
+        tx,
+        now,
+        actor,
+        module,
+        json!({"op": "delete", "version": version}),
+    )?;
+    crate::config::change::bump_revision(tx)?;
+    Ok(())
+}
+
 /// Forgets the removed plugins that no provider names any more.
 pub async fn forget_removed(state: &SharedState) -> CoreResult<()> {
-    const UNUSED: &str = "removed AND module NOT IN (SELECT module FROM feed_providers)";
+    const UNUSED: &str = "removed AND module NOT IN
+        (SELECT module FROM feed_providers UNION ALL SELECT module FROM lookup_providers)";
     let any = state
         .db
         .read(|c| {
@@ -816,7 +838,7 @@ pub async fn forget_removed(state: &SharedState) -> CoreResult<()> {
     if !any {
         return Ok(());
     }
-    let registry = state.config.modules.downloads.clone();
+    let modules = state.config.modules.clone();
     let forget = |tx: &Transaction<'_>| {
         let mut st = tx.prepare(&format!("DELETE FROM plugins WHERE {UNUSED} RETURNING module"))?;
         let gone = st.query_map([], |r| r.get(0))?;
@@ -824,7 +846,8 @@ pub async fn forget_removed(state: &SharedState) -> CoreResult<()> {
     };
     let gone = state.config.change_settings(forget, move |gone| {
         for module in gone {
-            registry.remove_plugin(module);
+            modules.downloads.remove_plugin(module);
+            modules.lookups.remove_plugin(module);
         }
         Ok(())
     });

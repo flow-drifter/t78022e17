@@ -383,6 +383,12 @@ pub fn resolve_definition(
 /// [`resolve_definition`] for a load: kept as it is when it can't be resolved.
 pub fn refreshed(modules: &crate::modules::Catalogues, p: LookupProviderDef) -> LookupProviderDef {
     match resolve_definition(modules, &p) {
+        // A plugin's provider runs with the configuration that its row has an answer for. Where the plugin has
+        // other defaults now, its own switch brings the rows in line (plugins::lookup), never a load.
+        Ok(def) if modules.lookups.plugin(&p.module).is_some() => LookupProviderDef {
+            config: p.config,
+            ..def
+        },
         Ok(def) => def,
         Err(e) => {
             tracing::warn!(provider = %p.id, error = %e, "a lookup provider's stored intent doesn't resolve; keeping its last definition");

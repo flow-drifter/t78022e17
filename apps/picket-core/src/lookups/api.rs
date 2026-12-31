@@ -48,6 +48,10 @@ pub struct LookupModuleInfo {
     /// `x-picket-warning`).
     pub config_schema: Value,
     pub presets: Vec<LookupPresetInfo>,
+    /// A program of its own that Core runs. Its providers are asked after the answer only.
+    pub plugin: bool,
+    /// Why the plugin can't run, and its providers wait: their settings can't be changed. Null while it can.
+    pub waiting: Option<String>,
 }
 
 /// A flush's result: the provider's new `cache_generation` and whether every target has already
@@ -270,8 +274,11 @@ async fn modules(State(s): State<SharedState>) -> Json<Vec<LookupModuleInfo>> {
     let r = s.lookups.modules();
     Json(
         r.ids()
+            .iter()
             .filter_map(|id| r.get(id))
             .map(|m| LookupModuleInfo {
+                plugin: r.plugin(m.id()).is_some(),
+                waiting: r.waiting(m.id()),
                 id: m.id().to_string(),
                 config_schema: serde_json::to_value(m.config_schema()).unwrap_or(Value::Null),
                 presets: m

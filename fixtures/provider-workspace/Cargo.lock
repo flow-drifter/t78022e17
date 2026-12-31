@@ -2404,6 +2404,7 @@ dependencies = [
  "picket-api",
  "picket-core",
  "picket-download",
+ "picket-lookup",
  "picket-provider-sdk",
  "picket-proxy",
  "picket-rules",

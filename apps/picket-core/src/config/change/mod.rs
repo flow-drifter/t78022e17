@@ -649,6 +649,9 @@ fn validate_change<H: Handler>(
     if saves && H::KIND == EntityKind::FeedProvider {
         crate::modules::plugins::check_save(tx, before, after, id)?;
     }
+    if saves && H::KIND == EntityKind::LookupProvider {
+        crate::modules::lookup_plugins::check_save(tx, before, after, id)?;
+    }
     let mut errors = validate::change_errors(before, after, now);
     if H::EDGE_MODULES {
         errors.extend(validate::new_errors(

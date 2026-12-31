@@ -5,6 +5,7 @@ mod common;
 
 use std::ffi::OsString;
 use std::sync::Arc;
+use std::time::Duration;
 
 use picket_provider_run::{Command, Runner};
 use picket_provider_sdk::testkit::{Reply, Staging, TestServer};
@@ -56,4 +57,40 @@ async fn it_runs_a_plugin() {
 
     let e = run(check("text")).await.unwrap_err();
     assert!(e.contains("the file isn't a Picket plugin"), "{e}");
+}
+
+#[tokio::test]
+async fn the_runner_looks_names_up_with_a_plugins_file() {
+    let runner = Runner::new(Default::default());
+    let dir = Staging::new();
+    let config = dir.path().join("cfg.json");
+    std::fs::write(&config, r#"{"config": {"test": "a.test", "strict": true}}"#).unwrap();
+    let run = async |command| {
+        let mut out = Vec::new();
+        let done = runner.run(command, &mut out).await;
+        (done.is_ok(), String::from_utf8(out).unwrap())
+    };
+    let module = common::link("faulty_lookup").display().to_string();
+    let timeout = Duration::from_secs(20);
+    let (ok, out) = run(Command::Lookup {
+        module: module.clone(),
+        config: config.clone(),
+        timeout,
+        names: vec!["a.test".into(), "panic.test".into(), "b.test".into()],
+    })
+    .await;
+    assert!(!ok, "one of them failed");
+    assert!(out.contains("a.test: block (a.test, score 0.5)"), "{out}");
+    assert!(
+        out.contains("panic.test: error: the lookup module panicked"),
+        "{out}"
+    );
+    assert!(out.contains("\"count\": 2"), "one process for all: {out}");
+    let (ok, out) = run(Command::Selftest {
+        module,
+        config,
+        timeout,
+    })
+    .await;
+    assert!(ok && out.contains("self-test a.test"), "{out}");
 }

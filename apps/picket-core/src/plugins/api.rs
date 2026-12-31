@@ -15,6 +15,7 @@ use super::switch::Named;
 use super::{MAX_FILE, Summary};
 use crate::config::Actor;
 use crate::error::CoreResult;
+use crate::modules::plugins::Kind;
 use crate::state::SharedState;
 use crate::web::auth::Refused;
 use crate::web::error::{ApiError, ApiJson, ApiPath, ApiQuery, ApiResult};
@@ -27,8 +28,7 @@ use crate::web::session::{self, Authenticated};
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct PluginView {
     pub module: String,
-    /// `download`: feed providers use it.
-    pub kind: String,
+    pub kind: Kind,
     pub version: String,
     /// The name of the file that was uploaded.
     pub file_name: String,
@@ -46,6 +46,19 @@ pub struct PluginView {
     pub providers: Vec<Named>,
     /// Its last call that failed since Core started.
     pub last_error: Option<LastError>,
+    /// Of a lookup plugin, whose process stays while it is used. Null for a download plugin, which is started for
+    /// each check.
+    pub process: Option<ProcessView>,
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct ProcessView {
+    /// It ends after 10 minutes without a lookup and starts with the next one.
+    pub running: bool,
+    /// How often it ended unexpectedly since Core started.
+    pub crashes: u32,
+    /// Its own memory in bytes; null while it doesn't run.
+    pub memory: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, JsonSchema)]
@@ -64,36 +77,56 @@ pub struct PluginList {
 }
 
 async fn list(State(s): State<SharedState>) -> ApiResult<Json<PluginList>> {
-    let model = s.config.model_of(crate::config::EntityKind::FeedProvider).await?;
+    let model = s.config.model().await?;
     let rows =
         s.db.read(|c| crate::modules::plugins::rows(c).map_err(crate::error::CoreError::Other))
             .await?;
-    let downloads = &s.config.modules.downloads;
+    let modules = &s.config.modules;
+    let downloads = &modules.downloads;
     let items = rows
         .into_iter()
         .map(|r| {
             let program = s.plugins.programs.running(&r.identity);
+            let (waiting, providers) = match r.kind {
+                Kind::Download => {
+                    let of_module = model.feed_providers.values().filter(|p| p.module == r.module);
+                    (
+                        modules.downloads.waiting(&r.module),
+                        of_module.map(Named::of).collect(),
+                    )
+                }
+                Kind::Lookup => {
+                    let of_module = model.lookup_providers.values().filter(|p| p.module == r.module);
+                    (
+                        modules.lookups.waiting(&r.module),
+                        of_module.map(super::lookup::named).collect(),
+                    )
+                }
+            };
+            let status = program
+                .as_ref()
+                .filter(|_| r.kind == Kind::Lookup)
+                .map(|p| p.status());
             PluginView {
-                waiting: downloads.waiting(&r.module),
-                providers: model
-                    .feed_providers
-                    .values()
-                    .filter(|p| p.module == r.module)
-                    .map(Named::of)
-                    .collect(),
+                waiting,
+                providers,
+                process: status.map(|st| ProcessView {
+                    running: st.running,
+                    crashes: st.crashes,
+                    memory: st.memory,
+                }),
                 last_error: program
                     .and_then(|p| p.last_error())
                     .map(|(at, message)| LastError {
                         at: crate::util::ts(&at),
                         message,
                     }),
-                built_in: downloads
-                    .has_built_in(&r.module)
+                built_in: (r.kind == Kind::Download && downloads.has_built_in(&r.module))
                     .then(|| picket_api::release_version().to_owned()),
-                set_aside: downloads.plugin(&r.module).is_none(),
+                set_aside: r.kind == Kind::Download && downloads.plugin(&r.module).is_none(),
                 module: r.module,
                 removed: r.removed,
-                kind: "download".into(),
+                kind: r.kind,
                 version: r.version,
                 file_name: r.file_name,
                 size: r.size,
@@ -115,9 +148,9 @@ pub struct PluginLog {
 }
 
 async fn log(State(s): State<SharedState>, ApiPath(module): ApiPath<String>) -> ApiResult<Json<PluginLog>> {
-    let plugin = s.config.modules.downloads.plugin(&module);
-    let plugin = plugin.ok_or_else(|| ApiError::not_found(format!("no plugin {module:?}")))?;
-    let program = s.plugins.programs.running(plugin.identity());
+    let (identity, _) =
+        super::running(&s, &module).ok_or_else(|| ApiError::not_found(format!("no plugin {module:?}")))?;
+    let program = s.plugins.programs.running(&identity);
     Ok(Json(PluginLog {
         lines: program.map(|p| p.log()).unwrap_or_default(),
     }))

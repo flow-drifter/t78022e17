@@ -29,7 +29,7 @@ fn no_plugin(module: &str) -> CoreError {
 
 /// The version of the plugin and its build. It is there while the built-in module stands in for it, too.
 fn row(c: &rusqlite::Connection, module: &str) -> CoreResult<Option<(String, String)>> {
-    let sql = "SELECT version, identity FROM plugins WHERE module = ?1";
+    let sql = "SELECT version, identity FROM plugins WHERE module = ?1 AND kind = 'download'";
     Ok(c.query_row(sql, [module], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?)
 }

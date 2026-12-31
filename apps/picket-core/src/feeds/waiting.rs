@@ -1,5 +1,5 @@
-//! `plugin_missing`: one alert for each plugin that can't run while enabled feed providers wait for it
-//! ([`picket_download::Registry::waiting`]). It follows who waits without being raised again, also over
+//! `plugin_missing`: one alert for each plugin that can't run while enabled feed providers or lookup providers wait
+//! for it ([`picket_download::Registry::waiting`], [`picket_lookup::Registry::waiting`]). It follows who waits without being raised again, also over
 //! restarts, and ends when the plugin runs or no provider waits any more.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,29 +8,56 @@ use rusqlite::Connection;
 use serde_json::json;
 
 use crate::alerts::{Alerts, Changes, RaiseSpec, Severity};
-use crate::config::model::Model;
 use crate::state::SharedState;
 
 const KIND: &str = "plugin_missing";
 /// Most providers an alert names.
 const MOST: usize = 20;
 
-pub(super) async fn update(state: &SharedState, model: &Model) {
-    if let Err(e) = try_update(state, model).await {
+pub async fn update(state: &SharedState) {
+    if let Err(e) = try_update(state).await {
         tracing::warn!(error = %format!("{e:#}"), "cannot update the alerts for missing plugins");
     }
 }
 
-async fn try_update(state: &SharedState, model: &Model) -> anyhow::Result<()> {
-    let registry = state.feeds.registry();
-    let mut waiting: BTreeMap<String, (String, Vec<serde_json::Value>)> = BTreeMap::new();
-    for p in model.feed_providers.values().filter(|p| p.enabled) {
-        if let Some(why) = registry.waiting(&p.module) {
-            let (_, providers) = waiting.entry(p.module.clone()).or_insert((why, vec![]));
-            providers.push(json!({"id": p.id, "name": p.name}));
-        }
+struct Waits {
+    why: String,
+    /// `feed` or `lookup`.
+    kind: &'static str,
+    providers: Vec<serde_json::Value>,
+}
+
+async fn try_update(state: &SharedState) -> anyhow::Result<()> {
+    let (using, unsettled) = state
+        .db
+        .read(|c| {
+            let mut st = c.prepare(
+                "SELECT module, id, name FROM feed_providers WHERE enabled
+                 UNION ALL SELECT module, id, name FROM lookup_providers",
+            )?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let using = rows.collect::<rusqlite::Result<Vec<(String, String, String)>>>()?;
+            Ok::<_, anyhow::Error>((using, unsettled(c)?))
+        })
+        .await?;
+    let modules = &state.config.modules;
+    let mut waiting: BTreeMap<String, Waits> = BTreeMap::new();
+    for (module, id, name) in using {
+        let (why, kind) = match (
+            modules.downloads.waiting(&module),
+            modules.lookups.waiting(&module),
+        ) {
+            (Some(why), _) => (why, "feed"),
+            (None, Some(why)) => (why, "lookup"),
+            (None, None) => continue,
+        };
+        let waits = waiting.entry(module).or_insert(Waits {
+            why,
+            kind,
+            providers: vec![],
+        });
+        waits.providers.push(json!({"id": id, "name": name}));
     }
-    let unsettled = state.db.read(|c| Ok::<_, anyhow::Error>(unsettled(c)?)).await?;
     if waiting.is_empty() && unsettled.is_empty() {
         return Ok(());
     }
@@ -51,12 +78,17 @@ async fn try_update(state: &SharedState, model: &Model) -> anyhow::Result<()> {
                     )?;
                 }
             }
-            for (module, (why, mut providers)) in waiting {
+            for (module, waits) in waiting {
+                let Waits {
+                    why,
+                    kind,
+                    mut providers,
+                } = waits;
                 let count = providers.len();
                 providers.truncate(MOST);
                 let title = match count {
-                    1 => format!("Plugin {module} can't run: 1 feed provider waits for it"),
-                    n => format!("Plugin {module} can't run: {n} feed providers wait for it"),
+                    1 => format!("Plugin {module} can't run: 1 {kind} provider waits for it"),
+                    n => format!("Plugin {module} can't run: {n} {kind} providers wait for it"),
                 };
                 let details =
                     json!({"module": module, "reason": why, "count": count, "providers": providers});

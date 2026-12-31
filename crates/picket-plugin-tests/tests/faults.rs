@@ -14,7 +14,7 @@ use common::{Bench, program};
 use picket_download::plugin::Runner;
 use picket_download::{CheckError, Ctx, FileCheck, NewFiles, ProviderCheck};
 use picket_provider_sdk::plugin::messages::{
-    Context, Hello, Job, MAX_TO_HOST, Question, ToHost, ToPlugin, frame, read,
+    Context, Hello, Job, MAX_TO_HOST, PROTOCOL, Question, ToHost, ToPlugin, frame, read,
 };
 use picket_provider_sdk::testkit::{Reply, Staging, checked};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -148,7 +148,8 @@ async fn something_that_is_not_a_message() {
         assert!(e.starts_with(why), "{name} {fault}: {e}");
     }
     let e = error(&bench, "older", "").await;
-    assert!(e.contains("version 0 of") && e.contains("build it again"), "{e}");
+    let older = format!("version {} of", PROTOCOL - 1);
+    assert!(e.contains(&older) && e.contains("build it again"), "{e}");
     let e = program("older").describe_module().await.unwrap_err();
     assert!(e.contains("build it again"), "{e}");
 }

@@ -2,4 +2,5 @@
 
 pub mod asking;
 pub mod faulty;
+pub mod lookups;
 pub mod versions;

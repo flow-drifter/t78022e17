@@ -2,6 +2,7 @@
 //! checked and its secrets resolved, core's HTTP and DNS server clients on the provider's route),
 //! each answer printed. Nothing is kept: lookups have no list and no first-seen date.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -9,10 +10,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use picket_core::lookups::clients::CoreHttp;
+use picket_download::process::Program;
+use picket_download::process::lookups::LookupProgram;
+use picket_lookup::plugin;
 use picket_provider_sdk::SystemClock;
 use picket_provider_sdk::lookup::{
     Answer, Connections, Expect, LookupCtx, LookupError, LookupModule, Verdict,
 };
+use picket_provider_sdk::secrets::with_placeholders;
 use serde_json::Value;
 
 use crate::config::{Prepared, RunConfig};
@@ -23,23 +28,73 @@ use crate::{Runner, say};
 struct Provider {
     module: Arc<dyn LookupModule>,
     config: Value,
+    /// The same with placeholders for its secrets.
+    asked: Value,
     ctx: LookupCtx,
 }
 
+/// A plugin's program: its process stays while the provider is there.
+struct Plugin {
+    program: Program,
+    process: LookupProgram,
+}
+
+#[async_trait::async_trait]
+impl plugin::Runner for Plugin {
+    async fn describe(&self, config: &Value) -> Result<plugin::ConfigDescription, String> {
+        self.program.describe_settings(config).await
+    }
+    async fn lookup(
+        &self,
+        ctx: &LookupCtx,
+        config: &Value,
+        names: &[&str],
+        batch: bool,
+    ) -> Result<BTreeMap<String, Answer>, LookupError> {
+        let r = self.process.lookup(ctx, config, names, batch).await;
+        r.map_err(|e| match (&e, self.process.end_of_log(&e.to_string())) {
+            (LookupError::Failed(why), Some(log)) => LookupError::Failed(anyhow!("{why}{log}")),
+            _ => e,
+        })
+    }
+}
+
+/// The plugin in the file `path`, ready to work with `config`.
+async fn load(path: &str, config: &Value) -> Result<Arc<plugin::Plugin>> {
+    let program = Program::new(path);
+    let described = program.describe_lookup_module().await;
+    let described = described.map_err(|e| anyhow!("{path}: {e}"))?;
+    let process = LookupProgram::new(program.clone());
+    let runner = Arc::new(Plugin { program, process });
+    let plugin = plugin::Plugin::new(path.to_owned(), described.module, [], Ok(runner));
+    plugin.describe(&with_placeholders(config)?).await;
+    Ok(Arc::new(plugin))
+}
+
 impl Provider {
-    fn new(runner: &Runner, module: &str, config: &Path, out: &mut (dyn Write + Send)) -> Result<Self> {
+    async fn new(runner: &Runner, module: &str, config: &Path, out: &mut (dyn Write + Send)) -> Result<Self> {
         let lookups = &runner.modules.lookups;
-        let m = lookups.get(module).ok_or_else(|| {
-            anyhow!(
-                "{module:?} is not a lookup module ({})",
-                lookups.ids().collect::<Vec<_>>().join(", ")
-            )
-        })?;
         let cfg = RunConfig::load(config)?;
-        // Checked as core does on save, with the references in place.
-        lookups
-            .validate_config(module, &cfg.config)
-            .map_err(|e| anyhow!("config: {e}"))?;
+        // No module's id has a slash.
+        let m = if module.contains('/') {
+            let plugin = tokio::select! {
+                m = load(module, &cfg.config) => m?,
+                () = runner.shutdown.cancelled() => bail!("stopped"),
+            };
+            plugin
+                .validate(&with_placeholders(&cfg.config)?)
+                .map_err(|e| anyhow!("config: {e}"))?;
+            plugin
+        } else {
+            let m = lookups.get(module);
+            let m =
+                m.ok_or_else(|| anyhow!("{module:?} is not a lookup module ({})", lookups.ids().join(", ")))?;
+            // Checked as core does on save, with the references in place.
+            lookups
+                .validate_config(module, &cfg.config)
+                .map_err(|e| anyhow!("config: {e}"))?;
+            m
+        };
         let mut prepared = Prepared::new(&cfg, &cfg.config, &runner.http, &runner.env)?;
         // Core's lookup clients follow no redirect (providers.md §4).
         prepared.http.max_redirects = 0;
@@ -56,6 +111,7 @@ impl Provider {
         );
         Ok(Self {
             module: m,
+            asked: with_placeholders(&cfg.config)?,
             config: prepared.config,
             ctx,
         })
@@ -117,7 +173,7 @@ pub async fn lookup(
     timeout: Duration,
     out: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let p = Provider::new(runner, module, config, out)?;
+    let p = Provider::new(runner, module, config, out).await?;
     let mut failed = 0;
     for name in names {
         let (r, took) = p.call(name, timeout).await;
@@ -147,17 +203,16 @@ pub async fn selftest(
     timeout: Duration,
     out: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let p = Provider::new(runner, module, config, out)?;
+    let p = Provider::new(runner, module, config, out).await?;
     let test = p
         .module
-        .self_test(&p.config)
+        .self_test(&p.asked)
         .ok_or_else(|| anyhow!("module {module} has no self-test for this config"))?;
     let expect = match test.expect {
         Expect::Block => "block",
         Expect::Clean => "clean",
     };
     let (r, took) = p.call(&test.name, timeout).await;
-    // A self-test name may come from a secret.
     let shown = error_text(&test.name);
     let ms = took.as_millis();
     let a = match r {

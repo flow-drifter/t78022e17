@@ -2,6 +2,7 @@
 pub mod built_in;
 pub mod download;
 pub mod lookup;
+pub mod lookup_plugins;
 pub mod plugins;
 pub mod programs;
 
@@ -18,7 +19,7 @@ impl Catalogues {
     pub fn as_of_now(&self) -> Self {
         Self {
             downloads: Arc::new(self.downloads.as_ref().clone()),
-            lookups: self.lookups.clone(),
+            lookups: Arc::new(self.lookups.as_ref().clone()),
         }
     }
 }

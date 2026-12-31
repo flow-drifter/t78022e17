@@ -54,8 +54,12 @@ impl Bench {
 
 /// Waits for `what`.
 pub async fn until(what: &str, done: impl Fn() -> bool) {
+    until_async(what, async || done()).await;
+}
+
+pub async fn until_async(what: &str, done: impl AsyncFn() -> bool) {
     let wait = async {
-        while !done() {
+        while !done().await {
             // flaky-ok: a deadline limits the wait, which ends with the state it is for
             tokio::time::sleep(Duration::from_millis(2)).await;
         }

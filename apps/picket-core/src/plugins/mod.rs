@@ -8,6 +8,7 @@
 
 pub mod api;
 pub mod go_back;
+pub mod lookup;
 pub mod switch;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -15,11 +16,12 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use picket_download::StagedFile;
-use picket_download::process::Program;
+use picket_download::process::{AnyModule, DescribedLookup, Program};
 
 use crate::config::Actor;
 use crate::error::{CoreError, CoreResult};
 use crate::modules::built_in::Decision;
+use crate::modules::plugins::{Kind, Row};
 use crate::modules::programs::{Programs, check_program};
 use crate::state::SharedState;
 use crate::web::session::{Check, Key, Limits};
@@ -34,6 +36,7 @@ pub const MAX_FILE: u64 = 200 << 20;
 #[derive(Clone, Debug, serde::Serialize, schemars::JsonSchema)]
 pub struct Summary {
     pub module: String,
+    pub kind: Kind,
     pub version: String,
     pub file_name: String,
     pub size: u64,
@@ -61,7 +64,13 @@ enum Step {
     File,
     /// The one file of the permit is on its way, or looked at.
     Sending,
-    Ready(StagedFile, Box<Upload>),
+    Ready(StagedFile, Box<Uploaded>),
+}
+
+/// A file that was looked at, by the kind of its module.
+enum Uploaded {
+    Download(Upload),
+    Lookup(lookup::Upload),
 }
 
 struct Permit {
@@ -207,14 +216,139 @@ async fn look_at(state: &SharedState, file: StagedFile, file_name: String) -> Co
     .map_err(anyhow::Error::from)?
     .map_err(unusable)?;
     let program = Program::new(file.path());
-    let described = program.describe_module().await.map_err(unusable)?;
-    let module = described.module.id.clone();
+    let described = program.describe_any().await.map_err(unusable)?;
+    let (id, kind) = match &described {
+        AnyModule::Download(d) => (d.module.id.clone(), Kind::Download),
+        AnyModule::Lookup(d) => (d.module.id.clone(), Kind::Lookup),
+    };
     let modules = &state.config.modules;
-    if modules.lookups.get(&module).is_some() {
+    if modules.lookups.contains(&id) && modules.lookups.plugin(&id).is_none() {
         return Err(unusable(format!(
-            "{module:?} is the name of a built-in lookup module: give the plugin another one"
+            "{id:?} is the name of a built-in lookup module: give the plugin another one"
         )));
     }
+    // A plugin takes the place of a built-in module only if it is of the same kind.
+    if kind == Kind::Lookup && modules.downloads.has_built_in(&id) {
+        return Err(unusable(format!(
+            "{id:?} is the name of a built-in download module: give the plugin another one"
+        )));
+    }
+    let row = row_of(state, &id).await?;
+    of_the_same_kind(row.as_ref(), &id, kind)?;
+    let row = row.filter(|r| !r.removed);
+    match described {
+        AnyModule::Download(d) => look_at_download(state, file, file_name, d, program, row).await,
+        AnyModule::Lookup(d) => look_at_lookup(state, file, file_name, d, program, row).await,
+    }
+}
+
+async fn row_of(state: &SharedState, module: &str) -> CoreResult<Option<Row>> {
+    let module = module.to_owned();
+    let rows = state
+        .db
+        .read(|c| crate::modules::plugins::rows(c).map_err(CoreError::Other))
+        .await?;
+    Ok(rows.into_iter().find(|r| r.module == module))
+}
+
+fn of_the_same_kind(row: Option<&Row>, module: &str, kind: Kind) -> CoreResult<()> {
+    if row.is_none_or(|r| r.kind == kind) {
+        return Ok(());
+    }
+    Err(unusable(format!(
+        "{module:?} is the name of a plugin for other providers (feeds or lookups): give this one another name"
+    )))
+}
+
+async fn look_at_lookup(
+    state: &SharedState,
+    file: StagedFile,
+    file_name: String,
+    described: DescribedLookup,
+    program: Program,
+    row: Option<Row>,
+) -> CoreResult<(Summary, Step)> {
+    picket_lookup::plugin::check_module(&described.module).map_err(unusable)?;
+    let upload = lookup::Upload {
+        identity: file.blake3().to_owned(),
+        module: described.module,
+        version: described.version,
+        file_name,
+        size: file.size(),
+    };
+    let runner = Arc::new(Asked(program));
+    let plan = lookup::plan(state, &upload.identity, &upload.module, runner).await?;
+    if let Some(said) = plan.refused.first() {
+        return Err(switch::refused(said));
+    }
+    let waits = state.config.modules.lookups.waiting(&upload.module.id).is_some();
+    let version = &upload.version;
+    let summary = Summary {
+        already_installed: installed(state, row.as_ref(), &upload.identity, waits).await?,
+        older: older(row.as_ref(), version),
+        replaces: row.map(|r| r.version),
+        module: upload.module.id.clone(),
+        built_in: None,
+        kind: Kind::Lookup,
+        version: version.clone(),
+        file_name: upload.file_name.clone(),
+        size: upload.size,
+        changed: plan.changed,
+        moved: vec![],
+        providers: plan.providers,
+        kept: plan.kept,
+    };
+    Ok((summary, Step::Ready(file, Box::new(Uploaded::Lookup(upload)))))
+}
+
+/// An uploaded file that isn't installed yet: it answers questions about settings only.
+struct Asked(Program);
+
+#[async_trait::async_trait]
+impl picket_lookup::plugin::Runner for Asked {
+    async fn describe(
+        &self,
+        config: &serde_json::Value,
+    ) -> Result<picket_lookup::plugin::ConfigDescription, String> {
+        self.0.describe_settings(config).await
+    }
+    async fn lookup(
+        &self,
+        _: &picket_lookup::LookupCtx,
+        _: &serde_json::Value,
+        _: &[&str],
+        _: bool,
+    ) -> Result<std::collections::BTreeMap<String, picket_lookup::Answer>, picket_lookup::LookupError> {
+        let why = anyhow::anyhow!("the plugin isn't installed yet");
+        Err(picket_lookup::LookupError::Other(why))
+    }
+}
+
+fn older(row: Option<&Row>, version: &str) -> bool {
+    let numbers = picket_version::release_numbers;
+    row.and_then(|r| Some(numbers(version)? < numbers(&r.version)?))
+        .unwrap_or(false)
+}
+
+/// Whether this very file is installed and runs. Uploaded again, it repairs one that was damaged since the start.
+async fn installed(state: &SharedState, row: Option<&Row>, identity: &str, waits: bool) -> CoreResult<bool> {
+    if waits || row.is_none_or(|r| r.identity != identity) {
+        return Ok(false);
+    }
+    let (programs, identity) = (state.plugins.programs.clone(), identity.to_owned());
+    let whole = tokio::task::spawn_blocking(move || programs.check(&identity).is_ok()).await;
+    Ok(whole.map_err(anyhow::Error::from)?)
+}
+
+async fn look_at_download(
+    state: &SharedState,
+    file: StagedFile,
+    file_name: String,
+    described: picket_download::process::Described,
+    program: Program,
+    row: Option<Row>,
+) -> CoreResult<(Summary, Step)> {
+    let module = described.module.id.clone();
     let mut upload = Upload {
         identity: file.blake3().to_owned(),
         described,
@@ -222,33 +356,18 @@ async fn look_at(state: &SharedState, file: StagedFile, file_name: String) -> Co
         size: file.size(),
         told: Told::new(),
     };
-    let id = module.clone();
-    let row = state
-        .db
-        .read(move |c| crate::modules::plugins::rows(c).map_err(CoreError::Other))
-        .await?
-        .into_iter()
-        .find(|r| r.module == id && !r.removed)
-        // Not one that the built-in module stands in for.
-        .filter(|_| modules.downloads.plugin(&module).is_some());
+    let downloads = &state.config.modules.downloads;
+    // Not one that the built-in module stands in for.
+    let row = row.filter(|_| downloads.plugin(&module).is_some());
     let plan = switch::plan(state, &upload.identity, &upload.described, Arc::new(program)).await?;
     if let Some(said) = plan.refused.first() {
         return Err(switch::refused(said));
     }
     upload.told = switch::telling(&plan.moved);
     let version = &upload.described.version;
-    let downloads = &state.config.modules.downloads;
-    let same = matches!(downloads.runnable(&module), Some(Ok(_)))
-        && downloads.plugin(&module).is_some()
-        && row.as_ref().is_some_and(|r| r.identity == upload.identity);
-    // Uploaded again, it repairs a file that was damaged since the start.
-    let (programs, identity) = (state.plugins.programs.clone(), upload.identity.clone());
-    let whole = same
-        && tokio::task::spawn_blocking(move || programs.check(&identity).is_ok())
-            .await
-            .map_err(anyhow::Error::from)?;
+    let runs = matches!(downloads.runnable(&module), Some(Ok(_))) && downloads.plugin(&module).is_some();
     let summary = Summary {
-        already_installed: whole,
+        already_installed: installed(state, row.as_ref(), &upload.identity, !runs).await?,
         older: switch::is_older(
             version,
             row.as_ref().map(|r| r.version.as_str()),
@@ -260,6 +379,7 @@ async fn look_at(state: &SharedState, file: StagedFile, file_name: String) -> Co
             .has_built_in(&module)
             .then(|| picket_api::release_version().to_owned()),
         module,
+        kind: Kind::Download,
         version: version.clone(),
         file_name: upload.file_name.clone(),
         size: upload.size,
@@ -268,7 +388,7 @@ async fn look_at(state: &SharedState, file: StagedFile, file_name: String) -> Co
         providers: plan.providers,
         kept: plan.kept,
     };
-    Ok((summary, Step::Ready(file, Box::new(upload))))
+    Ok((summary, Step::Ready(file, Box::new(Uploaded::Download(upload)))))
 }
 
 fn unusable(why: String) -> CoreError {
@@ -285,33 +405,55 @@ pub async fn install(state: &SharedState, id: &str, session: &Key, actor: &Actor
     let Step::Ready(file, upload) = step else {
         return Err(CoreError::Conflict("the file wasn't uploaded yet".into()));
     };
-    let module = upload.described.module.id.clone();
-    let old = state.config.modules.downloads.plugin(&module);
-    let (programs, identity) = (state.plugins.programs.clone(), upload.identity.clone());
-    let installed = tokio::task::spawn_blocking(move || programs.adopt(file.path(), &identity))
+    let (module, version, identity) = match upload.as_ref() {
+        Uploaded::Download(u) => (&u.described.module.id, &u.described.version, &u.identity),
+        Uploaded::Lookup(u) => (&u.module.id, &u.version, &u.identity),
+    };
+    // Another upload may have taken the name since this one was looked at.
+    let kind = match upload.as_ref() {
+        Uploaded::Download(_) => Kind::Download,
+        Uploaded::Lookup(_) => Kind::Lookup,
+    };
+    of_the_same_kind(row_of(state, module).await?.as_ref(), module, kind)?;
+    let old = running(state, module).map(|(old, _)| old);
+    let (programs, new) = (state.plugins.programs.clone(), identity.clone());
+    let installed = tokio::task::spawn_blocking(move || programs.adopt(file.path(), &new))
         .await
         .map_err(anyhow::Error::from)??;
-    if let Err(e) = switch::install(state, &upload, installed.clone(), Some(actor)).await {
+    let done = match upload.as_ref() {
+        Uploaded::Download(u) => switch::install(state, u, installed.clone(), Some(actor))
+            .await
+            .map(|_| ()),
+        Uploaded::Lookup(u) => lookup::install(state, u, installed.clone(), actor).await,
+    };
+    if let Err(e) = done {
         // It can fail after the commit too, and the same build can have been there before. If that isn't
         // known, the next start looks.
+        let identity = identity.clone();
         let named = state.db.read(move |c| {
             let sql = "SELECT EXISTS (SELECT 1 FROM plugins WHERE identity = ?1 AND NOT removed)";
-            Ok::<bool, CoreError>(c.query_row(sql, [&upload.identity], |r| r.get(0))?)
+            Ok::<bool, CoreError>(c.query_row(sql, [&identity], |r| r.get(0))?)
         });
         if !named.await.unwrap_or(true) {
             installed.retire();
         }
         return Err(e);
     }
-    if let Some(old) = old.filter(|o| o.identity() != upload.identity) {
-        state.plugins.programs.retire(old.identity());
+    if let Some(old) = old.filter(|o| o != identity) {
+        state.plugins.programs.retire(&old);
     }
-    tracing::info!(
-        module,
-        version = upload.described.version,
-        "a plugin was installed"
-    );
+    tracing::info!(module, version, "a plugin was installed");
     Ok(())
+}
+
+/// The build that is the plugin `module` now, and whether it can't run.
+fn running(state: &SharedState, module: &str) -> Option<(String, bool)> {
+    let modules = &state.config.modules;
+    if let Some(p) = modules.downloads.plugin(module) {
+        return Some((p.identity().to_owned(), p.waiting().is_some()));
+    }
+    let p = modules.lookups.plugin(module)?;
+    Some((p.identity().to_owned(), p.waiting().is_some()))
 }
 
 /// Removes the plugin `module`; see [`switch::remove`].
@@ -323,10 +465,14 @@ pub async fn remove(
     actor: &Actor,
 ) -> CoreResult<Vec<Named>> {
     let _one = state.plugins.changing.lock().await;
-    let old = state.config.modules.downloads.plugin(module);
-    let waiting = switch::remove(state, module, expected, told, actor).await?;
-    if let Some(old) = old {
-        state.plugins.programs.retire(old.identity());
+    let old = running(state, module);
+    let waiting = if state.config.modules.lookups.plugin(module).is_some() {
+        lookup::remove(state, module, expected, actor).await?
+    } else {
+        switch::remove(state, module, expected, told, actor).await?
+    };
+    if let Some((old, _)) = old {
+        state.plugins.programs.retire(&old);
     }
     tracing::info!(module, "a plugin was removed");
     Ok(waiting)

@@ -223,7 +223,7 @@ pub fn refresh_effective(tx: &Transaction<'_>, modules: &crate::modules::Catalog
     for (id, p) in raw.lookup_providers {
         let now = super::live::refreshed(modules, p.clone());
         if now != p {
-            write_provider(tx, &now)?;
+            write_provider(tx, modules, &now)?;
             changed.push(id);
         }
     }
@@ -1008,13 +1008,21 @@ pub fn write_bundle(tx: &Transaction<'_>, b: &BundleDef) -> Result<()> {
     Ok(())
 }
 
-pub fn write_provider(tx: &Transaction<'_>, p: &LookupProviderDef) -> Result<()> {
+pub fn write_provider(
+    tx: &Transaction<'_>,
+    modules: &crate::modules::Catalogues,
+    p: &LookupProviderDef,
+) -> Result<()> {
     let s = &p.settings;
+    let (plugin_identity, plugin_answer) =
+        crate::modules::lookup_plugins::row_of(modules, &p.module, &p.config)?;
     tx.execute(
         "INSERT INTO lookup_providers(id, name, module, config_json, before_answer_timeout_ms, after_answer_timeout_ms, fail_mode,
             retries, recheck_json, scope_json, cache_json, limits_json, breaker_json, after_answer_max_attempts, category,
-            cache_generation, preset_json, last_self_test_json, intent_json, trust_store_id, proxy_id, dns_group_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+            cache_generation, preset_json, last_self_test_json, intent_json, trust_store_id, proxy_id, dns_group_id,
+            plugin_identity, plugin_answer_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
+            ?23, ?24)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, module = excluded.module,
             config_json = excluded.config_json, before_answer_timeout_ms = excluded.before_answer_timeout_ms,
             after_answer_timeout_ms = excluded.after_answer_timeout_ms, fail_mode = excluded.fail_mode, retries = excluded.retries,
@@ -1023,7 +1031,11 @@ pub fn write_provider(tx: &Transaction<'_>, p: &LookupProviderDef) -> Result<()>
             after_answer_max_attempts = excluded.after_answer_max_attempts, category = excluded.category,
             cache_generation = excluded.cache_generation, preset_json = excluded.preset_json,
             intent_json = excluded.intent_json, trust_store_id = excluded.trust_store_id,
-            proxy_id = excluded.proxy_id, dns_group_id = excluded.dns_group_id",
+            proxy_id = excluded.proxy_id, dns_group_id = excluded.dns_group_id,
+            plugin_identity = CASE WHEN module = excluded.module AND config_json = excluded.config_json
+                THEN plugin_identity ELSE excluded.plugin_identity END,
+            plugin_answer_json = CASE WHEN module = excluded.module AND config_json = excluded.config_json
+                THEN plugin_answer_json ELSE excluded.plugin_answer_json END",
         params![
             p.id,
             p.name,
@@ -1046,7 +1058,9 @@ pub fn write_provider(tx: &Transaction<'_>, p: &LookupProviderDef) -> Result<()>
             to_json(&super::live::stored_of(p))?,
             p.trust_store,
             p.proxy,
-            p.dns_group
+            p.dns_group,
+            plugin_identity,
+            plugin_answer
         ],
     )?;
     Ok(())

@@ -98,7 +98,7 @@ pub mod transfer;
 pub mod types;
 pub mod upkeep;
 pub mod uses;
-mod waiting;
+pub mod waiting;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -3072,7 +3072,7 @@ impl Feeds {
         }
         select::announce(state).await;
         select::resolve_reviewed(state).await;
-        waiting::update(state, &model).await;
+        waiting::update(state).await;
         if let Err(e) = crate::plugins::switch::forget_removed(state).await {
             tracing::warn!(error = %e, "cannot forget a removed plugin that no provider names");
         }
@@ -3736,7 +3736,12 @@ fn restore_provider(i: &mut Inner, n: usize, id: String, st: &store::ProviderSta
         // A nudge recorded before a restart: due at once (subject to any persisted SQS
         // failure retry backoff).
         (Some(_), _) => Some(Cause::Sqs),
-        (None, Some(c)) if Cause::parse(c).now_wanted() => Some(Cause::parse(c)),
+        // One of the trigger is stored only while a check runs ([`store::check_begins`]): that one is repeated, though
+        // some of its feeds may be recorded and ask for a later time.
+        (None, Some(c)) => {
+            p.force = true;
+            Some(Cause::parse(c))
+        }
         _ => None,
     };
     // A check that core didn't survive counts as failed: it may be what ended core, for want of memory.

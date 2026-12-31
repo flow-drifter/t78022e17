@@ -3,6 +3,8 @@
 
 #[path = "common/instance.rs"]
 mod instance;
+#[path = "uploads/lookups.rs"]
+mod lookups;
 
 use std::sync::Arc;
 use std::time::Duration;

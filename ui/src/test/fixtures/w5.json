@@ -152,6 +152,7 @@
  "/lookup-modules": [
   {
    "id": "dns",
+   "plugin": false,
    "config_schema": {
     "$defs": {
      "EdeCond": {
@@ -614,6 +615,7 @@
   },
   {
    "id": "http_json",
+   "plugin": false,
    "config_schema": {
     "$defs": {
      "Method": {
