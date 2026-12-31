@@ -12,7 +12,7 @@ import {
   type PluginRaw,
 } from "../src/lib/plugin-config";
 import { whyWaiting } from "@/lib/plugins";
-import { deepEqual, omitKey } from "../src/lib/merge";
+import { deepEqual, isPlainObject, omitKey } from "../src/lib/merge";
 import { secretRefs } from "../src/lib/secret-refs";
 import { escapeControl } from "../src/lib/text";
 import { Field } from "../src/live/field";
@@ -63,18 +63,23 @@ let rows = 0;
 function MapControl({
   label,
   value,
+  inherited,
   onChange,
-}: Readonly<{ label: string; value: readonly MapRow[]; onChange: (next: readonly MapRow[]) => void }>) {
+}: Readonly<{ label: string; value: readonly MapRow[]; inherited: unknown; onChange: (next: readonly MapRow[]) => void }>) {
   const change = (row: MapRow, patch: Partial<MapRow>) => onChange(value.map((r) => (r === row ? { ...r, ...patch } : r)));
+  // Core merges an object entry by entry, so an inherited one can only get another value here.
+  const kept = (row: MapRow) => isPlainObject(inherited) && Object.hasOwn(inherited, row.id);
   return (
     <div className="plugin-map">
       {value.map((row, i) => (
         <fieldset key={row.id} aria-label={`${label} ${i + 1}`}>
-          <input aria-label={`${label} ${i + 1} name`} placeholder="Name" spellCheck={false} value={row.name} onChange={(e) => change(row, { name: e.target.value })} />
+          <input aria-label={`${label} ${i + 1} name`} placeholder="Name" spellCheck={false} readOnly={kept(row)} value={row.name} onChange={(e) => change(row, { name: e.target.value })} />
           <input aria-label={`${label} ${i + 1} value`} placeholder="Value" spellCheck={false} value={row.value} onChange={(e) => change(row, { value: e.target.value })} />
-          <button type="button" className="text-link" aria-label={`Remove ${label} ${i + 1}`} onClick={() => onChange(value.filter((r) => r !== row))}>
-            Remove
-          </button>
+          {!kept(row) && (
+            <button type="button" className="text-link" aria-label={`Remove ${label} ${i + 1}`} onClick={() => onChange(value.filter((r) => r !== row))}>
+              Remove
+            </button>
+          )}
         </fieldset>
       ))}
       <button type="button" className="text-link" onClick={() => onChange([...value, { id: `:${++rows}`, name: "", value: "" }])}>
@@ -94,6 +99,8 @@ type ControlProps = Readonly<{
   field: PluginField;
   label: string;
   raw: PluginRaw;
+  /** What the setting is without a value of its own. */
+  inherited: unknown;
   edited: boolean;
   /** Names the message of what is wrong, for a text control. */
   errorId: string | undefined;
@@ -128,7 +135,7 @@ function TextControl({ field, label, raw, edited, errorId, onChange }: ControlPr
 }
 
 function PluginControl(props: ControlProps) {
-  const { field, label, raw, edited, renderSecret, onChange } = props;
+  const { field, label, raw, inherited, edited, renderSecret, onChange } = props;
   switch (field.kind) {
     case "choice":
       return <Choice label={label} value={raw as string} inherited="Choose…" options={choiceOptions(field)} edited={edited} onChange={onChange} />;
@@ -144,7 +151,7 @@ function PluginControl(props: ControlProps) {
         />
       );
     case "map":
-      return <MapControl label={label} value={raw as readonly MapRow[]} onChange={onChange} />;
+      return <MapControl label={label} value={raw as readonly MapRow[]} inherited={inherited} onChange={onChange} />;
     case "secret":
       return <>{renderSecret({ label, value: raw as string, optional: !field.required, onChange })}</>;
     default:
@@ -262,7 +269,7 @@ function PluginSetting({ described, form }: Readonly<{ described: PluginField; f
       {field.kind === "switch" ? (
         <Toggle label={label} help={help} value={raw === true} edited={edited} onChange={change} />
       ) : (
-        <PluginControl field={field} label={label} raw={raw} edited={edited} errorId={errorId} renderSecret={renderSecret} onChange={change} />
+        <PluginControl field={field} label={label} raw={raw} inherited={baseline} edited={edited} errorId={errorId} renderSecret={renderSecret} onChange={change} />
       )}
       {removes && (
         <button type="button" className="text-link" onClick={reset}>
