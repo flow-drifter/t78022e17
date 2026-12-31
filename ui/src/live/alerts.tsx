@@ -83,6 +83,7 @@ import {
   type SelectCopy,
   type SelectTab,
 } from "../../console/routes";
+import { PluginInPlace } from "../../console/plugins";
 import { capitalise, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell } from "./inspector-shell";
@@ -2235,8 +2236,13 @@ function SecurityAlertSection({
   );
 }
 
-/** The plugin that a `plugin_missing` or `plugin_uploaded` alert is about. */
-const pluginOf = (alert: Alert) => recordedIdOf(alert, "plugin_missing", "module") ?? recordedIdOf(alert, "plugin_uploaded", "module");
+/** The plugin that an alert is about. A failing provider's can be one in the place of a built-in module. */
+const pluginOf = (alert: Alert) =>
+  recordedIdOf(alert, "plugin_missing", "module") ??
+  recordedIdOf(alert, "plugin_uploaded", "module") ??
+  // Once the built-in module has taken over, there is no plugin any more.
+  (asRecord(alert.details).runs === "built_in" ? undefined : recordedIdOf(alert, "built_in_module", "module")) ??
+  recordedIdOf(alert, "feed_provider_down", "plugin_in_place_of");
 
 function AlertRelatedItems({
   alert,
@@ -2269,8 +2275,10 @@ function AlertRelatedItems({
       alert.kind === "safety_check_incomplete",
   );
   if (!hasRelated) return null;
+  const inPlaceOf = recordedIdOf(alert, "feed_provider_down", "plugin_in_place_of");
   return (
     <Section title="Related">
+      {inPlaceOf && <PluginInPlace module={inPlaceOf} />}
       {alert.edge && <GatewayRelatedRow edgeId={alert.edge} edges={edges} go={go} />}
       {alert.edge && networkId && <AlertNetworkLinkRow edgeId={alert.edge} networkId={networkId} go={go} />}
       {alert.bundle && (
@@ -2351,7 +2359,7 @@ function reportedFailures(alert: Alert): string[] {
 
 /** Why a plugin can't run, or which file somebody uploaded. */
 function pluginRows(alert: Alert): FactRow[] {
-  if (!pluginOf(alert)) return [];
+  if (!pluginOf(alert) && alert.kind !== "built_in_module") return [];
   return [["reason", "Reason"], ["version", "Version"], ["file", "File"]].flatMap(([field = "", label = ""]) => {
     const value = strField(asRecord(alert.details), field);
     return value ? [{ label, value: escapeControl(value) }] : [];

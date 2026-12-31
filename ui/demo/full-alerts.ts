@@ -147,6 +147,9 @@ export function alertExamples(now: number): Record<string, AlertExample> {
       module: OFFICE, reason: `the plugin "${OFFICE}" isn't there`, count: 1, providers: [{ id: "office-list", name: "Office list" }],
     }),
     plugin_uploaded: plain(EXAMPLE, "warning", `Plugin ${EXAMPLE} 1.4.0 was uploaded`, { module: EXAMPLE, version: "1.4.0", file: "example_list-1.4.0" }),
+    built_in_module: plain("github", "warning", "Picket's own version of github runs instead of the plugin", {
+      module: "github", version: "0.0.9", file: "github-0.0.9", runs: "built_in", reason: `Picket ${RELEASE} is newer than the plugin "github" 0.0.9`,
+    }),
     feed_provider_listing_incomplete: ofProvider(`Feed provider ${provider.name} can't list the files its files can select`, { reason: "The listing was truncated by the server." }),
     feed_limit_reached: ofProvider(`Feed provider ${provider.name}: 2 selected files got no feed, the configuration's feed limit (2048) is reached`, {
       provider: provider.id, limit: 2048, feeds: 2048, skipped: 2, files: ["adblock/example-four.txt", "adblock/example-three.txt"],

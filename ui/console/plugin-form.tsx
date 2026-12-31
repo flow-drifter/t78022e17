@@ -46,6 +46,15 @@ export function WaitingSettings({ config, waiting, action }: Readonly<{ config: 
   );
 }
 
+/** The same for a plugin in the place of a built-in module, whose own version can take the provider over. */
+export function WaitingInPlace({ waiting, action }: Readonly<{ waiting: string; action?: ReactNode }>) {
+  return (
+    <Note severity="warning" title="Neither the plugin nor Picket's own version runs" action={action}>
+      <p>{whyWaiting(waiting)} You can change the settings to what Picket&rsquo;s own version takes, and then go back to it.</p>
+    </Note>
+  );
+}
+
 let rows = 0;
 
 function MapControl({
@@ -150,6 +159,8 @@ function baselineText(field: PluginField, value: unknown): string | undefined {
 
 export interface PluginSettingsProps {
   schema: unknown;
+  /** A setting can be taken out: another version of the module may refuse whatever it holds. */
+  removable?: boolean;
   /** The settings in use, with what they inherit. */
   config: Record<string, unknown>;
   /** The provider's own settings. None for a new one. */
@@ -223,6 +234,8 @@ function PluginSetting({ described, form }: Readonly<{ described: PluginField; f
   const label = escapeControl(field.label);
   const error = pluginFieldError(errors, key);
   const errorId = error ? `${id}-error` : undefined;
+  // One with a default has a button of its own for that.
+  const removes = form.removable && (baseline === undefined || baseline === null) && !origin.wasReset && stored && Object.hasOwn(stored, key);
   const others = omitKey(draft.edits, key);
   const otherResets = draft.reset.filter((k) => k !== key);
 
@@ -244,6 +257,11 @@ function PluginSetting({ described, form }: Readonly<{ described: PluginField; f
         <Toggle label={label} help={help} value={raw === true} edited={edited} onChange={change} />
       ) : (
         <PluginControl field={field} label={label} raw={raw} edited={edited} errorId={errorId} renderSecret={renderSecret} onChange={change} />
+      )}
+      {removes && (
+        <button type="button" className="text-link" onClick={reset}>
+          Remove {label}
+        </button>
       )}
       {/* Its description says which JSON it takes, so it stays in sight. */}
       {field.kind === "json" && help && <small>{help}</small>}

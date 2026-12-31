@@ -70,9 +70,10 @@ export function PluginDetails({ plugin, ctx }: Readonly<{ plugin: Data["plugins"
       remove={(password, providers) => {
         demo.plugins.remove(password, plugin.module);
         if (providers.length === 0) go("plugins");
-        changed(`Removed ${plugin.module}`);
+        changed(plugin.built_in ? `Picket's own ${plugin.module} runs again` : `Removed ${plugin.module}`);
         return Promise.resolve();
       }}
+      lookBack={() => Promise.resolve(demo.plugins.lookBack(plugin.module))}
     />
   );
 }

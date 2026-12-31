@@ -1,8 +1,8 @@
 // The demo's plugins, and an upload that looks at a file's name only: `example_list-2.0.0` is the plugin
 // `example_list` in version 2.0.0, a name with `broken` is refused, and any other is a plugin of its own.
-import type { PluginSummary, PluginView } from "../src/api/types";
+import type { PluginGoBack, PluginSummary, PluginView } from "../src/api/types";
 import { required } from "./required";
-import { iso } from "./seed";
+import { iso, RELEASE } from "./seed";
 
 const HOUR = 3_600_000;
 const MIB = 1 << 20;
@@ -42,12 +42,16 @@ const missing = (module: string) => `the plugin "${module}" can't run: the plugi
 function seeded(now: number): Stored[] {
   return [
     {
-      module: EXAMPLE, kind: "download", version: "1.4.0", file_name: "example_list-1.4.0", size: 9_437_184, uploaded_at: iso(now - 90 * HOUR), waiting: null, removed: false,
+      module: EXAMPLE, kind: "download", version: "1.4.0", file_name: "example_list-1.4.0", size: 9_437_184, uploaded_at: iso(now - 90 * HOUR), waiting: null, removed: false, built_in: null, set_aside: false,
       last_error: { at: iso(now - 26 * HOUR), message: "https://lists.example/threats: the server answered 503" },
     },
-    { module: OFFICE, kind: "download", version: "0.9.2", file_name: "office_lists-0.9.2", size: 7_340_032, uploaded_at: iso(now - 700 * HOUR), waiting: missing(OFFICE), removed: false, last_error: null },
+    { module: OFFICE, kind: "download", version: "0.9.2", file_name: "office_lists-0.9.2", size: 7_340_032, uploaded_at: iso(now - 700 * HOUR), waiting: missing(OFFICE), removed: false, built_in: null, set_aside: false, last_error: null },
   ];
 }
+
+/** The download modules that Picket has itself: a plugin can take the place of one. */
+const BUILT_IN = new Set(["http", "github", "gitlab", "emerging_threats", "alphamountain_threat_1000", "misp"]);
+const builtIn = (module: string) => (BUILT_IN.has(module) ? RELEASE : null);
 
 const numbers = (version: string) => version.split(".").map(Number);
 
@@ -91,9 +95,9 @@ export function demoPlugins(now: number, uploadsAllowed: boolean, providersOf: (
     // Another first number stands for other defaults.
     const changes = old !== undefined && numbers(version)[0] !== numbers(old.version)[0];
     return {
-      module, version, file_name: file.name, size: file.size, replaces: old?.version ?? null,
+      module, version, file_name: file.name, size: file.size, replaces: old?.version ?? null, built_in: builtIn(module),
       already_installed: old !== undefined && !old.waiting && old.file_name === file.name,
-      older: old !== undefined && isLower(version, old.version),
+      older: isLower(version, old?.version ?? builtIn(module) ?? version),
       providers,
       changed: changes ? providers.slice(0, 1).map((p) => ({ ...p, settings: [{ key: "max_age_days", old: 30, new: 14 }, { key: "url", old: "https://lists.example/threats", new: "https://cdn.example/threats" }] })) : [],
       moved: changes ? providers.slice(0, 1).map((p) => ({ ...p, from: "lists.example", to: "cdn.example", secrets: module === EXAMPLE ? ["partner-key"] : [] })) : [],
@@ -127,18 +131,19 @@ export function demoPlugins(now: number, uploadsAllowed: boolean, providersOf: (
       const summary = required(uploads.get(id), "demo upload");
       uploads.delete(id);
       const { module, version, file_name, size } = summary;
-      const plugin: Stored = { module, kind: "download", version, file_name, size, uploaded_at: iso(at), waiting: null, removed: false, last_error: null };
+      const plugin: Stored = { module, kind: "download", version, file_name, size, uploaded_at: iso(at), waiting: null, removed: false, built_in: builtIn(module), set_aside: false, last_error: null };
       stored = [...stored.filter((p) => p.module !== module), plugin].toSorted((a, b) => a.module.localeCompare(b.module));
       logs.set(module, [`INFO ${module}: started, version ${version}`]);
       return summary;
     },
+    lookBack: (module: string): PluginGoBack => ({ version: RELEASE, providers: providersOf(module), changed: [], moved: [], refused: [] }),
     drop: (id: string) => {
       uploads.delete(id);
     },
     remove(password: string, module: string) {
       if (password === "wrong") throw new Error("the password is wrong");
       logs.delete(module);
-      if (providersOf(module).length === 0) stored = stored.filter((p) => p.module !== module);
+      if (builtIn(module) || providersOf(module).length === 0) stored = stored.filter((p) => p.module !== module);
       else stored = stored.map((p) => (p.module === module ? { ...p, waiting: `the plugin "${module}" was removed`, removed: true, last_error: null } : p));
     },
   };

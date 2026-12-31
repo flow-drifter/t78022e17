@@ -173,6 +173,51 @@ describe("the settings of a plugin's provider", () => {
   });
 });
 
+describe("a plugin in the place of a built-in module", () => {
+  const http = (waiting: string | null) => ({
+    id: "http", lists_files: false, formats: ["adblock"], plugin: true, built_in: true, extra_settings: ["max_age", "tags"], waiting, config_schema: SCHEMA,
+  });
+
+  /** The provider as each answer of Core has it. */
+  const ofHttp = (config: Record<string, unknown>): Route[] => {
+    const provider = { ...stored(config), module: "http" };
+    return [
+      { path: "/feed-providers", method: "GET", body: { items: [provider] } },
+      { path: "/feed-providers/threats/resolved", body: { stored: provider, effective: provider, inherited: { config: {} }, provenance: {}, chain: [], revision: "r1" } },
+    ];
+  };
+
+  it("has the built-in module's fields, and below them the settings that only it has", async () => {
+    const { sent } = setUp({ url: "https://lists.example/a", max_age: 5, tags: ["a"] }, undefined, [
+      { path: "/download-modules", body: [http(null)] },
+      ...ofHttp({ url: "https://lists.example/a", max_age: 5, tags: ["a"] }),
+    ]);
+    renderLive("/feed-providers/threats/settings");
+    expect(await screen.findByLabelText("Download URL")).toHaveValue("https://lists.example/a");
+    expect(screen.queryByLabelText("List URL")).toBeNull();
+    expect(screen.getByRole("heading", { name: "Only with the plugin" })).toBeInTheDocument();
+    expect(screen.queryByText("Settings that this plugin doesn't describe")).toBeNull();
+    fireEvent.click(within(setting("Longest age")).getByRole("button", { name: "Reset Longest age to default" }));
+    // Emptied it would be stored as an empty list, which the built-in module refuses too.
+    fireEvent.click(screen.getByRole("button", { name: "Remove Tags" }));
+    expect(screen.queryByRole("button", { name: "Remove Tags" })).toBeNull();
+    save();
+    await waitFor(() => expect(sent("PUT")[0]?.config).toEqual({ url: "https://lists.example/a" }));
+  });
+
+  it("can be changed while neither of the two runs", async () => {
+    setUp({ url: "https://lists.example/a" }, undefined, [
+      { path: "/download-modules", body: [http('the plugin "http" can\'t run: its file is damaged')] },
+      ...ofHttp({ url: "https://lists.example/a" }),
+      { path: "/feed-providers/threats/status", body: makeProviderStatus({ provider: "threats", name: "Example threats", module: "http", waiting: 'the plugin "http" can\'t run: its file is damaged' }) },
+    ]);
+    renderLive("/feed-providers/threats/settings");
+    expect(await screen.findByText("Neither the plugin nor Picket's own version runs")).toBeInTheDocument();
+    expect(screen.queryByText("Source settings can't be changed now")).toBeNull();
+    expect(screen.getByLabelText("Download URL")).toBeEnabled();
+  });
+});
+
 describe("adding a provider with a plugin", () => {
   it("offers the plugins that run, marked as such, with their form", async () => {
     const { sent } = setUp({ url: "https://lists.example/a" }, undefined, [
@@ -223,6 +268,8 @@ describe("the way from a provider or an alert to the plugin", () => {
   it.each([
     ["plugin_missing", "Plugin example_list can't run", { module: "example_list", reason: "its file is damaged", count: 1, providers: [] }, "its file is damaged"],
     ["plugin_uploaded", "Plugin example_list 1.5.0 was uploaded", { module: "example_list", version: "1.5.0", file: "example_list-1.5.0" }, "example_list-1.5.0"],
+    ["built_in_module", "Plugin example_list 1.5.0 stays", { module: "example_list", version: "1.5.0", file: "example_list-1.5.0", runs: "plugin", reason: "it refuses a provider" }, "it refuses a provider"],
+    ["feed_provider_down", "Feed provider List: every check is failing", { plugin_in_place_of: "example_list", last_error: "no answer" }, /open it and go back to the\s+built-in version/],
   ])("links the alert %s to the plugin", async (kind, title, details, fact) => {
     const alert = {
       id: 7, kind, type: "operational", area: areaOfKind(kind), severity: "warning", state: "open", title, details, count: 1, dedupe_key: `${kind}:example_list`,
