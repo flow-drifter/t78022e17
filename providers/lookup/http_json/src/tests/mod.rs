@@ -120,10 +120,10 @@ fn status_table() {
         assert!(matches!(v(ok(s, "")), Err(LookupError::Failed(_))), "{s}");
     }
     for e in [
-        HttpError::Timeout,
+        HttpError::Timeout("waiting for the answer".into()),
         HttpError::Connect("refused".into()),
         HttpError::Transport("reset".into()),
-        HttpError::BodyTooLarge { limit: MAX_BODY },
+        HttpError::TooLarge(MAX_BODY as u64),
     ] {
         assert!(matches!(v(Err(e.clone())), Err(LookupError::Failed(_))), "{e}");
     }
@@ -290,8 +290,21 @@ fn request_formation() {
         req.url.as_str(),
         "https://api.example.net/v1/a%20b%2Fc%3Fd%23e/info?d=a%20b%2Fc%3Fd%23e&k=1"
     );
-    assert_eq!(req.headers["authorization"], "Bearer abc");
-    assert_eq!(req.headers["accept"], "application/vnd.x+json");
+    assert_eq!(
+        *req.header_value(&http::header::AUTHORIZATION).unwrap(),
+        "Bearer abc"
+    );
+    assert_eq!(
+        *req.header_value(&http::header::ACCEPT).unwrap(),
+        "application/vnd.x+json"
+    );
+    // Only what a config may hold in clear isn't a credential.
+    let marks: Vec<_> = req
+        .headers
+        .iter()
+        .map(|h| (h.name.as_str(), h.credential, h.value.is_sensitive()))
+        .collect();
+    assert_eq!(marks, [("accept", false, false), ("authorization", true, true)]);
     assert_eq!(req.max_body, MAX_BODY);
     assert!(req.body.is_none());
     let c = cfg(spec_cfg());
@@ -301,7 +314,10 @@ fn request_formation() {
         req.url.as_str(),
         "https://api.example.net/v1/domain/bad.example.org"
     );
-    assert_eq!(req.headers["accept"], "application/json");
+    assert_eq!(
+        *req.header_value(&http::header::ACCEPT).unwrap(),
+        "application/json"
+    );
 }
 
 #[test]

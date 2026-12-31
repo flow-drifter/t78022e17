@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::lock;
+use crate::http::Head;
 use crate::lookup::{
     Connections, DnsClientError, DnsServer, DnsServerClient, HttpClient, HttpError, HttpRequest, HttpResponse,
 };
@@ -51,9 +52,11 @@ impl MockHttp {
             }
         }
         HttpResponse {
-            status,
-            headers: map,
-            body: body.to_vec(),
+            head: Head {
+                status: http::StatusCode::from_u16(status).expect("a status code"),
+                headers: map,
+            },
+            body: bytes::Bytes::copy_from_slice(body),
         }
     }
 
@@ -71,7 +74,7 @@ impl HttpClient for MockHttp {
         }
         let resp = (self.respond)(&req)?;
         if resp.body.len() > req.max_body {
-            return Err(HttpError::BodyTooLarge { limit: req.max_body });
+            return Err(HttpError::TooLarge(req.max_body as u64));
         }
         Ok(resp)
     }

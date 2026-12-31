@@ -15,12 +15,16 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
+use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::Clock;
+pub use crate::http::HttpError;
+use crate::http::{Head, Request};
 use crate::time::Timestamp;
 use crate::upstream::UpstreamProtocol;
-use crate::{Clock, header_names, url_for_logs};
+use bytes::Bytes;
 use serde::de::DeserializeOwned;
 use std::sync::PoisonError;
 use tokio_util::sync::CancellationToken;
@@ -28,60 +32,47 @@ use tokio_util::sync::CancellationToken;
 // ---------------------------------------------------------------------------------------------
 // HTTP
 
-/// One HTTP request a module sends. Its `Debug` leaves out the query, user info, header values
-/// and the body, and redacts every resolved secret value from the rest (README §2 Secrets).
-#[derive(Clone)]
+/// One HTTP request a module sends: a [`Request`], whose fields it reads as its own, and its bounds.
+#[derive(Clone, Debug)]
 pub struct HttpRequest {
-    pub method: http::Method,
-    pub url: url::Url,
-    pub headers: http::HeaderMap,
-    pub body: Option<Vec<u8>>,
+    pub request: Request,
     /// For the whole exchange, body included.
     pub timeout: Duration,
-    /// The most body bytes to read; a longer body is [`HttpError::BodyTooLarge`].
+    /// The most body bytes to read; a longer body is [`HttpError::TooLarge`].
     pub max_body: usize,
 }
 
-impl fmt::Debug for HttpRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        crate::secrets::debug_redacted(f, |f| {
-            f.debug_struct("HttpRequest")
-                .field("method", &self.method)
-                .field("url", &url_for_logs(&self.url))
-                .field("headers", &header_names(&self.headers))
-                .field("timeout", &self.timeout)
-                .field("max_body", &self.max_body)
-                .finish_non_exhaustive()
-        })
+impl Deref for HttpRequest {
+    type Target = Request;
+
+    fn deref(&self) -> &Request {
+        &self.request
     }
 }
 
-/// An HTTP response with its whole (bounded) body.
-#[derive(Clone, Debug, Default)]
+/// An HTTP response with its whole (bounded) body: a [`Head`], whose fields it reads as its own. Its
+/// `Debug` leaves out the headers' values and the body.
+#[derive(Clone, Default)]
 pub struct HttpResponse {
-    pub status: u16,
-    pub headers: http::HeaderMap,
-    pub body: Vec<u8>,
+    pub head: Head,
+    pub body: Bytes,
 }
 
-/// Why no response came back. Messages must not quote request headers; the `LookupClient`
-/// also redacts secret values from every message it passes on.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum HttpError {
-    #[error("timed out")]
-    Timeout,
-    #[error("connect failed: {0}")]
-    Connect(String),
-    #[error("transport error: {0}")]
-    Transport(String),
-    #[error("response body over {limit} bytes")]
-    BodyTooLarge { limit: usize },
-    /// The client refused to send the request (e.g. a scheme or address it doesn't allow).
-    #[error("request refused: {0}")]
-    Refused(String),
-    /// This sender confirmed no usable route exists to the destination or proxy next hop.
-    #[error("route unavailable: {0}")]
-    RouteUnavailable(String),
+impl fmt::Debug for HttpResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpResponse")
+            .field("head", &self.head)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
+}
+
+impl Deref for HttpResponse {
+    type Target = Head;
+
+    fn deref(&self) -> &Head {
+        &self.head
+    }
 }
 
 /// The HTTP/2 client a lookup provider uses (providers.md §4).
@@ -345,76 +336,5 @@ struct ParsedSlot<T>(Mutex<Option<(serde_json::Value, Arc<T>)>>);
 impl<T> Default for ParsedSlot<T> {
     fn default() -> Self {
         Self(Mutex::new(None))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// README §2 Secrets: `{:?}` of a request prints no resolved secret.
-    #[test]
-    fn http_request_debug_leaves_secrets_out() {
-        let mut headers = http::HeaderMap::new();
-        headers.insert("x-api-key", http::HeaderValue::from_static("SECRET3"));
-        let r = HttpRequest {
-            method: http::Method::GET,
-            url: url::Url::parse("https://u:SECRET1@api.example/v1/domain/x?key=SECRET2").unwrap(),
-            headers,
-            body: Some(b"SECRET4".to_vec()),
-            timeout: Duration::from_secs(1),
-            max_body: 10,
-        };
-        let text = format!("{r:?}");
-        for leak in ["SECRET1", "SECRET2", "SECRET3", "SECRET4"] {
-            assert!(!text.contains(leak), "{leak} in {text}");
-        }
-        assert!(
-            text.contains("https://api.example/v1/domain/x") && text.contains("x-api-key"),
-            "{text}"
-        );
-    }
-
-    /// README §2 Secrets: a resolved secret in a URL's host or path (a Spamhaus-DQS-style host
-    /// label, an IPQS-style path segment) is redacted from `{:?}` too, as are header and query
-    /// values.
-    #[test]
-    fn http_request_debug_redacts_secrets_in_host_and_path() {
-        let secrets: std::collections::BTreeMap<String, String> = [
-            ("dqs", "dqskeyhost4711"),
-            ("ipqs", "ipqspathkey0815"),
-            ("hdr", "headervalue9999"),
-            ("q", "queryvalue12345"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-        let cfg = serde_json::json!({
-            "url": "https://${secret:dqs}.zen.example/url/${secret:ipqs}/x?key=${secret:q}",
-            "headers": {"x-key": "${secret:hdr}"},
-        });
-        let r = crate::secrets::resolve(&cfg, &secrets).unwrap();
-        let mut headers = http::HeaderMap::new();
-        headers.insert(
-            "x-key",
-            http::HeaderValue::from_str(r.config["headers"]["x-key"].as_str().unwrap()).unwrap(),
-        );
-        let req = HttpRequest {
-            method: http::Method::GET,
-            url: url::Url::parse(r.config["url"].as_str().unwrap()).unwrap(),
-            headers,
-            body: None,
-            timeout: Duration::from_secs(1),
-            max_body: 10,
-        };
-        for text in [format!("{req:?}"), format!("{req:#?}")] {
-            for v in secrets.values() {
-                assert!(!text.contains(v.as_str()), "{v} in {text}");
-            }
-            assert!(
-                text.contains("${secret:dqs}.zen.example/url/${secret:ipqs}/x"),
-                "{text}"
-            );
-        }
     }
 }

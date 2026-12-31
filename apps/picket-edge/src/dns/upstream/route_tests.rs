@@ -869,10 +869,10 @@ async fn an_http_providers_routed_dns_group_fails_with_its_proxy_offline() {
     let client = crate::dns::http_client::EdgeHttpClient::with_trust_store(names, None, false, None)
         .routed(None, Some("names"));
     let req = picket_lookup::HttpRequest {
-        method: http::Method::GET,
-        url: url::Url::parse("https://api.other.example/v1/x").unwrap(),
-        headers: http::HeaderMap::new(),
-        body: None,
+        request: picket_lookup::Request::new(
+            http::Method::GET,
+            url::Url::parse("https://api.other.example/v1/x").unwrap(),
+        ),
         timeout: Duration::from_secs(30),
         max_body: 1 << 16,
     };
@@ -905,17 +905,15 @@ async fn an_http_providers_deadline_covers_finding_its_address() {
     let client = crate::dns::http_client::EdgeHttpClient::with_trust_store(names, None, false, None)
         .routed(None, Some("names"));
     let req = picket_lookup::HttpRequest {
-        method: http::Method::GET,
-        url: url::Url::parse("https://api.example/v1/x").unwrap(),
-        headers: http::HeaderMap::new(),
-        body: None,
+        request: picket_lookup::Request::new(
+            http::Method::GET,
+            url::Url::parse("https://api.example/v1/x").unwrap(),
+        ),
         timeout: Duration::from_millis(100),
         max_body: 1 << 16,
     };
-    assert_eq!(
-        client.send(req).await.unwrap_err(),
-        picket_lookup::HttpError::Timeout
-    );
+    let e = client.send(req).await.unwrap_err();
+    assert!(matches!(e, picket_lookup::HttpError::Timeout(_)), "{e:?}");
 }
 
 /// A listener that passes each connection on to `to` once `gate` has a permit.

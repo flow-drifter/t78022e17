@@ -36,9 +36,10 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use http::header::{ACCEPT, RETRY_AFTER};
-use http::{HeaderMap, HeaderName, HeaderValue};
+use http::{HeaderName, HeaderValue};
 use jiff::Timestamp;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use picket_provider_sdk::http::{Header, Request};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -152,7 +153,7 @@ impl std::fmt::Debug for RawConfig {
 pub struct Config {
     method: Method,
     url: String,
-    headers: Arc<HeaderMap>,
+    headers: Arc<Vec<Header>>,
     block_if: Option<Condition>,
     clean_if: Option<Condition>,
     /// A Block's reason: the path and the `block_if` text.
@@ -166,7 +167,10 @@ impl std::fmt::Debug for Config {
             f.debug_struct("Config")
                 .field("method", &self.method)
                 .field("url", &template_for_logs(&self.url))
-                .field("headers", &picket_provider_sdk::header_names(&self.headers))
+                .field(
+                    "headers",
+                    &self.headers.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
+                )
                 .field("block_if", &self.block_if)
                 .field("clean_if", &self.clean_if)
                 .finish_non_exhaustive()
@@ -224,7 +228,7 @@ impl TryFrom<RawConfig> for Config {
         if raw.headers.len() > MAX_HEADERS {
             return Err(err(format!("headers: at most {MAX_HEADERS}")));
         }
-        let mut headers = HeaderMap::new();
+        let mut headers = Vec::new();
         for (k, v) in &raw.headers {
             let name = HeaderName::from_bytes(k.as_bytes())
                 .map_err(|_| err(format!("headers: invalid header name {:?}", cut(k, 64))))?;
@@ -238,10 +242,10 @@ impl TryFrom<RawConfig> for Config {
             }
             let value = HeaderValue::from_str(v)
                 .map_err(|_| err(format!("headers: {name}: invalid value (control characters?)")))?;
-            headers.append(name, value);
+            headers.push(Header::new(name, value));
         }
-        if !headers.contains_key(ACCEPT) {
-            headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        if !headers.iter().any(|h: &Header| h.name == ACCEPT) {
+            headers.push(Header::new(ACCEPT, HeaderValue::from_static("application/json")));
         }
         let path = JsonPath::parse(&raw.verdict.path).map_err(|e| err(format!("verdict.path: {e}")))?;
         let parse = |field: &str, s: &Option<String>| -> Result<Option<Condition>, ConfigError> {
@@ -343,14 +347,14 @@ impl Config {
 
     /// The request for a name.
     pub fn request(&self, name: &str) -> Result<HttpRequest, LookupError> {
+        let method = match self.method {
+            Method::Get => http::Method::GET,
+            Method::Post => http::Method::POST,
+        };
+        let mut request = Request::new(method, self.url_for(name)?);
+        request.headers.clone_from(&self.headers);
         Ok(HttpRequest {
-            method: match self.method {
-                Method::Get => http::Method::GET,
-                Method::Post => http::Method::POST,
-            },
-            url: self.url_for(name)?,
-            headers: (*self.headers).clone(),
-            body: None,
+            request,
             timeout: REQUEST_TIMEOUT,
             max_body: MAX_BODY,
         })
@@ -376,14 +380,6 @@ impl Config {
     }
 }
 
-/// Whether the body has a content coding that the client didn't undo.
-fn is_encoded(headers: &http::HeaderMap) -> bool {
-    headers
-        .get_all(http::header::CONTENT_ENCODING)
-        .iter()
-        .any(|coding| !coding.as_bytes().trim_ascii().eq_ignore_ascii_case(b"identity"))
-}
-
 /// Maps a response (or the failure to get one) to the module's result, per the status table.
 pub fn interpret(
     cfg: &Config,
@@ -407,7 +403,7 @@ pub fn interpret(
             .get(RETRY_AFTER)
             .and_then(|v| retry_after::parse(v.as_bytes(), now))
     };
-    match r.status {
+    match r.status.as_u16() {
         200 => {
             if r.body.len() > MAX_BODY {
                 return Err(LookupError::Failed(anyhow!(
@@ -415,7 +411,7 @@ pub fn interpret(
                 )));
             }
             let doc: Value = serde_json::from_slice(&r.body).map_err(|_| {
-                LookupError::Failed(if is_encoded(&r.headers) {
+                LookupError::Failed(if r.is_encoded() {
                     anyhow!("HTTP 200 with a compressed body, which wasn't asked for")
                 } else {
                     anyhow!("HTTP 200 with a body that isn't JSON")
@@ -438,7 +434,7 @@ pub fn interpret(
             }),
             None => Err(LookupError::Failed(anyhow!("HTTP 503"))),
         },
-        500..=599 => Err(LookupError::Failed(anyhow!("HTTP {}", r.status))),
+        500..=599 => Err(LookupError::Failed(anyhow!("HTTP {}", r.status.as_u16()))),
         s => Err(LookupError::Other(anyhow!("unexpected HTTP status {s}"))),
     }
 }

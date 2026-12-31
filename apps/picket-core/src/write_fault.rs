@@ -273,7 +273,7 @@ mod tests {
         // Wrapped as the writers of the database, the feed stores and an upload's file do.
         let full = || io::Error::from(rustix::io::Errno::NOSPC);
         let core: CoreError = anyhow::Error::new(full()).into();
-        let staged = crate::modules::download::client::HttpError::Staging("write", full());
+        let staged = crate::modules::download::client::HttpError::Staging("write".into(), full());
         for e in [core.into(), StoreError::Io(full()).into(), staged.into()] {
             assert_eq!(WriteFault::of(&e), Some(WriteFault::Full), "{e:?}");
         }

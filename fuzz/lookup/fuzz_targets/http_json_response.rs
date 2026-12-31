@@ -5,10 +5,11 @@
 
 use std::sync::LazyLock;
 
-use http::{HeaderMap, HeaderName, HeaderValue};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use libfuzzer_sys::fuzz_target;
 use picket_lookup_fuzz::split;
 use picket_lookup_http_json::{Config, interpret};
+use picket_provider_sdk::http::Head;
 use picket_provider_sdk::lookup::{HttpResponse, LookupError, Verdict};
 use serde_json::json;
 
@@ -35,6 +36,9 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
     let status = u16::from_be_bytes([data[0], data[1]]) % 1000;
+    let Ok(code) = StatusCode::from_u16(status) else {
+        return;
+    };
     let cfg = &CONFIGS[data[2] as usize % CONFIGS.len()];
     let (head, body) = split(&data[3..]);
     let mut headers = HeaderMap::new();
@@ -49,9 +53,11 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     let resp = HttpResponse {
-        status,
-        headers,
-        body: body.to_vec(),
+        head: Head {
+            status: code,
+            headers,
+        },
+        body: body.to_vec().into(),
     };
     let now = jiff::Timestamp::from_second(1_800_000_000).unwrap();
     let r = interpret(cfg, Ok(resp), now);

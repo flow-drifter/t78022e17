@@ -13,6 +13,7 @@ use serde_json::Value;
 use super::ctx::{Ctx, NewFiles, Place, SourceFile, StagedFile, SyncStageWriter};
 use super::http::{HttpError, Resp};
 use super::{ChangeTime, CheckError, CheckOutcome, FileCheck, LastRun, OverDownloadLimit};
+use crate::http::HttpError as Fault;
 
 /// The catalogue file name used when a standalone gzip stream decompresses to a single file.
 pub const SINGLE_FILE: &str = "response";
@@ -1034,8 +1035,8 @@ pub async fn download(
         Ok(())
     };
     match ctx.download_checked(resp, limits.compressed_bytes, each).await {
-        Err(HttpError::TooLarge(limit)) => {
-            Err(HttpError::Refused(compressed_too_large(limit).to_string()).into())
+        Err(HttpError::Http(Fault::TooLarge(limit))) => {
+            Err(Fault::Refused(compressed_too_large(limit).to_string()).into())
         }
         other => Ok(other?),
     }

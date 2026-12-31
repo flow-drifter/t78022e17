@@ -220,6 +220,38 @@ secrets. For a module that implements `Default`, one call registers it, under it
 lookups.register_module::<MyLookup>()?;
 ```
 
+A lookup sends an `HttpRequest`: a `Request` and the bounds of the exchange. The answer is an
+`HttpResponse`: a `Head` and the whole body.
+
+```rust
+let failed = |e: HttpError| match e {
+    HttpError::RouteUnavailable(why) => LookupError::RouteUnavailable(why),
+    // Nothing went out: that says nothing about the provider's health.
+    e @ HttpError::Refused(_) => LookupError::Other(e.into()),
+    e => LookupError::Failed(e.into()),
+};
+let request = Request::new(Method::GET, url)
+    .credential("x-api-key", &cfg.key)
+    .map_err(failed)?;
+let resp = ctx
+    .http()
+    .send(HttpRequest { request, timeout, max_body })
+    .await
+    .map_err(failed)?;
+if resp.status != 200 { /* … */ }
+```
+
+The body is as the server sent it when `resp.is_encoded()` says so: the client decodes only what it asked
+for. Look at the status first, as an error answer means the same with any body.
+
+## HTTP types
+
+`picket_provider_sdk::http` holds what both kinds of module share: `Request` (method, URL, headers,
+body), `Header`, `Head` (status and headers of an answer) and `HttpError`. A header added with
+`credential` never crosses a redirect, and no `Debug` output shows a header's value. A download's `Req` and `Resp` and a
+lookup's `HttpRequest` and `HttpResponse` contain them and read like them (`resp.status`). A download can also fail
+in ways of its own, so `download::HttpError` wraps the shared one in its `Http` variant.
+
 ## Testing with the testkit
 
 The `testkit` feature has a scripted HTTPS server with request capture

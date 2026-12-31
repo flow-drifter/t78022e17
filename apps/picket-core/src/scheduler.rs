@@ -2301,9 +2301,8 @@ mod tests {
                 Ok(bytes::Bytes::from_static(b"a.example\n"))
             });
             Ok(picket_download::Resp {
-                status: http::StatusCode::OK,
-                headers: Default::default(),
-                url: req.url,
+                head: Default::default(),
+                url: req.request.url,
                 redirects: 0,
                 body: Box::pin(body),
             })

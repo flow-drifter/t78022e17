@@ -1,6 +1,6 @@
 //! A custom provider that accepts up to 20 names in one GET.
 use super::*;
-use crate::{BatchSettings, HttpRequest, NoDnsClient};
+use crate::{BatchSettings, HttpRequest, NoDnsClient, Request};
 use picket_provider_sdk::testkit::{MockHttp, connections};
 
 struct Bulk;
@@ -34,12 +34,12 @@ impl LookupModule for Bulk {
         names: &[&str],
     ) -> Result<BTreeMap<String, Answer>, LookupError> {
         let req = HttpRequest {
-            method: "GET".parse().unwrap(),
-            url: format!("https://lookup.example/check?names={}", names.join(","))
-                .parse()
-                .unwrap(),
-            headers: Default::default(),
-            body: None,
+            request: Request::new(
+                "GET".parse().unwrap(),
+                format!("https://lookup.example/check?names={}", names.join(","))
+                    .parse()
+                    .unwrap(),
+            ),
             timeout: Duration::from_secs(1),
             max_body: 4096,
         };

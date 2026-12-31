@@ -230,7 +230,8 @@ async fn secrets_resolved_before_the_call() {
         SyncResult::Verdict { .. }
     ));
     let sent = http.sent();
-    assert_eq!(sent[0].headers["authorization"], "Bearer s3cr3t-token");
+    assert_eq!(sent[0].headers[0].name, "authorization");
+    assert_eq!(sent[0].headers[0].value, "Bearer s3cr3t-token");
 }
 
 /// A transport error quoting the request (as some clients do) reaches no one with the secret.
@@ -240,7 +241,7 @@ async fn secret_values_redacted_from_errors() {
         Err(HttpError::Transport(format!(
             "error sending {} with {:?}",
             req.url,
-            req.headers.get("authorization")
+            req.headers[0].value.to_str()
         )))
     });
     let c = client(http, no_cache());
