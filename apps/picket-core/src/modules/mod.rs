@@ -2,6 +2,7 @@
 pub mod download;
 pub mod lookup;
 pub mod plugins;
+pub mod programs;
 
 use std::sync::{Arc, OnceLock};
 

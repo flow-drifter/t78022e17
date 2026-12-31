@@ -132,6 +132,16 @@ impl Plugin {
         }
     }
 
+    /// The same plugin without its program, for the reason `why`: it answers for the stored configurations.
+    pub fn without_program(&self, why: String) -> Self {
+        let answers = self.answers.read().unwrap_or_else(PoisonError::into_inner);
+        let stored = answers.stored.iter().map(|(config, d)| ConfigDescription {
+            config: config.clone(),
+            ..d.as_ref().clone()
+        });
+        Self::new(self.identity.clone(), self.module.clone(), stored, Err(why))
+    }
+
     pub fn identity(&self) -> &str {
         &self.identity
     }

@@ -190,7 +190,9 @@ async fn install(c: &Core, identity: &'static str, build: &Arc<Build>) {
         .db
         .write(move |db| {
             db.execute(
-                "INSERT INTO plugins(module, identity, description_json) VALUES ('sample', ?1, ?2)
+                "INSERT INTO plugins(module, identity, description_json, version, protocol, file_name, size,
+                    uploaded_at, core_release)
+                 VALUES ('sample', ?1, ?2, '1.0.0', 1, 'sample', 1, '2026-01-01T00:00:00Z', '1.0.4')
                  ON CONFLICT(module) DO UPDATE SET identity = excluded.identity",
                 [identity, &description],
             )?;
@@ -344,7 +346,10 @@ async fn a_provider_waits_for_its_plugin_and_keeps_all_that_is_stored() {
     assert_eq!(stored(&c).await, before, "after a start without the plugin");
     gives(&c, "list", "one.example").await;
     let status = get(&c, "/feed-providers/list/status").await;
-    assert_eq!(status["waiting"], "the plugin \"sample\" isn't there");
+    assert_eq!(
+        status["waiting"],
+        "the plugin \"sample\" can't run: the plugin's file isn't there (version 1.0.0, sample)"
+    );
     assert_eq!(status["next_check"], Value::Null);
     let modules = get(&c, "/download-modules").await;
     let sample = modules
@@ -666,7 +671,7 @@ async fn damaged_answers_make_the_plugin_wait_and_nothing_else() {
     let status = get(&c, "/feed-providers/list/status").await;
     assert_eq!(
         status["waiting"],
-        "what core stored of the plugin \"sample\" is damaged"
+        "what core stored of the plugin \"sample\" is damaged: upload it again"
     );
     assert_eq!(read(&c, config).await, before);
     // Not even the setting's default is known now, and what is stored isn't even UTF-8.

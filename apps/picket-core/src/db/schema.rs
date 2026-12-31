@@ -916,10 +916,21 @@ CREATE TABLE feed_providers (
 -- identity: which build of the program this is; description_json: what it says of itself (the
 -- SDK's ModuleDescription). A row stays while a provider names the module: it says that the module
 -- is a plugin, whether or not the program is there.
+-- The program is the file plugins/<identity>, the BLAKE3 of its content (modules::programs). kind:
+-- 'download'. protocol: the one it was built for. core_release: the release it was uploaded on.
+-- removed: somebody removed the program, and providers still name the module.
 CREATE TABLE plugins (
     module TEXT PRIMARY KEY,
+    kind TEXT NOT NULL DEFAULT 'download',
     identity TEXT NOT NULL,
-    description_json TEXT NOT NULL
+    description_json TEXT NOT NULL,
+    version TEXT NOT NULL,
+    protocol INTEGER NOT NULL,
+    file_name TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    uploaded_at TEXT NOT NULL,
+    core_release TEXT NOT NULL,
+    removed INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 -- provider_id and file are null for a manual feed (feeds.md §1); a provider's feeds name

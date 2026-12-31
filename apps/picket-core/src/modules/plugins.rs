@@ -5,45 +5,113 @@
 //! provider's row has what the plugin said of the provider's configuration, and which build said it. So
 //! core starts, checks a backup and saves other objects without the program.
 
+use std::sync::Arc;
+
 use anyhow::Result;
-use picket_download::{ConfigDescription, DownloadModule, FeedFormat, ModuleDescription, Plugin, plugin};
+use picket_download::{
+    ConfigDescription, DownloadModule, FeedFormat, ModuleDescription, Plugin, Runner, plugin,
+};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{Value, json};
 
 use super::Catalogues;
+use super::programs::Programs;
 use crate::config::model::{FeedProviderDef, Model};
 use crate::config::validate::{Issue, Severity};
 use crate::error::{CoreError, CoreResult};
 
-/// `modules` and a stand-in for each plugin that `conn` knows. None runs: each waits for its program,
-/// and so do its providers. What can't be read there makes only that plugin wait.
-pub fn with_stored(conn: &Connection, modules: &Catalogues) -> Result<Catalogues> {
-    let out = modules.as_of_now();
-    let mut st = conn.prepare("SELECT module, identity, description_json FROM plugins")?;
-    let rows: Vec<(String, String, Vec<u8>)> = st
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, bytes(r, 2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    for (module, identity, description) in rows {
-        let described = serde_json::from_slice::<ModuleDescription>(&description)
-            .map_err(|e| e.to_string())
-            .and_then(|d| plugin::check_module(&d).map(|()| d))
+/// A plugin as `core.db` has it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub module: String,
+    /// The BLAKE3 of the program's file.
+    pub identity: String,
+    /// `None` when it is damaged.
+    pub description: Option<ModuleDescription>,
+    pub version: String,
+    pub protocol: u32,
+    /// The name of the file that was uploaded.
+    pub file_name: String,
+    pub size: u64,
+    pub uploaded_at: String,
+    pub core_release: String,
+    pub removed: bool,
+}
+
+pub fn rows(conn: &Connection) -> Result<Vec<Row>> {
+    let mut st = conn.prepare(
+        "SELECT module, identity, description_json, version, protocol, file_name, size, uploaded_at,
+            core_release, removed FROM plugins ORDER BY module",
+    )?;
+    let rows = st.query_map([], |r| {
+        let module: String = r.get(0)?;
+        let description = serde_json::from_slice::<ModuleDescription>(&bytes(r, 2)?)
             .ok()
-            .filter(|d| d.id == module);
-        let formats = described.as_ref().map_or(&[][..], |d| &d.formats);
-        let (answers, whole) = answers(conn, &module, &identity, formats)?;
-        let why = if described.is_some() && whole {
-            format!("the plugin {module:?} isn't there")
-        } else {
+            .filter(|d| plugin::check_module(d).is_ok() && d.id == module);
+        Ok(Row {
+            module,
+            identity: r.get(1)?,
+            description,
+            version: r.get(3)?,
+            protocol: r.get(4)?,
+            file_name: r.get(5)?,
+            size: crate::util::nonneg(r.get(6)?),
+            uploaded_at: r.get(7)?,
+            core_release: r.get(8)?,
+            removed: r.get(9)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// `modules` and the plugins that `conn` knows. Those whose file `programs` has can run; nothing is
+/// started here. The others wait, and so do their providers. What can't be read makes only that plugin
+/// wait. An offline command has no `programs`: it runs none.
+pub fn with_stored(
+    conn: &Connection,
+    modules: &Catalogues,
+    programs: Option<&Programs>,
+) -> Result<Catalogues> {
+    let out = modules.as_of_now();
+    for row in rows(conn)? {
+        let Row { module, identity, .. } = &row;
+        let formats = row.description.as_ref().map_or(&[][..], |d| &d.formats);
+        let (answers, whole) = answers(conn, module, identity, formats)?;
+        let runner = if row.description.is_none() || !whole {
             tracing::warn!(module, "what core stored of a plugin is damaged");
-            format!("what core stored of the plugin {module:?} is damaged")
+            Err(format!(
+                "what core stored of the plugin {module:?} is damaged: upload it again"
+            ))
+        } else {
+            find(&row, programs)
         };
-        let described = described.unwrap_or_else(|| undescribed(&module));
-        let stand_in = Plugin::new(identity, described, answers, Err(why));
-        if let Err(error) = out.downloads.set_plugin(std::sync::Arc::new(stand_in)) {
+        let described = row.description.clone().unwrap_or_else(|| undescribed(module));
+        let plugin = Plugin::new(identity.clone(), described, answers, runner);
+        if let Err(error) = out.downloads.set_plugin(Arc::new(plugin)) {
             tracing::warn!(module, error, "a stored plugin is left out");
         }
     }
     Ok(out)
+}
+
+fn find(row: &Row, programs: Option<&Programs>) -> Result<Arc<dyn Runner>, String> {
+    let module = &row.module;
+    if row.removed {
+        return Err(removed(module));
+    }
+    let programs = programs.ok_or_else(|| format!("the plugin {module:?} doesn't run here"))?;
+    match programs.find(&row.identity, row.protocol) {
+        Ok(program) => Ok(program),
+        Err(why) => Err(format!(
+            "the plugin {module:?} can't run: {why} (version {}, {})",
+            row.version, row.file_name
+        )),
+    }
+}
+
+/// Why the providers of a removed plugin wait.
+pub fn removed(module: &str) -> String {
+    format!("the plugin {module:?} was removed")
 }
 
 /// A column's text as it is: SQLite keeps text that isn't UTF-8 too.
