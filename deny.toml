@@ -65,7 +65,7 @@ deny = [
     { crate = "picket-helper-api", wrappers = ["picket-api", "picket-edge-helper"], reason = "#323: host crate; modules use picket-provider-sdk" },
     { crate = "picket-rules", wrappers = ["picket-bundle", "picket-core", "picket-edge", "picket-provider-run"], reason = "#323: host crate; modules use picket-provider-sdk" },
     { crate = "picket-schedule", wrappers = ["picket-core"], reason = "#323: host crate; modules use picket-provider-sdk" },
-    { crate = "picket-core", wrappers = ["picket-core", "picket-provider-run"], reason = "#323: the core application; #324: the runner runs modules on its services" },
+    { crate = "picket-core", wrappers = ["picket-core", "picket-plugin-tests", "picket-provider-run"], reason = "#323: the core application; #324: the runner runs modules on its services; the plugin tests upload to it" },
     { crate = "picket-edge", wrappers = ["picket-core", "picket-edge"], reason = "#323: the edge application" },
     { crate = "picket-bundle", wrappers = ["picket-bundle", "picket-core", "picket-edge"], reason = "#323: host crate; modules use picket-provider-sdk" },
     { crate = "picket-release", wrappers = ["picket-core", "picket-edge", "picket-edge-update"], reason = "#323: host crate; modules use picket-provider-sdk" },
