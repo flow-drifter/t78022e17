@@ -61,7 +61,7 @@ function setUp(config: Record<string, unknown>, put: () => unknown = () => ({ id
 
 const save = () => fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
 const type = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
-const setting = (name: string) => screen.getByRole("group", { name: new RegExp(`^${name} · `) });
+const setting = (name: string) => screen.getByRole("group", { name: (found) => found.startsWith(`${name} · `) });
 
 describe("the settings of a plugin's provider", () => {
   it("stores each kind of setting, and keeps the stored ones that the schema doesn't know", async () => {
