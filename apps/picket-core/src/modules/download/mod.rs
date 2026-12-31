@@ -51,6 +51,23 @@ pub fn builtin() -> &'static Registry {
 mod tests {
     use super::*;
 
+    /// The console has to tell a setting that only a plugin knew from one of the module that the plugin replaces.
+    #[test]
+    fn the_uis_settings_of_each_module_are_the_codes() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ui/src/lib/built-in-settings.json");
+        let settings = |id: &String| {
+            let schema = builtin().get(id).unwrap().config_schema().to_value();
+            let settings = schema["properties"].as_object().unwrap().keys();
+            settings.cloned().collect::<std::collections::BTreeSet<_>>()
+        };
+        let ids = builtin().ids();
+        let code: std::collections::BTreeMap<_, _> = ids.iter().map(|id| (id, settings(id))).collect();
+        let code = serde_json::to_string_pretty(&code).unwrap() + "\n";
+        let ui = std::fs::read_to_string(&path).unwrap_or_default();
+        assert_eq!(ui, code, "write this into ui/src/lib/built-in-settings.json");
+    }
+
     /// The directory name is the module id, and ids are unique; the `manual` module is gone
     /// (manual feeds have no provider).
     #[test]

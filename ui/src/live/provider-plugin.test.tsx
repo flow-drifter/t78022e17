@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { FeedProviderDef } from "@/api/types";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { areaOfKind } from "@/test/alerts";
+import builtInSettings from "@/lib/built-in-settings.json";
 import { chooseComboboxOption, makeProviderStatus, makeSecret } from "./provider-test-helpers";
 import { renderLive } from "./queries-test-helpers";
 
@@ -279,6 +280,48 @@ describe("a plugin in the place of a built-in module", () => {
     expect(screen.queryByRole("button", { name: "Remove Tags" })).toBeNull();
     save();
     await waitFor(() => expect(sent("PUT")[0]?.config).toEqual({ url: "https://lists.example/a" }));
+  });
+
+  it("shows a stored setting that the plugin no longer describes, and takes it out", async () => {
+    const config = { url: "https://lists.example/a", max_age: 5, old_name: { deep: [1] }, older: "${secret:list-key}" };
+    const { sent } = setUp(config, undefined, [
+      { path: "/download-modules", body: [{ ...http(null), extra_settings: ["max_age"], config_schema: { type: "object", properties: { url: SCHEMA.properties.url, max_age: SCHEMA.properties.max_age } } }] },
+      ...ofHttp(config),
+    ]);
+    renderLive("/feed-providers/threats/settings");
+    expect(await screen.findByText("Settings that this plugin doesn't describe")).toBeInTheDocument();
+    expect(screen.getByText('{"deep":[1]}')).toBeInTheDocument();
+    expect(document.body.innerHTML).not.toContain("${secret:");
+    expect(screen.getAllByRole("button", { name: /^Remove / }).map((b) => b.getAttribute("aria-label"))).toEqual(["Remove old_name", "Remove older"]);
+    fireEvent.click(screen.getByRole("button", { name: "Remove old_name" }));
+    expect(screen.queryByRole("button", { name: "Remove old_name" })).toBeNull();
+    save();
+    await waitFor(() => expect(sent("PUT")[0]?.config).toEqual({ url: "https://lists.example/a", max_age: 5, older: "${secret:list-key}" }));
+  });
+
+  it("brings a setting back when its removal is cancelled", async () => {
+    const config = { url: "https://lists.example/a", old_name: 1 };
+    setUp(config, undefined, [{ path: "/download-modules", body: [{ ...http(null), extra_settings: [] }] }, ...ofHttp(config)]);
+    renderLive("/feed-providers/threats/settings");
+    fireEvent.click(await screen.findByRole("button", { name: "Remove old_name" }));
+    // It was the only one.
+    expect(screen.queryByText("Settings that this plugin doesn't describe")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(await screen.findByRole("button", { name: "Remove old_name" })).toBeInTheDocument();
+  });
+
+  it.each(Object.entries<string[]>(builtInSettings))("lists only settings that the built-in module %s doesn't have", async (id, settings) => {
+    const config = { ...Object.fromEntries(settings.map((key) => [key, "any"])), old_name: "any" };
+    const provider = { ...stored(config), module: id };
+    setUp(config, undefined, [
+      { path: "/download-modules", body: [{ ...http(null), id, extra_settings: [], config_schema: { type: "object", properties: {} } }] },
+      { path: "/feed-providers", method: "GET", body: { items: [provider] } },
+      { path: "/feed-providers/threats/resolved", body: { stored: provider, effective: { ...provider, config: { ...config, inherited_only: 1 } }, inherited: { config: { inherited_only: 1 } }, provenance: {}, chain: [], revision: "r1" } },
+    ]);
+    renderLive("/feed-providers/threats/settings");
+    // Only the one that no module has.
+    const block = (await screen.findByText("Settings that this plugin doesn't describe")).closest("section")!;
+    expect(within(block).getAllByRole("button", { name: /^Remove / }).map((b) => b.getAttribute("aria-label"))).toEqual(["Remove old_name"]);
   });
 
   it("can be changed while neither of the two runs", async () => {
