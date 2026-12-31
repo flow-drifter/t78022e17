@@ -142,10 +142,7 @@ fn new_provider(
         }
         select::unique_id(&base, &|id| model.feed_providers.contains_key(id))
     });
-    let mut config = json!({"owner": url.owner, "repo": url.repo});
-    if let Some(branch) = &url.branch {
-        config["branch"] = json!(branch);
-    }
+    let config = config_of(url);
     Ok(FeedProviderDef {
         id,
         name: body.name.unwrap_or(repo),
@@ -156,6 +153,15 @@ fn new_provider(
         proxy: shared_proxy(candidates.iter())?.map(str::to_owned),
         ..Default::default()
     })
+}
+
+/// The repository of `url`, as a new provider sets it.
+fn config_of(url: &UrlFile) -> Value {
+    let mut config = json!({"owner": url.owner, "repo": url.repo});
+    if let Some(branch) = &url.branch {
+        config["branch"] = json!(branch);
+    }
+    config
 }
 
 pub(super) async fn add(
@@ -185,6 +191,8 @@ pub(super) async fn add(
         .filter(|p| p.proxy.is_none() && default.is_some())
         .map(|_| resolved.clone());
     let modules = s.config.modules.clone();
+    let new = json!({"id": "new", "name": "new", "module": "github", "config": config_of(&url)});
+    crate::config::feed_live::ask_about(&modules, &new).await;
     let clock = s.clock.clone();
     let mut added = s
         .config

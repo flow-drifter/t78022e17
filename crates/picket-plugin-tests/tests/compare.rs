@@ -55,9 +55,10 @@ fn step(config: Value, files: &[&'static str]) -> Step {
     }
 }
 
-/// Runs the steps, each from what the one before left, and writes down all that a host sees.
+/// Runs the steps, each from what the one before left, and writes down all that a host sees. Several
+/// `modules` take turns.
 async fn run(
-    module: &dyn DownloadModule,
+    modules: &[&dyn DownloadModule],
     hosts: &[&str],
     answer: impl Fn(&Seen, usize) -> Reply + Send + Sync + 'static,
     steps: &[Step],
@@ -83,7 +84,7 @@ async fn run(
             last: last.get(*f).cloned(),
         };
         let feeds: Vec<FileCheck> = step.files.iter().map(file).collect();
-        let check = module
+        let check = modules[n % modules.len()]
             .check(&ctx, &step.config, state.as_ref(), &feeds, &step.select)
             .await;
         let mut requests: Vec<String> = server.seen().iter().map(|s| format!("{n} {s:?}")).collect();
@@ -136,7 +137,16 @@ async fn run(
                     last.insert(file, run);
                     line
                 }
-                Ok(same) => format!("{n} {file} {same:?}"),
+                Ok(same) => {
+                    let line = format!("{n} {file} {same:?}");
+                    // Core stores it too.
+                    if let CheckOutcome::Unchanged { state: Some(state), .. } = same
+                        && let Some(last) = last.get_mut(&file)
+                    {
+                        last.state = state;
+                    }
+                    line
+                }
             });
         }
         clock.advance(Duration::from_secs(3600));
@@ -144,7 +154,8 @@ async fn run(
     log
 }
 
-/// Both ways see and give the same. Returns it, for the test to look at what it covers.
+/// Both ways see and give the same, also if they take turns: a plugin that replaces a built-in module goes on
+/// from what that one left, and the other way round. Returns it, for the test to look at what it covers.
 async fn same(
     linked: &dyn DownloadModule,
     hosts: &[&str],
@@ -157,14 +168,15 @@ async fn same(
         let described = plugin.described(&step.config).map(Arc::unwrap_or_clone);
         assert_eq!(described, ConfigDescription::of(linked, &step.config).ok());
     }
-    let (a, b) = tokio::join!(
-        run(linked, hosts, answer.clone(), steps),
-        run(&plugin, hosts, answer, steps)
-    );
-    for (a, b) in a.iter().zip(&b) {
-        assert_eq!(a, b);
+    let orders: [&[&dyn DownloadModule]; 4] = [&[linked], &[&plugin], &[linked, &plugin], &[&plugin, linked]];
+    let run = |order| run(order, hosts, answer.clone(), steps);
+    let (a, b, c, d) = tokio::join!(run(orders[0]), run(orders[1]), run(orders[2]), run(orders[3]));
+    for other in [b, c, d] {
+        for (a, b) in a.iter().zip(&other) {
+            assert_eq!(a, b);
+        }
+        assert_eq!(a.len(), other.len());
     }
-    assert_eq!(a.len(), b.len());
     a.join("\n")
 }
 

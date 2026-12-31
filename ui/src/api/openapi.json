@@ -9663,6 +9663,50 @@
           }
         ]
       },
+      "GoBack": {
+        "description": "What going back to the built-in module does.",
+        "properties": {
+          "changed": {
+            "items": {
+              "$ref": "#/components/schemas/Changed"
+            },
+            "type": "array"
+          },
+          "moved": {
+            "description": "Those that read from another host then. What `secrets` names can go there.",
+            "items": {
+              "$ref": "#/components/schemas/Moved"
+            },
+            "type": "array"
+          },
+          "providers": {
+            "description": "The providers that use the module.",
+            "items": {
+              "$ref": "#/components/schemas/Named"
+            },
+            "type": "array"
+          },
+          "refused": {
+            "description": "Those whose settings the built-in module refuses: as long as there is one, there is no way back.",
+            "items": {
+              "$ref": "#/components/schemas/Said"
+            },
+            "type": "array"
+          },
+          "version": {
+            "description": "Core's release, which is the built-in module's version.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "providers",
+          "changed",
+          "moved",
+          "refused"
+        ],
+        "type": "object"
+      },
       "GoverningProfile": {
         "description": "One governing profile evaluated for a temporary allow request.",
         "properties": {
@@ -15330,11 +15374,22 @@
       "ModuleInfo": {
         "description": "A download module and its config form (`GET download-modules`).",
         "properties": {
+          "built_in": {
+            "description": "Picket has a module of this name itself. With `plugin`, a plugin is in its place.",
+            "type": "boolean"
+          },
           "config_schema": {
             "description": "The `Config` JSON Schema (the UI renders the provider form from it)."
           },
           "default_feed": {
             "description": "The settings a file's feed takes by default (a new provider's one file, Add as feed, a new\n`files` entry): `alphamountain_threat_1000` and `misp` use `plain`, `emerging_threats` uses\n`suricata`, else `adblock`."
+          },
+          "extra_settings": {
+            "description": "The settings that only this plugin has, and not the built-in module in whose place it is. As long as a\nprovider sets one, there is no way back.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "fixed_file": {
             "description": "Each provider's one file, for a module whose providers have exactly one (`http`'s\n`response`): a new provider's `files` entry names it with its feed's settings.",
@@ -15372,6 +15427,8 @@
         "required": [
           "id",
           "plugin",
+          "built_in",
+          "extra_settings",
           "lists_files",
           "default_feed",
           "formats",
@@ -17234,6 +17291,13 @@
       "PluginView": {
         "description": "A plugin.",
         "properties": {
+          "built_in": {
+            "description": "Core's release, if Picket has a module of this name itself: removing the plugin goes back to that.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "file_name": {
             "description": "The name of the file that was uploaded.",
             "type": "string"
@@ -17266,6 +17330,10 @@
             "description": "Its program was removed. It is listed while a provider names the module.",
             "type": "boolean"
           },
+          "set_aside": {
+            "description": "The built-in module runs, because the plugin's file couldn't be read when Core started.",
+            "type": "boolean"
+          },
           "size": {
             "format": "uint64",
             "minimum": 0,
@@ -17292,6 +17360,7 @@
           "file_name",
           "size",
           "uploaded_at",
+          "set_aside",
           "removed",
           "providers"
         ],
@@ -20717,7 +20786,7 @@
           },
           "providers": {
             "default": [],
-            "description": "The ids of the providers that the person was told of: they wait from then on. Another one that uses\nthe plugin stops the removal.",
+            "description": "The ids of the providers that the person was told of. Another one stops the removal. They wait from then\non; if the module is built in too, they are those whose secrets go to another host.",
             "items": {
               "type": "string"
             },
@@ -24790,6 +24859,13 @@
             "description": "This very file is installed and runs: there is nothing to do, and the permit is used up.",
             "type": "boolean"
           },
+          "built_in": {
+            "description": "Core's release, if Picket has a module of this name itself: the plugin takes its place.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "changed": {
             "description": "Those that get other settings, as its defaults differ. They are checked again at once.",
             "items": {
@@ -24818,7 +24894,7 @@
             "type": "array"
           },
           "older": {
-            "description": "It has a lower version than the one it replaces.",
+            "description": "It has a lower version than the one that runs now.",
             "type": "boolean"
           },
           "providers": {
@@ -28301,6 +28377,7 @@
                 "release_invalid",
                 "feed_provider_down",
                 "plugin_uploaded",
+                "built_in_module",
                 "plugin_missing",
                 "feed_down",
                 "feed_files_failing",
@@ -38839,7 +38916,7 @@
                 }
               }
             },
-            "description": "`plugin_refuses`: it refuses the settings of a provider that changed since. `configuration_changed`: the configuration kept changing. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`plugin_refuses`: it refuses the settings of a provider that changed since. `configuration_changed`: the configuration kept changing, or the secrets of a provider would go to another host now, which the answer to the file didn't say. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -38959,7 +39036,7 @@
                 }
               }
             },
-            "description": "`in_use`: a provider that `providers` doesn't name uses it. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`in_use`: a provider that `providers` doesn't name uses it. Nothing changed. `built_in_refuses`: the built-in module refuses the settings of a provider, and why. `configuration_changed`: the secrets of a provider that `providers` doesn't name would go to another host. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "429": {
             "content": {
@@ -38995,7 +39072,51 @@
             "ui": []
           }
         ],
-        "summary": "Remove a plugin. The providers that use it keep their settings and feeds, and wait for it",
+        "summary": "Remove a plugin. The providers that use it keep their settings and feeds, and wait for it. If the module is built in too, that one runs again instead",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
+    "/api/ui/v1/plugins/{module}/built-in": {
+      "get": {
+        "operationId": "getPluginGoBack",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "module",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoBack"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "What going back to the built-in module of this name does",
         "tags": [
           "feeds"
         ]

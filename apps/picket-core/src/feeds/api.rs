@@ -1459,6 +1459,11 @@ pub struct ModuleInfo {
     pub id: String,
     /// True for a plugin: a module that isn't part of core but a program of its own.
     pub plugin: bool,
+    /// Picket has a module of this name itself. With `plugin`, a plugin is in its place.
+    pub built_in: bool,
+    /// The settings that only this plugin has, and not the built-in module in whose place it is. As long as a
+    /// provider sets one, there is no way back.
+    pub extra_settings: Vec<String>,
     /// Why the plugin can't run now. No provider can be added with it, and those that use it wait.
     pub waiting: Option<String>,
     /// `files` may hold globs: `check()` lists the provider's files.
@@ -1478,6 +1483,16 @@ pub struct ModuleInfo {
     pub config_schema: Value,
 }
 
+fn extra_settings(r: &picket_download::Registry, m: &dyn picket_download::DownloadModule) -> Vec<String> {
+    let keys = |m: &dyn picket_download::DownloadModule| -> std::collections::BTreeSet<String> {
+        let schema = m.config_schema().to_value();
+        let settings = schema.get("properties").and_then(Value::as_object);
+        settings.into_iter().flatten().map(|(k, _)| k.clone()).collect()
+    };
+    let own = r.built_in(m.id()).filter(|_| r.plugin(m.id()).is_some());
+    own.map_or_else(Vec::new, |own| keys(m).difference(&keys(own)).cloned().collect())
+}
+
 async fn download_modules(State(s): State<SharedState>) -> Json<Vec<ModuleInfo>> {
     let r = s.feeds.registry();
     Json(
@@ -1487,6 +1502,8 @@ async fn download_modules(State(s): State<SharedState>) -> Json<Vec<ModuleInfo>>
             .map(|m| ModuleInfo {
                 id: m.id().to_string(),
                 plugin: r.plugin(m.id()).is_some(),
+                built_in: r.has_built_in(m.id()),
+                extra_settings: extra_settings(r, m.as_ref()),
                 waiting: r.waiting(m.id()),
                 lists_files: m.lists_files(),
                 fixed_file: m.fixed_file().map(str::to_string),

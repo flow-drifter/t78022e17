@@ -191,7 +191,7 @@ fn validate_in(
     check_instance_and_keys(&data, &c, &manifest)?;
 
     // 5. The configuration.
-    let modules = crate::modules::plugins::with_stored(&c, modules, None)?;
+    let modules = crate::modules::plugins::with_stored(&c, modules, None, crate::clock::host_now())?;
     let (model, unreadable) =
         crate::config::unreadable::collect(|| crate::config::store::load_selected(&c, None, &modules));
     let model = model.map_err(|e| {

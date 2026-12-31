@@ -245,12 +245,12 @@ async fn open_after_recovery(
     let programs = crate::modules::programs::Programs::new(data_dir, clock.clone());
     let found = programs.clone();
     let modules = opts.modules.clone();
-    let modules = db
-        .read(move |c| crate::modules::plugins::with_stored(c, &modules, Some(&found)))
+    let now = clock.now();
+    let (modules, decisions) = db
+        .read(move |c| crate::modules::plugins::stored(c, &modules, Some(&found), now))
         .await
         .map_err(|e| failed(format!("cannot read the plugins from core.db: {e:#}")))?;
     let stored = modules.clone();
-    let now = clock.now();
     // Also where the start finishes a restore that an earlier release began.
     let changed_release = upgraded || at.other_release;
     // SQLite reports a failed read as damage too ("malformed"), so any error of the read is retried.
@@ -395,7 +395,7 @@ async fn open_after_recovery(
             data_dir: data_dir.to_path_buf(),
             marker,
             config,
-            plugins: crate::plugins::Plugins::new(opts.plugin_uploads, programs),
+            plugins: crate::plugins::Plugins::new(opts.plugin_uploads, programs, decisions),
             auth: crate::web::auth::AuthState::new(db.clone(), Some(alerts.clone()), clock.clone()),
             alerts,
             scheduler: Scheduler::new(),
@@ -467,6 +467,7 @@ pub async fn start_with(
     let state = confirm_install(state).await?;
     // Not before: a failed start may go back to an instance with other plugins.
     crate::plugins::clean(&state).await;
+    tokio::spawn(crate::plugins::switch::after_start(state.clone()));
     tracing::info!(
         version = picket_api::release_version(),
         fingerprint = %started.fingerprint,
@@ -544,15 +545,19 @@ async fn start_opened(
         tracing::info!(providers = ?refreshed, "lookup providers follow this release's defaults and presets");
     }
     // Feed providers and feeds (#70) the same way, with an edit's effects, before the feeds
-    // runtime reads them.
+    // runtime reads them. Built-in modules take over from plugins with their names first.
     let modules = state.config.modules.clone();
     let clock = state.clock.clone();
+    let (alerts, decisions) = (state.alerts.clone(), state.plugins.decisions());
     let refreshed = state
         .db
         .write(move |c| {
             let tx = c.transaction()?;
+            let changes = crate::modules::built_in::settle(&tx, &decisions, &alerts, clock.now())?;
             let changed = crate::config::store::refresh_feeds_effective(&tx, clock.now(), &modules)?;
             tx.commit()?;
+            alerts.committed(&changes);
+            alerts.announce(changes);
             Ok::<_, anyhow::Error>(changed)
         })
         .await

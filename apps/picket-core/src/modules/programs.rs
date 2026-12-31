@@ -73,6 +73,7 @@ impl Installed {
         tokio::task::spawn_blocking(move || check_file(&path, &identity))
             .await
             .map_err(|e| e.to_string())?
+            .map_err(|fault| fault.why)
     }
 
     fn noted<T, E: std::fmt::Display>(&self, r: Result<T, E>) -> Result<T, E> {
@@ -156,12 +157,33 @@ pub fn identity_of(path: &Path) -> std::io::Result<String> {
     }
 }
 
-fn check_file(path: &Path, identity: &str) -> Result<(), String> {
+/// Why a plugin can't run.
+#[derive(Clone, Debug)]
+pub struct Fault {
+    /// A sentence without its full stop.
+    pub why: String,
+    /// Its file is there, but can't be read now.
+    pub may_pass: bool,
+}
+
+impl Fault {
+    pub fn lasting(why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            may_pass: false,
+        }
+    }
+}
+
+fn check_file(path: &Path, identity: &str) -> Result<(), Fault> {
     match identity_of(path) {
         Ok(found) if found == identity => Ok(()),
-        Ok(_) => Err("the plugin's file is damaged".into()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Err("the plugin's file isn't there".into()),
-        Err(e) => Err(format!("the plugin's file can't be read: {e}")),
+        Ok(_) => Err(Fault::lasting("the plugin's file is damaged")),
+        Err(e) if e.kind() == ErrorKind::NotFound => Err(Fault::lasting("the plugin's file isn't there")),
+        Err(e) => Err(Fault {
+            why: format!("the plugin's file can't be read: {e}"),
+            may_pass: true,
+        }),
     }
 }
 
@@ -226,19 +248,19 @@ impl Programs {
         self.dir.join(if hash { identity } else { "unknown" })
     }
 
-    /// Whether the file of the build `identity` is there and whole, or a sentence that says why not.
-    pub fn check(&self, identity: &str) -> Result<(), String> {
+    /// Whether the file of the build `identity` is there and whole.
+    pub fn check(&self, identity: &str) -> Result<(), Fault> {
         check_file(&self.path(identity), identity)
     }
 
-    /// The file of the build `identity`, or a sentence that says why it can't run. Nothing is started.
-    pub fn find(&self, identity: &str, protocol: u32) -> Result<Arc<Installed>, String> {
+    /// The file of the build `identity`, or why it can't run. Nothing is started.
+    pub fn find(&self, identity: &str, protocol: u32) -> Result<Arc<Installed>, Fault> {
         self.check(identity)?;
         if protocol != PROTOCOL {
-            return Err(format!(
+            return Err(Fault::lasting(format!(
                 "the plugin was built for another Picket (protocol {protocol}, this one has {PROTOCOL}): build it again with the SDK of {} and upload it",
                 picket_api::release_version()
-            ));
+            )));
         }
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(self.installed(identity, &mut running))
@@ -379,7 +401,7 @@ mod tests {
         drop(new);
         programs.check(&identity).unwrap();
         drop(check);
-        assert!(programs.check(&identity).unwrap_err().contains("isn't there"));
+        assert!(programs.check(&identity).unwrap_err().why.contains("isn't there"));
     }
 
     #[test]
@@ -404,13 +426,14 @@ mod tests {
             programs
                 .find(&identity, PROTOCOL)
                 .unwrap_err()
+                .why
                 .contains("isn't there")
         );
         let installed = programs.adopt(&staged, &identity).unwrap();
         assert!(!staged.exists());
         programs.find(&identity, PROTOCOL).unwrap();
         let old = programs.find(&identity, PROTOCOL + 1).unwrap_err();
-        assert!(old.contains("build it again"), "{old}");
+        assert!(old.why.contains("build it again"), "{old:?}");
         std::fs::write(d.path().join(DIR).join("left"), "x").unwrap();
         programs.keep_only(std::slice::from_ref(&identity)).unwrap();
         assert_eq!(std::fs::read_dir(d.path().join(DIR)).unwrap().count(), 1);
@@ -423,6 +446,7 @@ mod tests {
             programs
                 .find(&identity, PROTOCOL)
                 .unwrap_err()
+                .why
                 .contains("damaged")
         );
     }

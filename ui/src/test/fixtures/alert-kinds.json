@@ -1816,6 +1816,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "built_in_module",
+  "title": "Built-in module or plugin",
+  "description": "At a start, Picket's own version of a module took the place of a plugin with the same name, or couldn't, so that the plugin stays.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised at a start, as one alert for each module."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "by_hand",
+   "condition": null,
+   "when": null
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "plugin_missing",
   "title": "Plugin can't run",
   "description": "Feed providers wait for a plugin that isn't there or doesn't work. Their feeds keep their last version.",

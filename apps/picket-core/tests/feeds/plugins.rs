@@ -669,10 +669,9 @@ async fn damaged_answers_make_the_plugin_wait_and_nothing_else() {
     })
     .await;
     let status = get(&c, "/feed-providers/list/status").await;
-    assert_eq!(
-        status["waiting"],
-        "what core stored of the plugin \"sample\" is damaged: upload it again"
-    );
+    // It has no file either, and that is what somebody can do something about.
+    let why = status["waiting"].as_str().unwrap();
+    assert!(why.contains("the plugin's file isn't there"), "{why}");
     assert_eq!(read(&c, config).await, before);
     // Not even the setting's default is known now, and what is stored isn't even UTF-8.
     let c = restarted(c, |dir| {

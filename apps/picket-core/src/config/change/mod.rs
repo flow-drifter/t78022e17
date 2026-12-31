@@ -73,6 +73,13 @@ impl Actor {
             ip: None,
         }
     }
+    /// Core itself.
+    pub fn system() -> Self {
+        Self {
+            source: "system".into(),
+            ip: None,
+        }
+    }
 }
 
 /// A change to one entity, with the body as the UI API takes it.
@@ -407,6 +414,11 @@ pub(crate) fn persist_feed_provider(
     let mut set_off = Vec::new();
     feed_provider::FeedProvider::persist(tx, now, before, after, id, &mut set_off)?;
     Ok(set_off)
+}
+
+/// Forgets what the provider's module remembered of it and of its feeds: the next check is a full one.
+pub(crate) fn check_in_full(tx: &Transaction<'_>, m: &Model, id: &str) -> Result<()> {
+    feed_provider::check_in_full(tx, m, id)
 }
 
 /// Writes the rows of an entity another change edited ([`Cascade::rewritten`]).

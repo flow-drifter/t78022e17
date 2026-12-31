@@ -1640,6 +1640,11 @@ async fn finish_feeds(
     let incomplete2 = incomplete.clone();
     let clock = state.clock.clone();
     let commit_alerts = alerts.clone();
+    let downloads = &state.config.modules.downloads;
+    let in_place_of = downloads
+        .plugin(&pdef.module)
+        .filter(|_| downloads.has_built_in(&pdef.module))
+        .map(|p| p.id().to_owned());
     let stored = state
         .config
         .change_when(
@@ -1731,7 +1736,8 @@ async fn finish_feeds(
                     } else {
                         format!("Feed provider {pname}: every check is failing")
                     },
-                    json!({"since": since.map(|s| crate::util::ts(&s)), "last_error": error_text}),
+                    json!({"since": since.map(|s| crate::util::ts(&s)), "last_error": error_text,
+                        "plugin_in_place_of": in_place_of}),
                 )
                 .feed_provider(p.clone());
                 let provider_down = alerts.condition_in(tx, &spec, since, threshold, now, &mut ch)?;
