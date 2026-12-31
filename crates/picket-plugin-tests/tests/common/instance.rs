@@ -259,7 +259,7 @@ pub async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
 pub fn provider(url: &str) -> Value {
     json!({
         "id": "list", "name": "The list", "module": "example_list", "enabled": true,
-        "config": {"url": url}, "trigger": {"kind": "cron", "cron": "0 0 1 1 *"},
+        "config": {"url": url}, "trigger": {"kind": "cron", "cron": picket_core::clock::far_away_schedule()},
         "files": [{"match": "domains.txt", "feed": {"format": "plain"}}]
     })
 }

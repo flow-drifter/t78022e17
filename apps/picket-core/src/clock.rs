@@ -342,6 +342,13 @@ pub fn host_now_ts() -> String {
     crate::util::ts(&host_now())
 }
 
+/// A cron schedule for tests in which nothing is due by itself: once a year, about half a year from now. A fixed
+/// date comes near once a year, and then such tests fail.
+pub fn far_away_schedule() -> String {
+    let month = (host_now().to_zoned_datetime(jiff::tz::TimeZone::UTC).month() + 5) % 12 + 1;
+    format!("0 0 1 {month} *")
+}
+
 /// Where [`ManualTime::instant`] stops when an advance went past what an `Instant` holds (about
 /// 30 years, as tokio's own far-future deadline).
 const FAR_FUTURE: Duration = Duration::from_secs(86_400 * 365 * 30);

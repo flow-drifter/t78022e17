@@ -10,7 +10,7 @@ use crate::common;
 use common::Core;
 use common::feeds::{check_provider, checks, config_seen, create_feed, ui, wait_until};
 use jiff::Timestamp;
-use picket_core::clock::ManualTime;
+use picket_core::clock::{ManualTime, far_away_schedule};
 use picket_download::{
     CheckError, CheckOutcome, Ctx, DownloadModule, FileCheck, Normalized, ProviderCheck, Req,
 };
@@ -134,7 +134,7 @@ fn url(path: &str) -> String {
     format!("https://{HOST}/{path}")
 }
 
-/// Saves the provider with `change` applied.
+/// Saves the provider with `change` made, and waits until its schedule and its checks follow it.
 async fn edit(c: &Core, id: &str, change: impl FnOnce(&mut Value)) {
     let path = format!("/feed-providers/{id}");
     let r = ui(c, Method::GET, &path).send().await.unwrap();
@@ -149,6 +149,8 @@ async fn edit(c: &Core, id: &str, change: impl FnOnce(&mut Value)) {
     let r = ui(c, Method::PUT, &path).json(&body).send().await.unwrap();
     let status = r.status();
     assert_eq!(status, StatusCode::OK, "{}", r.text().await.unwrap());
+    // Core applies it in the background: a clock moved before that still starts what the old schedule wants.
+    config_seen(c).await;
 }
 
 /// The files of checks in `staging/`.
@@ -202,8 +204,6 @@ async fn an_edit_of_a_provider_ends_its_check() {
     edit(&c, "queued", |p| p["enabled"] = json!(true)).await;
     wait_until("its next check", || async { c.state.feeds.is_checking("queued") }).await;
     edit(&c, "queued", |p| p["config"] = json!({"url": url("list")})).await;
-    // Its old check must be gone before the first one gives its slot away.
-    config_seen(&c).await;
 
     edit(&c, "first", |p| p["config"] = json!({"url": url("other")})).await;
     for id in ["first", "queued"] {
@@ -249,7 +249,6 @@ async fn only_an_edit_of_the_source_ends_a_check_and_a_cooldown_outlasts_it() {
     let body = check_provider(&c, "p").await;
     assert_eq!(body["result"], "queued", "{body}");
     edit(&c, "p", |p| p["name"] = json!("Renamed")).await;
-    config_seen(&c).await;
     assert!(c.state.feeds.is_checking("p"));
     assert_eq!(staged(&c), 1);
 
@@ -378,7 +377,7 @@ async fn a_check_whose_feeds_were_not_recorded_is_repeated() {
         checked(&c, 1).await;
         // Its next time is far away.
         edit(&c, "p", |p| {
-            p["trigger"] = json!({"kind": "cron", "cron": "0 3 1 1 *"})
+            p["trigger"] = json!({"kind": "cron", "cron": far_away_schedule()})
         })
         .await;
         // The step for the feed fails, so all is stored as when core ends right before it.
@@ -430,7 +429,7 @@ async fn ends_of_core_count_until_a_check_has_recorded_its_feeds() {
     .await;
     // Its next time is far away.
     edit(&c, "p", |p| {
-        p["trigger"] = json!({"kind": "cron", "cron": "0 3 1 1 *"})
+        p["trigger"] = json!({"kind": "cron", "cron": far_away_schedule()})
     })
     .await;
     exec(&c, "CREATE TABLE refuse (part TEXT)").await;

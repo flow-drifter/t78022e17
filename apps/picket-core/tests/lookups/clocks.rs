@@ -3,6 +3,8 @@
 
 use super::*;
 
+use picket_core::clock::far_away_schedule;
+
 /// L8 — README §2 Clocks: with the clock not yet synchronised, an item due long ago is neither
 /// dropped as too old nor called (U1: core's calls stamp core's clock), no verdict set is
 /// published, and a verdict that looks expired, or a Block that looks older than the window, is
@@ -225,7 +227,7 @@ async fn self_tests_wait_for_a_synchronised_clock() {
         SelfTest {
             name: "malware.testcategory.example".into(),
             expect: Expect::Block,
-            cron: "0 0 1 1 *".into(),
+            cron: far_away_schedule(),
         },
         |_cfg, _name, _n| {
             Box::pin(async move {
@@ -277,7 +279,7 @@ async fn self_tests_wait_for_a_synchronised_clock() {
     })
     .await;
     // The save's test ran once, after the clock was synchronised. One run while it wasn't would
-    // have taken the save's turn: the next scheduled one is on 1 January (its cron).
+    // have taken the save's turn: the next scheduled one is months away.
     let last = || async {
         q::<Option<String>>(
             &s.c,
