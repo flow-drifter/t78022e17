@@ -3523,7 +3523,12 @@ async fn discoveries_are_reviewed_and_skipped_files_say_why() {
     )
     .await;
     assert_eq!(v["results"][0]["ok"], true, "{v}");
-    // The next check gives the deleted feed's place to the file past the cap.
+    // The next check gives the deleted feed's place to the file past the cap. Asked for during a check, it
+    // would wait for `min_interval` after that.
+    wait_until("the first check to end", || async {
+        !c.state.feeds.is_checking("hz")
+    })
+    .await;
     check_provider(&c, "hz").await;
     wait_until("the feed of the skipped file", || async {
         feed_ids(&c).contains(&"hz-e".to_string())
