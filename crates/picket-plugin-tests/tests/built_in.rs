@@ -194,9 +194,12 @@ async fn a_newer_release_takes_over_from_an_older_version() {
 async fn a_plugin_that_cant_run_makes_way() {
     let srv = server().await;
     let c = with_provider(&srv).await;
-    // It has a default that the built-in module doesn't know.
+    let last = c.last_check().await;
+    // It has a default that the built-in module doesn't know, so its provider is checked at once.
     c.upload("versions_as_http", "99.0.0").await;
+    assert!(c.checked_after(&last).await);
     let mut program = vec![];
+    let last = c.last_check().await;
     let c = changed_offline(c, options(&srv, true), |dir| {
         let file = program_file(dir);
         program = std::fs::read(&file).unwrap();
@@ -209,7 +212,7 @@ async fn a_plugin_that_cant_run_makes_way() {
     assert_eq!(notice(&c).await["runs"], "meanwhile");
     assert_eq!(c.plugin().await["set_aside"], true);
     assert_eq!(c.get("/plugins/http/built-in").await["refused"], json!([]));
-    assert!(c.check().await);
+    assert!(c.checked_after(&last).await);
     // An edit that the plugin knows nothing of.
     let last = c.last_check().await;
     let mut edited = c.get("/feed-providers/list").await;
@@ -250,6 +253,7 @@ async fn a_plugin_that_cant_run_makes_way() {
     .await;
     assert!(c.check().await);
 
+    let last = c.last_check().await;
     let c = changed_offline(c, options(&srv, true), |dir| {
         std::fs::remove_file(program_file(dir)).unwrap();
     })
@@ -259,7 +263,7 @@ async fn a_plugin_that_cant_run_makes_way() {
     assert_eq!(said["runs"], "built_in");
     assert!(said["reason"].as_str().unwrap().contains("isn't there"), "{said}");
     assert!(c.plugin().await.is_null());
-    assert!(c.check().await);
+    assert!(c.checked_after(&last).await);
 }
 
 /// The built-in module refuses what only the plugin takes: then the plugin stays, or its providers wait.

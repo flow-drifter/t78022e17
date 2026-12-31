@@ -223,10 +223,12 @@ impl Core {
         last["ok"] == true
     }
 
-    /// Checks the provider `list`, which nothing else has to be checked for, and waits for how it ended.
+    /// Checks the provider `list` and waits for how it ended. Where core checks it by itself, because its
+    /// source or its module changed, wait for that one ([`Self::checked_after`]).
     pub async fn check(&self) -> bool {
-        self.state.feeds.clear_last_check("list");
+        // Read first: a check that ends after it would make this one wait for the shortest interval.
         let before = self.last_check().await;
+        self.state.feeds.clear_last_check("list");
         let (status, body) = self
             .send(Method::POST, "/feed-providers/list/check", json!({}))
             .await;

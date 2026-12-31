@@ -86,13 +86,15 @@ async fn upload_use_replace_remove_and_upload_again() {
         (status, &same["already_installed"]),
         (StatusCode::OK, &json!(true))
     );
+    let last = c.last_check().await;
     let older = c.upload("example_list", "0.9.0").await;
     assert_eq!(
         (&older["replaces"], &older["older"]),
         (&json!("1.0.0"), &json!(true))
     );
     assert_eq!(older["providers"], json!([{"id": "list", "name": "The list"}]));
-    assert!(c.check().await);
+    // A full one, by itself: a newer version can have left what this one can't read.
+    assert!(c.checked_after(&last).await);
     until("the old file to go", async || c.files() == (1, 0)).await;
 
     // Removed: the provider waits, through a restart too, until it is uploaded again.
