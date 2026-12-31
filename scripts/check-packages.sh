@@ -863,6 +863,8 @@ contents() {
 	check "picket-core.service may bind ports below 1024, and has no other capability" sh -c "
 		grep -qx 'AmbientCapabilities=CAP_NET_BIND_SERVICE' '$work/units/picket-core.service' &&
 		grep -qx 'CapabilityBoundingSet=CAP_NET_BIND_SERVICE' '$work/units/picket-core.service'"
+	check "picket-core.service goes on when a plugin ends for lack of memory" \
+		grep -qx 'OOMPolicy=continue' "$work/units/picket-core.service"
 	verify_unifi_guard_contents "$v"
 	if [ -d "$work/root/usr/share/picket-core/edge/$v" ]; then
 		check "core .deb bundles signed picket-unifi-guard release for $v" sh -c "

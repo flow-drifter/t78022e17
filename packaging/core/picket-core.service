@@ -28,6 +28,9 @@ LimitNOFILE=65536
 # A ceiling, not a target: large bundles, and several explain requests on one, need the room
 # (docs/benchmarks/filter-capacity-baseline.md).
 MemoryMax=2G
+# Plugins run as processes of core's and count towards MemoryMax. When it is reached, the kernel ends one of
+# them first (docs/decisions/0400-download-modules-as-processes.md). By default systemd would then stop core too.
+OOMPolicy=continue
 
 NoNewPrivileges=yes
 # Any of core's ports can be set below 1024 (443, 80, 853), and core stops when it can't bind one.
