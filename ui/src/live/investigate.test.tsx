@@ -1163,10 +1163,11 @@ describe("live alert evidence, snapshot export, defanging, replay, and correlati
     );
     second.unmount();
 
-    // 3. edge_fw_ack_late escapes control characters in details.steps, states 5-minute automatic recovery, and links helper logs.
+    // 3. edge_fw_ack_late escapes control characters in details.steps, states 5-minute automatic recovery, and links Core's log, which has its line, and the helper's.
     renderLive("/alerts/203");
     expect(await screen.findByText("Inspect helper\\u{202e}\\nCheck nftables latency")).toBeInTheDocument();
     expect(screen.getByText(/5 continuous minutes of healthy heartbeats/i)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "View logs" }).getAttribute("href")).toMatch(/^\/diagnostics\/core\?(.*&)?q=e-home(&|$)/);
     const helperLogsLink = screen.getByRole("link", { name: /Gateway helper logs/i });
     expect(helperLogsLink.getAttribute("href")).toContain("process=helper");
   });
