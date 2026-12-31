@@ -445,6 +445,24 @@ fn config_checks() {
     ] {
         assert!(p.normalize_config(&bad).is_err(), "{bad}");
     }
+    // A header that no request can carry is refused with its name, never its value.
+    for (name, value, want) in [
+        (
+            "X-Key",
+            "line\nbreak",
+            "the value of header x-key is not valid header text",
+        ),
+        (
+            "Accept",
+            "nul\0",
+            "the value of header accept is not valid header text",
+        ),
+        ("X Key", "v", "\"X Key\" is not a header name"),
+    ] {
+        let cfg = json!({"url": "https://a.example/", "headers": {name: value}});
+        let e = p.normalize_config(&cfg).unwrap_err();
+        assert_eq!(e, format!("headers: {want}"));
+    }
     // README §2 Secrets: no user info in a URL, written in clear or as a reference.
     for url in [
         "https://u:pw@a.example/x/",

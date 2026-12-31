@@ -575,14 +575,11 @@ impl DownloadModule for Module {
         if c.archive == Format::Zip {
             return Err(archive::refuse(archive::ArchiveRefusal::ZipUnsupported, "").to_string());
         }
-        check_feed_url(&c.url)?;
+        let url = check_feed_url(&c.url)?;
         if c.headers.len() > MAX_HEADERS {
             return Err(format!("at most {MAX_HEADERS} headers"));
         }
         for (k, v) in &c.headers {
-            if http::HeaderName::from_bytes(k.as_bytes()).is_err() {
-                return Err(format!("headers: {k:?} is not a header name"));
-            }
             if matches!(
                 k.to_ascii_lowercase().as_str(),
                 "host"
@@ -600,6 +597,8 @@ impl DownloadModule for Module {
                 return Err(format!("headers: the value of {k} is longer than 4096 bytes"));
             }
         }
+        // The request a check sends: a bad header name or value fails here, at save.
+        base_get(&url, &c.headers).map_err(|e| format!("headers: {e}"))?;
         compile_regex(c.date_line_regex.as_deref())?;
         Ok(Normalized {
             config: cfg.clone(),
