@@ -75,7 +75,7 @@ docker run --rm --network host -v <data-dir>:/var/lib/picket-core picket-core:<v
 
 ## Plugins
 
-A plugin is a download module that Picket doesn't have: a program that you or somebody else wrote
+A plugin is a module that Picket doesn't have, for feeds or for lookups: a program that you or somebody else wrote
 ([how](crates/picket-provider-sdk/README.md#a-module-as-a-plugin)). It can do everything that Picket can, so upload only what
 you trust. Uploads are off until you allow them where Core is started; plugins that are installed run without it. With the
 Debian package:
