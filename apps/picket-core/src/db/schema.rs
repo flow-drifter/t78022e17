@@ -2083,8 +2083,8 @@ CREATE INDEX alerts_unsettled ON alerts(kind, edge_id) WHERE state = 'open' OR r
 -- feeds; last_check_at (min_interval), last_ok_at; failing_since: the current streak of checks
 -- that failed as a whole or in every file, and failures: how many; down_since: that streak without the checks whose
 -- feeds have alerts of their own, their files being over the download limit
--- (feed_provider_down); check_started_at: the running
--- check's start (a nudge after it makes the provider due again); skipped_json: selected files
+-- (feed_provider_down); check_started_at: when the running
+-- check began to run its module (feeds::store::ProviderState::cut_off); skipped_json: selected files
 -- left without a feed past feeds.max_per_provider (feeds.md §1); capacity_skipped_json: how many
 -- selected files were left without a feed because the configuration holds as many feeds as it
 -- may, and a sample of them (`feeds::select::CapacitySkipped`); list_gen: the selection

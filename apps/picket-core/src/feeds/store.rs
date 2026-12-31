@@ -464,8 +464,8 @@ pub struct ProviderState {
 }
 
 impl ProviderState {
-    /// When a check began that never ended: core was ended meanwhile, perhaps because of it. An orderly stop
-    /// leaves none ([`forget_open_checks`]).
+    /// When a check began to run its module that never ended: core was ended meanwhile, perhaps because of it. A
+    /// check that ends leaves none, nor does an orderly stop ([`forget_open_checks`]).
     pub fn cut_off(&self) -> Option<Timestamp> {
         self.check_started_at.filter(|at| self.last_check_at < Some(*at))
     }
@@ -483,6 +483,26 @@ impl ProviderState {
         self.last_ok_at = self.last_ok_at.map(|t| t.min(now));
         self
     }
+}
+
+/// Stores that a check runs its module from now on, and counts the check before if core didn't survive that one.
+/// `false` when core is stopping: the check is over. That is under the same lock as [`forget_open_checks`], or a
+/// start stored after it would stay.
+pub async fn check_begins(state: &crate::state::SharedState, provider: String) -> anyhow::Result<bool> {
+    let s = state.clone();
+    let begin = move |c: &mut rusqlite::Connection| {
+        if s.shutdown.is_cancelled() {
+            return Ok(false);
+        }
+        let cut_off = s.feeds.cut_off_providers().contains(&provider);
+        c.execute(
+            "UPDATE feed_provider_state SET check_started_at = ?2, failures = failures + ?3 WHERE provider_id = ?1",
+            params![provider, ts(&s.clock.now()), cut_off],
+        )?;
+        s.feeds.counted_cut_off(&provider);
+        Ok::<_, anyhow::Error>(true)
+    };
+    state.db.write(begin).await
 }
 
 /// For an orderly stop: the checks that it cuts off didn't fail. Those that an earlier end of core cut off, and that
@@ -756,12 +776,13 @@ pub fn record_provider_check(
     ensure_provider_state(c, provider)?;
     if ok {
         c.execute(
-            "UPDATE feed_provider_state SET last_check_at = ?2, last_ok_at = ?2 WHERE provider_id = ?1",
+            "UPDATE feed_provider_state SET last_check_at = ?2, last_ok_at = ?2, check_started_at = NULL
+             WHERE provider_id = ?1",
             params![provider, ts(&at)],
         )?;
     } else {
         c.execute(
-            "UPDATE feed_provider_state SET last_check_at = ?2 WHERE provider_id = ?1",
+            "UPDATE feed_provider_state SET last_check_at = ?2, check_started_at = NULL WHERE provider_id = ?1",
             params![provider, ts(&at)],
         )?;
     }

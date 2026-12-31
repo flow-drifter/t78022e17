@@ -455,6 +455,8 @@ enum LaneOut {
     /// The provider's pause scope is paused by a rate limit (set meanwhile): no request was
     /// made.
     Paused(Timestamp),
+    /// Core is stopping, or the start couldn't be stored.
+    NotBegun(Result<()>),
     Done {
         /// The warm starts read: feed id → its file's change times (or why not).
         history: Vec<(String, Result<Vec<ChangeTime>, CheckError>)>,
@@ -707,8 +709,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
     // this check observes for.
     let receives_sqs_messages = module.receives_sqs_messages();
     let can_list = module.can_list(&pdef.config);
-    let begun = {
-        let s = state.clone();
+    let (pstate, stored, befores, sqs_delivery, formats) = {
         let (p, fids) = (
             provider.to_string(),
             feeds.iter().map(|f| f.id.clone()).collect::<Vec<_>>(),
@@ -716,11 +717,6 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
         state
             .db
             .write(move |c| {
-                // Under the same lock as [`store::forget_open_checks`]: a start stored after it would stay.
-                if s.shutdown.is_cancelled() {
-                    return Ok(None);
-                }
-                let cut_off = s.feeds.cut_off_providers().contains(&p);
                 let tx = c.transaction()?;
                 store::correct_provider_times(&tx, &p, now)?;
                 let pstate = store::load_provider_state(&tx, &p)?.at(now);
@@ -752,19 +748,10 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                     HashMap::new()
                 };
                 store::ensure_provider_state(&tx, &p)?;
-                tx.execute(
-                    "UPDATE feed_provider_state SET check_started_at = ?2, failures = failures + ?3
-                     WHERE provider_id = ?1",
-                    rusqlite::params![p, crate::util::ts(&now), cut_off],
-                )?;
                 tx.commit()?;
-                s.feeds.counted_cut_off(&p);
-                Ok::<_, anyhow::Error>(Some((pstate, stored, befores, sqs_delivery, formats)))
+                Ok::<_, anyhow::Error>((pstate, stored, befores, sqs_delivery, formats))
             })
             .await?
-    };
-    let Some((pstate, stored, befores, sqs_delivery, formats)) = begun else {
-        return Ok(());
     };
     let seen_nudge_seq = pstate.nudge_seq;
     // The stored provider must be the one `pdef` names, read with its generation: an edit or a
@@ -877,6 +864,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
     let m = module.clone();
     let key = format!("feed:{}", pdef.module);
     let (s2, scope) = (state.clone(), module.pause_scope(&pdef.config));
+    let p2 = provider.to_owned();
     let own = check_deadline(checks.len());
     let room_left = room(state);
     let of_check = bounds.clone();
@@ -890,6 +878,12 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
         // A rate limit that started while this check waited: no request (providers.md §2).
         if let Some(u) = s2.feeds.paused_until(&scope) {
             return LaneOut::Paused(u);
+        }
+        // Not before: a check that waits for its slot can't be what ends core.
+        match store::check_begins(&s2, p2).await {
+            Ok(true) => {}
+            Ok(false) => return LaneOut::NotBegun(Ok(())),
+            Err(e) => return LaneOut::NotBegun(Err(e)),
         }
         let ctx = with_slot(ctx, slot, m.as_ref());
         let (warm, files): (Vec<String>, Vec<String>) = warm.into_iter().unzip();
@@ -998,6 +992,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             state.feeds.defer(provider, cause, u);
             return Ok(());
         }
+        Ok(LaneOut::NotBegun(r)) => return r,
         Ok(LaneOut::Done {
             history,
             outcome,

@@ -329,6 +329,30 @@ async fn a_check_that_core_did_not_survive_waits_before_it_is_tried_again() {
     assert_eq!(c.state.feeds.retry_pending("p"), None);
 }
 
+/// Only a check that ran its module can be what ended core: one that waited for its slot doesn't wait longer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_that_waited_for_its_slot_when_core_was_killed_starts_again_at_once() {
+    let time = ManualTime::new();
+    let (srv, c) = setup(&time).await;
+    create_feed(&c, feed("p", json!({"url": url("slow")}))).await;
+    asked(&srv, "/slow", 1).await;
+    let light = &c.state.scheduler.light;
+    for id in ["second", "third"] {
+        let before = light.depth();
+        create_feed(&c, feed(id, json!({"url": url("slow")}))).await;
+        // The module's only slot is taken.
+        wait_until("the wait for the slot", || async { light.depth() > before }).await;
+        assert!(c.state.feeds.is_checking(id));
+    }
+    let c = again(c, &srv, &time, true).await;
+    assert!(c.state.feeds.retry_pending("p").is_some());
+    for id in ["second", "third"] {
+        assert_eq!(c.state.feeds.retry_pending(id), None, "{id}");
+    }
+    time.advance(Duration::from_secs(60));
+    asked(&srv, "/slow", 2).await;
+}
+
 /// A check that an orderly stop cuts off didn't fail: it starts again in core's first minute, however often that
 /// happens.
 #[tokio::test(flavor = "multi_thread")]

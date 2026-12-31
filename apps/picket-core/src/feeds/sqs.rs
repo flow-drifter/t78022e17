@@ -1083,7 +1083,7 @@ async fn record_nudges(
     ev: Event<'_>,
 ) -> (Recorded, Vec<String>) {
     let now = state.clock.now();
-    // Check completion compares this marker with check_started_at (feeds::check::run_inner).
+    // Whether a check has seen the nudge is told by `nudge_seq`, not by this time.
     let nudged_at = state.clock.now_ts();
     let queue = owner.id().to_string();
     let owner = Arc::clone(owner);
