@@ -89,6 +89,7 @@ import {
   resetIntentPath,
   setNested,
   validateLookupDraft,
+  withKnownEdits,
   type HeaderDraft,
   type LookupChoiceQueryState,
   type LookupIntentDraft,
@@ -948,7 +949,9 @@ function LookupSettingsForm({
     setSaveError("");
     setFieldErrors({});
     setStaleEntity(null);
-    const validation = validateLookupDraft(draft, {
+    const schema = moduleOf(modules, draft.module)?.config_schema;
+    const edited = withKnownEdits(draft, schema);
+    const validation = validateLookupDraft(edited, {
       effective,
       presets: dnsPresets,
       groups,
@@ -958,7 +961,7 @@ function LookupSettingsForm({
       requireEdges,
       groupsError: Boolean(groupsState?.isError),
       proxiesError: Boolean(proxiesState?.isError),
-      schema: moduleOf(modules, draft.module)?.config_schema,
+      schema,
     });
     if (validation) {
       setFieldErrors(validation.fields);
@@ -967,7 +970,7 @@ function LookupSettingsForm({
     }
     const baseSnapshot = editBase?.stored ?? comparableLookupStored(resolved.stored);
     try {
-      const body = buildLookupPayload(providerId, draft);
+      const body = buildLookupPayload(providerId, edited);
       await saveProvider.mutateAsync({
         id: providerId,
         body,
@@ -1162,7 +1165,9 @@ function NewLookupProviderDialog({
       setError("Resolve default settings from Core before creating this provider.");
       return;
     }
-    const validation = validateLookupDraft(draft, {
+    const schema = moduleOf(modules, draft.module)?.config_schema;
+    const edited = withKnownEdits(draft, schema);
+    const validation = validateLookupDraft(edited, {
       effective,
       presets: dnsPresets,
       groups,
@@ -1171,7 +1176,7 @@ function NewLookupProviderDialog({
       requireEdges: false,
       groupsError: Boolean(groupsState?.isError),
       proxiesError: Boolean(proxiesState?.isError),
-      schema: moduleOf(modules, draft.module)?.config_schema,
+      schema,
       isNew: true,
     });
     if (validation) {
@@ -1181,7 +1186,7 @@ function NewLookupProviderDialog({
     }
     const createdId = generatedId;
     try {
-      await saveProvider.mutateAsync({ body: buildLookupPayload(createdId, draft) });
+      await saveProvider.mutateAsync({ body: buildLookupPayload(createdId, edited) });
       notify("Lookup provider created");
       onCreated(createdId);
       onClose();

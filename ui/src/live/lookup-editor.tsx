@@ -16,7 +16,7 @@ import type {
 import { sameJson } from "@/features/lists/inherit";
 import { scopeRefusal } from "@/features/lookup-providers/policy";
 import { moved } from "@/features/profiles/model";
-import { applyPluginEdits, pluginConfigErrors, untouchedSwitches } from "@/lib/plugin-config";
+import { applyPluginEdits, knownEdits, pluginConfigErrors, untouchedSwitches } from "@/lib/plugin-config";
 import { hasOwnLookupForm, moduleChoices } from "@/lib/plugins";
 import { matchesPattern } from "@/lib/schema";
 import { LOOKUP_FAIL_MODE, options } from "@/lib/terms";
@@ -495,6 +495,10 @@ function cleanHttpVerdictNulls(stored: Record<string, unknown>): Record<string, 
   }
   return next;
 }
+
+/** `draft` with only the edits of settings that the plugin has now. Without its schema nobody knows which. */
+export const withKnownEdits = (draft: LookupIntentDraft, schema: unknown): LookupIntentDraft =>
+  draft.pluginDraft && schema !== undefined ? { ...draft, pluginDraft: { ...draft.pluginDraft, edits: knownEdits(schema, draft.pluginDraft.edits) } } : draft;
 
 export function buildLookupPayload(id: string, draft: LookupIntentDraft): LookupProviderDef {
   let { stored } = draft;

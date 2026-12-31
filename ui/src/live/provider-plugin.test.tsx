@@ -217,6 +217,21 @@ describe("the settings of a plugin's provider", () => {
     expect(sent("PUT")).toHaveLength(0);
   });
 
+  it("saves and checks no edit of a setting that another build no longer has", async () => {
+    let modules: unknown[] = MODULES;
+    const { sent } = setUp({ url: "https://lists.example/a" }, undefined, [{ path: "/download-modules", body: () => modules }]);
+    const { qc } = renderLive("/feed-providers/threats/settings");
+    await screen.findByLabelText("List URL");
+    type("Tags", "dropped");
+    type("Filter", '{"wrong"');
+    type("List URL", "https://lists.example/b");
+    modules = [{ ...MODULES[1], config_schema: { ...SCHEMA, properties: { url: SCHEMA.properties.url } } }];
+    await qc.invalidateQueries({ queryKey: ["modules", "download"] });
+    await waitFor(() => expect(screen.queryByLabelText("Tags")).toBeNull());
+    save();
+    await waitFor(() => expect(sent("PUT")[0]?.config).toEqual({ url: "https://lists.example/b" }));
+  });
+
   it("shows a refusal of the plugin at the setting it is about, or above them all", async () => {
     let field = "config.filter.minimum";
     setUp({ url: "https://lists.example/a" }, () =>

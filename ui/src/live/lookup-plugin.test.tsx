@@ -145,6 +145,22 @@ describe("a lookup provider of a plugin", () => {
     await waitFor(() => expect(sent("PUT")[0]?.config).toEqual({ limits: { minimum: 90 }, fields: { lang: "de" } }));
   });
 
+  it("saves and checks no edit of a setting that another build no longer has", async () => {
+    let modules = [plugin()];
+    const provider = { ...PROVIDER, config: { server: "https://a.example" } };
+    const sent = setUp({ provider, routes: [{ path: "/lookup-modules", body: () => modules }] });
+    const { qc } = renderLive("/lookup-providers/rep/settings");
+    await screen.findByLabelText("Server");
+    type("Server", "https://b.example");
+    type("Lowest score", "0");
+    type("Sample", '{"name": "dropped"}');
+    modules = [{ ...plugin(), config_schema: { ...SCHEMA, properties: { server: SCHEMA.properties.server } } as unknown as typeof SCHEMA }];
+    await qc.invalidateQueries({ queryKey: ["modules", "lookup"] });
+    await waitFor(() => expect(screen.queryByLabelText("Sample")).toBeNull());
+    save();
+    await waitFor(() => expect(sent("PUT")[0]?.config).toEqual({ server: "https://b.example" }));
+  });
+
   it("shows what the plugin refuses at the setting it is about", async () => {
     const issue = { entity: "lookup_provider", id: "rep", field: "config.server", severity: "error", code: "bad_config", message: "this server is unknown" };
     setUp({ routes: [{ path: "/lookup-providers/rep", method: "PUT", body: () => reply(422, { error: { code: "invalid", message: "refused", issues: [issue] } }) }] });

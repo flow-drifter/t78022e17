@@ -308,6 +308,9 @@ export function applyPluginEdits(config: Record<string, unknown>, edits: PluginE
   return next;
 }
 
+/** The edits of settings that `schema` has: another build of the plugin can have come since they were made. */
+export const knownEdits = (schema: unknown, edits: PluginEdits): PluginEdits => pickKeys(edits, pluginFields(schema).map((f) => f.key));
+
 /** Why the edited settings can't be saved, by field. A new provider's settings that are missing count too. */
 export function pluginConfigErrors(schema: unknown, config: Record<string, unknown>, edits: PluginEdits, isNew: boolean): Record<string, string> {
   const errors: Record<string, string> = {};
