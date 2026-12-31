@@ -516,3 +516,100 @@ async fn an_upload_while_off_brings_its_defaults_for_lookups() {
     let kept = c.get("/lookup-providers/b/resolved").await["stored"]["config"].clone();
     assert_eq!(kept, json!({"strict": true, "part": "old"}));
 }
+
+/// A build that a test scripts, in the place of an uploaded file.
+struct Scripted {
+    refuses: fn(&Value) -> bool,
+    /// Told of each question. The answer waits for the second one.
+    held: Option<(Arc<tokio::sync::Notify>, CancellationToken)>,
+}
+
+#[async_trait::async_trait]
+impl picket_lookup::plugin::Runner for Scripted {
+    async fn describe(&self, config: &Value) -> Result<picket_lookup::plugin::ConfigDescription, String> {
+        if let Some((asked, release)) = &self.held {
+            asked.notify_one();
+            release.cancelled().await;
+        }
+        if (self.refuses)(config) {
+            return Err("not this one".into());
+        }
+        Ok(picket_lookup::plugin::ConfigDescription {
+            self_test: None,
+            batch: None,
+        })
+    }
+    async fn lookup(
+        &self,
+        _: &picket_lookup::LookupCtx,
+        _: &Value,
+        _: &[&str],
+        _: bool,
+    ) -> Result<std::collections::BTreeMap<String, picket_lookup::Answer>, picket_lookup::LookupError> {
+        Err(picket_lookup::LookupError::RouteUnavailable("a test".into()))
+    }
+}
+
+impl Core {
+    /// Installs a build of `faulty_lookup` whose settings have these defaults. It refuses what `refuses` says.
+    async fn scripted(&self, version: &str, defaults: Value, runner: Scripted) {
+        let property = |(key, default): (&String, &Value)| (key.clone(), json!({"default": default}));
+        let properties: serde_json::Map<_, _> = defaults.as_object().unwrap().iter().map(property).collect();
+        let upload = picket_core::plugins::lookup::Upload {
+            identity: version.into(),
+            module: picket_lookup::plugin::ModuleDescription {
+                id: "faulty_lookup".into(),
+                name: None,
+                config_schema: json!({"type": "object", "properties": properties}),
+            },
+            version: version.into(),
+            file_name: "scripted".into(),
+            size: 1,
+        };
+        let by = picket_core::plugins::switch::By::Upload(picket_core::config::Actor::system());
+        picket_core::plugins::lookup::install(&self.state, &upload, Arc::new(runner), &by)
+            .await
+            .unwrap();
+    }
+
+    async fn generation(&self, id: &str) -> Value {
+        self.get(&format!("/lookup-providers/{id}")).await["cache_generation"].clone()
+    }
+}
+
+fn takes_all() -> Scripted {
+    Scripted {
+        refuses: |_| false,
+        held: None,
+    }
+}
+
+/// A flush isn't a change of the configuration that the update's plan is made again for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flush_during_an_update_stays() {
+    let srv = server().await;
+    let c = Arc::new(start(options(&srv)).await);
+    c.scripted("1.0.0", json!({"part": "old"}), takes_all()).await;
+    c.create("a", json!({})).await;
+    let before = c.generation("a").await;
+
+    let (asked, release) = (Arc::new(tokio::sync::Notify::new()), CancellationToken::new());
+    let runner = Scripted {
+        held: Some((asked.clone(), release.clone())),
+        ..takes_all()
+    };
+    let update = {
+        let c = c.clone();
+        tokio::spawn(async move { c.scripted("2.0.0", json!({"part": "new"}), runner).await })
+    };
+    asked.notified().await;
+    let (status, body) = c.send(Method::POST, "/lookup-providers/a/flush", json!({})).await;
+    assert!(status.is_success(), "{status} {body}");
+    let flushed = c.generation("a").await;
+    assert_ne!(flushed, before);
+    release.cancel();
+    update.await.unwrap();
+    assert_eq!(c.generation("a").await, flushed);
+    let provider = c.get("/lookup-providers/a").await;
+    assert_eq!(provider["config"]["part"], "new", "{provider}");
+}

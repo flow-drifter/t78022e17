@@ -366,8 +366,13 @@ fn store(
             params![p.id, identity, answer],
         )?;
     }
-    for p in edited {
+    for mut p in edited {
         let id = p.id.clone();
+        // A flush and a self-test can have come since the plan: they don't raise the revision.
+        if let Some(now) = before.lookup_providers.get(&id) {
+            p.cache_generation.clone_from(&now.cache_generation);
+            p.last_self_test.clone_from(&now.last_self_test);
+        }
         crate::config::store::write_provider(tx, &after.modules, &p)?;
         after.lookup_providers.insert(id.clone(), p);
         crate::config::change::journal_diff(tx, now, actor, before, after, EntityKind::LookupProvider, &id)?;
