@@ -144,6 +144,16 @@ describe("the settings form of a plugin", () => {
     expect(() => applyPluginEdits({}, { days: editOf(field("days"), "x") })).toThrow("Days: enter a number.");
   });
 
+  it("stores of an object only the entries that it doesn't inherit, at any depth", () => {
+    const store = (inherited: unknown, stored: Record<string, unknown>, value: unknown) =>
+      applyPluginEdits(stored, { limits: { ...editOf(field("limits"), JSON.stringify(value)), inherited } });
+    const inherited = { nested: { minimum: 80, strict: true }, other: { a: 1 } };
+    expect(store(inherited, { limits: { nested: { minimum: 90 } } }, { nested: { minimum: 95, strict: true }, other: { a: 1 } })).toEqual({ limits: { nested: { minimum: 95 } } });
+    expect(store(inherited, {}, { nested: { minimum: 80, strict: false, more: { b: 2 } }, other: { a: 1 } })).toEqual({ limits: { nested: { strict: false, more: { b: 2 } } } });
+    // An own one stays, also with the same value.
+    expect(store(inherited, { limits: { nested: { minimum: 80 } } }, { nested: { minimum: 80, strict: true }, other: [1] })).toEqual({ limits: { nested: { minimum: 80 }, other: [1] } });
+  });
+
   it("asks a new provider for what is required, and an old one only for what was edited", () => {
     expect(pluginConfigErrors(SCHEMA, {}, {}, true)).toEqual({ "config.api_url": "Enter a value for API URL." });
     expect(pluginConfigErrors(SCHEMA, {}, {}, false)).toEqual({});

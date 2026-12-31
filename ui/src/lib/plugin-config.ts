@@ -301,8 +301,10 @@ export const changesNothing = (edit: PluginEdit, saved: unknown) => !edit.error 
 /** `value` without the entries that it only inherits: Core merges an object entry by entry, so they follow the default. */
 function ownEntries(value: unknown, inherited: unknown, stored: unknown): unknown {
   if (!isObject(value) || !isObject(inherited)) return value;
-  const inherits = (name: string, entry: unknown) => Object.hasOwn(inherited, name) && sameJson(entry, inherited[name]) && !(isObject(stored) && Object.hasOwn(stored, name));
-  return Object.fromEntries(Object.entries(value).filter(([name, entry]) => !inherits(name, entry)));
+  const own = isObject(stored) ? stored : {};
+  const inherits = (name: string, entry: unknown) => Object.hasOwn(inherited, name) && sameJson(entry, inherited[name]) && !Object.hasOwn(own, name);
+  const kept = Object.entries(value).filter(([name, entry]) => !inherits(name, entry));
+  return Object.fromEntries(kept.map(([name, entry]) => [name, ownEntries(entry, inherited[name], own[name])]));
 }
 
 /** `config` with the edits. Everything that wasn't edited stays, also what the schema doesn't know. */
