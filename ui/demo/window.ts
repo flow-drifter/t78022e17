@@ -32,12 +32,9 @@ const bad = (message: string) => ({
   answer: { status: 400, body: { error: { code: "bad_request", message } } },
 });
 
-function demoStepS(spanS: number): number {
-  if (spanS <= 3600) return 60;
-  if (spanS <= 21_600) return 300;
-  if (spanS <= 86_400) return 900;
-  return 3600;
-}
+/** Core's steps of a chart: at most about 300 points (web/range.rs `step_for`). */
+const STEPS_S = [30, 60, 120, 300, 600, 900, 1800, 3600];
+const demoStepS = (spanS: number): number => STEPS_S.find((step) => step * 300 >= spanS) ?? 3600;
 
 function parseInstant(value: string): number | null {
   if (value.length > 64 || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) {

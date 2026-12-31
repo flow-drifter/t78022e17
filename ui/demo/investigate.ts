@@ -1,4 +1,4 @@
-import { EDGE_CABIN, EDGE_HOME, EDGE_OFFICE, KIDS_BUNDLE, KIDS_VIDEO } from "./ids";
+import { EDGE_CABIN, EDGE_HOME, EDGE_OFFICE, blockId, KIDS_BUNDLE, KIDS_VIDEO, random } from "./ids";
 import { required } from "./required";
 // The demo's Investigate area (DESIGN §10, area 1): what Alerts, an alert's page and its evidence,
 // Temporary allows, the DNSSEC audit, a query record's context and Check a name read and change,
@@ -14,7 +14,8 @@ import { required } from "./required";
 import type { components } from "../src/api/schema";
 import type { Alert, LogRecord } from "../src/api/types";
 import { captureQueries, deviceIdOf, mac } from "./unifi";
-import { capturedStatus, recordManualRun, TABLET, KIDS, LISTED, areaOfKind, compareKeyDesc, feedRuns, hex, includesDns, iso, logCursorKey, observeDemoLogs, pageByKey, RUNNING, startBuild, type DemoBundle, type DemoState } from "./seed";
+import { FILE_DOWN } from "./lists";
+import { ANSWERED_BY, BOOTS, capturedStatus, recordManualRun, TABLET, KIDS, LISTED, areaOfKind, compareKeyDesc, feedRuns, hex, includesDns, iso, logCursorKey, observeDemoLogs, pageByKey, RUNNING, startBuild, type DemoBundle, type DemoState, VIDEO_ALLOW } from "./seed";
 import { getEvidencePerAlert, onEvidenceCapChange } from "./system";
 import { lookupsOf } from "./trace";
 
@@ -57,7 +58,7 @@ interface Allow extends Rec {
 
 interface HistoryRow {
   at: string;
-  change: "raised" | "resolved" | "reopened" | "reopened_by_hand";
+  change: "raised" | "repeated" | "resolved" | "reopened" | "reopened_by_hand";
   detail: unknown;
 }
 
@@ -117,7 +118,7 @@ const under = (name: string, zone: string) => {
 
 /** Core's record id: the hour of the record's partition, its edge, boot and sequence number. */
 export function recordId(ts: number, edge: string, seq: number) {
-  return Buffer.from(`${iso(ts).slice(0, 13)}\t${edge}\tb-demo\t${seq}`).toString("base64url");
+  return Buffer.from(`${iso(ts).slice(0, 13)}\t${edge}\t${BOOTS[edge]}\t${seq}`).toString("base64url");
 }
 
 function fallbackLogTemplate(s: DemoState, deviceKey: string, now: number): LogRecord {
@@ -127,7 +128,7 @@ function fallbackLogTemplate(s: DemoState, deviceKey: string, now: number): LogR
     id: recordId(now, edgeId, 0),
     ts: iso(now),
     edge: edgeId,
-    boot: "b-demo",
+    boot: BOOTS[edgeId] ?? "",
     seq: 0,
     ...(edgeId === EDGE_OFFICE ? { listener: "dns", proto: "udp" } : { listener: "doh", proto: "doh" }),
     source_addr: dev?.addresses[0] ?? "192.0.2.1",
@@ -146,7 +147,7 @@ function fallbackLogTemplate(s: DemoState, deviceKey: string, now: number): LogR
     tc: false,
     answer_missing: false,
     do: false,
-    upstream: { cached: false, group: "cloudflare", ms: 18, stale: false, upstream: "cloudflare--dot-v4a" },
+    upstream: { ...ANSWERED_BY, cached: false, group: "cloudflare", ms: 18, stale: false },
     us: { filter: 10, total: 18_080 },
     cold_unchecked: [],
     wire_check: "ok",
@@ -155,9 +156,10 @@ function fallbackLogTemplate(s: DemoState, deviceKey: string, now: number): LogR
 }
 
 /** Adds records to the demo's query log: the requests an alert's evidence is copied from. */
-export function addRecords(s: DemoState, now: number, like: { device: string; qname: string; decision: "allow" | "block"; bundle?: string; minutesAgo: number[] }): LogRecord[] {
+export function addRecords(s: DemoState, now: number, like: { device: string; qname: string; decision: "allow" | "block"; bundle?: string; allowId?: string; minutesAgo: number[] }): LogRecord[] {
   const dev = s.devices.find((d) => d.key === like.device);
   const template = s.logs.find((r) => r.device === like.device) ?? fallbackLogTemplate(s, like.device, now);
+  const allowed = like.allowId ? { step: 1, kind: "temp_allow", stage: "query", allow_id: like.allowId } : null;
   const added = like.minutesAgo.map((m, i) => {
     const ts = now - m * MIN - i * 173;
     const seq = 10_000 + s.logs.length + i;
@@ -170,9 +172,9 @@ export function addRecords(s: DemoState, now: number, like: { device: string; qn
       qtype: "A",
       rcode: "NOERROR",
       decision: like.decision,
-      reason: like.decision === "block" ? { step: 3, bundle: like.bundle, key: like.qname, kind: "subs", stage: "query" } : null,
+      reason: like.decision === "block" ? { step: 3, bundle: like.bundle, key: like.qname, kind: "subs", stage: "query", block_id: blockId(like.qname) } : allowed,
       answers: like.decision === "block" ? ["0.0.0.0"] : ["203.0.113.44"],
-      upstream: like.decision === "block" ? null : { cached: false, group: "cloudflare", ms: 18, stale: false, upstream: "cloudflare--dot-v4a" },
+      upstream: like.decision === "block" ? null : { ...ANSWERED_BY, cached: false, group: "cloudflare", ms: 18, stale: false },
       us: { filter: 10, total: like.decision === "block" ? 80 : 18_080 },
     } as LogRecord;
   });
@@ -217,13 +219,13 @@ function alertHistory(s: DemoState) {
     }
     const rows: HistoryRow[] = raises.map((at, i) => ({
       at: iso(at),
-      change: "raised",
+      change: i ? "repeated" : "raised",
       // Each occurrence names its own query, also where a feed's change raised them all at once.
       detail: records[i]
         ? { ...(a.details as Rec), record: records[i].id }
         : a.details,
     }));
-    if (a.state === "resolved") rows.push({ at: iso(Date.parse(a.last_seen) + 20 * MIN), change: "resolved", detail: null });
+    if (a.state === "resolved") rows.push({ at: iso(Date.parse(a.last_seen) + 20 * MIN), change: "resolved", detail: { cleared: iso(Date.parse(a.last_seen) + 20 * MIN) } });
     history.set(a.id, rows);
   }
   return history;
@@ -256,7 +258,7 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
       feed: null,
       bundle: null,
       first_seen: iso(now - agoMs),
-      last_seen: iso(now - lastAgoMs),
+      last_seen: iso(now - (a.count === undefined ? agoMs : lastAgoMs)),
       count: 1,
       state: "open",
       resolved_by_hand: false,
@@ -266,6 +268,8 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
   // A name a device reached that a list has blocked since: the alert that offers "Add to manual block feed".
   const answered = addRecords(s, now, { device: KIDS, qname: "telemetry.badcdn.example", decision: "allow", minutesAgo: [24 * 60 + 10, 48 * 60 + 10] });
   const earlier = required(answered[1], "answered request");
+  // The tablet's allow, in use.
+  addRecords(s, now, { device: TABLET, qname: "videos.example.tv", decision: "allow", allowId: VIDEO_ALLOW.id, minutesAgo: [6, 19] });
   // The answers the DNSSEC audit checked.
   addRecords(s, now, { device: TABLET, qname: "www.dnssec-failed.example", decision: "allow", minutesAgo: [52, 58] });
   const tabletRecords = addRecords(s, now, { device: TABLET, qname: "c2.malware-hub.example", decision: "block", bundle: "block-common", minutesAgo: [48 * 60] });
@@ -275,12 +279,12 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
         kind: "category_answered",
         type: "security",
         severity: "warning",
-        title: "Kids console got an answer for badcdn.example, which feed HaGeZi Threat Intelligence now blocks",
+        title: "Kids console got an answer for badcdn.example, which feed HaGeZi Threat Intelligence Feeds now blocks",
         edge: EDGE_HOME,
         feed: "hagezi-adblock-tif",
         dedupe_key: `category_answered:feed:hagezi-adblock-tif:${EDGE_HOME}:${EDGE_HOME}/mac:${KIDS}:badcdn.example`,
         count: 2,
-        details: { source: "feed", feed: "hagezi-adblock-tif", category: "security", domain: "badcdn.example", name: "telemetry.badcdn.example", stage: "query", value: "telemetry.badcdn.example", rule: "||telemetry.badcdn.example^", run: 11, added_at: iso(now - 10 * MIN), answered_at: earlier.ts, source_addr: earlier.source_addr, device: KIDS, edge: EDGE_HOME, profile: "kids", record: earlier.id, matches: 2 },
+        details: { source: "feed", feed: "hagezi-adblock-tif", category: "security", domain: "badcdn.example", name: "telemetry.badcdn.example", stage: "query", value: "telemetry.badcdn.example", line: 91_204, rule: "||telemetry.badcdn.example^", run: 11, added_at: iso(now - 10 * MIN), answered_at: earlier.ts, source_addr: earlier.source_addr, device: KIDS, edge: EDGE_HOME, profile: "kids", record: earlier.id, matches: 2 },
       },
       10 * MIN,
       10 * MIN,
@@ -311,8 +315,8 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
       {
         kind: "wire_mismatch",
         severity: "warning",
-        dedupe_key: `wire_mismatch:${EDGE_OFFICE}:${RUNNING["${EDGE_OFFICE}"]}`,
-        title: `Edge Office (${RUNNING["${EDGE_OFFICE}"]}): core's decode of a logged answer disagrees with what the edge logged`,
+        dedupe_key: `wire_mismatch:${EDGE_OFFICE}:${RUNNING[EDGE_OFFICE]}`,
+        title: `Edge Office (${RUNNING[EDGE_OFFICE]}): core's decode of a logged answer disagrees with what the edge logged`,
         edge: EDGE_OFFICE,
         details: { answer_id: "4575132879dd0098", edge: EDGE_OFFICE, kinds: ["cname", "answers", "targets"], qname: "www.example.com", release: RUNNING[EDGE_OFFICE] },
       },
@@ -327,6 +331,7 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
         severity: "warning",
         title: "A client got an answer for update.files-cdn.example that lookup provider Quad9 blocks",
         dedupe_key: "category_answered:provider:q9:unrecorded:update.files-cdn.example",
+        edge: EDGE_HOME,
         count: 3,
         details: {
           by: "provider",
@@ -335,10 +340,10 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
           name: "update.files-cdn.example",
           domain: "files-cdn.example",
           score: null,
-          reason: "malware",
-          detail: null,
+          reason: "Blocked (EDE 15)",
+          detail: { server: "9.9.9.9", transport: "dot", rcode: "NXDOMAIN", ede: [15], answers: [], cname: [], soa: false, rule: "d0a90000000040008000000000000001" },
           obtained_at: iso(now - 4 * HOUR),
-          block_source: "lookup",
+          block_source: "core",
           answers: 3,
           unrecorded_answers: 3,
           evidence_retained: false,
@@ -349,7 +354,7 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
       40 * MIN,
     ),
     // Resolved ones, so the list has a past to show.
-    alert({ kind: "feed_down", severity: "warning", title: "Feed HaGeZi Threat Intelligence: every check is failing", feed: "hagezi-adblock-tif", feed_provider: "hagezi", state: "resolved", details: { since: iso(now - 31 * HOUR), last_error: "the server answered 503 Service Unavailable", file_gone: false, provider: "hagezi" } }, 30 * HOUR, 27 * HOUR),
+    alert({ kind: "feed_down", severity: "warning", title: "Feed HaGeZi Threat Intelligence Feeds: every check is failing", feed: "hagezi-adblock-tif", feed_provider: "hagezi", state: "resolved", details: { since: iso(now - 31 * HOUR), last_error: FILE_DOWN, file_gone: false, provider: "hagezi" } }, 30 * HOUR, 27 * HOUR),
     alert(
       {
         kind: "category_blocked",
@@ -361,7 +366,6 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
         state: "resolved",
         details: { source_addr: "192.0.2.24", device: TABLET, domain: "malware-hub.example", name: "c2.malware-hub.example", edge: EDGE_HOME, profile: "kids", feeds: [{ category: "security", feed: "hagezi-adblock-tif" }] },
       },
-      49 * HOUR,
       48 * HOUR,
     ),
     alert({ kind: "bundle_guardrail", severity: "warning", title: "Feed Video sites in bundle Kids: video and social blocks major sites: example.com, example.org", dedupe_key: `bundle_guardrail:${KIDS_BUNDLE}:major_site:${KIDS_VIDEO}`, bundle: KIDS_BUNDLE, feed: KIDS_VIDEO, state: "resolved", details: { bundle: KIDS_BUNDLE, warning: "major_site", feed: KIDS_VIDEO, count: 2, sites: [{ name: "example.com", rule: "||example.com^", line: 30 }, { name: "example.org", rule: "||example.org^", line: 31 }] } }, 52 * HOUR, 50 * HOUR),
@@ -388,17 +392,17 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
     revoke_pending: false,
   });
   const allows: Allow[] = [
-    // The allow the query log's "temporary allow" answers name (demo/seed.ts: a-19).
-    allow({ edge: EDGE_HOME, allow_id: "a-19", source_addr: "192.0.2.24", device: TABLET, kind: "dns", target: "videos.example.tv", profile: "kids", state: "active", madeAgo: 25 * MIN, expiresIn: 35 * MIN }),
-    allow({ edge: EDGE_HOME, allow_id: "a-20", source_addr: "192.0.2.23", device: KIDS, kind: "dns", target: "chat.example.social", profile: "kids", state: "active", madeAgo: 8 * MIN, expiresIn: 112 * MIN }),
+    // The allow the query log's "temporary allow" answers name (demo/seed.ts `VIDEO_ALLOW`).
+    allow({ edge: EDGE_HOME, allow_id: VIDEO_ALLOW.id, source_addr: "192.0.2.24", device: TABLET, kind: "dns", target: "videos.example.tv", profile: "kids", state: "active", madeAgo: VIDEO_ALLOW.minutes * MIN, expiresIn: 35 * MIN }),
+    allow({ edge: EDGE_HOME, allow_id: "a-" + random("allow:20", 12), source_addr: "192.0.2.23", device: KIDS, kind: "dns", target: "chat.example.social", profile: "kids", state: "active", madeAgo: 8 * MIN, expiresIn: 112 * MIN }),
     // The office workstation's, a name and an address: an address's allow has no profile.
-    allow({ edge: EDGE_HOME, allow_id: "a-21", source_addr: "192.0.2.20", device: mac(20), kind: "dns", target: "telemetry.vendor.example", profile: "default", state: "active", madeAgo: 12 * MIN, expiresIn: 48 * MIN }),
-    allow({ edge: EDGE_HOME, allow_id: "a-22", source_addr: "192.0.2.20", device: mac(20), kind: "ip", target: "203.0.113.80", profile: null, state: "active", madeAgo: 11 * MIN, expiresIn: 49 * MIN }),
+    allow({ edge: EDGE_HOME, allow_id: "a-" + random("allow:21", 12), source_addr: "192.0.2.20", device: mac(20), kind: "dns", target: "telemetry.vendor.example", profile: "default", state: "active", madeAgo: 12 * MIN, expiresIn: 48 * MIN }),
+    allow({ edge: EDGE_HOME, allow_id: "a-" + random("allow:22", 12), source_addr: "192.0.2.20", device: mac(20), kind: "ip", target: "203.0.113.80", profile: null, state: "active", madeAgo: 11 * MIN, expiresIn: 49 * MIN }),
     // On the offline edge: as it last reported. A revoke waits for the edge to come back.
-    allow({ edge: EDGE_CABIN, allow_id: "a-3", source_addr: "192.168.7.12", device: mac(51), kind: "ip", target: "203.0.113.77", profile: null, state: "active", madeAgo: 4 * HOUR, expiresIn: 4 * HOUR }),
-    allow({ edge: EDGE_HOME, allow_id: "a-18", source_addr: "192.0.2.24", device: TABLET, kind: "dns", target: "videos.example.tv", profile: "kids", state: "revoked", madeAgo: 5 * HOUR, expiresIn: -4 * HOUR, ackedAgo: 4 * HOUR + 30 * MIN }),
-    allow({ edge: EDGE_HOME, allow_id: "a-17", source_addr: "192.0.2.23", device: KIDS, kind: "dns", target: "videos.example.tv", profile: "kids", state: "ended", madeAgo: 22 * HOUR, expiresIn: -21 * HOUR, endedAgo: 21 * HOUR }),
-    allow({ edge: EDGE_HOME, allow_id: "a-16", source_addr: "192.0.2.20", device: mac(20), kind: "ip", target: "198.51.100.20", profile: null, state: "expired", madeAgo: 9 * HOUR, expiresIn: -8 * HOUR, endedAgo: 8 * HOUR }),
+    allow({ edge: EDGE_CABIN, allow_id: "a-" + random("allow:3", 12), source_addr: "192.168.7.12", device: mac(51), kind: "ip", target: "203.0.113.77", profile: null, state: "active", madeAgo: 4 * HOUR, expiresIn: 4 * HOUR }),
+    allow({ edge: EDGE_HOME, allow_id: "a-" + random("allow:18", 12), source_addr: "192.0.2.24", device: TABLET, kind: "dns", target: "videos.example.tv", profile: "kids", state: "revoked", madeAgo: 5 * HOUR, expiresIn: -4 * HOUR, ackedAgo: 4 * HOUR + 30 * MIN }),
+    allow({ edge: EDGE_HOME, allow_id: "a-" + random("allow:17", 12), source_addr: "192.0.2.23", device: KIDS, kind: "dns", target: "videos.example.tv", profile: "kids", state: "ended", madeAgo: 22 * HOUR, expiresIn: -21 * HOUR, endedAgo: 21 * HOUR }),
+    allow({ edge: EDGE_HOME, allow_id: "a-" + random("allow:16", 12), source_addr: "192.0.2.20", device: mac(20), kind: "ip", target: "198.51.100.20", profile: null, state: "expired", madeAgo: 9 * HOUR, expiresIn: -8 * HOUR, endedAgo: 8 * HOUR }),
   ];
 
   const result = (n: number, name: string, qtype: string, outcome: string, agoMs: number, more: Rec = {}): Rec => ({
@@ -434,19 +438,23 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
   const rules: Rule[] = [
     ...Object.entries(LISTED).map(([name, l]): Rule => ({ feed: l.feed, text: l.rule, line: l.line, name, does: "block" })),
     // Allowed for everyone, though the kids' video list blocks the site it is under.
-    { feed: "manual-allow", text: "@@||learn.videos.example.tv^", line: 2, name: "learn.videos.example.tv", does: "allow" },
+    { feed: "manual-allow", text: "@@||learn.videos.example.tv^", line: 5, name: "learn.videos.example.tv", does: "allow" },
     // An exception inside a block list: it passes over that bundle only.
     { feed: "manual-block", text: "@@||cdn.tracker.example.com^", line: 5, name: "cdn.tracker.example.com", does: "allow" },
     // A replaced answer: the safe variant of a search site.
     { feed: KIDS_VIDEO, text: "||search.example.com^$dnsrewrite=NOERROR;CNAME;safe.search.example.com", line: 21, name: "search.example.com", does: "rewrite", cname: "safe.search.example.com" },
     // A name a lookup provider is never asked about (the scope bundle lookup-exclude).
-    { feed: "lookup-exclude", text: "||bank.example.com^", line: 1, name: "bank.example.com", does: "block" },
+    { feed: "lookup-exclude", text: "||bank.example.com^", line: 5, name: "bank.example.com", does: "block" },
+    // What Core puts into its own feeds (config/system.rs).
+    { feed: "manual-allow", text: "|ipv4only.arpa^", line: 4, name: "ipv4only.arpa", does: "allow" },
+    ...["local", "lan", "arpa", "home.arpa"].map((name, i): Rule => ({ feed: "lookup-exclude", text: `||${name}^`, line: i + 1, name, does: "block" })),
+    ...["use-application-dns.net", "mask.icloud.com", "mask-h2.icloud.com"].map((name, i): Rule => ({ feed: "canaries", text: `||${name}^$dnsrewrite=NXDOMAIN;;`, line: i + 1, name, does: "rewrite" })),
   ];
 
   // One profile asks a lookup provider, so a lookup's scope has something to show: the provider
   // (q9, from core's captured answers) skips names in lookup-exclude and allow-common.
   const first = s.profiles.find((p) => p.id === "default");
-  if (first && (first.lookup_providers ?? []).length === 0) first.lookup_providers = [{ provider: "q9", timing: "before_answer", include_bundles: [], exclude_bundles: [] }] as typeof first.lookup_providers;
+  if (first && (first.lookup_providers ?? []).length === 0) first.lookup_providers = [{ provider: "q9", timing: "after_answer", include_bundles: [], exclude_bundles: [] }] as typeof first.lookup_providers;
 
   const inv: Investigate = { allows, history, reraise: new Map(), results, rules, evidence: new Map(), nextEvidenceId: 1 };
   for (const a of s.alerts) ensureAlertStore(inv, s, a, s.logs);
@@ -506,7 +514,7 @@ function historyOf(inv: Investigate, a: Alert): HistoryRow[] {
   const known = inv.history.get(a.id);
   if (known) return known;
   const rows: HistoryRow[] = [{ at: a.first_seen, change: "raised", detail: a.details }];
-  if (a.count > 1) rows.push({ at: a.last_seen, change: "raised", detail: a.details });
+  if (a.count > 1) rows.push({ at: a.last_seen, change: "repeated", detail: a.details });
   if (a.state === "resolved") rows.push({ at: a.last_seen, change: "resolved", detail: null });
   inv.history.set(a.id, rows);
   return rows;
@@ -514,12 +522,16 @@ function historyOf(inv: Investigate, a: Alert): HistoryRow[] {
 
 const padId = (id: unknown) => String(Number(id) || 0).padStart(16, "0");
 
+/** The kinds whose alerts keep copies of their queries (alerts/kinds.rs). */
+const KEEP_EVIDENCE = new Set(["dnssec_bogus", "upstream_disagrees", "category_answered", "category_blocked", "transition_false_block", "transition_false_allow"]);
+
 function alertRule(a: Alert): { domain: string; device: string | null } | null {
   if (a.kind === "wire_mismatch") return null;
   const d = (a.details ?? {}) as Rec;
-  if (d.evidence_retained === false) return null;
+  if (d.evidence_retained === false || !KEEP_EVIDENCE.has(a.kind)) return null;
   let domain: string | null = null;
-  if (typeof d.domain === "string") domain = d.domain;
+  if (a.kind === "dnssec_bogus" && typeof d.zone === "string") domain = d.zone;
+  else if (typeof d.domain === "string") domain = d.domain;
   else if (typeof d.name === "string") domain = d.name;
   if (!domain) return null;
   const device = typeof d.device === "string" ? d.device : null;

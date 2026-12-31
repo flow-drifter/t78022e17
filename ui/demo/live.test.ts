@@ -96,12 +96,12 @@ describe("the demo's profiles and edges (#71)", () => {
   it("track the stored settings by the keys core declares", () => {
     const { request } = demo();
     const stored = () => (request("GET", "/settings").body as { stored: string[] }).stored;
-    // What `picket-core init` stores, and the demo's own name for this page.
-    expect(stored()).toEqual(["edge_api.port", "lanca.zones", "web.addresses", "web.names", "web.port"]);
+    // What `picket-core init` stores, the demo's own name for this page and its cap of feeds.
+    expect(stored()).toEqual(["edge_api.port", "feeds.max_per_provider", "lanca.zones", "web.addresses", "web.names", "web.port"]);
     expect(request("PUT", "/settings", { crosscheck: { max_per_minute: 30 }, dnssec: { audit: { enabled: true } }, alerts: { delays: { edge_offline: "10m" } } }).status).toBe(200);
     // Nested keys whole (`dnssec.audit.enabled`), a key stored whole as one (`alerts.delays`).
     expect(stored()).toEqual(expect.arrayContaining(["alerts.delays", "crosscheck.max_per_minute", "dnssec.audit.enabled", "web.port"]));
-    expect(stored()).toHaveLength(8);
+    expect(stored()).toHaveLength(9);
     expect(request("PUT", "/settings", { crosscheck: null }).status).toBe(200);
     // The reset takes every stored field of the cross-check with it.
     expect(stored().filter((k) => k.startsWith("crosscheck"))).toEqual([]);

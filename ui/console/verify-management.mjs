@@ -1,4 +1,4 @@
-import { EDGE_CABIN } from "../demo/ids.ts";
+import { EDGE_CABIN, EDGE_HOME, fingerprint as keyOf } from "../demo/ids.ts";
 // Follow real links and the shared right panel in the standalone build.
 import { createHash, X509Certificate } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -59,13 +59,18 @@ try {
   };
   const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
   const currentId = () => new URL(page.url()).hash.split("/")[1];
-  const save = async (label = "Apply Changes") => {
+  const save = async (label = "Apply Changes", id) => {
     await btn(label);
     if (await at(".inline-footer [role=alert]").count()) throw new Error(await at(".inline-footer [role=alert]").innerText());
     await at(".inline-footer").waitFor({ state: "hidden" });
-    if ((label.startsWith("Create ") && label !== "Create profile") || label === "Register gateway" || label === "Approve gateway") {
-      assert.match(currentId(), uuid, label);
-      assert.ok(!(await panel.innerText()).includes(currentId()), label);
+    if (/^(Create|Register|Approve) /.test(label)) {
+      // As the live console and Core make them: a gateway's from Core, a random one, or the name's.
+      let form = /^[a-z0-9][a-z0-9-]*$/;
+      if (id) form = id;
+      else if (label.endsWith("gateway")) form = /^gw-[0-9a-f]{8}$/;
+      else if (/ (feed|bundle|feed provider|lookup provider)$/.test(label)) form = uuid;
+      assert.match(currentId(), form, label);
+      if (form === uuid) assert.ok(!(await panel.innerText()).includes(currentId()), label);
     }
   };
   const create = async (kind, name) => {
@@ -206,7 +211,7 @@ try {
     await nav("Diagnostics");
     const severityColour = (name) =>
       at(".log-lines tbody").getByText(name, { exact: true }).first().evaluate((el) => getComputedStyle(el).color);
-    assert.equal(new Set(await Promise.all(["Debug", "Info", "Warn"].map(severityColour))).size, 3);
+    assert.equal(new Set(await Promise.all(["Info", "Warn"].map(severityColour))).size, 2);
     await btn("Next page");
     await btn("Filter");
     await btn("Component");
@@ -214,13 +219,13 @@ try {
     const targets = () => at(".log-lines tbody small").allTextContents();
     await fill("Filter components", "gate");
     await btn("Gateways");
-    assert.ok((await targets()).length > 0 && (await targets()).every((t) => /^picket_core::(edges|unifi)/.test(t)));
+    assert.ok((await targets()).length > 0 && (await targets()).every((t) => /^picket_core::(edges|edge_api|unifi)/.test(t)));
     assert.equal(await field("Filter components").inputValue(), "gate");
     await fill("Filter components", "example");
     await btn("Example list · plugin");
     await btn("Severity");
     await btn("Warn");
-    assert.deepEqual(new Set(await targets()), new Set(["picket_core::edges::hub", "Example list · plugin"]));
+    assert.deepEqual(new Set(await targets()), new Set(["picket_core::edges::status", "Example list · plugin"]));
     await btn("Clear all");
     assert.ok((await targets()).includes("picket_core::feeds::check"));
     await btn("Component");
@@ -231,8 +236,8 @@ try {
     const download = page.waitForEvent("download");
     await btn("Download matching logs");
     const logs = await readFile(await (await download).path(), "utf8");
-    assert.match(logs, /e-cabin/);
-    assert.doesNotMatch(logs, /invented|manifest unchanged/);
+    assert.ok(logs.includes(EDGE_CABIN));
+    assert.doesNotMatch(logs, /invented|partition deleted/);
     await nav("UniFi Devices");
     await row("Home gateway");
     await followLink("Gateway logs");
@@ -281,7 +286,7 @@ try {
     assert.match(await history.innerText(), /Showing 1–5 of 40 checks/);
     await history.getByLabel("Next page").click();
     assert.match(await history.innerText(), /Showing 6–10 of 40 checks/);
-    assert.match(await history.innerText(), /503 Service Unavailable/);
+    assert.match(await history.innerText(), /answered HTTP 503/);
     assert.doesNotMatch(await latest.innerText(), /503|Last successful check/);
     await btn("Check now");
     await panel.getByText("Checking…").waitFor();
@@ -299,7 +304,7 @@ try {
     await field("Select this page").check();
     await btn("File actions (100 selected)");
     await btn("Create feeds");
-    assert.match(await panel.innerText(), /100 new feeds.*of 100 slots remain/s);
+    assert.match(await panel.innerText(), /100 new feeds.*of 12 slots remain/s);
     await btn("Clear selection");
     await fill("Search files", "");
     await field("Select adblock/pro.txt").check();
@@ -325,21 +330,21 @@ try {
     assert.match(await panel.innerText(), /In use/);
     await edit();
     await expandSettings("File selection");
-    assert.equal(await field("File patterns 2").inputValue(), "hosts/light.txt");
+    assert.equal(await field("File patterns 4").inputValue(), "hosts/light.txt");
     await btn("Add pattern");
-    await fill("File patterns 3", "example/*.txt");
-    await btn("Remove pattern 3");
+    await fill("File patterns 5", "example/*.txt");
+    await btn("Remove pattern 5");
     await btn("Add exclusion");
-    await field("Exclusions 4").evaluate((el) => {
+    await field("Exclusions 5").evaluate((el) => {
       const clipboardData = new DataTransfer();
       clipboardData.setData("text/plain", "hosts/pro.txt\r\nhosts/extra.txt\n");
       const paste = new Event("paste", { bubbles: true, cancelable: true });
       Object.defineProperty(paste, "clipboardData", { value: clipboardData });
       el.dispatchEvent(paste);
     });
-    assert.equal(await field("Exclusions 5").inputValue(), "hosts/extra.txt");
-    await btn("Remove exclusion 5");
-    assert.equal(await field("Exclusions 4").inputValue(), "hosts/pro.txt");
+    assert.equal(await field("Exclusions 6").inputValue(), "hosts/extra.txt");
+    await btn("Remove exclusion 6");
+    assert.equal(await field("Exclusions 5").inputValue(), "hosts/pro.txt");
     assert.equal(await field("Exclusions 1").inputValue(), "adblock/legacy-*.txt");
     await save();
     await page.getByRole("tab", { name: "Files" }).click();
@@ -349,17 +354,14 @@ try {
     await row("Partner threat list");
     assert.match(await latest.innerText(), /Failed.*timed out.*Last successful check/s);
     await expandSettings("Previous checks");
-    assert.equal(await history.locator("li").count(), 5);
-    assert.equal(await history.locator(".list-foot").count(), 0);
-    assert.equal(await history.locator("li").filter({ hasText: "timed out" }).count(), 2);
+    assert.equal(await history.locator("li").filter({ hasText: "timed out" }).count(), 5);
     assert.match(await latest.innerText(), /Open alert/);
     await btn("Check now");
     await latest.getByText("Successful", { exact: true }).waitFor({ timeout: 6500 });
     assert.doesNotMatch(await latest.innerText(), /timed out|Last successful check|Open alert/);
     assert.match(await history.locator("li").first().innerText(), /Failed.*timed out/s);
     await history.getByLabel("Next page").click();
-    assert.equal(await history.locator("li").count(), 1);
-    assert.ok(await history.getByLabel("Next page").isDisabled());
+    assert.equal(await history.locator("li").count(), 5);
     await edit();
     await expandSettings("Authentication and routing");
     await choose("Credential", "Partner key");
@@ -442,7 +444,7 @@ try {
     await choose("Source", "HaGeZi");
     await fill("Repository file", "rules/test.rules");
     await choose("Format", "Suricata IDS");
-    await save("Create feed");
+    await save("Create feed", /^hagezi-rules-test$/);
     await nav("Feed providers");
     await row("HaGeZi");
     await panel.getByRole("tab", { name: "Files" }).click();
@@ -993,7 +995,7 @@ try {
   assert.equal(await at(".grid,.inspector,.system-settings nav").count(), 0);
   assert.equal(await at("nav:visible").count(), 2);
   assert.equal(await field("Configuration history (days)").count(), 0);
-  assert.equal(await at(".system-settings .page-heading").getByRole("button", { name: "0 overrides" }).count(), 1);
+  assert.equal(await at(".system-settings .page-heading").getByRole("button", { name: "1 override" }).count(), 1);
   assert.equal(await field("Long-term storage (days)").inputValue(), "60");
   await fill("Short-term storage (days)", "7");
   await fill("Feeds per provider", "60");
@@ -1107,11 +1109,11 @@ try {
       .click();
   await alerts();
   assert.doesNotMatch(await at(".grid").innerText(), /HaGeZi Light lists names/);
-  await row("HaGeZi Fake lists names");
+  await row("adblock/fake.txt lists names");
   assert.match(await panel.innerText(), /no current impact on DNS traffic/);
   await panel.getByText("Common warninglist", { exact: true }).click();
   assert.match(await panel.innerText(), /Feeds checked against this bundle/);
-  assert.match(await panel.innerText(), /HaGeZi Fake/);
+  assert.match(await panel.innerText(), /HaGeZi Threat Intelligence Feeds/);
   await followLink("Safety settings");
   await multi("Privacy reference bundles", "Common warninglist");
   await save();
@@ -1127,7 +1129,7 @@ try {
   await alerts();
   assert.doesNotMatch(await at(".grid").innerText(), /HaGeZi Light lists names/);
   assert.doesNotMatch(await at(".grid").innerText(), /Common allows overrides blocks of bundle Common blocks/);
-  assert.match(await at(".grid").innerText(), /HaGeZi Threat Intelligence lists names/);
+  assert.match(await at(".grid").innerText(), /HaGeZi Threat Intelligence Feeds lists names/);
   // An allow-only feed is exempt. Adding a blocking use restores checks.
   for (const [bundle, outcome] of [
     ["Common allows", "excluded"],
@@ -1138,12 +1140,12 @@ try {
     await nav("Bundles");
     await row(bundle);
     await edit();
-    await multi("Source feeds", "HaGeZi Fake");
+    await multi("Source feeds", "adblock/fake.txt");
     await save();
     await alerts();
-    if (outcome === "excluded") assert.doesNotMatch(await at(".grid").innerText(), /HaGeZi Fake lists names/);
+    if (outcome === "excluded") assert.doesNotMatch(await at(".grid").innerText(), /adblock\/fake\.txt lists names/);
     else {
-      await row("HaGeZi Fake lists names");
+      await row("adblock/fake.txt lists names");
       await panel.getByText(outcome, { exact: true }).waitFor();
     }
   }
@@ -1595,7 +1597,7 @@ try {
     await save();
     await close();
     await row(name + " 2");
-    if (section === "Secrets") assert.equal(await panel.locator(".facts dd").first().innerText(), "2");
+    if (section === "Secrets") assert.match(await panel.locator(".facts dd").first().innerText(), /^[0-9a-f]{16}$/);
     await edit();
     await btn("Delete");
     await btn("Delete " + kind);
@@ -1616,7 +1618,7 @@ try {
       await fill("Key fingerprint", "bad key");
       await btn("Register gateway");
       await at(".inline-footer [role=alert]").waitFor();
-      await fill("Key fingerprint", "SHA256:" + "A".repeat(43));
+      await fill("Key fingerprint", keyOf(`key:${EDGE_HOME}`));
       await btn("Register gateway");
       assert.match(await at(".inline-footer [role=alert]").innerText(), /already registered/);
       await fill("Key fingerprint", "SHA256:" + "B".repeat(42) + "A");

@@ -1,15 +1,15 @@
 import { MISP_EVENTS, PARTNER_THREATS } from "./ids";
 // The demo's stand-in for what the Lists pages read and write beyond bundles: six
-// feed providers covering all bundled download modules (GitLab, GitHub, HTTP, Emerging
+// feed providers, four of them from Core's presets, covering all bundled download modules (GitLab, GitHub, HTTP, Emerging
 // Threats Open, alphaMountain, and MISP) with their checks and file listing, new feeds waiting for a review,
 // a held update with its history, and the changes to a feed (saved, turned off or deleted),
 // answered the way core answers them.
 import { feedIntentView, feedView, providerIntentView } from "../src/test/feed-core";
 import type { Alert, FeedDef, FeedProviderDef } from "../src/api/types";
-import { queueStatus } from "./connections";
+import { queueStatus, SQS_QUEUES } from "./connections";
 import { initInvestigate, type Rule } from "./investigate";
 import type { FeedStatus, MatchKindCounts, RunRow, TypeCounts } from "../src/api/schema";
-import { baseProviderTotals, capturedStatus, feedTotals, HELD_CHANGE, HELD_ENTRIES, HELD_REASON, LISTED, latestProviderAccepted, nextProviderRunId, hex, iso, pageByKey, startBuild, type DemoRequest, type DemoState } from "./seed";
+import { baseProviderTotals, capturedStatus, feedTotals, hasHeldUpdate, HELD_CHANGE, HELD_ENTRIES, HELD_REASON, LISTED, latestProviderAccepted, nextProviderRunId, hex, iso, pageByKey, PAST_CAP, presetProvider, SEEDED_ENTRIES, signaturesOf, startBuild, type DemoRequest, type DemoState } from "./seed";
 
 interface Answer {
   status: number;
@@ -80,61 +80,15 @@ function listsOf(s: DemoState): Lists {
   if (l) return l;
   const template = (s.fixtures["/feed-providers/hagezi"] ?? {}) as FeedProviderDef;
   const mine = s.feeds.filter((f) => f.provider === "hagezi");
+  const fromPreset = (id: string) => ({ ...template, ...presetProvider(id), preset: { id }, enabled: true, exclude: [] }) as FeedProviderDef;
   l = {
     providers: [
-      { ...template, id: "hagezi", name: "HaGeZi", module: "gitlab", preset: { id: "hagezi" }, enabled: true, config: { base_url: "https://gitlab.com", project: "hagezi/mirror", folder: "dns-blocklists" }, files: [{ match: "adblock/*.txt", feed: { format: "adblock" } }], exclude: ["adblock/legacy-*.txt", "adblock/doh.txt", "adblock/gambling.txt"] },
-      { ...template, id: "oisd-big", name: "OISD big", module: "github", preset: { id: "oisd-big" }, enabled: true, config: { owner: "sjhgvr", repo: "oisd", branch: "main" }, files: [{ match: "abp_big.txt", feed: { format: "adblock" } }], exclude: [], trigger: { kind: "cron", cron: "17 */6 * * *", min_interval: "2m" } } as FeedProviderDef,
-      { ...template, id: PARTNER_THREATS, name: "Partner threat list", module: "http", enabled: true, config: { url: "https://lists.partner.example/threats.txt" }, files: [{ match: "response", feed: { category: "security", format: "adblock" } }], exclude: [], trigger: { kind: "sqs", queue: "lists", match: [{ path: "$.list", is: '== "threats"' }], min_interval: "2m", backstop: "1h" } } as FeedProviderDef,
-      {
-        ...template,
-        id: "emerging-threats",
-        name: "Emerging Threats Open",
-        module: "emerging_threats",
-        preset: { id: "emerging-threats-open" },
-        enabled: true,
-        config: { suricata_version: "8.0.7" },
-        files: [
-          { match: "rules/emerging-malware.rules", feed: { category: "security", format: "suricata" } },
-          { match: "rules/emerging-exploit_kit.rules", feed: { category: "security", format: "suricata" } },
-          { match: "rules/emerging-phishing.rules", feed: { category: "security", format: "suricata" } },
-          { match: "rules/emerging-mobile_malware.rules", feed: { category: "security", format: "suricata" } },
-          { match: "rules/emerging-coinminer.rules", feed: { category: "security", format: "suricata" } },
-          { match: "rules/emerging-current_events.rules", feed: { category: "security", format: "suricata" } },
-          { match: "rules/botcc.rules", feed: { category: "security", format: "suricata" } },
-          { match: "rules/compromised.rules", feed: { category: "security", format: "suricata" } },
-          { match: "rules/compromised-ips.txt", feed: { category: "security", format: "plain" } },
-          { match: "rules/drop.rules", feed: { category: "security", format: "suricata" } },
-          { match: "rules/dshield.rules", feed: { category: "security", format: "suricata" } },
-          { match: "rules/threatview_CS_c2.rules", feed: { category: "security", format: "suricata" } },
-        ],
-        exclude: [],
-        trigger: { kind: "dynamic", min_interval: "1h" },
-      } as FeedProviderDef,
-      {
-        ...template,
-        id: "alphamountain",
-        name: "alphaMountain community threat 1000",
-        module: "alphamountain_threat_1000",
-        preset: { id: "alphamountain-threat-1000" },
-        enabled: true,
-        config: { min_risk_score: 7.0 },
-        files: [
-          {
-            match: "community-threat-1000",
-            feed: {
-              category: "security",
-              format: "plain",
-              modes: {
-                browser: { mode: "drop" },
-                dns: { expire_after: "7d", mode: "aggregate" },
-                ip: { mode: "drop" },
-              },
-            },
-          },
-        ],
-        exclude: [],
-        trigger: { kind: "dynamic", min_interval: "2m" },
-      } as FeedProviderDef,
+      // The preset's two feeds, and what an admin added to them.
+      { ...fromPreset("hagezi"), name: "HaGeZi", files: [...presetProvider("hagezi").files, { match: "adblock/*.txt", feed: { format: "adblock" } }], exclude: ["adblock/legacy-*.txt", "adblock/native.*.txt", "adblock/doh.txt", "adblock/gambling.txt"] } as FeedProviderDef,
+      { ...fromPreset("oisd-big"), trigger: { kind: "cron", cron: "17 */6 * * *", min_interval: "2m", jitter: "0s" } } as FeedProviderDef,
+      { ...template, id: PARTNER_THREATS, name: "Partner threat list", module: "http", enabled: true, config: { url: "https://lists.partner.example/threats.txt" }, files: [{ match: "response", feed: { category: "security", format: "adblock" } }], exclude: [], trigger: { kind: "sqs", queue: SQS_QUEUES[0]?.id, match: [{ path: "$.list", is: '== "threats"' }], min_interval: "2m", backstop: "1h" } } as FeedProviderDef,
+      { ...fromPreset("emerging-threats-open"), files: [...presetProvider("emerging-threats-open").files, ...PAST_CAP.map((match) => ({ match, feed: { category: "security", format: "suricata" } }))] } as FeedProviderDef,
+      fromPreset("alphamountain-threat-1000"),
       {
         ...template,
         id: MISP_EVENTS,
@@ -163,7 +117,9 @@ function listsOf(s: DemoState): Lists {
       ],
       "emerging-threats": ET_OPEN_LISTING,
       [MISP_EVENTS]: MISP_LISTING,
-      "oisd-big": ["abp_big.txt"],
+      "oisd-big": ["README.md", "abp_big.txt", "abp_nsfw.txt", "abp_small.txt"],
+      alphamountain: ["community-threat-1000"],
+      [PARTNER_THREATS]: ["response"],
     },
     intents: {},
   };
@@ -258,13 +214,25 @@ export function resolveReviewed(s: DemoState) {
   s.alerts = s.alerts.map((a) => (a.kind === "feed_added" && a.feed && a.state === "open" && !waiting.has(a.feed) ? ({ ...a, state: "resolved" } as Alert) : a));
 }
 
+/** The alerts about a feed that Core resolves once it is deleted (feeds/mod.rs). */
+const OF_FEED = new Set(["feed_down", "feed_held", "feed_stale", "feed_parser_replay", "feed_added"]);
+
 /**
- * Forgets what was decided on deleted feeds' updates, and takes the feeds out of the bundles that
+ * Forgets what was decided on deleted feeds' updates, resolves their alerts, and takes the feeds out of the bundles that
  * use them: each is built again without them, and core names the edges the new configuration
  * once those builds are published. True when it started a build.
  */
 function dropFeeds(s: DemoState, ids: Set<string | undefined>, now: number): boolean {
-  for (const id of ids) Reflect.deleteProperty(s.ended, id ?? "");
+  for (const id of ids) {
+    Reflect.deleteProperty(s.ended, id ?? "");
+    s.deleted.add(id ?? "");
+  }
+  for (const a of s.alerts) {
+    if (a.state !== "open" || !OF_FEED.has(a.kind) || !ids.has(a.feed ?? undefined)) continue;
+    a.state = "resolved";
+    initInvestigate(s).reraise.delete(a.id);
+    initInvestigate(s).history.get(a.id)?.push({ at: iso(now), change: "resolved", detail: { by: "feed deleted" } });
+  }
   const using = s.bundles.filter((b) => (b.def.feeds ?? []).some((x) => ids.has(x.feed)));
   for (const b of using) {
     b.def = { ...b.def, feeds: (b.def.feeds ?? []).filter((x) => !ids.has(x.feed)) };
@@ -276,24 +244,90 @@ function dropFeeds(s: DemoState, ids: Set<string | undefined>, now: number): boo
 /** The provider's source generation: the demo's never change. */
 const SOURCE_VERSION = "1";
 
-/** The provider's checks: about one every 35 minutes for three days, two of them failed. */
-function checks(now: number) {
-  return Array.from({ length: 120 }, (_, i) => {
-    const failed = i === 7 || i === 8;
-    return { id: 500 - i, t: iso(now - 22 * MIN - i * 35 * MIN), cause: i === 3 ? "check_now" : "trigger", ok: !failed, duration_ms: failed ? 30_000 : 380 + ((i * 37) % 240), error: failed ? "gitlab: 503 Service Unavailable" : null };
+/** What git says of a source that is down (crates/picket-git), and `http` of one that doesn't answer. */
+export const GIT_DOWN = "git ls-refs answered HTTP 503";
+/** What GitLab said of one file for some hours yesterday. */
+export const FILE_DOWN = "GitLab project hagezi/mirror: the GitLab API answered HTTP 503";
+const FILE_DOWN_AT = { feed: "hagezi-adblock-tif", from: 27 * 60, to: 31 * 60 };
+export const NO_ANSWER = "timed out waiting for the response";
+/** The minutes ago of the partner list's failed checks: each waits twice as long as the one before, up to an hour. */
+export const FAILING_FOR = [22, 54, 70, 78, 82, 84, 86];
+export const PARTNER_FAILURES = FAILING_FOR.length;
+/** The wait after its last failure. */
+const RETRY_MIN = 60;
+
+/** The minutes ago of a provider's checks, as its trigger has them. */
+function checkTimes(provider: string | null | undefined, now: number): number[] {
+  const every = (minutes: number, n: number, first = 22) => Array.from({ length: n }, (_, i) => first + i * minutes);
+  switch (provider) {
+    case "hagezi":
+      return every(35, 120);
+    case "oisd-big": {
+      // `17 */6 * * *`, in UTC.
+      const last = Math.floor((now / MIN - 17) / 360) * 360 + 17;
+      return every(360, 12, now / MIN - last);
+    }
+    case "emerging-threats":
+      return every(65, 60);
+    case PARTNER_THREATS:
+      return [...FAILING_FOR, ...every(47, 24, 133)];
+    default:
+      return every(35, 60);
+  }
+}
+
+/** When the next check of a provider is due. */
+export function nextCheck(provider: string | null | undefined, now: number): number {
+  const [last = 0, before = 0] = checkTimes(provider, now);
+  return now + (provider === PARTNER_THREATS ? RETRY_MIN - last : before - 2 * last) * MIN;
+}
+
+/** The checks that found HaGeZi's files changed: first the update that waits, then the one in use. */
+const CHANGED_AT = [4, 44, 69, 94, 119];
+
+/** A provider's checks, newest first: HaGeZi's source was down twice, and the partner's list is down now. */
+export function checksOf(provider: string | null | undefined, now: number) {
+  const messages = provider === PARTNER_THREATS;
+  return checkTimes(provider, now).map((ago, i) => {
+    const down = provider === "hagezi" && (i === 7 || i === 8);
+    const failed = down || (messages && i < PARTNER_FAILURES);
+    let cause = messages ? "sqs" : "trigger";
+    if (messages && i % 9 === 8) cause = "backstop";
+    if (provider === "hagezi" && i === 3) cause = "check_now";
+    let error: string | null = null;
+    if (failed) error = messages ? `every file failed: ${NO_ANSWER}` : GIT_DOWN;
+    return { id: 500 - i, t: iso(now - ago * MIN), cause, ok: !failed, duration_ms: failed && messages ? 30_000 : 380 + ((i * 37) % 240), error };
   });
 }
 
-/** One provider's checks: only HaGeZi's failed, and the others began later. */
-const checksOf = (provider: string | null | undefined, now: number) => (provider === "hagezi" ? checks(now) : checks(now).slice(0, 12).map((c) => ({ ...c, ok: true, error: null, duration_ms: 610 })));
+/** How a check asks the provider's source whether a file changed, and the bytes that takes. */
+const asks = (provider: string | null | undefined) =>
+  provider === "hagezi" || provider === "oisd-big" ? { method: "ls-refs", bytes: 1_024 } : { method: "conditional", bytes: 0 };
 
-/** A provider feed's own checks, one per check of its provider (`checks`): five found the file changed this week. */
-function feedChecks(provider: string | null | undefined, now: number) {
-  return checksOf(provider, now).map((c, i) => {
-    const changed = c.ok && i % 25 === 4;
-    return { id: c.id, t: c.t, ok: c.ok, changed: c.ok ? changed : null, method: changed ? "full" : "probe", bytes: changed ? 4_210_000 : 0, duration_ms: c.duration_ms, error: c.error };
+/** What an alert that still holds says of the feed: the Full data has one that fails and one that no longer changes. */
+function reported(s: DemoState, kind: string, feed: string | undefined) {
+  const alert = s.alerts.find((a) => a.kind === kind && a.feed === feed && (a.state === "open" || a.resolved_by_hand));
+  return alert?.details as { since?: string; last_error?: string; last_change?: string; pattern_now?: string } | undefined;
+}
+
+/** A provider feed's own checks, one per check of its provider: five found HaGeZi's files changed this week. */
+function feedChecks(s: DemoState, { id, provider }: FeedDef, now: number) {
+  const all = checksOf(provider, now);
+  const down = reported(s, "feed_down", id);
+  const quiet = reported(s, "feed_stale", id);
+  return all.map((c, i) => {
+    const own = { id: c.id, t: c.t, ok: c.ok, duration_ms: c.duration_ms };
+    if (!c.ok) return { ...own, changed: false, method: "error", bytes: 0, error: c.error?.replace("every file failed: ", "") ?? null };
+    const ago = (now - Date.parse(c.t)) / MIN;
+    if (id === FILE_DOWN_AT.feed && ago > FILE_DOWN_AT.from && ago <= FILE_DOWN_AT.to) return { ...own, ok: false, changed: false, method: "error", bytes: 0, error: FILE_DOWN };
+    if (down?.since && c.t >= down.since) return { ...own, ok: false, changed: false, method: "error", bytes: 0, error: down.last_error ?? null };
+    const changed = !quiet && (provider === "hagezi" ? CHANGED_AT.includes(i) : i === all.length - 1);
+    return { ...own, changed, ...(changed ? { method: "download", bytes: 4_210_000 } : asks(provider)), error: null };
   });
 }
+
+/** When HaGeZi's update that waits was found, and the one in use before it. */
+const foundAt = (now: number, which: 0 | 1) => now - (checkTimes("hagezi", now)[CHANGED_AT[which] ?? 0] ?? 0) * MIN;
 
 /** What the last day's blocks say of a feed: its entries decided them (`feed_hits`). */
 function hits(s: DemoState, feed: string, now: number) {
@@ -336,17 +370,40 @@ function listing(s: DemoState, l: Lists, p: FeedProviderDef, q: URLSearchParams)
   return { prefixes: [...prefixes.values()], items, next_cursor: null, listing: summary, source_version: SOURCE_VERSION, total: prefixes.size + items.length };
 }
 
+/** What an accepted update changed: a small part of what the feed holds. */
+const changeOf = (total: TypeCounts) => {
+  const part = (of: number) => ({ browser: Math.ceil((total.browser ?? 0) * of), dns: Math.ceil((total.dns ?? 0) * of), ip: Math.ceil((total.ip ?? 0) * of) });
+  return { added: part(310 / SEEDED_ENTRIES), removed: part(120 / SEEDED_ENTRIES) };
+};
+
 /** A seeded feed's status and updates: HaGeZi Pro has an update held by the change limit, until an admin accepts or discards it. */
 export function feedStatus(s: DemoState, f: FeedDef, now: number) {
   const template = (s.fixtures["/feeds/manual-block/status"] ?? {}) as Record<string, unknown> & { latest_run?: Record<string, unknown> };
-  const held = f.id === "hagezi-adblock-pro";
+  const held = hasHeldUpdate(s, f);
   const baseTotal = baseProviderTotals(s, f);
   const total = { browser: baseTotal.browser ?? 0, dns: baseTotal.dns ?? 0, ip: baseTotal.ip ?? 0 };
-  const day = checksOf(f.provider, now).filter((c) => Date.parse(c.t) >= now - 24 * HOUR);
-  const parse = (kept: number) => ({ ...((template.latest_run?.parse ?? {}) as object), lines: kept + 212, rule_lines: kept, kept, errors: 0, entries: { browser: 0, dns: kept, ip: 0 } });
-  const applied = { ...template.latest_run, parse: parse(total.dns), id: 11, feed_id: f.id, status: "accepted", gate: null, error: null, source_run: null, total, added: { browser: 0, dns: 310, ip: 0 }, removed: { browser: 0, dns: 120, ip: 0 }, downloaded_at: iso(now - 26 * HOUR), confirmed_at: iso(now - 3 * HOUR), updated_at: iso(now - 26 * HOUR) };
+  const parse = (entries: typeof total) => {
+    const kept = entries.browser + entries.dns + entries.ip;
+    return { ...((template.latest_run?.parse ?? {}) as object), lines: kept + 212, rule_lines: kept, kept, errors: 0, entries };
+  };
+  const all = feedChecks(s, f, now);
+  const day = all.filter((c) => Date.parse(c.t) >= now - 24 * HOUR);
+  const changes = all.filter((c) => c.changed && Date.parse(c.t) >= now - 7 * 24 * HOUR).length;
+  const firstGood = all.findIndex((c) => c.ok);
+  const failures = firstGood < 0 ? all.length : firstGood;
+  const quiet = reported(s, "feed_stale", f.id);
+  // A good check that finds nothing new confirms the update in use.
+  const confirmed = held ? iso(foundAt(now, 0) - 35 * MIN) : (all.find((c) => c.ok)?.t ?? null);
+  const usedAt = quiet?.last_change ?? iso(f.provider === "hagezi" ? foundAt(now, 1) : Date.parse(all.at(-1)?.t ?? iso(now)));
+  const git = f.provider === "hagezi" || f.provider === "oisd-big";
+  const download = (run: number, at: string) => {
+    const blob = hex(`${f.id}-${run}`);
+    return { ...template.latest_run, kind: "download", feed_id: f.id, id: run, blob, version: git ? hex(`commit:${f.provider}:${run}`, 40) : blob.slice(0, 16), source_run: null, downloaded_at: at, updated_at: at };
+  };
+  const applied = { ...download(11, usedAt), parse: parse(total), status: "accepted", gate: null, error: null, total, ...changeOf(total), confirmed_at: confirmed };
   const { added, removed } = HELD_CHANGE;
-  const heldRun = { ...applied, parse: parse(HELD_ENTRIES), id: 12, status: "held", gate: "change_ratio", error: HELD_REASON, added: { browser: 0, dns: added, ip: 0 }, removed: { browser: 0, dns: removed, ip: 0 }, total: { browser: 0, dns: HELD_ENTRIES, ip: 0 }, downloaded_at: iso(now - 2 * HOUR), confirmed_at: null, updated_at: iso(now - 2 * HOUR) };
+  const heldAt = foundAt(now, 0);
+  const heldRun = { ...download(12, iso(heldAt)), parse: parse({ browser: 0, dns: HELD_ENTRIES, ip: 0 }), status: "held", gate: "change_ratio", error: HELD_REASON, added: { browser: 0, dns: added, ip: 0 }, removed: { browser: 0, dns: removed, ip: 0 }, total: { browser: 0, dns: HELD_ENTRIES, ip: 0 }, confirmed_at: null };
   const ended = s.ended[f.id ?? ""];
   const resolution = ended ? { how: ended.how, by: "admin", run: ended.run, at: iso(ended.at) } : null;
   const accepted = ended?.how === "accepted" ? [{ ...heldRun, id: ended.run, status: "accepted", gate: null, error: null, source_run: 12, resolution, confirmed_at: iso(ended.at), updated_at: iso(ended.at) }] : [];
@@ -364,10 +421,10 @@ export function feedStatus(s: DemoState, f: FeedDef, now: number) {
           reason: heldRun.error,
           since: heldRun.downloaded_at,
           downloaded_at: heldRun.downloaded_at,
-          blob: hex("hagezi-pro-12"),
+          blob: heldRun.blob,
           changes: [{ rule_type: "dns", ...HELD_CHANGE }],
           in_use: { run: current.run, at: (inUseRow as { confirmed_at?: string | null }).confirmed_at ?? applied.confirmed_at, total: currentTotals },
-          next: { kind: "judged_again", ways: ["same_content", "close_download"], earliest: iso(now - HOUR), explanation: "Judged again once a check finds the same content at the source after the earliest time, or a newer download differs from it by no more than the change limit; only the change limit is skipped, so the other gates can still reject it" },
+          next: { kind: "judged_again", ways: ["same_content", "close_download"], earliest: iso(heldAt + 24 * HOUR), explanation: "Judged again once a check finds the same content at the source after the earliest time, or a newer download differs from it by no more than the change limit; only the change limit is skipped, so the other gates can still reject it" },
           actions: ["accept", "discard", "check_now"],
           accept: null,
           regate_queued: false,
@@ -375,9 +432,10 @@ export function feedStatus(s: DemoState, f: FeedDef, now: number) {
           parse: heldRun.parse,
         }
       : null;
-  const lastChange = current.at === undefined ? iso(now - 26 * HOUR) : iso(current.at);
+  const lastChange = current.at === undefined ? usedAt : iso(current.at);
+  const due = iso(nextCheck(f.provider, now));
   return {
-    status: { ...template, feed: f.id, name: f.name, provider: f.provider, file: f.file, manual: !f.provider, enabled: f.enabled !== false, version: null, original_signatures: 0, applicable: applicableTo(f), active_by_kind: matchKinds(f, initInvestigate(s).rules.filter((r) => r.feed === f.id), currentTotals), nothing_for_dns: false, includes: { files: 0, names: [] }, pending_update: pending, latest_run: runs[0], totals: currentTotals, last_change: lastChange, last_download: iso(now - (held ? 2 : 26) * HOUR), last_check: iso(now - 22 * MIN), last_ok: iso(now - 22 * MIN), next_check: iso(now + 13 * MIN), checks_24h: day.length, failures_24h: day.filter((c) => !c.ok).length, changes_7d: 5, hits_24h: hits(s, f.id ?? "", now), k: 2, pattern: "daily, most often around 04:00 UTC; about 5 changes a week", next_ask: iso(now + 13 * MIN), delay: { median_s: 540, p90_s: 1_320, sample: { exact: 5, interval_only: 0 }, window_s: 604_800 } },
+    status: { ...template, feed: f.id, name: f.name, provider: f.provider, file: f.file, manual: !f.provider, enabled: f.enabled !== false, version: null, original_signatures: signaturesOf(f.id ?? ""), applicable: applicableTo(f), active_by_kind: matchKinds(f, initInvestigate(s).rules.filter((r) => r.feed === f.id), currentTotals), nothing_for_dns: false, includes: { files: 0, names: [] }, pending_update: pending, latest_run: runs[0], totals: currentTotals, last_change: lastChange, last_download: held ? heldRun.downloaded_at : usedAt, last_check: all[0]?.t, last_ok: all.find((c) => c.ok)?.t, next_check: due, checks_24h: day.length, failures, failing_since: all[failures - 1]?.t ?? null, since_last_change_s: Math.max(0, Math.floor((now - Date.parse(lastChange)) / 1000)), failures_24h: day.filter((c) => !c.ok).length, changes_7d: changes, hits_24h: hits(s, f.id ?? "", now), k: 2, pattern: quiet?.pattern_now ?? (changes > 1 ? `daily at 04:00 UTC; about ${changes} changes a week` : null), next_ask: due, delay: { median_s: 540, p90_s: 1_320, sample: { exact: changes, interval_only: 0 }, window_s: 604_800 } },
     runs,
   };
 }
@@ -402,6 +460,7 @@ function applicableTo(f: FeedDef): FeedStatus["applicable"] {
     "format_options.bare_ips": adblock || format === "plain" ? yes : { applies: false, reason: `A ${format} list reads its addresses as its rules say` },
     "format_options.literal_punycode": adblock || format === "plain" || format === "hosts" ? yes : { applies: false, reason: `A ${format} list skips names that are not valid` },
     "format_options.all_as_dns": adblock ? dns : no("$all rules"),
+    "format_options.important_all_as_dns": adblock ? dns : no("$all rules"),
     "format_options.strict_hostnames": yes,
   };
 }
@@ -488,7 +547,7 @@ function listsGetFeedResolved(s: DemoState, l: Lists, id: string | undefined): A
 function listsGetFeedChecks(s: DemoState, { seg, q, now }: DemoRequest): Answer {
   const checked = s.feeds.find((f) => f.id === seg[1]);
   if (!checked) return notFound("feed");
-  return ok(checked.provider ? pageByKey(feedChecks(checked.provider, now), q, (c) => String(c.id).padStart(6, "0")) : page([]));
+  return ok(checked.provider ? pageByKey(feedChecks(s, checked, now), q, (c) => String(c.id).padStart(6, "0")) : page([]));
 }
 
 function listsGetFeedRuns(s: DemoState, req: DemoRequest): Answer | null {
@@ -569,7 +628,7 @@ function acceptHeldUpdate(s: DemoState, f: FeedDef, feedId: string, req: DemoReq
 function listsResolveHeldUpdate(s: DemoState, req: DemoRequest): Answer {
   const { seg, now, publish } = req;
   const f = s.feeds.find((x) => x.id === seg[1]);
-  if (f?.id !== "hagezi-adblock-pro" || seg[3] !== "12") return notFound("update");
+  if (!f?.id || !hasHeldUpdate(s, f) || seg[3] !== "12") return notFound("update");
   if (seg[4] === "accept") return acceptHeldUpdate(s, f, f.id, req);
   const done = s.ended[f.id];
   if (done?.how === "accepted") return { status: 409, body: { error: { code: "conflict", message: "update 12 no longer waits" } } };

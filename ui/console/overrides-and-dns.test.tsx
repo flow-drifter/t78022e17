@@ -201,7 +201,7 @@ describe("EdgeSettings Overrides only with pending controller changes (#1014)", 
     expect(screen.getByText(warningText)).toBeInTheDocument();
 
     // Enable Overrides only: the pending controller change and warning stay visible, ordinary inherited fields stay hidden.
-    fireEvent.click(screen.getByRole("button", { name: "0 overrides" }));
+    fireEvent.click(screen.getByRole("button", { name: "1 override" }));
     expect(screen.queryByText(/No overrides\./)).not.toBeInTheDocument();
     expect(screen.getByText("Pending change")).toBeInTheDocument();
     expect(screen.getAllByLabelText("Console URL")).toHaveLength(1);
@@ -216,13 +216,13 @@ describe("EdgeSettings Overrides only with pending controller changes (#1014)", 
     expect(screen.queryByText("Pending change")).not.toBeInTheDocument();
     expect(screen.queryByText(warningText)).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Console URL")).not.toBeInTheDocument();
-    expect(screen.getByText(/No overrides\./)).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Keep query timing details" })).toBeInTheDocument();
     expect(screen.getByTestId("controller-url")).toHaveTextContent(originalUrl);
 
     // Edit again with a trailing slash (normalized on save), re-enable Overrides only, and Apply Changes.
-    fireEvent.click(screen.getByRole("button", { name: "Show all settings" }));
+    fireEvent.click(screen.getByRole("button", { name: "1 override" }));
     fireEvent.change(screen.getByLabelText("Console URL"), { target: { value: "https://192.0.2.254/" } });
-    fireEvent.click(screen.getByRole("button", { name: "0 overrides" }));
+    fireEvent.click(screen.getByRole("button", { name: "1 override" }));
     expect(screen.getByText(warningText)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
@@ -230,7 +230,7 @@ describe("EdgeSettings Overrides only with pending controller changes (#1014)", 
     expect(screen.queryByText("Pending change")).not.toBeInTheDocument();
     expect(screen.queryByText(warningText)).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Console URL")).not.toBeInTheDocument();
-    expect(screen.getByText(/No overrides\./)).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Keep query timing details" })).toBeInTheDocument();
     expect(screen.queryByLabelText("Queries per second")).not.toBeInTheDocument();
   });
 
@@ -245,7 +245,7 @@ describe("EdgeSettings Overrides only with pending controller changes (#1014)", 
     expect(screen.getByText(warningText)).toBeInTheDocument();
 
     // Enable Overrides only: gateway alias card and ordinary inherited fields stay hidden, pending controller change and warning stay visible.
-    fireEvent.click(screen.getByRole("button", { name: "0 overrides" }));
+    fireEvent.click(screen.getByRole("button", { name: "1 override" }));
     expect(screen.queryByText(/No overrides\./)).not.toBeInTheDocument();
     expect(screen.getByText("Pending change")).toBeInTheDocument();
     expect(screen.getByText(warningText)).toBeInTheDocument();
@@ -256,27 +256,27 @@ describe("EdgeSettings Overrides only with pending controller changes (#1014)", 
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(screen.queryByText("Pending change")).not.toBeInTheDocument();
     expect(screen.queryByText(warningText)).not.toBeInTheDocument();
-    expect(screen.getByText(/No overrides\./)).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Keep query timing details" })).toBeInTheDocument();
     expect(screen.getByTestId("controller-secret")).toHaveTextContent(originalSecret);
 
     // A refresh-only edit keeps the same controller generation (no remount); Apply Changes must still clear the pending section.
-    fireEvent.click(screen.getByRole("button", { name: "Show all settings" }));
+    fireEvent.click(screen.getByRole("button", { name: "1 override" }));
     fireEvent.change(screen.getByLabelText("Refresh interval (seconds)"), { target: { value: "600" } });
-    fireEvent.click(screen.getByRole("button", { name: "0 overrides" }));
+    fireEvent.click(screen.getByRole("button", { name: "1 override" }));
     expect(screen.getByText("Pending change")).toBeInTheDocument();
     expect(screen.getByLabelText<HTMLInputElement>("Refresh interval (seconds)").value).toBe("600");
 
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(screen.getByTestId("controller-refresh")).toHaveTextContent("600");
     expect(screen.queryByText("Pending change")).not.toBeInTheDocument();
-    expect(screen.getByText(/No overrides\./)).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Keep query timing details" })).toBeInTheDocument();
   });
 
   it("keeps a standalone gateway's pending controller draft visible in Overrides only until cancelled", () => {
     render(<EdgeHarness edgeId={EDGE_OFFICE} />);
 
     fireEvent.change(screen.getByLabelText("Console URL"), { target: { value: "https://192.0.2.99" } });
-    fireEvent.click(screen.getByRole("button", { name: "0 overrides" }));
+    fireEvent.click(screen.getByRole("button", { name: "1 override" }));
 
     expect(screen.queryByText(/No overrides\./)).not.toBeInTheDocument();
     expect(screen.getByText("Pending change")).toBeInTheDocument();
@@ -285,7 +285,7 @@ describe("EdgeSettings Overrides only with pending controller changes (#1014)", 
 
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(screen.queryByText("Pending change")).not.toBeInTheDocument();
-    expect(screen.getByText(/No overrides\./)).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Keep query timing details" })).toBeInTheDocument();
   });
 });
 

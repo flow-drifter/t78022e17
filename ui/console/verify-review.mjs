@@ -518,7 +518,7 @@ try {
     }));
   }
   await scrollDown();
-  await field("Search logs").fill("manifest");
+  await field("Search logs").fill("messages");
   assert.equal(await grid.evaluate((el) => el.scrollTop), 0);
   await scrollDown();
   await field("Follow").click();
@@ -538,9 +538,9 @@ try {
   assert.equal(await evidence.locator("code").innerText(), "||c2.malware-hub.example^");
   assert.doesNotMatch(await evidence.innerText(), /Raised|run 3|Raw DNS response/);
   const events = evidence.locator(".check-history li");
-  assert.equal(await events.count(), 6);
+  assert.equal(await events.count(), 5);
   assert.equal(await events.getByRole("link", { name: "Blocked query" }).count(), 4);
-  assert.match(await evidence.innerText(), /6 occurrences · 4 copies available/);
+  assert.match(await evidence.innerText(), /5 occurrences · 4 copies available/);
   assert.match(await events.first().locator("time").innerText(), /^(Just now|\d+[mhd] ago)$/);
   assert.equal(await evidence.locator(".evidence-record h3").innerText(), "c2[.]malware-hub[.]example");
   const eventTime = await events.first().locator("time").getAttribute("datetime");
@@ -559,11 +559,11 @@ try {
   assert.ok(Number.isFinite(Date.parse(saved.exported_at)));
   assert.equal(saved.evidence.items.length, saved.evidence.total);
   assert.equal(saved.evidence.total, 4);
-  assert.equal(saved.alert.count, 6);
+  assert.equal(saved.alert.count, 5);
   assert.equal(saved.evidence.items[0].qname, "c2.malware-hub.example");
   assert.deepEqual(saved.evidence.items[0].returnedRecords, ["c2.malware-hub.example. 60 IN A 0.0.0.0"]);
   assert.equal(saved.evidence.items[0].match.rule, "||c2.malware-hub.example^");
-  assert.equal(saved.evidence.items[0].match.feedName, "HaGeZi Threat Intelligence");
+  assert.equal(saved.evidence.items[0].match.feedName, "HaGeZi Threat Intelligence Feeds");
   await followLink("View query");
   await at(".inspector").getByText("Recorded decision").waitFor();
   const flagged = "c2[.]malware-hub[.]example";
@@ -660,7 +660,8 @@ try {
   await inspector.getByText(/8 late confirmations in 5 minutes/).waitFor();
   assert.equal(await incident.count(), 1);
   await followLink("View logs");
-  await at("tbody").getByText(/8 late firewall confirmations/).waitFor();
+  // Core writes a line for it in its own log, the gateway none.
+  await page.getByRole("heading", { name: "Diagnostics", level: 1 }).waitFor();
   await page.goBack();
   await page.clock.pauseAt(started + 359999);
   assert.equal(await inspector.locator(".identity .state").innerText(), "Open");

@@ -1,4 +1,5 @@
-import { EDGE_CABIN, EDGE_HOME, EDGE_OFFICE } from "./ids";
+import { EDGE_CABIN, EDGE_HOME, EDGE_OFFICE, PARTNER_THREATS } from "./ids";
+import { QUAD9_ID } from "./connections";
 import { required } from "./required";
 // The demo's System area (DESIGN §10, area 5): what Overview, Status and Settings read and save, in
 // core's shapes. Settings are kept per stored key the way core keeps them; storing a secret
@@ -39,24 +40,24 @@ const HEAVY_LANE: Queue = {
   id: "heavy", name: "Heavy lane", lane: "heavy", ready: 0, delayed: 0, in_flight: 1,
   oldest_ready_s: null, status: { state: "running", waiting_reason: null },
 };
-// Core lists each heavy kind, even when no work of that kind is queued.
-const IDLE_HEAVY_KINDS = [
+// Core lists each heavy kind, even when no work of that kind is queued (queues/registry.rs).
+const HEAVY_KINDS = [
   ["bundle_build", "Bundle builds and compaction"], ["feed_store_maintenance", "Feed store maintenance"],
-  ["feed_rebuild", "Feed store rebuilds"], ["retention", "Retention"], ["feed_reingest", "Feed re-ingest"],
-  ["feed_confirm", "Feed confirmations"], ["feed_regate", "Feed gate checks"], ["feed_accept", "Accepted feed runs"],
-  ["feed_expire", "Feed expiry"], ["feed_import", "Feed imports"], ["feed_purge", "Feed purges"],
-  ["browser_list", "Browser list builds"], ["tier_dry_run", "Tier dry runs"], ["cold_share", "Cold share checks"],
-  ["warnings_recheck", "Warning checks"], ["warnings_resolve", "Warning resolution"], ["verdict_base", "Verdict set bases"],
-  ["verdict_delta", "Verdict set deltas"],
+  ["feed_rebuild", "Feed store rebuilds"], ["retention", "Retention"], ["feed_ingest", "Feed ingest"],
+  ["feed_reingest", "Feed re-ingest"], ["feed_replay", "Feed parser replays"], ["feed_confirm", "Feed confirmations"],
+  ["feed_regate", "Feed gate checks"], ["feed_accept", "Accepted feed runs"], ["feed_expire", "Feed expiry"],
+  ["feed_import", "Feed imports"], ["feed_purge", "Feed purges"], ["browser_list", "Browser list builds"],
+  ["tier_dry_run", "Tier dry runs"], ["cold_share", "Cold share checks"], ["warnings_recheck", "Warning checks"],
+  ["warnings_resolve", "Warning resolution"], ["verdict_base", "Verdict set bases"], ["verdict_delta", "Verdict set deltas"],
 ] as const;
 const QUEUE_ROWS: Queue[] = [
   lightQueue("light", "Light lane", 2), HEAVY_LANE,
   lightQueue("crosscheck", "Cross-check", 0), lightQueue("dnssec", "DNSSEC validation", 6),
-  lightQueue("lookup", "Async lookups", 0), lightQueue("attribution", "Log analysis", 14),
-  lightQueue("feed_check", "Feed checks", 0), lightQueue("retro_match", "Retro-match", 0),
-  { ...HEAVY_LANE, id: "feed_ingest", name: "Feed ingest" },
-  ...IDLE_HEAVY_KINDS.map(([id, name]): Queue => ({
-    ...HEAVY_LANE, id, name, in_flight: 0, status: { state: "idle", waiting_reason: null },
+  lightQueue("lookup", "Async lookups", 0), lightQueue("feed_check", "Feed checks", 0),
+  lightQueue("attribution", "Log analysis", 14), lightQueue("retro_match", "Retro-match", 0),
+  // The job that runs is an ingest.
+  ...HEAVY_KINDS.map(([id, name]): Queue => ({
+    ...HEAVY_LANE, id, name, ...(id === "feed_ingest" ? {} : { in_flight: 0, status: { state: "idle", waiting_reason: null } }),
   })),
 ];
 
@@ -342,8 +343,8 @@ const daily = (i: number) => (i % 96 === 40 ? 1 : 0);
 const providerFeeds = (s: DemoState) => s.feeds.filter((f) => f.provider).map((f) => f.id ?? "");
 
 /** A line core keeps per edge: the edge is the line's own, as core answers it. */
-function perEdge(name: string, edge: string, q: URLSearchParams, now: number, base: number, shape: (i: number, n: number) => number, labels: Record<string, string> = {}): ReturnType<typeof line> {
-  const made = line(name, { edge, ...labels }, q, now, base, shape);
+function perEdge(name: string, edge: string, q: URLSearchParams, now: number, base: number, shape: (i: number, n: number) => number, labels: Record<string, string> = {}, cutoffMs: number | null = null): ReturnType<typeof line> {
+  const made = line(name, { edge, ...labels }, q, now, base, shape, cutoffMs);
   return { ...made, line: { ...made.line, edge } as unknown as typeof made.line };
 }
 
@@ -399,7 +400,7 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState
   // Cabin's spool filled while it was away, and some of Office's records came without their answer.
   log_dropped: (q, now) => [perEdge("log_dropped", EDGE_HOME, q, now, 0, flat(0), { reason: "store_failed" })],
   "logs.dropped": (q, now, s) =>
-    s.edges.filter((e) => e.def.id === EDGE_CABIN).map(() => perEdge("logs.dropped", EDGE_CABIN, q, now, 40, seldom(20), { reason: "evicted" })),
+    s.edges.filter((e) => e.def.id === EDGE_CABIN).map((e) => perEdge("logs.dropped", EDGE_CABIN, q, now, 40, seldom(20), { reason: "evicted" }, offlineCutoffOf(e))),
   log_answer_missing: (q, now) => [perEdge("log_answer_missing", EDGE_OFFICE, q, now, 1, seldom(25))],
   wire_mismatch: (q, now) => ["cname", "answers", "targets"].map((kind) => perEdge("wire_mismatch", EDGE_OFFICE, q, now, 1, (i, n) => (n - i === 28 ? 1 : 0), { kind })),
   evidence_bytes: (q, now) => [line("evidence_bytes", {}, q, now, 44 * MIB, growing(0.12))],
@@ -446,7 +447,7 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState
   "latency_us.p50": (q, now, s) => [dnsMetric("latency_us.p50", q, now, s, 900, flat(0.2))],
   "latency_us.p99": (q, now, s) => [dnsMetric("latency_us.p99", q, now, s, 14_000, flat(0.3, 1))],
   stale_served: (q, now) => [line("stale_served", {}, q, now, 1, (i) => (i % 37 === 0 ? 1 : 0))],
-  queries_by_transport: (q, now) => ["udp", "dot", "doh"].map((transport, k) => line("queries_by_transport", { transport }, q, now, [40, 9, 22][k] ?? 0, flat(0.4, k))),
+  queries_by_transport: (q, now) => ["dns", "dot", "doh"].map((transport, k) => line("queries_by_transport", { transport }, q, now, [40, 9, 22][k] ?? 0, flat(0.4, k))),
   "upstream.queries": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.queries", { upstream }, q, now, [30, 11][k] ?? 0, flat(0.4, k))),
   "upstream.hedges": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.hedges", { upstream }, q, now, [1, 2][k] ?? 0, flat(0.9, k))),
   "upstream.errors": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.errors", { upstream }, q, now, [0, 1][k] ?? 0, flat(0.9, k))),
@@ -468,8 +469,7 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState
       .filter((f) => f.provider)
       .flatMap((f) => {
         const feed = f.id ?? "";
-        // Only HaGeZi's checks failed (demo/lists.ts `checksOf`).
-        const failed = f.provider === "hagezi" ? 1 : 0;
+        const failed = f.provider === "hagezi" || f.provider === PARTNER_THREATS ? 1 : 0;
         return [line("feed_checks", { feed, result: "ok" }, q, now, 1, (i) => i % 2), line("feed_checks", { feed, result: "failed" }, q, now, failed, (i, n) => (n - i === 18 || n - i === 20 ? 1 : 0))];
       }),
   feed_parse_errors: (q, now, s) => providerFeeds(s).map((feed) => line("feed_parse_errors", { feed }, q, now, 0, flat(0))),
@@ -503,10 +503,10 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState
         ["verdict_set_bases", {}, 0, 0],
         ["verdict_set_deltas", {}, 2, 0.6],
       ] as const
-    ).map(([name, labels, base, wobble]) => [name, (q: URLSearchParams, now: number) => [line(name, { provider: "q9", ...labels }, q, now, base, flat(wobble))]]),
+    ).map(([name, labels, base, wobble]) => [name, (q: URLSearchParams, now: number) => [line(name, { provider: QUAD9_ID, ...labels }, q, now, base, flat(wobble))]]),
   ),
-  lookup_verdicts: (q, now) => ([["clean", 22], ["block", 2]] as const).map(([result, base], k) => line("lookup_verdicts", { provider: "q9", result }, q, now, base, flat(0.4, k))),
-  rechecks: (q, now) => [line("rechecks", { provider: "q9", result: "run" }, q, now, 5, flat(0.4))],
+  lookup_verdicts: (q, now) => ([["clean", 22], ["block", 2]] as const).map(([result, base], k) => line("lookup_verdicts", { provider: QUAD9_ID, result }, q, now, base, flat(0.4, k))),
+  rechecks: (q, now) => [line("rechecks", { provider: QUAD9_ID, result: "run" }, q, now, 5, flat(0.4))],
   cold_missed_blocks: (q, now, s) => s.bundles.map((b) => line("cold_missed_blocks", { bundle: b.def.id ?? "" }, q, now, 0, flat(0))),
 };
 

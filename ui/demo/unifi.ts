@@ -1,4 +1,4 @@
-import { EDGE_CABIN, EDGE_HOME, EDGE_OFFICE } from "./ids";
+import { EDGE_CABIN, EDGE_HOME, EDGE_OFFICE, random } from "./ids";
 import { required } from "./required";
 // Simulated controllers, one per connected edge. All writes stay in
 // this demo instance.
@@ -31,6 +31,8 @@ export const ids = {
   guests: "7a01a071-f262-4116-8224-626ffecb7141",
   lab: "b0053f85-acb2-4ac7-b285-199fb5acea26",
   cabinLan: "1db0981e-6823-4a8a-91b3-00ff8c683d43",
+  /** Deleted in UniFi. A redirect of it is left. */
+  guestLab: "c90f52b7-6de1-4c38-8a04-7b91e2d6f305",
 };
 /** A client's or device's ID; `n` is the last byte of its usual MAC. */
 const stationId = (n: number) => "5d1c7a40-3b8e-4f26-9a71-" + (0x6e0b52c4d900 + n).toString(16);
@@ -50,27 +52,27 @@ type Station = (ClientView | DeviceView) & { mac: string; name: string };
 
 export function seedUniFi(devices: SeenDevice[], now: number) {
   const seen = Math.floor(now / 1000) - 30;
-  const controller = (edge: string, url: string): ControllerView => ({
-    generation: "demo-" + edge, edge, url, api_key_secret: "unifi_key",
+  const controller = (edge: string, url: string, api_key_secret: string): ControllerView => ({
+    generation: random(`generation:${edge}`, 16), edge, url, api_key_secret,
     api_key_set: true, refresh_s: 300, max_age_s: 86400, updated_at: iso(now),
   });
   const controllers: Record<string, ControllerView> = {
-    [home]: controller(home, "https://console.example"),
-    [cabin]: controller(cabin, "https://cabin.example"),
+    [home]: controller(home, "https://console.example", "home-gateway-unifi-api-key"),
+    [cabin]: controller(cabin, "https://cabin.example", "cabin-unifi-api-key"),
   };
   const base = { edge: home, generation: required(controllers[home], "home controller").generation };
   const atCabin = { edge: cabin, generation: required(controllers[cabin], "cabin controller").generation };
   const networks: NetworkView[] = [
-    { ...base, id: ids.main, name: "Home", vlan: 1, subnets: ["192.0.2.1/24"], ipv6_pd: true, enabled: true, bindings: [] },
-    { ...base, id: ids.guests, name: "Guest Wi-Fi", vlan: 20, subnets: ["198.51.100.1/24"], enabled: true, bindings: [] },
-    { ...base, id: ids.lab, name: "Lab", vlan: 40, subnets: ["10.0.40.1/24"], enabled: true, bindings: [] },
+    { ...base, id: ids.main, name: "Home", vlan: 1, purpose: "corporate", subnets: ["192.0.2.1/24"], ipv6_pd: true, enabled: true, bindings: [] },
+    { ...base, id: ids.guests, name: "Guest Wi-Fi", vlan: 20, purpose: "guest", subnets: ["198.51.100.1/24"], enabled: true, bindings: [] },
+    { ...base, id: ids.lab, name: "Lab", vlan: 40, purpose: "corporate", subnets: ["10.0.40.1/24"], enabled: true, bindings: [] },
   ];
-  networks.push({ ...atCabin, id: ids.cabinLan, name: "Cabin LAN", vlan: 1, enabled: true, bindings: [] });
+  networks.push({ ...atCabin, id: ids.cabinLan, name: "Cabin LAN", vlan: 1, purpose: "corporate", enabled: true, bindings: [] });
   const bindings: BindingView[] = [];
   function bind(object: string, profile: string, additional = false) {
     const row = networks.find(r => r.id === object)!;
     bindings.push({
-      id: "binding-" + bindings.length, edge: row.edge, object, name: row.name, name_at_bind: row.name ?? object,
+      id: "b-" + random(`binding:${bindings.length}`, 12), edge: row.edge, object, name: row.name, name_at_bind: row.name ?? object,
       profile, additional, state: "active",
       created_at: iso(now), updated_at: iso(now), renamed: false,
     });
@@ -127,7 +129,8 @@ export function seedUniFi(devices: SeenDevice[], now: number) {
 
 type Inventory = ReturnType<typeof seedUniFi>;
 const isDevice = (d: Station): d is Station & DeviceView => "adoption" in d;
-const assignment = (u: Inventory) => "demo-" + u.revision;
+/** The hash of what an edge was told of its clients and devices. */
+const assignment = (u: Inventory) => random(`assignment:${u.revision}`, 64);
 
 function resolveOrdinaryAccess(
   profiles: string[],
@@ -179,7 +182,7 @@ export function captureQueries(s: DemoState) {
     const client = isDevice(d) ? undefined : d;
     const earlier = client?.hostname === "kids-console" && Date.parse(r.ts) < s.startedAt - 3600000;
     const link = earlier ? desk : d.uplink;
-    const policy = access(d, u.bindings, earlier ? "home-41" : assignment(u), d.edge);
+    const policy = access(d, u.bindings, earlier ? random("assignment:41", 64) : assignment(u), d.edge);
     const facts = { mac: d.mac, device_key: "mac:" + d.mac, assignment: policy.assignment, network: client?.network_id,
       selected: policy.ordinary.selected, refusal: policy.ordinary.refusal };
     Object.assign(r, facts);
@@ -202,21 +205,23 @@ export function captureQueries(s: DemoState) {
 /** `GET unifi/status`: every edge with a controller. */
 function delivery(s: DemoState, now: number): StatusView {
   const u = s.unifi;
-  const observed = iso(now - 30000);
-  const edges: EdgeStatus[] = s.edges.flatMap(({ def, online }) => {
+  const edges: EdgeStatus[] = s.edges.flatMap(({ def, online, lastSeen }) => {
     const controller = def.id ? u.controllers[def.id] : undefined;
     if (!def.id || !controller) return [];
+    // What an edge that is away read last.
+    const at = online ? now - 30_000 : lastSeen - 30_000;
+    const observed = iso(at);
     const read = {
       edge: def.id, complete: true, started_at: observed, observed_at: observed, received_at: observed,
       read_id: assignment(u), capabilities: { groups: true, tags: true, port_history: true, nat: true, adoption: true },
     };
     const site = sites[def.id] ?? { id: def.id, name: def.name || def.id };
     return [{ edge: def.id, name: def.name || def.id, controller, last_read: read, last_complete_read: read,
-      ready: true,
-      site: { id: site.id, name: site.id, desc: site.name, read_id: read.read_id, observed_at: observed, age_s: 30,
-        expires_at: iso(now - 30000 + 1000 * controller.max_age_s), freshness: "fresh", clients_left_out: 0 },
+      ready: online,
+      site: { id: site.id, name: site.id, desc: site.name, read_id: read.read_id, observed_at: observed, age_s: Math.round((now - at) / 1000),
+        expires_at: iso(at + 1000 * controller.max_age_s), freshness: online ? "fresh" : "stale", clients_left_out: 0 },
       assignment: assignment(u), applied: online ? assignment(u) : null, state: online ? "active" : "pending",
-      lease_observed_at: observed, lease_expires_at: iso(now - 30000 + 1000 * controller.max_age_s) }];
+      lease_observed_at: observed, lease_expires_at: iso(at + 1000 * controller.max_age_s) }];
   });
   return { edges };
 }
@@ -330,7 +335,7 @@ function applyBindingEdit(
   if (prev && (prev.edge !== edit.edge || prev.object !== edit.object)) return false;
   const binding: BindingView = {
     ...edit,
-    id: edit.id ?? "new-" + u.revision + "-" + i,
+    id: edit.id ?? "b-" + random(`new:${u.revision}:${i}`, 12),
     state: "active",
     additional: !!edit.additional,
     name: row.name,
@@ -386,7 +391,7 @@ function write(u: Inventory, { op, generation, edge }: WriteBody, status: Status
   if (generation !== controller?.generation) return refuse("Controller writes unavailable.");
   const applied = applyWriteOp(u, edge, op);
   if ("err" in applied) return applied.err;
-  const id = "change-" + u.revision;
+  const id = "w-" + random(`change:${u.revision}`, 12);
   u.revision++;
   const receipt: WriteView = {
     id, generation, edge, op: applied.ok, state: "verified", requested_at: iso(now), verified_at: iso(now),
@@ -439,7 +444,7 @@ export function rotateControllersForSecret(s: DemoState, secretName: string, now
   const u = s.unifi;
   for (const c of Object.values(u.controllers)) {
     if (c.api_key_secret !== secretName) continue;
-    const generation = "demo-" + ++u.revision;
+    const generation = random(`generation:${++u.revision}`, 16);
     replaceController(s, c.edge, generation);
     u.controllers[c.edge] = { ...c, generation, updated_at: iso(now) };
   }
@@ -457,7 +462,7 @@ function configureController(s: DemoState, method: string, edge: string, body: u
   if (sameController(previous, c)) {
     generation = previous.generation;
   } else {
-    generation = "demo-" + ++u.revision;
+    generation = random(`generation:${++u.revision}`, 16);
     replaceController(s, edge, generation);
   }
   u.controllers[edge] = { ...c, edge, generation, refresh_s: c.refresh_s ?? 300, max_age_s: c.max_age_s ?? 86400,

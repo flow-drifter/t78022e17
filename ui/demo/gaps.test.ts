@@ -1,3 +1,4 @@
+import { FILE_DOWN } from "./lists";
 import { EDGE_CABIN, EDGE_HOME, EDGE_OFFICE, KIDS_BUNDLE, KIDS_SOCIAL, KIDS_VIDEO, PARTNER_THREATS, SOCIAL_TRIAL } from "./ids";
 // What the pages read that the demo works out from its own state: the delivery of a configuration
 // save, alerts, the diagnostic lines, SQS queues, feed updates and bundle builds.
@@ -68,9 +69,12 @@ describe("the diagnostic lines", () => {
     const second = request<Schemas["DiagPage"]>("GET", `/diagnostics/core?limit=50&cursor=${encodeURIComponent(first.next_cursor!)}`).body;
     expect(second.items[0].at <= first.items[49].at).toBe(true);
     expect(second.items.some((l) => first.items.some((f) => f.id === l.id))).toBe(false);
-    const worse = request<Schemas["DiagPage"]>("GET", "/diagnostics/core?severity=warn&q=HAGEZI").body.items;
-    expect(worse.length).toBeGreaterThan(0);
-    expect(worse.every((l) => ["warn", "error"].includes(l.severity) && l.text.includes("hagezi"))).toBe(true);
+    const worse = request<Schemas["DiagPage"]>("GET", "/diagnostics/core?severity=warn").body.items;
+    expect(worse.map((l) => [l.severity, l.target])).toEqual(
+      ["edges::status", "feeds::check", "feeds::ingest", "feeds::check", "metrics"].map((target) => ["warn", "picket_core::" + target]));
+    const named = request<Schemas["DiagPage"]>("GET", "/diagnostics/core?q=HAGEZI").body.items;
+    expect(named.length).toBeGreaterThan(0);
+    expect(named.every((l) => l.text.includes("hagezi"))).toBe(true);
     for (const process of ["edge", "helper", "updater"]) expect(request<Schemas["EdgeDiagPage"]>("GET", `/diagnostics/edges/${EDGE_HOME}?process=${process}`).body.items.length).toBeGreaterThan(0);
   });
 
@@ -83,10 +87,10 @@ describe("the SQS queues", () => {
   it("are read while a provider that is on subscribes", () => {
     const { state, request } = demo();
     const status = (id: string) => request<Schemas["QueueStatus"]>("GET", `/sqs-queues/${id}/status`).body;
-    expect(status("lists")).toMatchObject({ subscribers: [PARTNER_THREATS], polled: true, received: 214 });
+    expect(status("partner-events")).toMatchObject({ subscribers: [PARTNER_THREATS], polled: true, received: 214 });
     expect(status("staging")).toMatchObject({ subscribers: [], polled: false, received: 0 });
     const off = request<{ items: FeedProviderDef[] }>("GET", "/feed-providers").body.items.map((p) => ({ ...p, enabled: false }));
-    const paused = (after: number) => queueStatus(state, "lists", off, state.startedAt + after);
+    const paused = (after: number) => queueStatus(state, "partner-events", off, state.startedAt + after);
     expect(paused(0)).toMatchObject({ subscribers: [PARTNER_THREATS], polled: false, received: 214 });
     expect(paused(3_600_000)).toEqual(paused(0));
   });
@@ -102,9 +106,10 @@ describe("a feed's updates", () => {
   it("come from the checks its provider made, with as many failures", () => {
     const { state, request } = demo();
     for (const f of state.feeds.filter((x) => x.provider)) {
-      const results = (path: string) => request<{ items: { id: number; ok: boolean; t: string }[] }>("GET", `${path}/checks?limit=500`).body.items;
+      const results = (path: string) => request<{ items: { id: number; ok: boolean; t: string; error: string | null }[] }>("GET", `${path}/checks?limit=500`).body.items;
       const own = results(`/feeds/${f.id}`);
-      expect(own.map((c) => [c.id, c.ok]), f.id).toEqual(results(`/feed-providers/${f.provider}`).map((c) => [c.id, c.ok]));
+      // One file can fail while its provider answers.
+      expect(own.map((c) => [c.id, c.ok || c.error === FILE_DOWN]), f.id).toEqual(results(`/feed-providers/${f.provider}`).map((c) => [c.id, c.ok]));
       const failed = own.filter((c) => !c.ok && Date.parse(c.t) >= state.startedAt - 86_400_000).length;
       expect(request("GET", `/feeds/${f.id}/status`), f.id).toMatchObject({ body: { failures_24h: failed } });
     }
@@ -180,7 +185,7 @@ describe("a bundle's figures", () => {
       expect(remove(request).status, by).toBe(200);
       expect(read(request, 0), by).toEqual({ ...before, building: true });
       expect(state.bundles.filter((b) => b.next).map((b) => b.def.id), by).toEqual(["block-common"]);
-      expect(read(request, 60_000), by).toEqual({ keys: before.keys - 184_000, feeds: before.feeds.filter((f) => f !== "hagezi-adblock-tif"), building: false });
+      expect(read(request, 60_000), by).toEqual({ keys: before.keys - 642_310, feeds: before.feeds.filter((f) => f !== "hagezi-adblock-tif"), building: false });
     }
   });
 
@@ -223,13 +228,31 @@ describe("a bundle's figures", () => {
     expect(bundleStatus(request, "block-common", 10_000 + BUILD_MS).feed_runs["hagezi-adblock-light"]).toBe(12);
   });
 
+  it("are what the feed holds, also in its updates", () => {
+    const { state, request } = demo();
+    for (const f of state.feeds.filter((x) => x.provider)) {
+      const { totals, latest_run: run } = request<Schemas["FeedStatus"]>("GET", `/feeds/${f.id}/status`).body;
+      if (run?.status !== "accepted") continue;
+      expect(run.parse?.entries, f.id).toEqual(totals);
+      for (const type of ["dns", "ip", "browser"] as const) expect(run.added?.[type] ?? 0, `${f.id} ${type}`).toBeLessThanOrEqual(totals?.[type] ?? 0);
+    }
+  });
+
   it("don't count an accepted update for a feed created again with a deleted one's id", () => {
     const { state, request } = demo();
     const feed = state.feeds.find((f) => f.id === "hagezi-adblock-pro")!;
     request("POST", "/feeds/hagezi-adblock-pro/runs/12/accept");
     request("DELETE", "/feeds/hagezi-adblock-pro");
     state.feeds.push(feed);
-    expect(request("GET", "/feeds/hagezi-adblock-pro/status").body).toMatchObject({ totals: { dns: 184_000 } });
+    expect(request("GET", "/feeds/hagezi-adblock-pro/status").body).toMatchObject({ totals: { dns: 184_000 }, pending_update: null, latest_run: { id: 11, status: "accepted" } });
+    expect(request("POST", "/feeds/hagezi-adblock-pro/runs/12/accept").status).toBe(404);
+  });
+
+  it("leave no open alert of a deleted feed", () => {
+    const { state, request } = demo();
+    expect(state.alerts.some((a) => a.kind === "feed_held" && a.state === "open")).toBe(true);
+    request("DELETE", "/feeds/hagezi-adblock-pro");
+    expect(state.alerts.filter((a) => a.feed === "hagezi-adblock-pro" && a.state === "open")).toEqual([]);
   });
 });
 
@@ -283,7 +306,7 @@ describe("the demo's builds", () => {
     for (const [what, run, latest] of read) expect(run, String(what)).toBe(latest);
     const built = (after: number) => bundleStatus(request, "block-common", after).feed_runs;
     const explained = (after: number) => request<Schemas["Explanation"]>("GET", "/bundles/block-common/explain?name=example.com", undefined, after).body.feed_runs;
-    expect(built(0)).toEqual({ "manual-block": 7, canaries: 1, "hagezi-adblock-light": 11, "hagezi-adblock-tif": 11, "hagezi-adblock-pro": 11, [PARTNER_THREATS]: 11 });
+    expect(built(0)).toMatchObject({ "manual-block": 7, canaries: 1, "hagezi-adblock-light": 11, "hagezi-adblock-pro": 11, alphamountain: 11, [PARTNER_THREATS]: 11 });
     expect(explained(0)).toEqual(built(0));
     request("POST", "/feeds/hagezi-adblock-pro/runs/12/accept", undefined, 1_000);
     expect(inUse(1_000).get("hagezi-adblock-pro")).toBe(13);

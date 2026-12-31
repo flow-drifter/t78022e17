@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, type Dirent } from "node:fs";
 import path from "node:path";
 import type { BrowserExtensionBuild } from "../src/api/types";
+import { RELEASE } from "./seed";
 
 /** A build the demo lists, with the bytes it serves. */
 export interface DemoBuild {
@@ -21,7 +22,7 @@ const BROWSERS = [
   { browser: "firefox", ext: ".xpi" },
 ] as const;
 /** The placeholders' version: the demo core's (`/identity`). */
-const PLACEHOLDER_VERSION = "0.1.0-demo";
+const PLACEHOLDER_VERSION = RELEASE;
 /** An empty ZIP archive: an end-of-central-directory record and nothing else. */
 const EMPTY_ZIP = Buffer.from([0x50, 0x4b, 0x05, 0x06, ...new Array<number>(18).fill(0)]);
 

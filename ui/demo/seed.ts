@@ -1,11 +1,12 @@
-import { EDGE_CABIN, EDGE_HOME, EDGE_OFFICE, KIDS_BUNDLE, KIDS_SOCIAL, KIDS_VIDEO, PARTNER_THREATS, SOCIAL_TRIAL } from "./ids";
+import FEED_PRESETS from "../../apps/picket-core/data/feed-presets.json" with { type: "json" };
+import { blockId, EDGE_CABIN, EDGE_HOME, EDGE_OFFICE, fingerprint, KIDS_BUNDLE, KIDS_SOCIAL, KIDS_VIDEO, MISP_EVENTS, PARTNER_THREATS, providerFeedId, random, SOCIAL_TRIAL } from "./ids";
 import type { FeedStatusPage, QueueJob, RunRow, TypeCounts } from "../src/api/schema";
 import { required } from "./required";
 // Seeded demo data (DESIGN §10): a small household-and-office install with enough going on to
 // review the UI without a core: three edges (one offline), profiles, devices, a day of
 // queries, a held feed update, new feeds to review and open alerts. Times are relative to the
 // moment the demo starts, so ranges and "last seen" read naturally.
-import type { Alert, BundleDef, BundleFeed, EdgeView, FeedDef, LogRecord, ProfileDef, SeenDevice } from "../src/api/types";
+import type { Alert, BundleDef, BundleFeed, EdgeView, FeedDef, FeedProviderDef, LogRecord, ProfileDef, SeenDevice } from "../src/api/types";
 import { feedDefaults } from "../src/test/feed-core";
 import { lookupsOf, STEPS_US } from "./trace";
 import { homePolicies, mac, ordinaryAccess, seedUniFi } from "./unifi";
@@ -58,8 +59,17 @@ export interface DemoEdge {
 }
 
 /** The release the demo's core offers, and what each edge runs: Office was updated by hand, ahead of core. */
-export const RELEASE = "0.1.0";
-export const RUNNING: Record<string, string> = { [EDGE_HOME]: RELEASE, [EDGE_OFFICE]: "0.1.1", [EDGE_CABIN]: "0.0.9" };
+export const RELEASE = "1.0.5";
+export const RUNNING: Record<string, string> = { [EDGE_HOME]: RELEASE, [EDGE_OFFICE]: "1.0.6", [EDGE_CABIN]: "1.0.4" };
+/** The start of each edge's process that its log records name. */
+export const BOOTS: Record<string, string> = { [EDGE_HOME]: "4c1f09a7be32", [EDGE_OFFICE]: "d85b3e60f417", [EDGE_CABIN]: "09e7c2ab5d68" };
+
+/** Who answers the queries that the edges forward. */
+export const ANSWERED_BY = { upstream: "cloudflare--dot-v4a", ip: "1.1.1.1", tls_host: "one.one.one.one", operator: "cloudflare" };
+/** Office lost its controller this long ago. Its edge refuses all queries since. */
+const NO_CONTROLLER_MIN = 40;
+/** The allow that answers the tablet's blocked videos, and since when. */
+export const VIDEO_ALLOW = { name: "videos.example.tv", id: "a-" + random("allow:19", 12), minutes: 25 };
 
 /** The keys of the two named devices: their MACs. */
 export const TABLET = "02:00:00:00:00:18";
@@ -110,6 +120,8 @@ export interface DemoState {
   providerTotals: Map<string, TypeCounts>;
   /** How an admin ended a feed's held update: accepted or discarded, when, and its run id. */
   ended: Record<string, { how: "accepted" | "discarded"; at: number; run: number }>;
+  /** The ids of deleted feeds: one created again with such an id starts without the seeded updates. */
+  deleted: Set<string>;
   devices: SeenDevice[];
   logs: LogRecord[];
   /** Unfiltered generated query traffic used for live Follow replay before query_log admission. */
@@ -222,17 +234,7 @@ function mulberry32(seed: number) {
   };
 }
 
-export function hex(seed: string, len = 64): string {
-  let h = 2166136261;
-  let out = "";
-  let i = 0;
-  while (out.length < len) {
-    for (const c of `${seed}:${i}`) h = Math.imul(h ^ c.charCodeAt(0), 16777619);
-    out += (h >>> 0).toString(16).padStart(8, "0");
-    i++;
-  }
-  return out.slice(0, len);
-}
+export const hex = (seed: string, len = 64) => random(seed, len);
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -265,7 +267,7 @@ const ALLOWED_NAMES = [
 
 function edge(template: EdgeView, id: string, name: string, online: boolean, lastSeen: number, over: Partial<EdgeView> = {}): DemoEdge {
   return {
-    def: { ...template, id, name, ...over, status: { conditions: [], edge: id, last_seen: iso(lastSeen), online } } as EdgeView,
+    def: { ...template, logging: { ...template.logging, query_waterfall: true }, id, name, key: fingerprint(`key:${id}`), ...over, status: { conditions: [], edge: id, last_seen: iso(lastSeen), online } } as EdgeView,
     online,
     lastSeen,
   };
@@ -280,6 +282,38 @@ export function lastSeenOf(e: DemoEdge, now = Date.now()): string | null {
   if (e.online) return iso(now - 15_000);
   return e.lastSeen ? iso(e.lastSeen) : null;
 }
+
+type Preset = Required<Pick<FeedProviderDef, "id" | "name" | "module" | "config">> & { files: { match: string; feed: Partial<FeedDef> }[] };
+/** What Core installs for a preset (feeds/presets.rs), from the presets it has. */
+export const presetProvider = (id: string) => required(FEED_PRESETS.find((p) => p.id === id)?.provider as Preset | undefined, "feed preset");
+
+/** Two files that Emerging Threats Open selects beside its preset's twelve, which are as many as a provider may have here. */
+export const PAST_CAP = ["rules/ciarmy.rules", "rules/emerging-info.rules"] as const;
+const FEEDS_PER_PROVIDER = 12;
+
+/** DNS and IP entries of the feeds, and a Suricata feed's rules, where they aren't the seeded number. */
+const HELD_BY: Record<string, { dns?: number; ip?: number; signatures?: number }> = {
+  "hagezi-adblock-tif": { dns: 642_310 },
+  "hagezi-adblock-ultimate": { dns: 271_905 },
+  "hagezi-adblock-fake": { dns: 14_820 },
+  "hagezi-adblock-popupads": { dns: 52_344 },
+  "oisd-big-abp-big": { dns: 213_677 },
+  alphamountain: { dns: 1_000 },
+  "emerging-threats-rules-emerging-malware": { dns: 9_412, signatures: 14_206 },
+  "emerging-threats-rules-emerging-exploit-kit": { dns: 214, signatures: 1_093 },
+  "emerging-threats-rules-emerging-phishing": { dns: 1_860, signatures: 2_417 },
+  "emerging-threats-rules-emerging-mobile-malware": { dns: 1_121, signatures: 1_508 },
+  "emerging-threats-rules-emerging-coinminer": { dns: 96, signatures: 143 },
+  "emerging-threats-rules-emerging-current-events": { dns: 37, signatures: 88 },
+  "emerging-threats-rules-botcc": { ip: 312, signatures: 21 },
+  "emerging-threats-rules-compromised": { ip: 540, signatures: 27 },
+  "emerging-threats-rules-compromised-ips": { ip: 540 },
+  "emerging-threats-rules-drop": { ip: 1_431, signatures: 48 },
+  "emerging-threats-rules-dshield": { ip: 20, signatures: 1 },
+  "emerging-threats-rules-threatview-cs-c2": { ip: 187, signatures: 12 },
+  [providerFeedId(MISP_EVENTS, "Phishing campaign 2026-12")]: { dns: 214 },
+};
+export const signaturesOf = (feed: string) => HELD_BY[feed]?.signatures ?? 0;
 
 /** The DNS entries of a provider feed's seeded update, and of the smaller one held for HaGeZi Pro (demo/lists.ts `feedStatus`). */
 export const SEEDED_ENTRIES = 184_000;
@@ -317,16 +351,21 @@ export function baseProviderTotals(s: DemoState, f: FeedDef): TypeCounts {
   const id = f.id ?? "";
   const seeded = s.providerTotals.get(id);
   if (seeded) return { dns: seeded.dns ?? 0, ip: seeded.ip ?? 0, browser: seeded.browser ?? 0 };
+  const known = HELD_BY[id];
+  if (known) return { dns: known.dns ?? 0, ip: known.ip ?? 0, browser: 0 };
   if (f.format === "suricata" || f.format === "misp-warninglist") return { dns: 0, ip: 0, browser: 0 };
   return { dns: SEEDED_ENTRIES, ip: 0, browser: 0 };
 }
+
+/** Whether the seeded update that the change limit holds is this feed's. */
+export const hasHeldUpdate = (s: DemoState, f: FeedDef | undefined) => f?.id === "hagezi-adblock-pro" && !s.deleted.has(f.id);
 
 export function nextProviderRunId(s: DemoState, f: FeedDef): number {
   const id = f.id ?? "";
   const latest = s.providerRuns.get(id)?.[0]?.id ?? 0;
   const ended = s.ended[id];
   const acceptedRun = ended?.how === "accepted" ? ended.run : 0;
-  const base = id === "hagezi-adblock-pro" || id === "hagezi-adblock-fake" ? 12 : 11;
+  const base = !s.deleted.has(id) && (id === "hagezi-adblock-pro" || id === "hagezi-adblock-fake") ? 12 : 11;
   return Math.max(base, acceptedRun, latest) + 1;
 }
 
@@ -452,46 +491,75 @@ export function startBuild(s: DemoState, b: DemoBundle, now: number, config = fa
   };
 }
 
-function feed(template: FeedDef, id: string, name: string, provider: string | null, category: "security" | "privacy" | "mixed"): FeedDef {
-  const file = provider ? id.replace(provider + "-adblock-", "adblock/") + ".txt" : null;
-  return { ...template, id, name, provider, category, update_gates: provider ? { ...providerGates } : template.update_gates, system: false, rule_policy: provider ? { redirects: null, client_rules: null, browser_changes: null } : template.rule_policy, file } as FeedDef;
+/** What a feed runs with where nothing is set: a manual one keeps all kinds of rules, a downloaded one doesn't. */
+const withDefaults = (f: FeedDef): FeedDef => ({ ...f, ...(feedDefaults(f.format, !f.provider) as Partial<FeedDef>), ...(f.modes ? { modes: f.modes } : {}) });
+
+const manual = (template: FeedDef, id: string, name: string): FeedDef => withDefaults({ ...template, id, name, system: false });
+
+/** A provider's feed as its file made it, under the name and with the settings that its `files` entry or a person gave it. */
+function downloaded(provider: string, file: string, set: Partial<FeedDef> = {}, id = providerFeedId(provider, file)): FeedDef {
+  const { modes, format_options, ...own } = set;
+  const base = withDefaults({ id, provider, file, name: file, category: "mixed", format: "adblock", enabled: true, system: false } as FeedDef);
+  return {
+    ...base, ...own,
+    ...(modes ? { modes: { ...base.modes, ...modes } } : {}),
+    ...(format_options ? { format_options: { ...base.format_options, ...format_options } } : {}),
+  };
 }
+
+const presetFeeds = (preset: string): FeedDef[] => {
+  const { id, files } = presetProvider(preset);
+  return files.map(({ match, feed }) => downloaded(id, match, feed));
+};
 
 type Rand = () => number;
 const pick = <T>(rand: Rand, xs: T[]) => required(xs[Math.floor(rand() * xs.length)], "sample choice");
-type Sample = { qname: string; decision: "allow" | "block" | "servfail" | "refused"; reason: unknown; answers: string[] };
+type Sample = { qname: string; decision: "allow" | "block" | "servfail" | "refused"; reason: unknown; answers: string[]; allowable?: boolean; refusal?: string };
 
 function sampleQuery(rand: Rand, kids: boolean): Sample {
   const roll = rand();
   let qname = pick(rand, ALLOWED_NAMES);
   let decision: "allow" | "block" | "servfail" = "allow";
   let reason: unknown = null;
+  let allowable = false;
   if (roll < 0.22) {
     const candidates = Object.keys(LISTED).filter((n) => LISTED[n]?.bundle === "block-common" || kids);
     qname = pick(rand, candidates);
     decision = "block";
-    reason = { step: 3, bundle: required(LISTED[qname], "sample rule").bundle, key: qname, kind: "subs", stage: "query" };
+    reason = { step: 3, bundle: required(LISTED[qname], "sample rule").bundle, key: qname, kind: "subs", stage: "query", block_id: blockId(qname) };
   } else if (roll < 0.25 && kids) {
     qname = "videos.example.tv";
-    reason = { step: 1, kind: "temp_allow", stage: "query", allow_id: "a-19" };
+    allowable = true;
   } else if (roll < 0.27) {
     qname = "broken.example.invalid";
     decision = "servfail";
   }
   const answers = { allow: ["203.0.113.10"], block: ["0.0.0.0"], servfail: [] };
-  return { qname, decision, reason, answers: answers[decision] };
+  return { qname, decision, reason, answers: answers[decision], allowable };
+}
+
+/** What the edge decides of a question at its time: the tablet's allow is young, and Office has no controller now. */
+function decided(sample: Sample, dev: SeenDevice, ts: number, now: number): Sample {
+  if (dev.edge === EDGE_OFFICE && ts > now - NO_CONTROLLER_MIN * MIN) return { ...sample, decision: "refused", refusal: "assignment_missing", reason: null, answers: [] };
+  if (!sample.allowable) return sample;
+  if (dev.key === TABLET && ts > now - VIDEO_ALLOW.minutes * MIN) return { ...sample, reason: { step: 1, kind: "temp_allow", stage: "query", allow_id: VIDEO_ALLOW.id } };
+  // Without the allow the video list decides.
+  return { ...sample, decision: "block", answers: ["0.0.0.0"], reason: { step: 3, bundle: KIDS_BUNDLE, key: sample.qname, kind: "subs", stage: "query", block_id: blockId(sample.qname) } };
 }
 
 /** The sample answers are IPv4. A question for AAAA gets their IPv6 counterparts. */
 const AAAA_ANSWERS: Record<string, string> = { "203.0.113.10": "2001:db8::10", "0.0.0.0": "::" };
 
 /** One logged query. `plain` asks over plain DNS; every query of Office does. */
-function logQuery(rand: Rand, dev: SeenDevice, i: number, ts: number, prof: string | null, { qname, decision, reason, answers }: Sample, plain: boolean): LogRecord {
+function logQuery(rand: Rand, dev: SeenDevice, i: number, ts: number, prof: string | null, { qname, decision, reason, answers, refusal }: Sample, plain: boolean): LogRecord {
   const edgeId = dev.edge ?? EDGE_HOME;
   const qtype = rand() < 0.8 ? "A" : "AAAA";
   // An answer that failed is one no upstream gave in time.
   const upstream = {
-    allow: () => ({ cached: rand() < 0.4, group: "cloudflare", ms: Math.floor(rand() * 40), stale: false, upstream: "cloudflare--dot-v4a" }),
+    allow: () => {
+      const [cached, ms] = [rand() < 0.4, Math.floor(rand() * 40)];
+      return { ...ANSWERED_BY, cached, group: "cloudflare", ms: cached ? 0 : ms, stale: false };
+    },
     servfail: () => ({ cached: false, group: "cloudflare", ms: 2_000, stale: false, upstream: null, cause: "timeout" }),
     block: () => null,
     refused: () => null,
@@ -502,7 +570,7 @@ function logQuery(rand: Rand, dev: SeenDevice, i: number, ts: number, prof: stri
     id: recordId(ts, edgeId, i),
     ts: iso(ts),
     edge: edgeId,
-    boot: "b-demo",
+    boot: BOOTS[edgeId] ?? "",
     seq: i,
     ...(plain || edgeId === EDGE_OFFICE ? { listener: "dns", proto: "udp" } : { listener: "doh", proto: "doh" }),
     source_addr: dev.addresses[0],
@@ -514,6 +582,7 @@ function logQuery(rand: Rand, dev: SeenDevice, i: number, ts: number, prof: stri
     rcode: { allow: "NOERROR", block: "NOERROR", servfail: "SERVFAIL", refused: "REFUSED" }[decision],
     decision,
     reason,
+    ...(refusal ? { refusal } : {}),
     answers: qtype === "AAAA" ? answers.map((a) => AAAA_ANSWERS[a] ?? a) : answers,
     targets: [],
     cname: [],
@@ -597,6 +666,7 @@ function listedQueries(
   lastSeen: number,
   prof: ProfileDef | undefined,
   unifiDevice: boolean,
+  now: number,
 ): { logs: LogRecord[]; traffic: LogRecord[] } {
   const logs: LogRecord[] = [];
   const traffic: LogRecord[] = [];
@@ -606,20 +676,24 @@ function listedQueries(
     // Keep the main PRNG stream deterministic for admitted rows by using an isolated per-row PRNG for unadmitted traffic.
     const recRand = queryAdmitted(prof?.query_log, sample) ? rand : mulberry32(20261129 ^ ((n + 1) * 1009 + i * 37));
     const ts = lastSeen - Math.floor(recRand() ** 1.6 * 24 * HOUR) - i * 137;
-    const record = logQuery(recRand, dev, SEEN_QUERIES + n * 24 + i, ts, prof?.id ?? null, sample, true);
+    const record = logQuery(recRand, dev, SEEN_QUERIES + n * 24 + i, ts, prof?.id ?? null, decided(sample, dev, ts, now), true);
     traffic.push(record);
     if (queryAdmitted(prof?.query_log, record, lookupsOf(record))) logs.push(record);
   }
   return { logs, traffic };
 }
 
-export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
+/** `present` is the demo's own moment, where `now` stands for an earlier day whose queries fill the log. */
+export function seed(fixtures: Fixtures, now = Date.now(), present = now): DemoState {
   const items = <T>(path: string) => (fixtures[path] as { items: T[] }).items;
   const edgeT = items<EdgeView>("/edges")[0];
   const profileT = items<ProfileDef>("/profiles")[0];
   const feedT = items<FeedDef>("/feeds").find((f) => f.id === "manual-block") ?? items<FeedDef>("/feeds")[0];
   if (!edgeT || !profileT || !feedT) throw new Error("Incomplete demo fixtures");
   const bundleDefs = items<BundleDef>("/bundles");
+  const saved = fixtures["/settings"] as { settings: { feeds?: { max_per_provider?: number } }; stored: string[] };
+  saved.settings.feeds = { ...saved.settings.feeds, max_per_provider: FEEDS_PER_PROVIDER };
+  if (!saved.stored.includes("feeds.max_per_provider")) saved.stored.push("feeds.max_per_provider");
 
   const edges = [
     edge(edgeT, EDGE_HOME, "Home gateway", true, now - 20_000, {
@@ -632,7 +706,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
 
   const temporary_allows = { ...profileT.temporary_allows, self_service: true };
   const profiles = [
-    profile(profileT, { id: "default", colour: "teal", temporary_allows: { ...temporary_allows, ips: true }, name: "Default", block: ["block-common"], allow: ["allow-common"], trial_bundles: [SOCIAL_TRIAL], forward_zones: ["home-lan"] }),
+    profile(profileT, { id: "default", colour: "teal", temporary_allows: { ...temporary_allows, ips: true }, name: "Default", block: ["block-common"], allow: ["allow-common"], trial_bundles: [SOCIAL_TRIAL], forward_zones: ["localdomain"] }),
     profile(profileT, {
       id: "kids",
       name: "Kids",
@@ -645,20 +719,29 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
     profile(profileT, { id: "guests", name: "Guests", colour: "indigo", block: ["block-common"], allow: [], trial_bundles: [], query_log: "blocked_and_problems" }),
   ];
 
+  const [alphaMountain] = presetFeeds("alphamountain-threat-1000");
+  const inBlock = [
+    ...presetFeeds("hagezi"),
+    ...presetFeeds("oisd-big"),
+    ...presetFeeds("emerging-threats-open"),
+    // A provider with one fixed file gives its feed its own id and name.
+    { ...required(alphaMountain, "alphaMountain's feed"), id: "alphamountain", name: presetProvider("alphamountain-threat-1000").name },
+  ];
   const feeds = [
-    ...items<FeedDef>("/feeds"),
-    feed(feedT, "hagezi-adblock-light", "HaGeZi Light", "hagezi", "privacy"),
-    feed(feedT, "hagezi-adblock-tif", "HaGeZi Threat Intelligence", "hagezi", "security"),
-    feed(feedT, "hagezi-adblock-pro", "HaGeZi Pro", "hagezi", "privacy"),
-    // Three files the provider's pattern began to match: new feeds, on and in no bundle yet.
-    feed(feedT, "hagezi-adblock-ultimate", "HaGeZi Ultimate", "hagezi", "privacy"),
-    feed(feedT, "hagezi-adblock-fake", "HaGeZi Fake", "hagezi", "security"),
-    feed(feedT, "hagezi-adblock-popupads", "HaGeZi Pop-up Ads", "hagezi", "privacy"),
-    { ...feed(feedT, "oisd-big", "OISD big", "oisd-big", "mixed"), file: "abp_big.txt" } as FeedDef,
+    ...items<FeedDef>("/feeds").map(withDefaults),
+    ...inBlock,
+    // Its rewrite of a search site is wanted.
+    downloaded("hagezi", "adblock/light.txt", { name: "HaGeZi Light", category: "privacy", rule_policy: { redirects: "keep", client_rules: "drop", browser_changes: "keep" } }),
+    // An update of this one waits for a day, so that a person can look at it.
+    downloaded("hagezi", "adblock/pro.txt", { name: "HaGeZi Pro", category: "privacy", update_gates: { ...providerGates, confirm_after: "1d" } }),
+    // Two files the provider's pattern began to match: new feeds, on and in no bundle yet.
+    downloaded("hagezi", "adblock/fake.txt", { category: "security" }),
+    downloaded("hagezi", "adblock/popupads.txt"),
+    downloaded(MISP_EVENTS, "Phishing campaign 2026-12", { category: "security", format: "plain" }),
     // From the provider that is checked when an SQS message arrives (demo/lists.ts).
-    { ...feed(feedT, PARTNER_THREATS, "Partner threat list", PARTNER_THREATS, "security"), file: "response" } as FeedDef,
-    feed(feedT, KIDS_VIDEO, "Video sites", null, "mixed"),
-    feed(feedT, KIDS_SOCIAL, "Social networks", null, "mixed"),
+    downloaded(PARTNER_THREATS, "response", { name: "Partner threat list", category: "security" }, PARTNER_THREATS),
+    manual(feedT, KIDS_VIDEO, "Video sites"),
+    manual(feedT, KIDS_SOCIAL, "Social networks"),
   ];
 
   const bundleOf = (def: BundleDef, builtAgo: number): DemoBundle => {
@@ -667,7 +750,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
   const blockT = bundleDefs.find((b) => b.id === "block-common") ?? bundleDefs[0];
   const bundles = [
     ...bundleDefs.map((b) =>
-      bundleOf(b.id === "block-common" ? { ...b, feeds: [{ feed: "manual-block" }, { feed: "canaries" }, { feed: "hagezi-adblock-light" }, { feed: "hagezi-adblock-tif" }, { feed: "hagezi-adblock-pro" }, { feed: PARTNER_THREATS }] } : b, 5 * HOUR),
+      bundleOf(b.id === "block-common" ? { ...b, feeds: [{ feed: "manual-block" }, { feed: "canaries" }, { feed: "hagezi-adblock-light" }, { feed: "hagezi-adblock-pro" }, { feed: PARTNER_THREATS }, ...inBlock.map((f) => ({ feed: f.id ?? "" }))] } : b, 5 * HOUR),
     ),
     bundleOf({ ...blockT, id: KIDS_BUNDLE, name: "Kids: video and social", system: false, feeds: [{ feed: KIDS_VIDEO }, { feed: KIDS_SOCIAL }] }, 26 * HOUR),
     bundleOf({ ...blockT, id: SOCIAL_TRIAL, name: "Social networks (trial)", system: false, feeds: [{ feed: KIDS_SOCIAL }] }, 30 * HOUR),
@@ -699,7 +782,8 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
     const offline = dev.edge === EDGE_CABIN;
     const ts = now - Math.floor((offline ? 3 * HOUR + 20 * MIN : 0) + rand() ** 1.6 * 26 * HOUR) - i * 137;
     const prof = profileOf[dev.key] ?? "default";
-    const record = logQuery(rand, dev, i, ts, prof, sampleQuery(rand, prof === "kids"), false);
+    const sample = decided(sampleQuery(rand, prof === "kids"), dev, ts, present);
+    const record = logQuery(rand, dev, i, ts, sample.refusal ? null : prof, sample, false);
     traffic.push(record);
     if (queryAdmitted(profileLogLevel(prof), record, lookupsOf(record))) logs.push(record);
   }
@@ -711,7 +795,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
     const dev: SeenDevice = { key: d.mac, mac: d.mac, macs: [d.mac], addresses: d.ips ?? [], edge: d.edge, last_seen: iso(lastSeen), queries: 0, blocked: 0 };
     devices.push(dev);
     const gets = ordinaryAccess(unifi, d).profile;
-    const listed = listedQueries(rand, dev, n, lastSeen, profiles.find((p) => p.id === gets), "adoption" in d);
+    const listed = listedQueries(rand, dev, n, lastSeen, profiles.find((p) => p.id === gets), "adoption" in d, present);
     logs.push(...listed.logs);
     traffic.push(...listed.traffic);
   }
@@ -732,7 +816,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
       feed: null,
       bundle: null,
       first_seen: iso(now - agoMs),
-      last_seen: iso(now - Math.floor(agoMs / 3)),
+      last_seen: iso(now - agoMs),
       count: 1,
       state: "open",
       resolved_by_hand: false,
@@ -740,21 +824,19 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
     }) as Alert;
   const alerts = [
     alert({ kind: "edge_offline", severity: "warning", title: "Edge Cabin is offline", edge: EDGE_CABIN, details: { edge: EDGE_CABIN, last_seen: iso(now - 3 * HOUR - 12 * MIN) } }, 3 * HOUR + 7 * MIN),
-    alert({ kind: "feed_held", severity: "warning", title: "Feed HaGeZi Pro: a run was held by an update gate", feed: "hagezi-adblock-pro", details: { run: 12, status: "held", gate: "change_ratio", reason: HELD_REASON } }, 2 * HOUR),
+    alert({ kind: "feed_held", severity: "warning", title: "Feed HaGeZi Pro: a run was held by an update gate", feed: "hagezi-adblock-pro", details: { run: 12, status: "held", gate: "change_ratio", reason: HELD_REASON } }, 2 * HOUR + 42 * MIN),
     alert({ kind: "category_blocked", severity: "warning", title: "Living room TV was blocked from malware-hub.example by a feed its profile alerts on", edge: EDGE_HOME, count: 4 }, 40 * MIN),
-    alert({ kind: "feed_added", severity: "info", title: "New feed HaGeZi Ultimate: review it for bundles", feed_provider: "hagezi", feed: "hagezi-adblock-ultimate", details: { provider: "hagezi", file: "adblock/ultimate.txt" } }, 9 * HOUR),
-    alert({ kind: "feed_added", severity: "info", title: "New feed HaGeZi Fake: review it for bundles", feed_provider: "hagezi", feed: "hagezi-adblock-fake", details: { provider: "hagezi", file: "adblock/fake.txt" } }, 9 * HOUR),
-    alert({ kind: "feed_added", severity: "info", title: "New feed HaGeZi Pop-up Ads: review it for bundles", feed_provider: "hagezi", feed: "hagezi-adblock-popupads", details: { provider: "hagezi", file: "adblock/popupads.txt" } }, 9 * HOUR),
-    alert({ kind: "feed_added", severity: "info", title: "New feed OISD big: review it for bundles", feed_provider: "oisd-big", feed: "oisd-big", details: { provider: "oisd-big", file: "abp_big.txt" } }, 30 * HOUR),
-    // Files past the provider's feed cap got no feed: core keeps the first names with one alert.
+    ...["adblock/fake.txt", "adblock/popupads.txt"].map((file) =>
+      alert({ kind: "feed_added", severity: "info", title: `New feed ${file}: review it for bundles`, feed_provider: "hagezi", feed: providerFeedId("hagezi", file), details: { provider: "hagezi", file } }, 9 * HOUR)),
+    // Files past the installation's cap of feeds for each provider got no feed.
     alert(
       {
         kind: "feed_added",
         severity: "info",
-        title: "Feed provider HaGeZi: files not added past its feed cap",
-        feed_provider: "hagezi",
-        dedupe_key: "feed_added:provider:hagezi",
-        details: { skipped: ["adblock/native.apple.txt", "adblock/native.winoffice.txt"], count: 2 },
+        title: "Feed provider Emerging Threats Open: files not added past its feed cap",
+        feed_provider: "emerging-threats",
+        dedupe_key: "feed_added:provider:emerging-threats",
+        details: { skipped: [...PAST_CAP], count: PAST_CAP.length },
       },
       9 * HOUR,
     ),
@@ -762,7 +844,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
 
   const config = Object.fromEntries(edges.map((e) => [e.def.id ?? "", hex("config:1")]));
 
-  const state: DemoState = { startedAt: now, fixtures, unifi, edges, profiles, bundles, feeds, ended: {}, manualRuns: new Map(), providerRuns: new Map(), providerTotals: new Map(), devices, logs, traffic, alerts, waitingJobs: [], config, configSeq: 1 };
+  const state: DemoState = { startedAt: now, fixtures, unifi, edges, profiles, bundles, feeds, ended: {}, deleted: new Set(), manualRuns: new Map(), providerRuns: new Map(), providerTotals: new Map(), devices, logs, traffic, alerts, waitingJobs: [], config, configSeq: 1 };
   attachLogWatcher(state);
   const { rules } = initInvestigate(state, now);
   const held = required(alerts.find((a) => a.kind === "feed_held"), "held update's alert");

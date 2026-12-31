@@ -158,7 +158,7 @@ describe("query logging admission alignment with Edge query_admitted", () => {
       if (withTrial) demo.startTrial("guests", KIDS_SOCIAL);
       // Step through one full 24h replay cycle.
       for (let i = 0; i < 600; i++) demo.followQuery();
-      return demo.read().queries.filter((q) => q.profile === "guests" && q.id.startsWith("live-"));
+      return demo.read().queries.filter((q) => q.profile === "guests" && q.seq > 40_000);
     };
 
     const allLive = runCycle("all", false);
@@ -180,7 +180,7 @@ describe("query logging admission alignment with Edge query_admitted", () => {
     // Follow also preserves seeded investigation queries added to state.logs (e.g. alert fixtures).
     const fullDemo = session();
     for (let i = 0; i < 600; i++) fullDemo.followQuery();
-    const liveAll = fullDemo.read().queries.filter((q) => q.id.startsWith("live-"));
+    const liveAll = fullDemo.read().queries.filter((q) => q.seq > 40_000);
     expect(liveAll.some((q) => q.qname === "c2.malware-hub.example")).toBe(true);
     expect(liveAll.some((q) => q.qname === "www.dnssec-failed.example")).toBe(true);
   });

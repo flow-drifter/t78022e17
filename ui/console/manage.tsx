@@ -1214,9 +1214,10 @@ export function CatalogEditor({
     });
     const title = name.trim();
     const savedRules = isDns ? rules : undefined;
+    const savedId = item ? id : demo.entryId(page, title, values, id);
     demo.saveEntry(
       page,
-      { id, name: title, values, rules: savedRules },
+      { id: savedId, name: title, values, rules: savedRules },
       !item,
       !!String(draft.value ?? "").trim(),
     );
@@ -1224,8 +1225,8 @@ export function CatalogEditor({
     if (isDns && rules !== customRules) setCustomRules(rules);
     setName(title);
     changed(item ? "Changes saved" : "Created " + title);
-    if (dependency) dependency.select(id);
-    else if (!item) go(page, id);
+    if (dependency) dependency.select(savedId);
+    else if (!item) go(page, savedId);
   }
   function control(f: Field, showLabel = !sources[f.key]) {
     const extraServers = f.key === "members" && members.length > 0;

@@ -1,3 +1,4 @@
+import { BOOTS } from "../demo/seed";
 import fixtures from "virtual:review-data";
 import { describe, expect, it } from "vitest";
 import { traceOf } from "../demo/trace";
@@ -21,7 +22,7 @@ describe.each([["Basic", load("basic").data], ["Full", data]] as const)("the dem
   it("gives every query a record ID of Core's form", () => {
     expect(new Set(queries.map((q) => q.id)).size).toBe(queries.length);
     const read = (id: string) => Buffer.from(id, "base64url").toString();
-    expect(queries.filter((q) => read(q.id) !== [q.ts.slice(0, 13), q.edge, "b-demo", q.seq].join("\t")).map((q) => q.id)).toEqual([]);
+    expect(queries.filter((q) => read(q.id) !== [q.ts.slice(0, 13), q.edge, BOOTS[q.edge], q.seq].join("\t")).map((q) => q.id)).toEqual([]);
   });
 });
 

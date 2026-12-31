@@ -107,13 +107,13 @@ try {
     await go("queries");
     await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 1000);
     await page.getByRole("switch", { name: "Follow", exact: true }).click();
-    await page.clock.runFor(51000);
+    await page.clock.runFor(180_000);
     await page.getByRole("switch", { name: "Follow", exact: true }).click();
     await page.clock.resume();
     const file = page.waitForEvent("download");
     await button("Export matching queries as JSON").click();
     const report = JSON.parse(await readFile(await (await file).path(), "utf8"));
-    return report.queries.filter((q) => q.profile === "guests" && q.id.startsWith("live-"));
+    return report.queries.filter((q) => q.profile === "guests" && q.seq > 40_000);
   };
   const rows = await follow();
   assert.ok(rows.some((q) => q.trials.length && q.qname === "photos.example.cloud"));

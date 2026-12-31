@@ -251,7 +251,7 @@ describe("safety checks, DNS group validation, connections, and presets", () => 
     expect(queries.find((q) => q.id === refused.record)).toMatchObject({ qname: refused.name, device: refused.device, profile: refused.profile });
     expect(details("wire_mismatch").release).toBe(edges.find((e) => e.id === EDGE_OFFICE)?.edgeVersion);
     // One alert for each new feed.
-    expect(alerts.filter((a) => a.kind === "feed_added" && a.feed && a.state === "open")).toHaveLength(4);
+    expect(alerts.filter((a) => a.kind === "feed_added" && a.feed && a.state === "open")).toHaveLength(2);
   });
 
   it("validates DNS group eligibility, cross-check independence, proxy reachability, and SQS/proxy fields", () => {
