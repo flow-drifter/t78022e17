@@ -21,7 +21,8 @@ import {
   Section,
   State,
 } from "./primitives";
-import type { Go, SelectTab } from "./routes";
+import { FirstOf } from "./more";
+import { fmt, type Go, type SelectTab } from "./routes";
 import { RelatedList } from "./table";
 import { timestamp } from "./time";
 
@@ -96,12 +97,17 @@ function SecretsMove({ moved }: Readonly<{ moved: readonly Moved[] }>) {
   if (sending.length === 0) return null;
   return (
     <Note severity="warning" title="Secrets would go to another host">
-      {sending.map(({ id, name, from, to, secrets }) => (
-        <p key={id}>
-          {escapeControl(name)} would read from <strong>{host(to)}</strong> instead of {host(from)}. That host would get
-          the {secrets.length === 1 ? "secret" : "secrets"} {inWords(secrets.map(escapeControl))}.
-        </p>
-      ))}
+      {sending.length > 1 && <p>{fmt(sending.length)} providers would send their secrets elsewhere. Look at each before you go on.</p>}
+      <FirstOf items={sending}>
+        {(some) =>
+          some.map(({ id, name, from, to, secrets }) => (
+            <p key={id}>
+              {escapeControl(name)} would read from <strong>{host(to)}</strong> instead of {host(from)}. That host would get
+              the {secrets.length === 1 ? "secret" : "secrets"} {inWords(secrets.map(escapeControl))}.
+            </p>
+          ))
+        }
+      </FirstOf>
     </Note>
   );
 }
@@ -140,22 +146,47 @@ function ProviderEffects({ summary }: Readonly<{ summary: Pick<PluginSummary, "p
     keeps: provided(kept ?? [], provider.id),
   }));
   const rank = ({ change, move, keeps }: (typeof effects)[number]) => [change, move, keeps, true].findIndex(Boolean);
+  const different = effects.filter((e) => e.change ?? e.move ?? e.keeps).toSorted((a, b) => rank(a) - rank(b));
+  const same = effects.length - different.length;
   return (
-    <ul className="plugin-effects">
-      {effects.toSorted((a, b) => rank(a) - rank(b)).map(({ id, name, change, move, keeps }) => (
-        <li key={id}>
-          <strong>{escapeControl(name)}</strong>
-          {move && (
-            <p>
-              Reads from {host(move.to)} instead of {host(move.from)}.
-            </p>
-          )}
-          {change && <NewSettings settings={change.settings} effect={kind ?? "back"} />}
-          {keeps && <p>Keeps its settings. The plugin refuses its new defaults for it: {escapeControl(keeps.reason)}</p>}
-          {!change && !move && !keeps && <p>Stays as it is.</p>}
-        </li>
-      ))}
-    </ul>
+    <>
+      <FirstOf items={different}>
+        {(some) => (
+          <ul className="plugin-effects">
+            {some.map(({ id, name, change, move, keeps }) => (
+              <li key={id}>
+                <strong>{escapeControl(name)}</strong>
+                {move && (
+                  <p>
+                    Reads from {host(move.to)} instead of {host(move.from)}.
+                  </p>
+                )}
+                {change && <NewSettings settings={change.settings} effect={kind ?? "back"} />}
+                {keeps && <p>Keeps its settings. The plugin refuses its new defaults for it: {escapeControl(keeps.reason)}</p>}
+              </li>
+            ))}
+          </ul>
+        )}
+      </FirstOf>
+      {same > 0 && <p>{staySame(same, effects)}</p>}
+    </>
+  );
+}
+
+function staySame(same: number, all: readonly Named[]): string {
+  if (all.length === 1) return `${escapeControl(all[0]?.name ?? "")} stays as it is.`;
+  if (same === all.length) return `All ${fmt(same)} stay as they are.`;
+  return same === 1 ? "1 stays as it is." : `${fmt(same)} stay as they are.`;
+}
+
+/** How many providers there are, and the names of the first; the others on demand. */
+export function ProviderNames({ providers }: Readonly<{ providers: readonly Named[] }>) {
+  if (providers.length === 1) return <strong>{escapeControl(providers[0]?.name ?? "")}</strong>;
+  return (
+    <>
+      {fmt(providers.length)} providers:{" "}
+      <FirstOf items={providers}>{(some) => <strong>{some.map((p) => escapeControl(p.name)).join(", ")} </strong>}</FirstOf>
+    </>
   );
 }
 
@@ -421,11 +452,15 @@ function RemovePlugin({
         apply={() => remove(providers.map((p) => p.id))}
       >
         {providers.length > 0 ? (
-          <p>
-            {providers.length === 1 ? "This provider" : "These providers"} will wait until the plugin is uploaded again:{" "}
-            <strong>{inWords(providers.map((p) => escapeControl(p.name)))}</strong>. The settings stay, and{" "}
-            {kind === "lookup" ? "new names aren’t looked up until then" : "the feeds keep their last version"}.
-          </p>
+          <>
+            <div>
+              <ProviderNames providers={providers} />
+            </div>
+            <p>
+              {providers.length === 1 ? "It waits" : "They wait"} until the plugin is uploaded again. The settings stay, and{" "}
+              {kind === "lookup" ? "new names aren’t looked up until then" : "the feeds keep their last version"}.
+            </p>
+          </>
         ) : (
           <p>No provider uses this plugin.</p>
         )}
@@ -577,7 +612,7 @@ export function PluginPanels({
                   <ScrollText /> Plugin logs
                 </a>
               </QuickActions>
-              <Section title="Providers that use it">
+              <Section title={providers.length > 0 ? `Providers that use it · ${fmt(providers.length)}` : "Providers that use it"}>
                 {providers.length === 0 && <p>No provider uses this plugin.</p>}
                 <RelatedList noun="providers">
                   {providers.map((p) => (

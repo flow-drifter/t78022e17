@@ -266,8 +266,8 @@ describe("uploading a plugin", () => {
       'Key: secret old-key → {"any":"Bearer secret new-key"}',
       "MovesReads from cdn.example instead of lists.example.",
       "KeepsKeeps its settings. The plugin refuses its new defaults for it: region: none for asia",
-      "StaysStays as it is.",
     ]);
+    expect(within(panel).getByText("1 stays as it is.")).toBeInTheDocument();
     expect(within(panel).getByText("Secrets would go to another host")).toBeInTheDocument();
     // One paragraph for the one provider that has secrets.
     const warning = within(panel).getByText("cdn.example", { selector: "strong" }).parentElement;
@@ -514,7 +514,8 @@ describe("removing a plugin", () => {
     const { made } = setUp({ items: [plugin({ providers })], routes: [{ method: "DELETE", path: "/plugins/example_list", status: 204 }] });
     renderLive("/plugins/example_list/settings");
     const dialog = await openRemoval();
-    expect(dialog).toHaveTextContent("These providers will wait until the plugin is uploaded again: First, Second and Third.");
+    expect(dialog).toHaveTextContent("They wait until the plugin is uploaded again.");
+    expect(dialog).toHaveTextContent("3 providers: First, Second, Third");
     fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Remove example_list?" })).toBeNull());
     expect(made("DELETE", "/plugins/example_list")[0]?.body).toEqual({ providers: ["a", "b", "c"], secrets_to: {} });
@@ -558,12 +559,50 @@ describe("removing a plugin", () => {
     ]);
     renderLive("/plugins/example_list/settings");
     const dialog = await openRemoval();
-    expect(dialog).toHaveTextContent("This provider will wait until the plugin is uploaded again: Example threats.");
+    expect(dialog).toHaveTextContent("Example threatsIt waits until the plugin is uploaded again.");
     await act(async () => {
       fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
       await Promise.resolve();
     });
     expect(await within(dialog).findByRole("alert")).toHaveTextContent('the provider "Late list" uses the plugin too');
-    await waitFor(() => expect(dialog).toHaveTextContent("Example threats and Late list"));
+    await waitFor(() => expect(dialog).toHaveTextContent("2 providers: Example threats, Late list"));
+  });
+});
+
+describe("a plugin with many providers", () => {
+  const providers = Array.from({ length: 100 }, (_, i) => ({ id: `p${i}`, name: `Partner list ${i + 1}` }));
+
+  it("names two in the list and says how many more there are", async () => {
+    setUp({ items: [plugin({ providers })] });
+    renderLive("/plugins");
+    expect(await screen.findByRole("row", { name: /example_list/ })).toHaveTextContent("Partner list 1, Partner list 2 +98 more");
+    // One that isn't shown finds the plugin too.
+    fireEvent.change(screen.getByLabelText("Search plugins"), { target: { value: "list 77" } });
+    expect(await screen.findByRole("row", { name: /example_list/ })).toBeInTheDocument();
+  });
+
+  it("has each of them in the removal on demand", async () => {
+    setUp({ items: [plugin({ providers })] });
+    renderLive("/plugins/example_list/settings");
+    fireEvent.click(await screen.findByRole("button", { name: "Remove plugin" }));
+    const dialog = await screen.findByRole("dialog", { name: "Remove example_list?" });
+    expect(dialog).toHaveTextContent("100 providers: Partner list 1, Partner list 2, Partner list 3 +97 more");
+    fireEvent.click(within(dialog).getByRole("button", { name: "+97 more" }));
+    expect(dialog).toHaveTextContent("Partner list 100");
+  });
+
+  it("lists those that an upload changes, counts the others, and shows every move of secrets", async () => {
+    const moved = providers.slice(0, 5).map((p) => ({ ...p, from: "a.example", to: "b.example", secrets: ["key"] }));
+    const answer = { method: "PUT", path: "/plugin-uploads/up1", body: summary({ providers, moved }) } as const;
+    const { uploads } = setUp({ items: [plugin({ providers })], routes: [answer] });
+    renderLive("/new/plugins");
+    const panel = await uploadPanel();
+    await sendFile(panel);
+    await (await begun(uploads)).answer();
+    expect(await within(panel).findByText("95 stay as they are.")).toBeInTheDocument();
+    expect(panel).toHaveTextContent("5 providers would send their secrets elsewhere.");
+    expect(panel).not.toHaveTextContent("Partner list 5 would read from");
+    fireEvent.click(within(panel).getAllByRole("button", { name: "+2 more" })[0] ?? panel);
+    expect(panel).toHaveTextContent("Partner list 5 would read from b.example");
   });
 });

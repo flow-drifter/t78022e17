@@ -63,6 +63,13 @@ const LIVE_PLUGIN = {
   waiting: `the plugin "office_lists" can't run: its file is missing (version 0.9.2, office_lists-0.9.2)`,
   providers: [{ id: "gh-lists", name: "GitHub lists" }],
 };
+/** Many providers with names as long as Core takes them. */
+const BUSY_PLUGIN = {
+  ...LIVE_PLUGIN,
+  module: "partner_lists",
+  waiting: null,
+  providers: Array.from({ length: 100 }, (_, i) => ({ id: `partner-${i}`, name: `Partner ${i + 1} ${"threat-list-".repeat(5)}` })),
+};
 
 let liveServer;
 let demoServer;
@@ -1497,7 +1504,7 @@ async function installLiveCoreStub(
       return json(200, []);
     }
     if (apiPath === "/plugins") {
-      return json(200, { max_size: 209_715_200, items: [LIVE_PLUGIN] });
+      return json(200, { max_size: 209_715_200, items: [LIVE_PLUGIN, BUSY_PLUGIN] });
     }
     if (apiPath === "/browser-extension") {
       return json(200, { items: [] });
@@ -2139,6 +2146,33 @@ async function verifyPopulatedLivePhoneViewport(page, width, live) {
   await page.getByRole("textbox", { name: "Idle timeout" }).waitFor({ state: "visible" });
   assert.deepEqual(await layoutBoundsViolations(page), [], `live /admin at ${width}px`);
 }
+
+test("a plugin with 100 providers names a few, says how many more, and shows all on demand", async (t) => {
+  for (const width of [320, 390, 1366]) {
+    const page = await browser.newPage({ viewport: { width, height: 844 } });
+    t.after(() => page.close());
+    await installLiveCoreStub(page, { startSignedIn: true });
+    await page.goto(liveURL + "/plugins");
+    const row = page.locator(".grid tbody tr").filter({ hasText: "partner_lists" });
+    await row.waitFor();
+    if (width > 1000) {
+      const cell = await row.locator(".names-cell").boundingBox();
+      const more = await row.getByText("+98 more").boundingBox();
+      assert.ok(cell && more && more.x + more.width <= cell.x + cell.width + 1, "the number stays in the cell");
+      const names = await row.locator(".names-cell > span").evaluateAll((all) => all.map((n) => n.getBoundingClientRect().width));
+      assert.ok(names.length === 2 && names.every((w) => w >= 40), `two names can be seen: ${names}`);
+    }
+    assert.deepEqual(await layoutBoundsViolations(page, { checkTableHorizontalFit: true }), [], `the list at ${width}px`);
+    await page.goto(liveURL + "/plugins/partner_lists/settings");
+    await page.getByRole("button", { name: "Remove plugin" }).click();
+    const dialog = page.getByRole("dialog", { name: "Remove partner_lists?" });
+    await dialog.getByRole("button", { name: "+97 more" }).click();
+    await dialog.getByText("Partner 100 threat-list").waitFor();
+    assert.deepEqual(await layoutBoundsViolations(page), [], `the removal at ${width}px`);
+    await dialog.getByRole("button", { name: "Remove", exact: true }).scrollIntoViewIfNeeded();
+    assert.ok(await dialog.getByRole("button", { name: "Remove", exact: true }).isVisible());
+  }
+});
 
 test("inspector controls stand out against both settings cards and the bare panel", async (t) => {
   const page = await browser.newPage({ viewport: { width: 320, height: 844 } });

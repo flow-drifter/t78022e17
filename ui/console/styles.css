@@ -6074,3 +6074,21 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   padding: 0;
   border: 0;
 }
+
+/* Two names and how many more there are stay in sight, however long the names are. */
+.names-cell {
+  display: flex;
+  min-width: 0;
+}
+.names-cell > span {
+  flex: 0 1 auto;
+  min-width: 2em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.names-cell > small {
+  flex: none;
+  font: inherit;
+  white-space: pre;
+}

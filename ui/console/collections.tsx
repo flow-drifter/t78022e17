@@ -9,6 +9,7 @@ import { supportsPresets, presetLabel } from "./layers";
 import { decisionColours } from "./decisions";
 import { newKind, catalogPages, isArea, specs, fieldName, fieldValue, protocolName } from "./catalog";
 import { icons } from "./icons";
+import { NamesCell, firstNames } from "./more";
 import { PluginState } from "./plugins";
 import { saveFile } from "./recovery";
 import { Fragment, useMemo, useState, useRef, useEffect, type ReactNode } from "react";
@@ -689,16 +690,16 @@ function pluginsTable(data: Data): Table {
     groups: [],
     rows: data.plugins.map((p) => {
       const status = p.waiting ? "Waiting" : "Running";
-      const providers = p.providers.map((used) => used.name).join(", ") || "None";
+      const providers = p.providers.map((used) => used.name);
       return {
         id: p.id,
         tags: [status],
-        search: [p.name, p.module, p.version, status, providers].join(" "),
+        search: [p.name, p.module, p.version, status, ...providers].join(" "),
         cells: [
           nameCell(p.name, <icons.plugins />),
           cell(p.version),
           cell(status, <><PluginState plugin={p} />{p.waiting && <small className="under plugin-reason">{whyWaiting(p.waiting, { ...p, own: true })}</small>}</>),
-          cell(providers),
+          cell(firstNames(providers, { shown: 2 }) || "None", <NamesCell names={providers} none="None" />),
           timeCell(p.uploaded_at, relativeTime(p.uploaded_at, undefined, { inline: true })),
         ],
       };
