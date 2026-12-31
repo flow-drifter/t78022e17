@@ -45,6 +45,16 @@ use std::sync::PoisonError;
 /// Most DNS servers one provider keeps transports for (providers.md §5: 1–8 servers).
 const MAX_SERVERS: usize = 16;
 
+/// The bound on an error's text. It is far over what the `LookupClient` keeps of a message
+/// ([`picket_lookup::client::MAX_MESSAGE`]): that one removes the provider's secrets and shortens
+/// afterwards, and wouldn't recognise a secret that was cut in half here.
+const MAX_ERROR: usize = 8 << 10;
+
+/// An error of a provider's connection as text for its caller, on one line.
+pub(super) fn error_text(e: impl std::fmt::Display) -> String {
+    crate::diag::cap_to(e, MAX_ERROR)
+}
+
 /// A provider's DNS server client: the upstream transports, one per server it names. A server
 /// with a proxy (a member of a routed group, #66) is dialed through the edge's route for it
 /// ([`super::upstream::route`]); a proxy the config lacks fails the query, never goes direct.
@@ -98,7 +108,7 @@ impl EdgeDnsClient {
             return Ok(Arc::clone(&t.transport));
         }
         let t = Transport::routed(&key.0, route.clone(), false)
-            .map_err(|e| DnsClientError::Connect(crate::diag::cap_chain(&e)))?;
+            .map_err(|e| DnsClientError::Connect(error_text(format_args!("{e:#}"))))?;
         if g.len() < MAX_SERVERS || g.contains_key(&key) {
             g.insert(
                 key,
@@ -600,6 +610,15 @@ fn add_counters(a: &mut LookupMetrics, b: &LookupMetrics) {
 mod tests {
     use super::*;
     use picket_api::session::LookupClientState;
+
+    /// An error keeps a secret whole that is anywhere near the `LookupClient`'s own cut, so that one
+    /// can remove it.
+    #[test]
+    fn an_error_reaches_the_lookup_client_unshortened() {
+        let long = format!("{}secret refused", "x".repeat(picket_lookup::client::MAX_MESSAGE));
+        assert_eq!(error_text(&long), long);
+        assert!(error_text("x".repeat(2 * MAX_ERROR)).len() < MAX_ERROR + 8);
+    }
 
     /// #66: a `dns` provider's server with a proxy the config doesn't define fails its query:
     /// it is never asked directly.

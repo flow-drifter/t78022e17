@@ -84,6 +84,16 @@ fn tls_config(roots: rustls::RootCertStore, alpn: &[&[u8]]) -> anyhow::Result<ru
     Ok(tls)
 }
 
+/// The bound on an error's text. It is far over what the `LookupClient` keeps of a message
+/// ([`picket_lookup::client::MAX_MESSAGE`]): that one removes the provider's secrets and shortens
+/// afterwards, and wouldn't recognise a secret that was cut in half here.
+const MAX_ERROR: usize = 8 << 10;
+
+/// An error's text for the caller, on one line.
+fn error_text(text: &str) -> String {
+    crate::util::sanitize_for_message(text, MAX_ERROR)
+}
+
 /// A `reqwest` error's text without its URL.
 fn reqwest_text(e: reqwest::Error) -> String {
     let e = e.without_url();
@@ -99,7 +109,7 @@ fn reqwest_text(e: reqwest::Error) -> String {
         src = s.source();
         depth += 1;
     }
-    crate::util::sanitize_for_message(&msg, 400)
+    error_text(&msg)
 }
 
 /// The wall clock core's lookups read: the clients stamp `obtained_at` with it and the queue's
@@ -501,7 +511,7 @@ impl CoreHttp {
                 return HttpError::RouteUnavailable(skip.to_string());
             }
             let connect = e.is_connect();
-            let text = crate::util::sanitize_for_message(&e.text(), 400);
+            let text = error_text(&e.text());
             if connect {
                 HttpError::Connect(text)
             } else {
@@ -1094,6 +1104,15 @@ mod tests {
         assert!(finished.is_err() || finished.unwrap().files[0].1.is_err());
         release.cancel();
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// An error keeps a secret whole that is anywhere near the `LookupClient`'s own cut, so that one
+    /// can remove it.
+    #[test]
+    fn an_error_reaches_the_lookup_client_unshortened() {
+        let long = format!("{}secret refused", "x".repeat(picket_lookup::client::MAX_MESSAGE));
+        assert_eq!(error_text(&long), long);
+        assert!(error_text(&"x".repeat(2 * MAX_ERROR)).len() < MAX_ERROR + 8);
     }
 
     #[tokio::test]

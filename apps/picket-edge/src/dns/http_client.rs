@@ -43,7 +43,7 @@ use tokio::net::TcpStream;
 
 use picket_lookup::{HttpClient, HttpError, HttpRequest, HttpResponse};
 
-use super::lookups::UpstreamNames;
+use super::lookups::{UpstreamNames, error_text};
 use super::upstream::route::{Opened, Route};
 
 /// Most response header bytes (HTTP/2 header list; HTTP/1.1 read buffer).
@@ -342,7 +342,7 @@ impl EdgeHttpClient {
                 {
                     Ok(Ok(t)) => t,
                     Ok(Err(e)) => {
-                        last = HttpError::Connect(crate::diag::cap(e));
+                        last = HttpError::Connect(error_text(e));
                         continue;
                     }
                     Err(_) => {
@@ -363,7 +363,7 @@ impl EdgeHttpClient {
             {
                 Ok(Ok(s)) => s,
                 Ok(Err(e)) => {
-                    last = HttpError::Connect(format!("TLS: {}", crate::diag::cap(e)));
+                    last = HttpError::Connect(format!("TLS: {}", error_text(e)));
                     continue;
                 }
                 Err(_) => return Err(HttpError::Timeout),
@@ -416,7 +416,7 @@ impl EdgeHttpClient {
         )
         .await
         .map_err(|_| HttpError::Timeout)?
-        .map_err(|e| HttpError::Connect(format!("TLS: {}", crate::diag::cap(e))))?;
+        .map_err(|e| HttpError::Connect(format!("TLS: {}", error_text(e))))?;
         let sender = if stream.get_ref().1.alpn_protocol() == Some(b"h2") {
             h2(stream, deadline).await
         } else {
@@ -439,7 +439,7 @@ where
     )
     .await
     .map_err(|_| HttpError::Timeout)?
-    .map_err(|e| HttpError::Connect(crate::diag::cap(e)))?;
+    .map_err(|e| HttpError::Connect(error_text(e)))?;
     tokio::spawn(async move {
         #[expect(
             clippy::let_underscore_must_use,
@@ -465,7 +465,7 @@ where
     )
     .await
     .map_err(|_| HttpError::Timeout)?
-    .map_err(|e| HttpError::Connect(crate::diag::cap(e)))?;
+    .map_err(|e| HttpError::Connect(error_text(e)))?;
     tokio::spawn(async move {
         #[expect(
             clippy::let_underscore_must_use,
@@ -543,7 +543,7 @@ impl HttpClient for EdgeHttpClient {
                 b = b.header(header::USER_AGENT, picket_lookup::user_agent());
             }
             b.body(Full::new(body.clone()))
-                .map_err(|e| HttpError::Refused(crate::diag::cap(e)))
+                .map_err(|e| HttpError::Refused(error_text(e)))
         };
         let (mut sender, mut tag) = match self.pooled(&origin) {
             Some(s) => s,
@@ -581,10 +581,10 @@ impl HttpClient for EdgeHttpClient {
                 match again {
                     Err(_) => return Err(HttpError::Timeout),
                     Ok(Ok(resp)) => resp,
-                    Ok(Err(e)) => return Err(HttpError::Transport(crate::diag::cap(e))),
+                    Ok(Err(e)) => return Err(HttpError::Transport(error_text(e))),
                 }
             }
-            Ok(Err(e)) => return Err(HttpError::Transport(crate::diag::cap(e))),
+            Ok(Err(e)) => return Err(HttpError::Transport(error_text(e))),
         };
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
@@ -598,7 +598,7 @@ impl HttpClient for EdgeHttpClient {
             if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
                 HttpError::BodyTooLarge { limit: req.max_body }
             } else {
-                HttpError::Transport(crate::diag::cap(e))
+                HttpError::Transport(error_text(e))
             }
         })?;
         if let Some(p) = &mut pending {
