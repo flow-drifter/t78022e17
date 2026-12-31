@@ -317,14 +317,12 @@ function DevicePicture({
 export function LiveUnifiPage({
   selectedId,
   rowLink,
-  selectRow,
   search,
   onSearchChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
   go: Go;
@@ -482,10 +480,8 @@ export function LiveUnifiPage({
         return (
           <ListRow
             key={id}
-            id={id}
             selected={selectedId === id}
             link={rowLink(id)}
-            select={selectRow}
             icon={
               <DevicePicture
                 device={{ name: e.name || id, is_gateway: true }}
@@ -515,10 +511,8 @@ export function LiveUnifiPage({
         return (
           <ListRow
             key={rowId}
-            id={rowId}
             selected={selectedId === rowId}
             link={rowLink(rowId)}
-            select={selectRow}
             icon={
               <DevicePicture
                 device={{ name: label, model: d.model, type: d.type, is_gateway: Boolean(d.is_gateway) }}

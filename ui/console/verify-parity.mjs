@@ -142,6 +142,7 @@ try {
   assert.match(await health.innerText(), /No IPv4 route/);
   assert.deepEqual(await statuses.allInnerTexts(), ["Skipped", "Skipped", "No data", "No data", "Skipped"]);
   await health.locator(".linkrow").first().click();
+  await choose("Health source", "Online Office");
   await health.getByText(/Skipped · No IPv4 route/).waitFor();
   await open("groups/cloudflare-security");
   await choose("Health source", "Picket Core");

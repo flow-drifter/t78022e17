@@ -94,14 +94,12 @@ function formatZoneProfileCount(
 export function LiveForwardZonesPage({
   selectedId,
   rowLink,
-  selectRow,
   search,
   onSearchChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
   go: Go;
@@ -164,10 +162,8 @@ export function LiveForwardZonesPage({
         return (
           <ListRow
             key={id}
-            id={id}
             selected={selectedId === id}
             link={rowLink(id)}
-            select={selectRow}
             icon={Route}
             name={escapeControl(z.zone || id)}
           >

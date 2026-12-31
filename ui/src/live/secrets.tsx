@@ -100,14 +100,12 @@ function edgeDeliverySummary(secret: SecretView): { label: string; tone: string 
 export function LiveSecretsPage({
   selectedId,
   rowLink,
-  selectRow,
   search,
   onSearchChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
   go: Go;
@@ -161,10 +159,8 @@ export function LiveSecretsPage({
         return (
           <ListRow
             key={s.name}
-            id={s.name}
             selected={selectedId === s.name}
             link={rowLink(s.name)}
-            select={selectRow}
             icon={s.writable ? KeyRound : Lock}
             name={
               <span title={escapeControl(s.display_name ? `${label} · ${s.name}` : label)}>

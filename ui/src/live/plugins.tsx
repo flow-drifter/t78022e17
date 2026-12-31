@@ -106,14 +106,12 @@ function NewPlugin({ maxSize, go }: Readonly<{ maxSize: number | undefined; go: 
 export function LivePluginsPage({
   selectedId,
   rowLink,
-  selectRow,
   search,
   onSearchChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
   go: Go;
@@ -155,10 +153,8 @@ export function LivePluginsPage({
       {shown.map((p) => (
         <ListRow
           key={p.module}
-          id={p.module}
           selected={selectedId === p.module}
           link={rowLink(p.module)}
-          select={selectRow}
           icon={Puzzle}
           name={escapeControl(p.name ?? p.module)}
         >

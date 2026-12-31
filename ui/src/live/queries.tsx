@@ -1605,7 +1605,6 @@ function QueriesResultsTable({
   networks,
   edgeMap,
   rowLink,
-  selectRow,
   isPending,
   hasError,
   validBounds,
@@ -1617,7 +1616,6 @@ function QueriesResultsTable({
   networks: ReadonlyMap<string, string>;
   edgeMap: ReadonlyMap<string, string>;
   rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
   isPending: boolean;
   hasError: boolean;
   validBounds: boolean;
@@ -1640,10 +1638,8 @@ function QueriesResultsTable({
             return (
               <ListRow
                 key={r.id}
-                id={r.id}
                 selected={selectedId === r.id}
                 link={rowLink(r.id)}
-                select={selectRow}
                 icon={Globe}
                 name={
                   <>
@@ -2192,7 +2188,6 @@ export function LiveQueriesPage({
   onPauseFollow,
   onRouteChange,
   rowLink,
-  selectRow,
 }: Readonly<{
   selectedId?: string;
   search: string;
@@ -2202,7 +2197,6 @@ export function LiveQueriesPage({
   onPauseFollow: () => void;
   onRouteChange: (patch: { search?: string; filters?: LiveFilters }, replace?: boolean) => void;
   rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
 }>) {
   const { signedIn, sessionState, sessionView, account, notify } = useLiveSession();
   const sessionKey = buildSessionKey(signedIn, sessionState, sessionView, account);
@@ -2625,7 +2619,6 @@ export function LiveQueriesPage({
           networks={networks}
           edgeMap={edgeMap}
           rowLink={rowLink}
-          selectRow={selectRow}
           isPending={logsQuery.isPending}
           hasError={fullyExpired || Boolean(logsQuery.error)}
           validBounds={validBounds}

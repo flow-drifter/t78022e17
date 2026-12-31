@@ -3237,24 +3237,20 @@ function AlertListRow({
   flagged,
   edges,
   rowLink,
-  selectRow,
 }: Readonly<{
   alert: Alert;
   selected: boolean;
   flagged: ReadonlySet<string>;
   edges: readonly EdgeView[] | undefined;
   rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
 }>) {
   const sev = asSeverity(alert.severity);
   const id = String(alert.id);
   const open = alert.state === "open";
   return (
     <ListRow
-      id={id}
       selected={selected}
       link={rowLink(id)}
-      select={selectRow}
       icon={<AlertIcon severity={sev} state={alert.state} size={16} />}
       name={displayText(alert.title, flagged)}
     >
@@ -3272,14 +3268,12 @@ function AlertListRow({
 export function LiveAlertsPage({
   selectedId,
   rowLink,
-  selectRow,
   search,
   filters,
   onRouteChange,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  selectRow: (id: string) => void;
   search: string;
   filters?: LiveFilters;
   onRouteChange: (patch: { search?: string; filters?: LiveFilters }) => void;
@@ -3404,7 +3398,6 @@ export function LiveAlertsPage({
           flagged={flagged}
           edges={edgesQuery.data}
           rowLink={rowLink}
-          selectRow={selectRow}
         />
       ))}
     </ListPage>

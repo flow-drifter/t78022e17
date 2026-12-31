@@ -1219,22 +1219,13 @@ input::placeholder {
 .grid :is(a, button):focus-visible {
   outline-offset: -2px;
 }
-/* Extend the name link to the whole row while keeping inline controls usable. */
-.grid tbody tr[aria-selected] {
-  position: relative;
-  isolation: isolate;
+/* A click anywhere on the row opens its name's link, and its text can be selected (`useRowLinks`). */
+.grid tbody tr:has(> td:first-child > a) {
+  cursor: pointer;
 }
-.grid tbody tr[aria-selected] > td:first-child > a::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  z-index: 1;
-}
-/* Keep timestamp hover targets above the stretched link, with the same row destination. */
-.grid tbody tr[aria-selected] time,
-.grid tbody tr[aria-selected] button {
-  position: relative;
-  z-index: 2;
+:is(.workspace, .inspector) a,
+.time-trigger {
+  user-select: text;
 }
 .name,
 .connection {

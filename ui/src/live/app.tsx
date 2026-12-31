@@ -752,7 +752,6 @@ function LivePageContent({
   onPendingRootChange,
   go,
   rowLink,
-  selectRow,
   updateRoute,
   replaceDeviceTarget,
   onChangePassword,
@@ -766,7 +765,6 @@ function LivePageContent({
   onPendingRootChange: (pending: boolean) => void;
   go: Go;
   rowLink: (targetPage: Page) => (rowId: string) => LinkProps;
-  selectRow: (targetPage: Page) => (rowId: string) => void;
   updateRoute: (patch: { search?: string; filters?: LiveFilters }, replace?: boolean) => void;
   replaceDeviceTarget: (page: "clients" | "unifi", id: string, nextRange?: TimeSpan) => void;
   onChangePassword: (from: HTMLButtonElement) => void;
@@ -809,7 +807,6 @@ function LivePageContent({
           onPauseFollow={onPauseQueriesFollow}
           onRouteChange={updateRoute}
           rowLink={rowLink("queries")}
-          selectRow={selectRow("queries")}
         />
       );
     case "browser":
@@ -821,7 +818,6 @@ function LivePageContent({
         <LiveAlertsPage
           selectedId={id}
           rowLink={rowLink("alerts")}
-          selectRow={selectRow("alerts")}
           search={search}
           filters={filters}
           onRouteChange={updateRoute}
@@ -842,7 +838,6 @@ function LivePageContent({
         <LiveUnifiPage
           selectedId={id}
           rowLink={rowLink("unifi")}
-          selectRow={selectRow("unifi")}
           search={search}
           onSearchChange={onSearchChange}
           go={go}
@@ -853,7 +848,6 @@ function LivePageContent({
         <LiveNetworksPage
           selectedId={id}
           rowLink={rowLink("networks")}
-          selectRow={selectRow("networks")}
           search={search}
           onSearchChange={onSearchChange}
           filters={filters}
@@ -865,7 +859,6 @@ function LivePageContent({
         <LiveClientsPage
           selectedId={id}
           rowLink={rowLink("clients")}
-          selectRow={selectRow("clients")}
           search={search}
           onSearchChange={onSearchChange}
           filters={filters}
@@ -879,7 +872,6 @@ function LivePageContent({
         <LiveProfilesPage
           selectedId={id}
           rowLink={rowLink("profiles")}
-          selectRow={selectRow("profiles")}
           search={search}
           onSearchChange={onSearchChange}
           range={range}
@@ -892,7 +884,6 @@ function LivePageContent({
         <LiveBundlesPage
           selectedId={id}
           rowLink={rowLink("bundles")}
-          selectRow={selectRow("bundles")}
           search={search}
           onSearchChange={onSearchChange}
           filters={filters}
@@ -905,7 +896,6 @@ function LivePageContent({
         <LiveFeedsPage
           selectedId={id}
           rowLink={rowLink("feeds")}
-          selectRow={selectRow("feeds")}
           search={search}
           onSearchChange={onSearchChange}
           filters={filters}
@@ -918,7 +908,6 @@ function LivePageContent({
         <LiveProvidersPage
           selectedId={id}
           rowLink={rowLink("providers")}
-          selectRow={selectRow("providers")}
           search={search}
           onSearchChange={onSearchChange}
           filters={filters}
@@ -931,7 +920,6 @@ function LivePageContent({
         <LiveUpstreamsPage
           selectedId={id}
           rowLink={rowLink("upstreams")}
-          selectRow={selectRow("upstreams")}
           search={search}
           onSearchChange={onSearchChange}
           go={go}
@@ -942,7 +930,6 @@ function LivePageContent({
         <LiveUpstreamGroupsPage
           selectedId={id}
           rowLink={rowLink("groups")}
-          selectRow={selectRow("groups")}
           search={search}
           onSearchChange={onSearchChange}
           go={go}
@@ -953,7 +940,6 @@ function LivePageContent({
         <LiveForwardZonesPage
           selectedId={id}
           rowLink={rowLink("zones")}
-          selectRow={selectRow("zones")}
           search={search}
           onSearchChange={onSearchChange}
           go={go}
@@ -964,7 +950,6 @@ function LivePageContent({
         <LiveProxiesPage
           selectedId={id}
           rowLink={rowLink("proxies")}
-          selectRow={selectRow("proxies")}
           search={search}
           onSearchChange={onSearchChange}
           go={go}
@@ -975,7 +960,6 @@ function LivePageContent({
         <LiveLookupsPage
           selectedId={id}
           rowLink={rowLink("lookups")}
-          selectRow={selectRow("lookups")}
           search={search}
           onSearchChange={onSearchChange}
           go={go}
@@ -986,7 +970,6 @@ function LivePageContent({
         <LiveSecretsPage
           selectedId={id}
           rowLink={rowLink("secrets")}
-          selectRow={selectRow("secrets")}
           search={search}
           onSearchChange={onSearchChange}
           go={go}
@@ -997,7 +980,6 @@ function LivePageContent({
         <LiveTrustStoresPage
           selectedId={id}
           rowLink={rowLink("stores")}
-          selectRow={selectRow("stores")}
           search={search}
           onSearchChange={onSearchChange}
           go={go}
@@ -1008,7 +990,6 @@ function LivePageContent({
         <LiveQueuesPage
           selectedId={id}
           rowLink={rowLink("queues")}
-          selectRow={selectRow("queues")}
           search={search}
           onSearchChange={onSearchChange}
           go={go}
@@ -1019,7 +1000,6 @@ function LivePageContent({
         <LivePluginsPage
           selectedId={id}
           rowLink={rowLink("plugins")}
-          selectRow={selectRow("plugins")}
           search={search}
           onSearchChange={onSearchChange}
           go={go}
@@ -1597,7 +1577,6 @@ function useLiveRouter(
     });
   };
 
-  const selectRow = (targetPage: Page) => (rowId: string) => navigate(rowRoute(targetPage, rowId));
 
   useEffect(() => {
     const onPop = (event: PopStateEvent) => {
@@ -1670,7 +1649,6 @@ function useLiveRouter(
     createRoutes,
     dismissInspector: () => closeInspector(false),
     rowLink,
-    selectRow,
     updateRoute,
     viewRoute,
     replaceDeviceTarget,
@@ -1944,7 +1922,6 @@ function LiveAuthenticatedShell({
     selectCopy,
     dismissInspector,
     rowLink,
-    selectRow,
     updateRoute,
     viewRoute,
     replaceDeviceTarget,
@@ -2120,7 +2097,6 @@ function LiveAuthenticatedShell({
                 onPendingRootChange={onPendingRootChange}
                 go={go}
                 rowLink={rowLink}
-                selectRow={selectRow}
                 updateRoute={updateRoute}
                 replaceDeviceTarget={replaceDeviceTarget}
                 onChangePassword={changePassword}

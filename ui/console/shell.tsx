@@ -1,3 +1,4 @@
+import { useRowLinks } from "./row-links";
 import { useEffect, useLayoutEffect, useRef, useState, type FocusEvent, type ReactNode, type RefObject } from "react";
 import { Menu } from "@base-ui/react/menu";
 import { Dialog } from "@base-ui/react/dialog";
@@ -508,6 +509,7 @@ export function ConsoleShell({
     if (showManage) manageNav.current?.querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest" });
   }, [page, showManage, manageMode]);
 
+  const rowLinks = useRowLinks();
   const shellClass = ["console", rail ? "rail" : "", compact ? "compact" : "", selected ? "inspecting" : ""].join(" ");
 
   function skipNavigation() {
@@ -519,7 +521,7 @@ export function ConsoleShell({
   }
 
   return (
-    <div onSubmitCapture={onSubmitCapture} className={shellClass}>
+    <div onSubmitCapture={onSubmitCapture} className={shellClass} {...rowLinks}>
       <button type="button" className="skip-navigation" onClick={skipNavigation}>
         Skip to content
       </button>
