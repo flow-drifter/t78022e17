@@ -583,13 +583,11 @@ async fn a_start_after_a_kill_or_a_damaged_disk() {
     })
     .await;
     // Killed while it received a file, and before it had stored what it put in its place.
-    std::fs::write(c.dir.path().join("staging/plugin-left"), "half").unwrap();
-    std::fs::write(
-        c.dir.path().join("plugins/0123"),
-        program("example_list", "2.0.0"),
-    )
-    .unwrap();
-    let c = killed_and_started(c, options(&srv)).await;
+    let c = changed_offline(c, options(&srv), |dir| {
+        std::fs::write(dir.join("staging/plugin-left"), "half").unwrap();
+        std::fs::write(dir.join("plugins/0123"), program("example_list", "2.0.0")).unwrap();
+    })
+    .await;
     assert_eq!(c.files(), (1, 0));
     assert_eq!(c.plugin().await["version"], "1.0.0");
     assert!(c.check().await);
