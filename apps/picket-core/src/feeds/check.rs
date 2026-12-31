@@ -1743,7 +1743,8 @@ async fn finish_feeds(
                 }
                 // A walk the module couldn't finish (providers.md §3).
                 let key = format!("feed_provider_listing_incomplete:{p}");
-                if listed {
+                // One that adds the files it could find may still be unfinished.
+                if listed && incomplete2.is_none() {
                     alerts.resolve_in(tx, &key, Some(&json!({"by": "a listing finished"})), &mut ch)?;
                 } else if let Some(why) = incomplete2.as_ref().filter(|_| has_globs && selection_ok) {
                     let spec = RaiseSpec::new(

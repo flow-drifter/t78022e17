@@ -3,6 +3,7 @@
 
 mod datadir;
 mod earlier_releases;
+mod hagezi_moves;
 mod instance_recovery;
 mod retention;
 mod store_crash;

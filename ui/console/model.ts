@@ -1161,10 +1161,10 @@ export function session(dataSet: DataSet = "basic") {
   function listing(provider: Entry) {
     if (provider.values.source === "Emerging Threats Open") return emergingThreats;
     if (provider.values.source === "MISP") return misp;
-    return provider.id === "hagezi" || provider.values.repo === "hagezi/dns-blocklists" ? hagezi : samples;
+    return provider.id === "hagezi" || provider.values.preset === "hagezi" ? hagezi : samples;
   }
   function detectedFormat(provider: Entry, file: string) {
-    if (provider.values.source === "GitHub" || provider.values.source === "Emerging Threats Open") {
+    if (["GitHub", "GitLab", "Emerging Threats Open"].includes(String(provider.values.source))) {
       return listing(provider).get(file);
     }
     if (provider.values.source === "alphaMountain" || provider.values.source === "MISP") return "plain";

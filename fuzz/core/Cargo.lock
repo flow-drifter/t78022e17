@@ -2047,6 +2047,7 @@ dependencies = [
  "picket-download-alphamountain",
  "picket-download-emerging-threats",
  "picket-download-github",
+ "picket-download-gitlab",
  "picket-download-http",
  "picket-download-misp",
  "picket-lookup",
@@ -2165,18 +2166,32 @@ version = "1.0.4"
 dependencies = [
  "anyhow",
  "async-trait",
- "base64 0.23.1",
  "bytes",
- "hex",
  "http",
  "jiff",
  "percent-encoding",
+ "picket-git",
  "picket-provider-sdk",
  "schemars",
  "serde",
  "serde_json",
- "sha1 0.11.0",
- "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "picket-download-gitlab"
+version = "1.0.4"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "http",
+ "jiff",
+ "picket-git",
+ "picket-provider-sdk",
+ "schemars",
+ "serde",
+ "serde_json",
  "tokio",
  "url",
 ]
@@ -2216,6 +2231,25 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "url",
+]
+
+[[package]]
+name = "picket-git"
+version = "1.0.4"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "bytes",
+ "hex",
+ "http",
+ "jiff",
+ "picket-provider-sdk",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "thiserror",
+ "tokio",
  "url",
 ]
 

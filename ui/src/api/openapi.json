@@ -8699,7 +8699,7 @@
           },
           "module": {
             "default": "",
-            "description": "The download module (`github`, `http`, `emerging_threats`, `alphamountain_threat_1000`, `misp`).",
+            "description": "The download module (`github`, `gitlab`, `http`, `emerging_threats`, `alphamountain_threat_1000`, `misp`).",
             "type": "string"
           },
           "name": {

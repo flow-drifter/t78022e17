@@ -10,22 +10,21 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+picket-git.workspace = true
 picket-provider-sdk.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
-base64.workspace = true
 bytes.workspace = true
-hex.workspace = true
 http.workspace = true
 jiff.workspace = true
 percent-encoding.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha1.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 url.workspace = true
 
 [dev-dependencies]
 picket-provider-sdk = { workspace = true, features = ["testkit"] }
+hex.workspace = true
+sha1.workspace = true

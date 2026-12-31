@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 
+use sha1::Digest as _;
+
 use super::*;
 use picket_provider_sdk::download::CooldownGate;
 use picket_provider_sdk::download::{HttpError, LastRun};

@@ -82,6 +82,8 @@ const genericCredential = "Generic credential";
 export const LIFETIME_HINT = "Use s, m, h or d, e.g. 90m or 6h, up to 30d. Enter 0s to disable caching.";
 const dns = (v: Values) => v.module === "dns";
 const http = (v: Values) => v.module === "http_json";
+/** The sources that take an access token and send it their own way. */
+const repository = (v: Values) => v.source === "GitHub" || v.source === "GitLab";
 function authFields(applies: (v: Values) => boolean, credentials: (v: Values) => boolean = applies): Field[] {
   return [
     {
@@ -97,14 +99,14 @@ function authFields(applies: (v: Values) => boolean, credentials: (v: Values) =>
       key: "auth",
       label: "Send as",
       options: ["Bearer token", "Custom header"],
-      when: (v) => credentials(v) && v.source !== "GitHub" && !!v.secret,
+      when: (v) => credentials(v) && !repository(v) && !!v.secret,
       section: "Authentication and routing",
     },
     {
       key: "header",
       label: "Header name",
       hint: "For example, X-API-Key",
-      when: (v) => credentials(v) && v.source !== "GitHub" && !!v.secret && v.auth === "Custom header",
+      when: (v) => credentials(v) && !repository(v) && !!v.secret && v.auth === "Custom header",
       section: "Authentication and routing",
     },
     { ...trust, when: applies, section: "Authentication and routing" },
@@ -113,6 +115,7 @@ function authFields(applies: (v: Values) => boolean, credentials: (v: Values) =>
 }
 export function providerModuleFor(source: Values["source"] | undefined): string {
   if (source === "GitHub") return "github";
+  if (source === "GitLab") return "gitlab";
   if (source === "Emerging Threats Open") return "emerging_threats";
   if (source === "alphaMountain") return "alphamountain_threat_1000";
   if (source === "MISP") return "misp";
@@ -120,6 +123,7 @@ export function providerModuleFor(source: Values["source"] | undefined): string 
 }
 export function providerSourceLabel(module?: string): string {
   if (module === "github") return "GitHub";
+  if (module === "gitlab") return "GitLab";
   if (module === "emerging_threats") return "Emerging Threats Open";
   if (module === "alphamountain_threat_1000") return "alphaMountain";
   if (module === "misp") return "MISP";
@@ -127,7 +131,7 @@ export function providerSourceLabel(module?: string): string {
 }
 export function providerListsFiles(values: Values): boolean {
   return (
-    values.source === "GitHub" ||
+    repository(values) ||
     values.source === "Emerging Threats Open" ||
     values.source === "MISP"
   );
@@ -157,11 +161,14 @@ export const specs: Record<Area, Spec> = {
     description: "Choose where to check for lists and how often to check them.",
     defaults: { source: "HTTP", enabled: "Yes", pattern: ["*.txt"] },
     fields: [
-      { key: "source", label: "Source", options: ["HTTP", "GitHub", "Emerging Threats Open", "alphaMountain", "MISP"] },
+      { key: "source", label: "Source", options: ["HTTP", "GitHub", "GitLab", "Emerging Threats Open", "alphaMountain", "MISP"] },
       enabled,
       { key: "url", label: "Download URL", type: "url", when: (v) => v.source === "HTTP" },
       { key: "repo", label: "Repository", hint: "owner/repository", when: (v) => v.source === "GitHub" },
-      { key: "branch", label: "Branch", optional: true, placeholder: "Use repository default", when: (v) => v.source === "GitHub" },
+      { key: "server", label: "GitLab server", type: "url", optional: true, placeholder: "https://gitlab.com", when: (v) => v.source === "GitLab" },
+      { key: "project", label: "Project path", hint: "group/project", when: (v) => v.source === "GitLab" },
+      { key: "branch", label: "Branch", optional: true, placeholder: "Use repository default", when: repository },
+      { key: "folder", label: "Folder", optional: true, placeholder: "Whole repository", when: (v) => v.source === "GitLab" },
       {
         key: "suricataVersion",
         label: "Suricata version",
@@ -229,7 +236,7 @@ export const specs: Record<Area, Spec> = {
       { key: "queue", label: "SQS queue", help: "A message in this queue prompts Core to check the provider for new or updated files.", ref: "queues", when: (v) => v.trigger === "SQS" },
       ...authFields(
         () => true,
-        (v) => v.source === "HTTP" || v.source === "GitHub" || v.source === "MISP",
+        (v) => v.source === "HTTP" || repository(v) || v.source === "MISP",
       ),
     ],
   },
@@ -429,9 +436,19 @@ export function trustStore(item: Entry): Entry {
 export const yes = (on?: boolean) => (on ? "Yes" : "No");
 export const protocols = { dot: "DoT", doh: "DoH", tcp: "TCP", udp: "UDP" };
 export const protocolName = (id: string) => (Object.hasOwn(protocols, id) ? protocols[id as keyof typeof protocols] : id.toUpperCase());
-function providerSourceFields(p: FeedProviderDef, c: Record<string, string | number | boolean | undefined>): Values {
+type SourceConfig = Record<string, string | number | boolean | undefined>;
+function gitlabFields(c: SourceConfig): Values {
+  return {
+    project: String(c.project ?? ""),
+    ...(c.base_url ? { server: String(c.base_url) } : {}),
+    ...(c.branch ? { branch: String(c.branch) } : {}),
+    ...(c.folder ? { folder: String(c.folder) } : {}),
+  };
+}
+function providerSourceFields(p: FeedProviderDef, c: SourceConfig): Values {
   if (p.preset) return { preset: (p.preset as { id: string }).id };
   if (p.module === "github") return { repo: `${c.owner}/${c.repo}`, branch: String(c.branch || "main") };
+  if (p.module === "gitlab") return gitlabFields(c);
   if (p.module === "emerging_threats") {
     return {
       suricataVersion: String(c.suricata_version || "8.0.7"),

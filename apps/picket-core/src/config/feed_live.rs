@@ -316,7 +316,8 @@ pub fn moves_credentials(
 /// unless that would move it (an address it set here and no longer does stays). Selection-only
 /// writes (Add as feed, a feed deleted, a rename) and edits of other settings therefore never
 /// approve a move. A save that leaves it sending no credentials set here has nothing to protect,
-/// and follows the preset.
+/// and follows the preset. One that removes the preset names no address either: where the module has a
+/// default one, the provider stays where it was, with that source set here now.
 pub fn kept_source(
     modules: &crate::modules::Catalogues,
     before: &FeedProviderDef,
@@ -330,7 +331,9 @@ pub fn kept_source(
     {
         return next;
     }
-    if before.preset != next.preset
+    let detached =
+        before.preset.is_some() && next.preset.is_none() && !destination(modules, &next).is_empty();
+    if (before.preset != next.preset && !detached)
         || before.module != next.module
         || !moves_credentials(modules, before, &next)
     {
@@ -372,7 +375,11 @@ pub fn kept_source(
             held = reset;
         }
     }
-    next.config = held.config;
+    if detached {
+        with_normalized_config(&mut next, held.config);
+    } else {
+        next.config = held.config;
+    }
     next
 }
 
@@ -824,21 +831,21 @@ mod tests {
     #[test]
     fn a_preset_reference_must_name_a_provider_preset_of_the_module() {
         assert!(
-            preset_layer("github", Some(&json!({"id": "hagezi"})))
+            preset_layer("gitlab", Some(&json!({"id": "hagezi"})))
                 .unwrap()
                 .is_some()
         );
-        assert!(preset_layer("github", Some(&json!({"id": "hagezi", "params": {}}))).is_ok());
-        assert!(preset_layer("github", Some(&json!({"id": "hagezi", "params": {"x": 1}}))).is_err());
+        assert!(preset_layer("gitlab", Some(&json!({"id": "hagezi", "params": {}}))).is_ok());
+        assert!(preset_layer("gitlab", Some(&json!({"id": "hagezi", "params": {"x": 1}}))).is_err());
         assert!(
             preset_layer("http", Some(&json!({"id": "hagezi"})))
                 .unwrap_err()
-                .contains("github")
+                .contains("gitlab")
         );
-        assert!(preset_layer("github", Some(&json!({"id": "private-ipv4"}))).is_err());
-        assert!(preset_layer("github", Some(&json!({"id": "gone"}))).is_err());
-        assert!(preset_layer("github", Some(&json!({"id": "hagezi", "other": 1}))).is_err());
-        assert_eq!(preset_layer("github", None).unwrap(), None);
+        assert!(preset_layer("gitlab", Some(&json!({"id": "private-ipv4"}))).is_err());
+        assert!(preset_layer("gitlab", Some(&json!({"id": "gone"}))).is_err());
+        assert!(preset_layer("gitlab", Some(&json!({"id": "hagezi", "other": 1}))).is_err());
+        assert_eq!(preset_layer("gitlab", None).unwrap(), None);
     }
 
     /// A release that changes a preset changes the providers that name it, where they don't set
@@ -863,7 +870,7 @@ mod tests {
         let modules = crate::modules::Catalogues::default();
         let (mut def, _, _) = resolve_provider(
             &modules,
-            &managed(json!({"id": "hagezi", "module": "github", "preset": {"id": "hagezi"}})),
+            &managed(json!({"id": "hagezi", "module": "gitlab", "preset": {"id": "hagezi"}})),
             &json!({}),
         )
         .unwrap();
@@ -1075,6 +1082,47 @@ mod tests {
             refreshed_provider(&modules, plain).config["url"],
             "https://iplists.firehol.org/files/firehol_level1.netset"
         );
+    }
+
+    /// The same for a `gitlab` token and the server's address. Only a save that sets the address itself
+    /// approves the other server; another project on the same one gets the token as before.
+    #[test]
+    fn a_gitlab_token_stays_with_its_server() {
+        let modules = crate::modules::Catalogues::default();
+        let saved = |own: Value| {
+            let managed = managed(json!({"id": "x", "module": "gitlab"}));
+            resolve_provider(&modules, &managed, &json!({"config": own}))
+                .unwrap()
+                .0
+        };
+        let own = |base: &str, project: &str| {
+            saved(json!({"base_url": base, "project": project, "token": "${secret:gitlab}"}))
+        };
+        let before = own("https://git.example/git", "team/lists");
+        // The address isn't set any more: the default one doesn't get the token.
+        let reset = saved(json!({"project": "team/lists", "token": "${secret:gitlab}"}));
+        assert_eq!(reset.config["base_url"], "https://gitlab.com");
+        assert!(moves_credentials(&modules, &before, &reset));
+        let kept = kept_source(&modules, &before, reset);
+        assert_eq!(kept.config["base_url"], "https://git.example/git");
+        // Neither does removing the preset, which names no address: the one it had is set here then.
+        let mut attached = kept.clone();
+        attached.preset = Some(json!({"id": "hagezi"}));
+        let mut detached = saved(json!({"project": "team/lists", "token": "${secret:gitlab}"}));
+        detached.preset = None;
+        let detached = kept_source(&modules, &attached, detached);
+        assert_eq!(detached.config["base_url"], "https://git.example/git");
+        assert_eq!(
+            detached.stored.unwrap()["config"]["base_url"],
+            "https://git.example/git"
+        );
+        let set = own("https://gitlab.com", "team/lists");
+        assert_eq!(kept_source(&modules, &before, set.clone()).config, set.config);
+        assert!(!moves_credentials(
+            &modules,
+            &before,
+            &own("https://git.example/git", "team/other")
+        ));
     }
 
     #[test]

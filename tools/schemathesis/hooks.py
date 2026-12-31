@@ -129,7 +129,7 @@ def existing_path(path: str, method: str, names: set[str]) -> dict:
     if "edge" in names:
         return {"edge": EDGE}
     if "module" in names:
-        return {"module": one_of(["http_json", "dns"] if "lookup" in path else ["http", "github", "misp"])}
+        return {"module": one_of(["http_json", "dns"] if "lookup" in path else ["http", "github", "gitlab", "misp"])}
     if "id" not in names:
         return {}
     found = {"id": existing_id(path.split("/")[1], path, method)}

@@ -279,7 +279,8 @@ pub struct Schema {
 /// (`unifi_sites.current_site_id`), and when it last changed (`renamed_at`).
 /// Version 120: the plugins (`plugins`), what they said of each provider's configuration
 /// (`feed_providers.plugin_identity`, `plugin_answer_json`), and the state a provider goes on with after
-/// an edit of its files (`feed_provider_state.state_after_edit_json`).
+/// an edit of its files (`feed_provider_state.state_after_edit_json`). HaGeZi's `github` providers become
+/// `gitlab` ones.
 pub const CORE: Schema = Schema {
     name: "core.db",
     version: 120,
@@ -301,7 +302,7 @@ pub const CORE: Schema = Schema {
             },
         ],
         dropped: &[],
-        data: |_| Ok(()),
+        data: super::upgrades::core_119::data,
     }],
 };
 

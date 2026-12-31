@@ -132,6 +132,9 @@ function applyProviderLayer(
     if (!baseline.branch) sources.branch = "Repository default";
     const config = (view.inherited as { config: { owner?: string } }).config;
     if (config.owner) baseline.repo = config.owner + "/" + String(baseline.repo);
+  } else if (mod === "gitlab") {
+    fields(view, { server: "config.base_url", project: "config.project", branch: "config.branch", folder: "config.folder" });
+    if (!baseline.branch) sources.branch = "Repository default";
   } else if (mod === "emerging_threats") {
     fields(view, { suricataVersion: "config.suricata_version", baseUrl: "config.base_url" });
   } else if (mod === "alphamountain_threat_1000") {

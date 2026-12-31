@@ -653,7 +653,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
     feed(feedT, "hagezi-ultimate", "HaGeZi Ultimate", "hagezi", "privacy"),
     feed(feedT, "hagezi-fake", "HaGeZi Fake", "hagezi", "security"),
     feed(feedT, "hagezi-popupads", "HaGeZi Pop-up Ads", "hagezi", "privacy"),
-    { ...feed(feedT, "oisd-big", "OISD big", "oisd-big", "mixed"), file: "response" } as FeedDef,
+    { ...feed(feedT, "oisd-big", "OISD big", "oisd-big", "mixed"), file: "abp_big.txt" } as FeedDef,
     // From the provider that is checked when an SQS message arrives (demo/lists.ts).
     { ...feed(feedT, "partner-threats", "Partner threat list", "partner-threats", "security"), file: "response" } as FeedDef,
     feed(feedT, "kids-video", "Video sites", null, "mixed"),
@@ -744,7 +744,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
     alert({ kind: "feed_added", severity: "info", title: "New feed HaGeZi Ultimate: review it for bundles", feed_provider: "hagezi", feed: "hagezi-ultimate", details: { provider: "hagezi", file: "adblock/ultimate.txt" } }, 9 * HOUR),
     alert({ kind: "feed_added", severity: "info", title: "New feed HaGeZi Fake: review it for bundles", feed_provider: "hagezi", feed: "hagezi-fake", details: { provider: "hagezi", file: "adblock/fake.txt" } }, 9 * HOUR),
     alert({ kind: "feed_added", severity: "info", title: "New feed HaGeZi Pop-up Ads: review it for bundles", feed_provider: "hagezi", feed: "hagezi-popupads", details: { provider: "hagezi", file: "adblock/popupads.txt" } }, 9 * HOUR),
-    alert({ kind: "feed_added", severity: "info", title: "New feed OISD big: review it for bundles", feed_provider: "oisd-big", feed: "oisd-big", details: { provider: "oisd-big", file: "response" } }, 30 * HOUR),
+    alert({ kind: "feed_added", severity: "info", title: "New feed OISD big: review it for bundles", feed_provider: "oisd-big", feed: "oisd-big", details: { provider: "oisd-big", file: "abp_big.txt" } }, 30 * HOUR),
     // Files past the provider's feed cap got no feed: core keeps the first names with one alert.
     alert(
       {

@@ -3075,13 +3075,15 @@ async fn editing_the_provider_clears_last_and_checks_configs() {
             "alphamountain_threat_1000",
             "emerging_threats",
             "github",
+            "gitlab",
             "http",
             "misp"
         ]
     );
-    assert_eq!(mods[1]["lists_files"], true);
-    assert_eq!(mods[2]["lists_files"], true);
-    assert_eq!(mods[4]["lists_files"], true);
+    for m in mods.as_array().unwrap() {
+        let lists = !["alphamountain_threat_1000", "http"].contains(&m["id"].as_str().unwrap());
+        assert_eq!(m["lists_files"], lists, "{}", m["id"]);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3179,7 +3181,7 @@ async fn in_block_common(c: &Core, feed: &str) -> bool {
 async fn presets_install_and_restore() {
     let c = core_with(None, None).await;
     let list = get_json(&c, "/feed-presets").await;
-    assert_eq!(list.as_array().unwrap().len(), 11);
+    assert_eq!(list.as_array().unwrap().len(), 10);
     let r = ui(&c, Method::POST, "/feed-presets/private-ipv4")
         .json(&json!({}))
         .send()
@@ -4330,93 +4332,6 @@ async fn a_github_preset_joins_its_bundle_once_listed() {
     let (st, v) = install_preset(&c, "oisd-big").await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(get_json(&c, "/feeds/oisd-big-abp-big").await["name"], "Mine");
-}
-
-/// The `hagezi` preset is no longer offered. A provider installed from it keeps its source, feeds
-/// and settings through a restart and a save, and the presets that replace it install beside it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_provider_of_a_retired_preset_works_beside_its_replacements() {
-    let mut repo = common::github::Repo::default();
-    repo.set(
-        1,
-        &[
-            ("adblock/tif.txt", "||tif.example^\n"),
-            ("adblock/ultimate.txt", "||ultimate.example^\n"),
-        ],
-    );
-    let hosts: Vec<&str> = common::github::HOSTS
-        .iter()
-        .copied()
-        .chain(["gitlab.com"])
-        .collect();
-    let srv = TestServer::start(&hosts, move |s: &Seen| match s.host.as_str() {
-        "gitlab.com" => Reply::ok("||mirror.example^\n"),
-        _ => common::github::handle(&repo, s),
-    })
-    .await;
-    let c = core_with(Some(&srv), None).await;
-    // As an earlier release installed it.
-    let r = ui(&c, Method::POST, "/feed-providers")
-        .json(
-            &json!({"id": "hagezi", "name": "HaGeZi DNS blocklists", "module": "github",
-                      "preset": {"id": "hagezi"},
-                      "files": [{"match": "adblock/tif.txt", "feed": {"format": "adblock", "category": "security"}},
-                                {"match": "adblock/ultimate.txt", "feed": {"format": "adblock", "category": "mixed"}}]}),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
-    let old = ["hagezi-adblock-tif", "hagezi-adblock-ultimate"];
-    wait_until("the listing's feeds", || async {
-        provider_feed_ids(&c, "hagezi") == old && !c.state.feeds.is_checking("hagezi")
-    })
-    .await;
-
-    let c = restarted_with(c, &srv).await;
-    assert_eq!(provider_feed_ids(&c, "hagezi"), old);
-    let v = get_json(&c, "/feed-providers/hagezi/resolved").await;
-    assert!(v.get("preset_problem").is_none(), "{v}");
-    let mut body = v["stored"].clone();
-    body["name"] = json!("Mine");
-    let r = ui(&c, Method::PUT, "/feed-providers/hagezi")
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
-    let saved = get_json(&c, "/feed-providers/hagezi").await;
-    assert_eq!(saved["preset"], json!({"id": "hagezi"}));
-    assert_eq!(saved["config"]["owner"], "hagezi");
-    assert_eq!(saved["config"]["repo"], "dns-blocklists");
-
-    let (st, v) = install_preset(&c, "hagezi").await;
-    assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
-    let presets = get_json(&c, "/feed-presets").await;
-    let listed: Vec<(&str, bool)> = presets
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| (p["id"].as_str().unwrap(), p["installed"].as_bool().unwrap()))
-        .filter(|(id, _)| id.starts_with("hagezi"))
-        .collect();
-    assert_eq!(listed, [("hagezi-tif", false), ("hagezi-ultimate", false)]);
-    for (id, name, category) in [
-        ("hagezi-tif", "HaGeZi Threat Intelligence Feeds", "security"),
-        ("hagezi-ultimate", "HaGeZi Multi ULTIMATE", "mixed"),
-    ] {
-        let (st, v) = install_preset(&c, id).await;
-        assert_eq!(st, StatusCode::OK, "{v}");
-        assert_eq!(v["feeds"], json!([id]), "{v}");
-        assert_eq!(bundled(&c, id).await, [id]);
-        let feed = get_json(&c, &format!("/feeds/{id}")).await;
-        assert_eq!(
-            (&feed["name"], &feed["category"]),
-            (&json!(name), &json!(category))
-        );
-    }
-    assert_eq!(get_json(&c, "/feed-providers/hagezi").await, saved);
-    assert_eq!(provider_feed_ids(&c, "hagezi"), old);
 }
 
 /// The first check of a newly installed provider has run and ended (its state row, dropped with

@@ -51,17 +51,18 @@
     )
 )]
 
-pub mod pktline;
+pub use picket_git::{
+    FileState, MAX_PATH, MissingAt, ProviderState, WALK_RETRY, WalkFailed, check_branch, check_path,
+    git_blob_sha1, pktline,
+};
+use picket_git::{Remote, sha_ok};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::time::Duration;
 
-use base64::Engine as _;
 use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha1::Digest;
 use url::Url;
 
 use picket_provider_sdk::download::http::{HttpClient, Req, Resp};
@@ -71,10 +72,6 @@ use picket_provider_sdk::download::{
 };
 use picket_provider_sdk::time;
 
-/// The longest one `ls-refs` exchange may take (a small answer).
-const LS_REFS_DEADLINE: Duration = Duration::from_secs(60);
-/// The largest `ls-refs` answer read.
-const MAX_LS_REFS: usize = 256 * 1024;
 /// The largest commits-API page read.
 const MAX_COMMITS: usize = 4 << 20;
 /// The largest contents-API answer read (it carries files up to 1 MB as base64).
@@ -93,12 +90,6 @@ pub const MAX_WALK_ENTRIES: usize = MAX_TREE_ENTRIES;
 /// paths a walk builds can't add up past core's peak RAM however short the names in the answers
 /// are (README §2 Bounded).
 pub const MAX_WALK_BYTES: u64 = 32 << 20;
-/// The longest file path in a repository core takes ([`check_path`]; a feed's `file` must pass
-/// it): a walk keeps no longer path, and doesn't descend where every path would be longer.
-pub const MAX_PATH: usize = 1024;
-/// How long a walk that couldn't finish at a head isn't tried again at that head (policy
-/// choice); a head move tries at once.
-pub const WALK_RETRY: jiff::SignedDuration = jiff::SignedDuration::from_hours(6);
 /// Warm start: how far back, and how many changes (feed-scheduling.md §6).
 pub use picket_provider_sdk::download::{HISTORY_CHANGES, HISTORY_DAYS};
 const HISTORY_PAGES: u32 = 10;
@@ -123,65 +114,6 @@ pub struct Config {
     pub token: Option<String>,
 }
 
-/// What a file keeps between checks.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct FileState {
-    pub head: String,
-    pub blob: String,
-}
-
-/// What the provider keeps between checks.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ProviderState {
-    /// The head the latest listing was taken at.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub listed_head: Option<String>,
-    /// A walk of a truncated tree that couldn't finish: the head and when ([`WALK_RETRY`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub walk_failed: Option<WalkFailed>,
-    #[serde(default, skip_serializing_if = "MissingAt::is_empty")]
-    pub missing: MissingAt,
-}
-
-impl ProviderState {
-    /// The state a selection edit goes on with: a walk that couldn't finish waits [`WALK_RETRY`] before
-    /// its head is walked again, and the edit ends that wait, unless the whole listing kept is for that
-    /// very head (then the edit applies to it, and nothing is out of date).
-    fn after_edit(&self) -> Option<Value> {
-        let failed = self.walk_failed.as_ref()?;
-        if self.listed_head.as_deref() == Some(failed.head.as_str()) {
-            return None;
-        }
-        let edited = Self {
-            walk_failed: None,
-            ..self.clone()
-        };
-        serde_json::to_value(edited).ok()
-    }
-}
-
-/// The files asked about that a complete tree or a finished walk at `head` doesn't hold.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct MissingAt {
-    pub head: String,
-    pub files: BTreeSet<String>,
-}
-
-impl MissingAt {
-    fn is_empty(&self) -> bool {
-        self.files.is_empty()
-    }
-}
-
-/// Where and when a walk couldn't finish.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct WalkFailed {
-    pub head: String,
-    /// chrono's default serde form, as stored states have always held it (README §2).
-    #[serde(with = "time::autosi")]
-    pub at: Timestamp,
-}
-
 fn check_name(what: &str, s: &str) -> Result<(), String> {
     let ok = !s.is_empty()
         && s.len() <= 100
@@ -193,40 +125,6 @@ fn check_name(what: &str, s: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("{what} isn't a GitHub {what} name"))
-    }
-}
-
-/// A branch name git accepts (a safe subset of `git check-ref-format`).
-pub fn check_branch(b: &str) -> Result<(), String> {
-    let bad = b.is_empty()
-        || b.len() > 255
-        || b.starts_with(['-', '/', '.'])
-        || b.ends_with(['/', '.'])
-        || b.ends_with(".lock")
-        || b.contains("..")
-        || b.contains("//")
-        || b.contains("@{")
-        || b.bytes()
-            .any(|c| c <= b' ' || c == 0x7f || b"~^:?*[\\".contains(&c));
-    if bad {
-        Err("branch isn't a valid branch name".into())
-    } else {
-        Ok(())
-    }
-}
-
-/// A file path in a repository.
-pub fn check_path(p: &str) -> Result<(), String> {
-    let bad = p.is_empty()
-        || p.len() > MAX_PATH
-        || p.starts_with('/')
-        || p.split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-        || p.chars().any(char::is_control);
-    if bad {
-        Err(format!("{p:?} isn't a file path in the repository"))
-    } else {
-        Ok(())
     }
 }
 
@@ -449,10 +347,6 @@ pub fn parse_commits(body: &[u8]) -> Result<Vec<Commit>, String> {
         .collect())
 }
 
-fn sha_ok(sha: &str) -> bool {
-    (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 /// Reads a contents-API answer: the blob SHA of a file.
 pub fn parse_blob_sha(body: &[u8]) -> Result<String, String> {
     let v: Value = serde_json::from_slice(body)
@@ -536,26 +430,6 @@ pub fn parse_tree(body: &[u8]) -> Result<Tree, String> {
         entries,
         truncated: a.truncated,
     })
-}
-
-/// `sha1("blob <len>\0" + body)` of a file (git's blob id), read in blocks.
-pub fn git_blob_sha1(path: &std::path::Path) -> std::io::Result<String> {
-    use std::io::Read;
-    let len = std::fs::metadata(path)?.len();
-    // Git names a blob by the SHA-1 of its contents: this checks a download against the tree's
-    // blob id, it doesn't protect anything.
-    let mut h = sha1::Sha1::new(); // NOSONAR: git's object id, not a security hash
-    h.update(format!("blob {len}\0").as_bytes());
-    let mut f = std::fs::File::open(path)?;
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(hex::encode(h.finalize()))
 }
 
 /// One commits-API request.
@@ -650,53 +524,6 @@ fn failed(msg: impl std::fmt::Display) -> CheckError {
     CheckError::Failed(anyhow::anyhow!("{msg}"))
 }
 
-/// The `ls-refs` request for one branch (`None`: the default branch).
-fn ls_refs_request(
-    owner: &str,
-    repo: &str,
-    branch: Option<&str>,
-    token: Option<&str>,
-) -> Result<Req, CheckError> {
-    let url = Url::parse(&format!("{GIT_HOST}/{owner}/{repo}.git/git-upload-pack"))
-        .map_err(|_| failed("bad repository URL"))?;
-    let body = pktline::ls_refs_request(branch);
-    let mut req = Req::post(url, bytes::Bytes::from(body))
-        .header("git-protocol", "version=2")?
-        .header("content-type", "application/x-git-upload-pack-request")?
-        .header("accept", "application/x-git-upload-pack-result")?;
-    if let Some(tok) = token {
-        let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{tok}"));
-        req = req.credential("authorization", &format!("Basic {basic}"))?;
-    }
-    Ok(req)
-}
-
-/// The answer to an `ls-refs` request being sent, its body not read yet. The deadline is the head's.
-/// GitHub answers `401` for a repository that isn't there when no token is sent, and for a token it
-/// doesn't take whatever the repository; `404` for one that the token can't see.
-async fn ls_refs_answer(
-    owner: &str,
-    repo: &str,
-    token: Option<&str>,
-    sent: impl Future<Output = Result<Resp, CheckError>>,
-) -> Result<Resp, CheckError> {
-    let resp = tokio::time::timeout(LS_REFS_DEADLINE, sent)
-        .await
-        .map_err(|_| failed("git ls-refs timed out"))??;
-    let status = resp.status.as_u16();
-    let why = match (status, token) {
-        (200, _) => return Ok(resp),
-        (401 | 404, None) => "not found: it doesn't exist, was moved or is private",
-        (401, Some(_)) => "not read: GitHub refused the token, which is invalid or expired",
-        (404, Some(_)) => "not found: it doesn't exist, was moved, or the token can't read it",
-        (403, _) => "not read: GitHub refused access to it",
-        _ => return Err(failed(format!("git ls-refs answered HTTP {status}"))),
-    };
-    Err(failed(format!(
-        "GitHub repository {owner}/{repo} {why} (git ls-refs answered HTTP {status})"
-    )))
-}
-
 /// A `404` from the REST API for a commit of the repository. `ls-refs` may have found it just
 /// before: the API can lag behind it.
 fn api_not_found(c: &Config, api: &str) -> CheckError {
@@ -704,6 +531,19 @@ fn api_not_found(c: &Config, api: &str) -> CheckError {
         "the {api} API answered HTTP 404 for GitHub repository {}/{}: it doesn't exist, was moved or is private, or GitHub doesn't serve this commit yet",
         c.owner, c.repo
     ))
+}
+
+/// Where git finds a repository, with the login a token needs.
+fn remote(owner: &str, repo: &str, token: Option<&str>) -> Result<Remote, CheckError> {
+    let url =
+        Url::parse(&format!("{GIT_HOST}/{owner}/{repo}.git")).map_err(|_| failed("bad repository URL"))?;
+    Ok(Remote {
+        url,
+        server: "GitHub",
+        what: format!("GitHub repository {owner}/{repo}"),
+        login: token.map(|t| ("x-access-token", t.to_owned())),
+        refused: "is invalid or expired",
+    })
 }
 
 /// The name of a repository's default branch (one `ls-refs` with `symrefs`): adding a feed by
@@ -715,17 +555,19 @@ pub async fn default_branch(
     repo: &str,
     token: Option<&str>,
 ) -> Result<String, CheckError> {
-    let req = ls_refs_request(owner, repo, None, token)?;
-    let answer = ls_refs_answer(owner, repo, token, async {
-        let resp = http.send(req).await?;
-        match rate_limit_until(&resp, Timestamp::now()) {
-            Some(until) => Err(CheckError::RateLimited { until }),
-            None => Ok(resp),
-        }
-    })
-    .await?
-    .bytes_limited(MAX_LS_REFS)
-    .await?;
+    let remote = remote(owner, repo, token)?;
+    let req = remote.request(None)?;
+    let answer = remote
+        .answer(async {
+            let resp = http.send(req).await?;
+            match rate_limit_until(&resp, Timestamp::now()) {
+                Some(until) => Err(CheckError::RateLimited { until }),
+                None => Ok(resp),
+            }
+        })
+        .await?
+        .bytes_limited(picket_git::MAX_LS_REFS)
+        .await?;
     pktline::find_symref_branch(&answer, "HEAD")
         .map_err(|e| failed(format!("git ls-refs: {e}")))?
         .ok_or_else(|| failed("the repository's HEAD names no branch"))
@@ -734,17 +576,9 @@ pub async fn default_branch(
 impl Module {
     /// The branch head: one `ls-refs`.
     async fn head(&self, ctx: &Ctx, c: &Config, token: Option<&str>) -> Result<String, CheckError> {
-        let req = ls_refs_request(&c.owner, &c.repo, c.branch.as_deref(), token)?;
-        let sent = ctx.send_with(req, rate_limit_until);
-        let answer = ls_refs_answer(&c.owner, &c.repo, token, sent).await?;
-        let answer = ctx.bytes_limited(answer, MAX_LS_REFS).await?;
-        let refname = match &c.branch {
-            Some(b) => format!("refs/heads/{b}"),
-            None => "HEAD".to_string(),
-        };
-        pktline::find_ref(&answer, &refname)
-            .map_err(|e| failed(format!("git ls-refs: {e}")))?
-            .ok_or_else(|| failed(format!("the repository has no {refname}")))
+        remote(&c.owner, &c.repo, token)?
+            .head(ctx, c.branch.as_deref(), rate_limit_until)
+            .await
     }
 
     /// A GET to the REST API: the body, `None` for a 404, rate limits and other statuses

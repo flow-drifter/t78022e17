@@ -127,12 +127,12 @@ describe("New feed ownership", () => {
     const feed = { id: "extra", name: "Another feed", provider: "hagezi", format: "adblock" } as const;
     expect(() => demo.createFeed({ ...feed, file: "  adblock/light.txt  " })).toThrow(/already uses/);
     expect(() => demo.createFeed({ ...feed, file: "  " })).toThrow(/file/);
-    expect(() => demo.createFeed({ ...feed, provider: "oisd-big" })).toThrow(/file/);
+    expect(() => demo.createFeed({ ...feed, provider: "partner-threats" })).toThrow(/file/);
     expect(demo.read().feeds.some((f) => f.id === feed.id)).toBe(false);
   });
 
   it.each([
-    ["OISD big", ""],
+    ["Partner threat list", ""],
     ["HaGeZi", "  adblock/light.txt  "],
   ])("rejects a second feed for the same %s file even under a new name", async (source, file) => {
     const demo = session();

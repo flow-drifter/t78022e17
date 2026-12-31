@@ -425,6 +425,36 @@ async fn discovery_review_cap_exclude_and_a_head_move() {
     assert_eq!(v["feeds_added"], json!(["hz-hosts-tif"]));
 }
 
+/// A GitLab folder too large for a listing: the file named in full gets its feed, and the alert for the
+/// pattern stays, as nothing says which files it selects.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_file_in_a_folder_too_large_for_a_listing() {
+    let names: Vec<String> = (0..2100).map(|i| format!("l{i:04}.txt")).collect();
+    let files: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "a.example\n")).collect();
+    let fake = std::sync::Arc::new(std::sync::Mutex::new(common::gitlab::GitLab::new(
+        "some/lists",
+        &files,
+    )));
+    let srv = TestServer::start(&["gitlab.com"], common::gitlab::handler(&fake)).await;
+    let c = core_with(Some(&srv), None).await;
+    let (st, v) = post(
+        &c,
+        "/feed-providers",
+        json!({"id": "big", "name": "Big", "module": "gitlab", "config": {"project": "some/lists"},
+               "files": [{"match": "l2050.txt", "feed": {"format": "plain"}},
+                         {"match": "l1*.txt", "feed": {"format": "plain"}}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    wait_until("the named file's feed", || async {
+        c.state.feeds.provider_feeds("big").len() == 1 && !c.state.feeds.is_checking("big")
+    })
+    .await;
+    assert_eq!(get_json(&c, "/feeds/big-l2050").await["file"], "l2050.txt");
+    let alert = alert_state(&c, "feed_provider_listing_incomplete:big").await;
+    assert_eq!(alert.as_deref(), Some("open"));
+}
+
 /// providers.md §3, core.md §9: a truncated tree whose walk can't finish gives no listing and
 /// raises `feed_provider_listing_incomplete` for a provider whose `files` holds globs, resolved
 /// once a listing finishes; a provider with globs and no enabled feed keeps listing hourly.

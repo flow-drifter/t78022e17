@@ -74,6 +74,39 @@ it("updates a GitHub preset without pinning the inherited owner or exposing the 
   await waitFor(() => expect(puts()).toEqual([{ ...stored, config: { ...config, repo: "new", branch: null } }]));
 });
 
+it("updates a GitLab preset without pinning the inherited project or exposing the token", async () => {
+  const config = { token: "${secret:key}" };
+  const inherited = { base_url: "https://gitlab.com", project: "group/lists", folder: "dns", branch: "stable" };
+  const { stored, puts } = editProvider("gitlab", config, inherited, { preset: { id: "lists" } });
+  expect(await screen.findByLabelText("Project path")).toHaveValue("group/lists");
+  expect(screen.getByText(/scopes read_api and read_repository/)).toBeVisible();
+  await change("Folder (optional)", "");
+  await change("Branch (optional)", "next");
+  await choose("Credential secret", "new-key");
+  expect(document.body.innerHTML).not.toContain("${secret:");
+  save();
+  await waitFor(() => expect(puts()).toEqual([
+    { ...stored, config: { token: "${secret:new-key}", folder: null, branch: "next" } },
+  ]));
+});
+
+it("requires a GitLab project, warns before the token goes to another server, and reads no server as gitlab.com", async () => {
+  const config = { base_url: "https://gitlab.example", project: "group/lists", token: "${secret:key}" };
+  const { stored, puts } = editProvider("gitlab", config);
+  await change("Project path", " ");
+  expect(screen.queryByText(/The new URL will receive the selected credentials/)).toBeNull();
+  save();
+  expect(await screen.findAllByText("Enter a project path.")).not.toHaveLength(0);
+  expect(puts()).toHaveLength(0);
+  await change("Project path", "group/sub/lists");
+  await change("GitLab server", "");
+  expect(screen.getByText(/The new URL will receive the selected credentials/)).toBeVisible();
+  save();
+  await waitFor(() => expect(puts()).toEqual([
+    { ...stored, config: { ...config, base_url: "https://gitlab.com", project: "group/sub/lists" } },
+  ]));
+});
+
 it("edits MISP authorization and custom headers without changing filters or allowing duplicate names", async () => {
   const config = {
     url: "https://misp.example", types: ["domain"], published_only: true,

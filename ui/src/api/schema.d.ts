@@ -4391,7 +4391,7 @@ export type FeedProviderDef = {
     files?: Array<FileSelect>;
     id?: string;
     /**
-     * The download module (`github`, `http`, `emerging_threats`, `alphamountain_threat_1000`, `misp`).
+     * The download module (`github`, `gitlab`, `http`, `emerging_threats`, `alphamountain_threat_1000`, `misp`).
      */
     module?: string;
     name?: string;
