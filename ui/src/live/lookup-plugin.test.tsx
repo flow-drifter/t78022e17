@@ -91,6 +91,23 @@ describe("a lookup provider of a plugin", () => {
     });
   });
 
+  it("is created with the required switches that the plugin has by then", async () => {
+    const withSwitch = (name: string) => ({ ...plugin(), config_schema: { type: "object", properties: { [name]: { type: "boolean", title: name } }, required: [name] } });
+    let modules = [...BUILT_IN, withSwitch("Before")];
+    const sent = setUp({ routes: [{ path: "/lookup-modules", body: () => modules }] });
+    const { qc } = renderLive("/new/lookup-providers");
+    const panel = await screen.findByRole("dialog", { name: "New lookup provider" });
+    await within(panel).findByRole("combobox", { name: "Module" });
+    await chooseComboboxOption("Module", "name_reputation · plugin");
+    await within(panel).findByRole("switch", { name: "Before" });
+    fireEvent.change(within(panel).getByLabelText("Name"), { target: { value: "New reputation" } });
+    modules = [...BUILT_IN, withSwitch("After")];
+    await qc.invalidateQueries({ queryKey: ["modules", "lookup"] });
+    await within(panel).findByRole("switch", { name: "After" });
+    fireEvent.click(within(panel).getByRole("button", { name: "Create provider" }));
+    await waitFor(() => expect(sent("POST")[0]?.config).toEqual({ After: false }));
+  });
+
   it("is edited without anything of the built-in modules, and keeps what its plugin doesn't describe", async () => {
     const sent = setUp();
     renderLive("/lookup-providers/rep/settings");
