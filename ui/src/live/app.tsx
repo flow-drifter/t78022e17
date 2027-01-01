@@ -1268,6 +1268,15 @@ function useLiveRouter(
   const queriesFollowing =
     queriesFollow && active && page === "queries" && !notFound && !id && !(queryWindow?.zoomed ?? false);
 
+  // A record or form that was left and opened again is another one, though its address is the same.
+  const form = id === CREATE_ID || route.tab === "Duplicate" ? (route.tab ?? "New") : undefined;
+  const [opened, setOpened] = useState({ page, id, form });
+  if (opened.page !== page || opened.id !== id || opened.form !== form) setOpened({ page, id, form });
+  const latestOpened = useRef(opened);
+  useLayoutEffect(() => {
+    latestOpened.current = opened;
+  }, [opened]);
+
   useLayoutEffect(() => {
     latestRouteRef.current = route;
     if (focusInspector.current) {
@@ -1487,6 +1496,8 @@ function useLiveRouter(
     next.page === page && next.id === CREATE_ID ? { ...next, search, filters } : next;
   const go: Go = Object.assign(
     (...args: Parameters<Go>) => {
+      // A slow save ends when something else may be open. Its message still says that it is done.
+      if (latestOpened.current !== opened) return;
       const next = overList(destination(args, freshCarriedRange(carriedRange)));
       // A new record takes the place of its form, which Back would only open empty.
       const created = (id === CREATE_ID || route.tab === "Duplicate") && next.page === page && Boolean(next.id);
@@ -1565,7 +1576,7 @@ function useLiveRouter(
     },
     // The panel asked about its draft already. What it created may be open by now.
     close: () => {
-      if (readLiveRoute().id === CREATE_ID) returnToList(false);
+      if (latestOpened.current === opened && readLiveRoute().id === CREATE_ID) returnToList(false);
     },
   };
 
