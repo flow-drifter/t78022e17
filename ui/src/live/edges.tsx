@@ -138,7 +138,8 @@ import { sortedList, stateValue, timeValue, type ListRoute, type SortableColumn 
 import { Loading, LoadingCards, loadingFacts, loadingPanels } from "./loading";
 import { corePortDefaults } from "./defaults";
 import { ConnectionNamesSection } from "./connection-names";
-import { connectedClientsForDevice } from "./client-model";
+import { EffectiveProfiles } from "./effective-profiles";
+import { connectedClientsForDevice, describeClientEffective, type ClientEffectiveSummary } from "./client-model";
 import {
   EdgeConditionsAndAlertsSection,
   EdgeDnsFlushControls,
@@ -318,7 +319,8 @@ function deviceUrgency({ connected, adoption }: UnifiDeviceView) {
   return stateValue({ tone: adoption === "pending" || adoption === "unknown" ? "amber" : "green", label: "Online" });
 }
 
-type UnifiRow = { id: string } & ({ edge: EdgeView; device?: undefined } | { edge?: undefined; device: UnifiDeviceView });
+/** A gateway's device is the one it is itself in UniFi, which has the profiles of its own queries. */
+type UnifiRow = { id: string; unifi?: UnifiDeviceView; effective?: ClientEffectiveSummary } & ({ edge: EdgeView; device?: undefined } | { edge?: undefined; device: UnifiDeviceView });
 
 const UNIFI_COLUMNS: readonly [SortableColumn<UnifiRow>, ...SortableColumn<UnifiRow>[]] = [
   {
@@ -340,6 +342,7 @@ const UNIFI_COLUMNS: readonly [SortableColumn<UnifiRow>, ...SortableColumn<Unifi
     value: ({ edge, device }) => (edge ? gatewayUrgency(edge) : deviceUrgency(device)),
   },
   { column: "guard", name: "Guard", className: "col-secondary", value: ({ edge }) => edge && stateValue(guardDisplay(edge.status?.guard)) },
+  { column: "profiles", name: "Profiles", className: "col-secondary", value: ({ effective }) => effective?.tableText },
   {
     column: "seen",
     name: "Last seen",
@@ -352,9 +355,10 @@ const UNIFI_COLUMNS: readonly [SortableColumn<UnifiRow>, ...SortableColumn<Unifi
 function UnifiGatewayRow({
   edge: e,
   thumbnail,
+  profiles,
   selected,
   link,
-}: Readonly<{ edge: EdgeView; thumbnail?: string | null; selected: boolean; link: LinkProps }>) {
+}: Readonly<{ edge: EdgeView; thumbnail?: string | null; profiles: ReactNode; selected: boolean; link: LinkProps }>) {
   const id = e.id ?? "";
   const conn = connectionWords(e.status?.online, e.status?.last_seen);
   const guard = guardDisplay(e.status?.guard);
@@ -380,12 +384,18 @@ function UnifiGatewayRow({
           {guard.label}
         </State>
       </td>
+      <td className="col-secondary">{profiles}</td>
       <td>{relativeTime(e.status?.last_seen, undefined, { inline: true })}</td>
     </ListRow>
   );
 }
 
-function UnifiDeviceRow({ device: d, selected, link }: Readonly<{ device: UnifiDeviceView; selected: boolean; link: LinkProps }>) {
+function UnifiDeviceRow({
+  device: d,
+  profiles,
+  selected,
+  link,
+}: Readonly<{ device: UnifiDeviceView; profiles: ReactNode; selected: boolean; link: LinkProps }>) {
   const label = escapeControl(d.name || d.model || d.mac || unifiDeviceKey(d));
   return (
     <ListRow
@@ -418,6 +428,7 @@ function UnifiDeviceRow({ device: d, selected, link }: Readonly<{ device: UnifiD
         )}
       </td>
       <td className="col-secondary">—</td>
+      <td className="col-secondary">{profiles}</td>
       <td>{relativeTime(d.last_seen, undefined, { inline: true })}</td>
     </ListRow>
   );
@@ -436,6 +447,7 @@ export function LiveUnifiPage({
   const edgesQuery = useEdges();
   const pendingQuery = usePendingEdges(30_000);
   const devicesQuery = useUnifiDevices();
+  const profilesQuery = useEntities("profiles");
 
   const edges = useMemo(() => edgesQuery.data ?? [], [edgesQuery.data]);
   const onlineEdgeFreshness = useMemo(
@@ -465,9 +477,21 @@ export function LiveUnifiPage({
   const emptyText =
     readsComplete && edges.length + nonGatewayDevices.length === 0 ? "No gateways or UniFi devices registered." : undefined;
 
+  const profiles = profilesQuery.data ?? [];
+  const withProfiles = (unifi: UnifiDeviceView | undefined) => ({
+    unifi,
+    effective: unifi && describeClientEffective(unifi, profiles, profilesQuery.data !== undefined),
+  });
   const rows: UnifiRow[] = [
-    ...edges.map((edge) => ({ id: edge.id ?? "", edge })),
-    ...(edgesQuery.isPending ? [] : nonGatewayDevices).map((device) => ({ id: unifiDeviceRowId(device), device })),
+    ...edges.map((edge) => {
+      const id = edge.id ?? "";
+      return { id, edge, ...withProfiles(findGatewayDevice(allDevices, id, edge.gateway_id)) };
+    }),
+    ...(edgesQuery.isPending ? [] : nonGatewayDevices).map((device) => ({
+      id: unifiDeviceRowId(device),
+      device,
+      ...withProfiles(device),
+    })),
   ];
   const list = sortedList(rows, UNIFI_COLUMNS, route, { column: "type", desc: false });
 
@@ -514,10 +538,19 @@ export function LiveUnifiPage({
       empty={emptyText}
       count={`Showing ${countLabel(edges.length, "gateway")}${deviceSummary}`}
     >
-      {list.rows.map(({ id, edge, device }) => {
-        const shared = { selected: selectedId === id, link: rowLink(id) };
+      {list.rows.map(({ id, edge, device, unifi, effective }) => {
+        const shared = {
+          selected: selectedId === id,
+          link: rowLink(id),
+          profiles:
+            unifi && effective ? (
+              <EffectiveProfiles effective={effective} groupProfiles={unifi.profiles} profiles={profiles} kind="device" />
+            ) : (
+              "—"
+            ),
+        };
         return edge ? (
-          <UnifiGatewayRow key={id} {...shared} edge={edge} thumbnail={findGatewayDevice(allDevices, id, edge.gateway_id)?.icon} />
+          <UnifiGatewayRow key={id} {...shared} edge={edge} thumbnail={unifi?.icon} />
         ) : (
           <UnifiDeviceRow key={id} {...shared} device={device} />
         );

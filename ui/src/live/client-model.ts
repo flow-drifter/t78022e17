@@ -127,7 +127,10 @@ export function combineClients(clients: readonly UnifiClientView[], seen: readon
   });
 }
 
-export function effectiveForEdge(client: UnifiClientView) {
+/** UniFi devices have the same. */
+type ProfileMember = Pick<UnifiClientView, "edge" | "effective" | "profiles">;
+
+export function effectiveForEdge(client: ProfileMember) {
   return client.effective.find((e) => e.edge === client.edge) ?? client.effective[0];
 }
 
@@ -198,7 +201,7 @@ function resolveDefaultLabel(
 }
 
 export function describeClientEffective(
-  client: UnifiClientView,
+  client: ProfileMember,
   profiles: readonly ProfileDef[],
   profilesLoaded = true,
 ): ClientEffectiveSummary {
