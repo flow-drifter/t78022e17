@@ -1208,7 +1208,13 @@ async function installLiveCoreStub(
       return json(200, data.configIssues ?? []);
     }
     if (apiPath === "/alerts" && req.method() === "GET") {
-      return json(200, { items: state.alerts, next_cursor: null });
+      // As Core lists them: open first, then by severity, then the newest seen.
+      const stateParam = url.searchParams.get("state");
+      const rank = (a) => (a.state === "open" ? 0 : 3) + ["critical", "warning", "info"].indexOf(a.severity);
+      const items = state.alerts
+        .filter((a) => !stateParam || a.state === stateParam)
+        .toSorted((a, b) => rank(a) - rank(b) || b.last_seen.localeCompare(a.last_seen) || b.id - a.id);
+      return json(200, { items, next_cursor: null });
     }
     if (apiPath === "/alerts/counts" && req.method() === "GET") {
       const stateParam = url.searchParams.get("state");
@@ -3222,7 +3228,7 @@ test("live ui/dist empty states fit 320px and 390px phone viewports separately f
     ["/queries", "Queries", "No matching queries in this interval.", true],
     ["/feeds", "Feeds", "No feeds found.", true],
     ["/feed-providers", "Feed providers", "No feed providers configured.", true],
-    ["/alerts", "Alerts", "No alerts.", true],
+    ["/alerts", "Alerts", "No open alerts.", true],
     ["/client-devices", "Client Devices", "UniFi lists no client devices yet.", true],
     ["/networks", "Networks", "No UniFi networks reported yet. Connect a UniFi controller on a gateway.", true],
     ["/browser-integration", "Browser integration", "Build unavailable", false],

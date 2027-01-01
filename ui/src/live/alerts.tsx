@@ -3034,8 +3034,8 @@ type AlertTypeFilter = "all" | "security" | "operational";
 type AlertAreaFilter = "all" | "health" | "lists" | "traffic";
 
 function asAlertState(value: string | undefined): AlertStateFilter {
-  if (value === "open" || value === "resolved") return value;
-  return "all";
+  if (value === "all" || value === "resolved") return value;
+  return "open";
 }
 
 function asAlertTypeFilter(value: string | undefined): AlertTypeFilter {
@@ -3162,11 +3162,13 @@ function AlertCountsBar({
   );
 }
 
-function alertListEmptyMessage(loadedCount: number, hasSearch: boolean, hasNextPage: boolean): string {
-  if (loadedCount === 0) return "No alerts.";
-  if (!hasSearch) return "No alerts.";
+function alertListEmptyMessage(filter: AlertFilter, loadedCount: number, hasSearch: boolean, hasNextPage: boolean): string {
+  if (loadedCount === 0 || !hasSearch) {
+    const { state, ...others } = filter;
+    return ["No", Object.keys(others).length > 0 && "matching", state, "alerts."].filter(Boolean).join(" ");
+  }
   if (hasNextPage) {
-    return `No matching alerts in the ${fmt(loadedCount)} loaded alerts — load more to search older alerts.`;
+    return `No matching alerts in the ${fmt(loadedCount)} loaded alerts — load more to search further alerts.`;
   }
   return `No matching alerts in the ${fmt(loadedCount)} loaded alerts.`;
 }
@@ -3208,7 +3210,8 @@ function nextAlertFilters(
   value: string,
 ): LiveFilters | undefined {
   const next: LiveFilters = { ...filters };
-  if (value === "all") Reflect.deleteProperty(next, key);
+  // The address holds only what differs from the page's defaults: open alerts, and no other filter.
+  if (value === (key === "state" ? "open" : "all")) Reflect.deleteProperty(next, key);
   else next[key] = value;
   return Object.keys(next).length > 0 ? next : undefined;
 }
@@ -3290,7 +3293,9 @@ export function LiveAlertsPage({
   );
 
   const alertsQuery = useAlerts(filter);
-  const openAlertsQuery = useOpenAlertsPreview(100);
+  // By default the list itself holds these alerts.
+  const listsAllOpen = stateFilter === "open" && Object.keys(filter).length === 1;
+  const openAlertsQuery = useOpenAlertsPreview(100, !listsAllOpen);
   const edgesQuery = useEdges();
   const kindsQuery = useAlertKinds();
   const countsState = stateFilter === "all" ? undefined : stateFilter;
@@ -3314,7 +3319,7 @@ export function LiveAlertsPage({
   );
 
   const hasSearch = needle.length > 0;
-  const emptyMessage = alertListEmptyMessage(allItems.length, hasSearch, alertsQuery.hasNextPage);
+  const emptyMessage = alertListEmptyMessage(filter, allItems.length, hasSearch, alertsQuery.hasNextPage);
   const pagerSummary = alertListPagerSummary(visible.length, allItems.length, hasSearch, alertsQuery.hasNextPage);
 
   return (

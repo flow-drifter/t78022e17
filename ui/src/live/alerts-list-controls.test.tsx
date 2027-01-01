@@ -6,6 +6,7 @@ import { alertFrame } from "@/test/events";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { openSocket, reconnect, socket, sockets } from "@/test/sockets";
 import { LiveApp } from "./app";
+import { chooseComboboxOption } from "./provider-test-helpers";
 
 afterEach(cleanup);
 
@@ -225,7 +226,7 @@ describe("Alerts list controls, type filter, search, and filter-preserving delet
     // Unmatched search on page 1 explains loaded-page scope and keeps Load more reachable.
     fireEvent.change(searchInput, { target: { value: "feed_held" } });
     expect(
-      screen.getByText(/No matching alerts in the 1 loaded alerts — load more to search older alerts/i),
+      screen.getByText(/No matching alerts in the 1 loaded alerts — load more to search further alerts/i),
     ).toBeInTheDocument();
 
     // Loading page 2 surfaces the older match.
@@ -356,5 +357,113 @@ describe("Exact open-alert totals in navigation, Overview, and Alerts (#1210)", 
     cleanup();
     renderLive("/alerts");
     expect(await screen.findByText("Exact alert counts unavailable")).toBeInTheDocument();
+  });
+});
+
+describe("Alerts list default: open alerts, the most severe first", () => {
+  const critical = makeAlert({ id: 61, severity: "critical", title: "Redirect missing", last_seen: "2026-12-19T06:00:00Z" });
+  const warning = makeAlert({ id: 62, title: "Lookup is slow", last_seen: "2026-12-19T09:00:00Z" });
+  const info = makeAlert({ id: 63, severity: "info", title: "New feed added", last_seen: "2026-12-19T12:00:00Z" });
+  const resolved = makeAlert({ id: 64, severity: "critical", title: "Cabin went offline", state: "resolved" });
+
+  /** Core with these alerts, in its order, two to a page. */
+  function mockCore(alerts: Alert[]) {
+    return mockApi([
+      {
+        method: "GET",
+        path: "/alerts",
+        body: (call: Call) => {
+          const state = call.query.get("state");
+          const listed = alerts.filter((a) => !state || a.state === state);
+          const from = Number(call.query.get("cursor") ?? 0);
+          return { items: listed.slice(from, from + 2), next_cursor: from + 2 < listed.length ? String(from + 2) : null };
+        },
+      },
+      {
+        method: "GET",
+        path: "/alerts/counts",
+        body: (call: Call) => {
+          const state = call.query.get("state");
+          const counted = alerts.filter((a) => !state || a.state === state);
+          const of = (severity: string) => counted.filter((a) => a.severity === severity).length;
+          return {
+            total: counted.length,
+            by_area: { health: counted.length, lists: 0, traffic: 0 },
+            by_severity: { critical: of("critical"), warning: of("warning"), info: of("info") },
+            by_kind: { edge_offline: counted.length },
+          };
+        },
+      },
+      { method: "GET", path: "/alerts/64", body: { alert: resolved, history: [], history_dropped: 0 } },
+    ]);
+  }
+
+  const titles = () => [...document.querySelectorAll(".grid.alerts tbody a.row-link")].map((a) => a.textContent);
+  const address = () => window.location.pathname + window.location.search;
+
+  it("opens on open alerts in Core's order, also after more are loaded", async () => {
+    const api = mockCore([critical, warning, info, resolved]);
+    renderLive("/alerts");
+
+    await waitFor(() => expect(titles()).toEqual(["Redirect missing", "Lookup is slow"]));
+    expect(api.calls.filter((c) => c.path === "/alerts")).toHaveLength(1);
+    expect(screen.getByRole("combobox", { name: "Alert state" })).toHaveTextContent("Open");
+    expect(await screen.findByRole("status", { name: "Alert counts" })).toHaveTextContent(
+      "All open alerts: 3 (1 critical · 1 warning · 1 info)",
+    );
+    expect(await screen.findByRole("link", { name: "Alerts, 3 open" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    await waitFor(() => expect(titles()).toEqual(["Redirect missing", "Lookup is slow", "New feed added"]));
+  });
+
+  it("keeps another state in the address, for a reload and for Back", async () => {
+    mockCore([critical, resolved]);
+    renderLive("/alerts");
+    await waitFor(() => expect(titles()).toEqual(["Redirect missing"]));
+
+    await chooseComboboxOption("Alert state", "All states");
+    await waitFor(() => expect(titles()).toEqual(["Redirect missing", "Cabin went offline"]));
+    expect(address()).toBe("/alerts?state=all");
+
+    cleanup();
+    renderLive(address());
+    await waitFor(() => expect(titles()).toEqual(["Redirect missing", "Cabin went offline"]));
+
+    fireEvent.click(screen.getByRole("link", { name: "Overview" }));
+    expect(await screen.findByRole("heading", { name: "Overview" })).toBeInTheDocument();
+    act(() => window.history.back());
+    await waitFor(() => expect(titles()).toEqual(["Redirect missing", "Cabin went offline"]));
+    expect(address()).toBe("/alerts?state=all");
+
+    await chooseComboboxOption("Alert state", "Resolved");
+    await waitFor(() => expect(titles()).toEqual(["Cabin went offline"]));
+    expect(address()).toBe("/alerts?state=resolved");
+
+    await chooseComboboxOption("Alert state", "Open");
+    await waitFor(() => expect(titles()).toEqual(["Redirect missing"]));
+    expect(address()).toBe("/alerts");
+  });
+
+  it("opens a resolved alert from its link beside the list of open ones", async () => {
+    mockCore([critical, resolved]);
+    renderLive("/alerts/64");
+    expect(await screen.findByText("Alert summary")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Cabin went offline" })).toBeInTheDocument();
+    await waitFor(() => expect(titles()).toEqual(["Redirect missing"]));
+  });
+
+  it("says which alerts there are none of", async () => {
+    mockCore([resolved]);
+    renderLive("/alerts");
+    expect(await screen.findByText("No open alerts.")).toBeInTheDocument();
+    cleanup();
+    mockCore([critical]);
+    renderLive("/alerts?state=resolved&area=traffic");
+    expect(await screen.findByText("No matching resolved alerts.")).toBeInTheDocument();
+    cleanup();
+    mockCore([]);
+    renderLive("/alerts?state=all");
+    expect(await screen.findByText("No alerts.")).toBeInTheDocument();
   });
 });

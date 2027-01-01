@@ -378,7 +378,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
 
     failAlerts = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByText("No alerts.")).toBeInTheDocument();
+    expect(await screen.findByText("No open alerts.")).toBeInTheDocument();
 
     // Connected Forward zones route renders live page (no unavailable placeholder).
     window.history.pushState(null, "", "/forward-zones");
