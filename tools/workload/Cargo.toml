@@ -4,7 +4,7 @@
 # interfaces. See README.md.
 [package]
 name = "picket-workload"
-version = "1.0.5"
+version = "1.0.6"
 edition = "2024"
 rust-version = "1.100"
 publish = false
