@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AlertDetail } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
@@ -147,6 +147,10 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
 
     // Cancelling writes nothing.
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    // All that can be done stands in one group right under the name.
+    const actions = screen.getByRole("heading", { name: "Quick actions" });
+    expect(within(actions.parentElement!).getAllByRole("button").map((b) => b.textContent.trim())).toEqual(["Block domain", "Resolve"]);
+    expect(actions.compareDocumentPosition(screen.getByRole("heading", { name: "Security finding" }))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     expect(api.calls.some((c) => c.method === "POST")).toBe(false);
 
     // Reopen, confirm, and verify write targets suggested feed with expected scope without changing historical alert.
