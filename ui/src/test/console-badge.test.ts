@@ -260,6 +260,130 @@ test.each([
   expect(page.root.querySelector(".popover")?.textContent).toContain("Pending");
 });
 
+/** How a browser shows what is selected in a shadow root. jsdom has none of these. */
+type Browser = "current" | "Safari 17" | "Chrome before 137" | "older";
+
+/** Selects the text of the first `selector`, as with the mouse. */
+function select(root: ShadowRoot, selector: string, browser: Browser = "current") {
+  const range = document.createRange();
+  range.selectNodeContents(root.querySelector(selector)!.firstChild!);
+  let ranges = [range];
+  const inside = {
+    get rangeCount() {
+      return ranges.length;
+    },
+    getRangeAt: (index: number) => ranges[index],
+  };
+  const composed = (arg: unknown) => {
+    const roots = browser === "current" ? (arg as { shadowRoots: ShadowRoot[] }).shadowRoots : [arg];
+    if (roots[0] !== root) throw new TypeError("not a ShadowRoot");
+    return ranges;
+  };
+  const withComposed = browser === "current" || browser === "Safari 17";
+  const outside = withComposed ? { rangeCount: 0, getComposedRanges: composed } : inside;
+  if (browser === "Chrome before 137") Object.assign(root, { getSelection: () => inside });
+  vi.spyOn(document, "getSelection").mockReturnValue(outside as unknown as Selection);
+  return () => {
+    ranges = [];
+    document.dispatchEvent(new Event("selectionchange"));
+  };
+}
+
+const FAILED = {
+  ...STATUS,
+  status: "failed",
+  healthy: false,
+  guard_ok: false,
+  guard_state: "Failed",
+  reason: "Picket Guard check failed.",
+  failures: ["rules are missing"],
+};
+
+test("only the ages change while the values are the same", async () => {
+  const { root } = await open({ ...STATUS, access_points: aps(2, []) });
+  const popover = root.querySelector(".popover")!;
+  const before = [...popover.querySelectorAll("*")];
+  const text = popover.textContent;
+  expect(text).toContain("1m ago (");
+  // A change of the page, and then the same report again.
+  window.dispatchEvent(new Event("resize"));
+  await vi.advanceTimersByTimeAsync(100);
+  serve({ ...STATUS, access_points: aps(2, []) }, NOW + 60);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(popover.textContent).toBe(text.replace("1m ago (", "2m ago (").replace(/2m ago$/, "3m ago"));
+  const after = [...popover.querySelectorAll("*")];
+  expect(after).toHaveLength(before.length);
+  expect(after.every((element, index) => element === before[index])).toBe(true);
+});
+
+test.each<Browser>([
+  "current",
+  "Safari 17",
+  "Chrome before 137",
+  "older",
+])("a selection keeps what it is in, but not the state at the top: %s", async (browser) => {
+  const { root } = await open(STATUS);
+  const popover = root.querySelector(".popover")!;
+  const unselect = select(root, ".pop-note", browser);
+  const note = root.querySelector(".pop-note");
+  serve(FAILED, NOW + 60);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(root.querySelector(".pop-head .status-dot-wrap.warn")?.textContent).toBe("Needs attention");
+  expect(root.querySelector(".pop-note")).toBe(note);
+  expect(popover.textContent).toContain("Enforcing");
+  expect(popover.textContent).toContain("1m ago");
+
+  unselect();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(root.querySelector(".pop-note")?.textContent).toBe("rules are missing");
+  expect(popover.textContent).toContain("Failed");
+  expect(popover.textContent).toContain("2m ago");
+});
+
+test("once the session has ended, a selection keeps nothing", async () => {
+  const { root } = await open({ ...FAILED, access_points: aps(1, [{ name: "Lobby", reason: "self_test_failed" }]) });
+  const popover = root.querySelector(".popover")!;
+  select(root, ".pop-note");
+  // The console can't be reached for a moment.
+  vi.stubGlobal("fetch", () => Promise.reject(new TypeError("no connection")));
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(popover.textContent).toContain("Lobby");
+  serve(null, NOW + 120);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(popover.textContent).not.toContain("Lobby");
+  expect(popover.textContent).not.toContain("rules are missing");
+});
+
+test("an age that is selected stays, and the others go on", async () => {
+  const { root } = await open({ ...STATUS, access_points: aps(2, []) });
+  const ages = () => [...root.querySelectorAll(".pop-v > span")].map((age) => age.textContent);
+  expect(ages()).toEqual(["1m ago", "2m ago"]);
+  const unselect = select(root, ".pop-v > span");
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(ages()).toEqual(["1m ago", "2m ago"]);
+  serve({ ...STATUS, access_points: aps(2, []) }, NOW + 120);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(ages()).toEqual(["1m ago", "4m ago"]);
+  unselect();
+  window.dispatchEvent(new Event("resize"));
+  await vi.advanceTimersByTimeAsync(100);
+  expect(ages()).toEqual(["3m ago", "4m ago"]);
+});
+
+test("once closed, the popover opens with what is new, whatever was selected", async () => {
+  const { root } = await open(STATUS);
+  select(root, ".pop-note");
+  serve(FAILED, NOW + 60);
+  await vi.advanceTimersByTimeAsync(60_000);
+  const button = root.querySelector<HTMLButtonElement>(".hdr-btn")!;
+  button.click();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(root.querySelector(".popover")?.childNodes).toHaveLength(0);
+  button.click();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(root.querySelector(".pop-note")?.textContent).toBe("rules are missing");
+});
+
 test("what is wrong with the gateway's Guard is listed as text", async () => {
   const page = await open({
     ...STATUS,
