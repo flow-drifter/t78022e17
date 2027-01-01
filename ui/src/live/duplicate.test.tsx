@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { describe, expect, it } from "vitest";
 import openapi from "@/api/openapi.json";
 import { makeQueryClient } from "@/lib/query-client";
+import { providerIntentView } from "@/test/feed-core";
 import { resolveIntent } from "@/test/lookup-core";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { viewOf } from "@/test/net-model";
@@ -310,5 +311,79 @@ describe("duplicating a lookup provider", () => {
     create("Create provider");
     expect(await screen.findByText("Lookup provider duplicated")).toBeInTheDocument();
     expect(api.posts).toMatchObject([{ config: { url: "https://api.example/{domain}", headers: { "X-Key": "${secret:key}" } } }]);
+  });
+});
+
+describe("duplicating a feed provider", () => {
+  const stored = {
+    id: "lists", name: "Lists", module: "github", preset: null, enabled: false,
+    config: { owner: "example", repo: "lists", token: "${secret:key}" },
+    trigger: { kind: "sqs", queue: "pushes", match: [], backstop: "2h" },
+    files: [{ match: "ads.txt", feed: { format: "adblock" } }, { match: "lists/*.txt", feed: { format: "adblock" } }],
+    exclude: ["LICENSE"], proxy: "gateway", trust_store: "roots",
+  };
+  const routes = (intent: Rec = stored): Route[] => [
+    list("/feed-providers", [{ ...providerIntentView(intent).effective, system: true }]),
+    { method: "GET", path: "/feed-providers/lists/resolved", body: { ...providerIntentView(intent), stored: { ...intent, system: true } } },
+    list("/feeds", [{ id: "ads", name: "Ads", provider: "lists", file: "ads.txt" }, { id: "own", name: "Own", provider: null }]),
+    list("/secrets", [{ name: "key" }]),
+    list("/sqs-queues", [{ id: "pushes", name: "Pushes" }]),
+    list("/proxies", [{ id: "gateway", name: "Gateway" }]),
+    list("/trust-stores", [{ id: "roots", name: "Roots" }]),
+  ];
+
+  it("copies its source, schedule, secret and exclusions, and leaves the feeds to the original", async () => {
+    const api = open("/feed-providers/lists/settings", "feed-providers", routes());
+    await duplicate("feed provider");
+    const form = within(await panel("Duplicate feed provider"));
+    expect(form.getByLabelText("Name")).toHaveValue("Lists copy");
+    const note = form.getByText("The copy starts without feeds").closest(".note");
+    expect(note).toHaveTextContent("Lists keeps its 1 feed.");
+    expect(note).toHaveTextContent("lists/*.txt");
+    create("Create provider");
+    expect(await screen.findByText("Feed provider duplicated")).toBeInTheDocument();
+    const id = String(api.posts[0]?.id);
+    expect(id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(api.posts).toEqual([{ ...stored, id, name: "Lists copy", files: [] }]);
+    // Nothing else is written: no feed, no bundle, and not the original.
+    expect(api.writes()).toHaveLength(1);
+    await waitFor(() => expect(window.location.pathname).toBe(`/feed-providers/${id}`));
+  });
+
+  it("keeps the preset as a reference, and takes a pattern typed for the copy", async () => {
+    const preset = { id: "lists", name: "Lists", module: "emerging_threats", preset: { id: "et-open" }, files: [] };
+    const view = providerIntentView({ ...preset, preset: null });
+    const api = open("/feed-providers/lists/duplicate", "feed-providers", [
+      list("/feed-providers", [{ ...(view.effective), preset: preset.preset }]),
+      { method: "GET", path: "/feed-providers/lists/resolved", body: { ...view, stored: preset } },
+      list("/feeds", []),
+    ]);
+    await panel("Duplicate feed provider");
+    create("Create provider");
+    expect(await screen.findByText("Feed provider duplicated")).toBeInTheDocument();
+    expect(api.posts).toEqual([{ ...preset, id: api.posts[0]?.id, name: "Lists copy" }]);
+  });
+
+  it("asks again for what Core keeps hidden, and refuses a name that is taken", async () => {
+    const intent = { ...stored, module: "http", config: { url: "https://lists.example/a.txt", headers: { Authorization: "<redacted>" } } };
+    const api = open("/feed-providers/lists/duplicate", "feed-providers", routes(intent));
+    const form = within(await panel("Duplicate feed provider"));
+    expect(form.getByText("Enter these values again").closest(".note")).toHaveTextContent("headers › Authorization");
+    create("Create provider");
+    expect(await screen.findByText("Enter a value for headers › Authorization.")).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("combobox", { name: "Credential secret" }));
+    const key = await screen.findByRole("option", { name: "key" });
+    fireEvent.pointerDown(key);
+    fireEvent.mouseUp(key);
+    fireEvent.click(key);
+    fireEvent.change(form.getByLabelText("Name"), { target: { value: "Lists" } });
+    create("Create provider");
+    expect((await screen.findAllByText("Another feed provider has this name.")).length).toBeGreaterThan(0);
+    expect(api.writes()).toEqual([]);
+    fireEvent.change(form.getByLabelText("Name"), { target: { value: "More lists" } });
+    create("Create provider");
+    expect(await screen.findByText("Feed provider duplicated")).toBeInTheDocument();
+    expect(JSON.stringify(api.posts)).toContain("${secret:key}");
+    expect(JSON.stringify(api.posts)).not.toContain("redacted");
   });
 });

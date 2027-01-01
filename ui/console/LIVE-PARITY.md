@@ -74,8 +74,8 @@ assertions separately from these feature mappings.
   observed. This audit extends both guards and selects UI CI for changes to
   the extension URL helper and Core CSP read by the layout suite.
 - **Scope.** The baseline had profile duplication, now covered by the embedded
-  Core test. Duplication of bundles, providers, upstreams and groups is a demo
-  feature. Feed names save through Settings (`feed-settings.tsx`). This does
+  Core test. Bundles, feed and lookup providers, upstreams and upstream groups
+  can be duplicated too (`duplicate.test.tsx`). Feed names save through Settings (`feed-settings.tsx`). This does
   not establish inline title editing or its Escape and IME behavior.
 - **Open separately.** Keep #1364 (dataset replacement), #1366 (temporary
   allow scope), #1367 (infrastructure classification), #1381 (concurrent trial

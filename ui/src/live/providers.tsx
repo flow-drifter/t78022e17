@@ -81,7 +81,7 @@ import {
   type PanelItem,
 } from "../../console/primitives";
 import { useShellOverlay } from "../../console/overlay-context";
-import { fmt, queryTime, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
+import { countLabel, fmt, queryTime, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { CursorPagination, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { useView } from "../../console/view-state";
@@ -90,6 +90,17 @@ import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { Loading, LoadingCards, loadingPanels } from "./loading";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
 import { allRulesText, bareNamesText, IncludedFilesNote, NothingForDnsNote } from "./feed-history";
+import {
+  CopyPanel,
+  copyNameProblem,
+  copySource,
+  DuplicateSection,
+  missingSecretProblem,
+  MissingSecretsNote,
+  providerCopy,
+  useCopySeed,
+  type ProviderCopy,
+} from "./duplicate";
 import { FIELD_HELP } from "./field-help";
 import { Field } from "./field";
 import {
@@ -3126,6 +3137,7 @@ function ProviderSettingsForm({
   onSettingsStateChange,
   onReload,
   onSourceEdited,
+  copy,
 }: Readonly<{
   provider: FeedProviderDef & { id: string };
   listsFiles: boolean | undefined;
@@ -3137,6 +3149,8 @@ function ProviderSettingsForm({
   onSettingsStateChange: Dispatch<SetStateAction<ProviderSettingsState>>;
   onReload: () => Promise<unknown>;
   onSourceEdited: (sourceConfigChanged: boolean) => void;
+  /** The provider is a copy that isn't saved yet. */
+  copy?: { providers: readonly FeedProviderDef[]; missing: string[][]; note: ReactNode; cancel: () => void };
 }>) {
   const qc = useQueryClient();
   const { notify } = useLiveSession();
@@ -3257,9 +3271,11 @@ function ProviderSettingsForm({
     const module = modulesQuery.data?.find((m) => m.id === activeProvider.module);
     // While Core's modules can't be read, nobody knows which settings the plugin has.
     const source = module ? withKnownEdits(draft.source ?? {}, formSchema(module)) : (draft.source ?? {});
+    const nameProblem = copy && copyNameProblem("feed provider", name, copy.providers);
     const validationErrors: Record<string, string> = {
+      ...(nameProblem ? { name: nameProblem } : {}),
       ...validateProviderSourceDraft(activeProvider.module, activeProvider, source, {
-        requireFields: false,
+        requireFields: copy !== undefined,
         proxies: proxiesQuery.data,
         proxiesConfirmed,
       }),
@@ -3283,7 +3299,18 @@ function ProviderSettingsForm({
       patchSettings({ saveError: mapWriteError(e).message });
       return;
     }
+    const secretProblem = copy && missingSecretProblem(mine, copy.missing);
+    if (secretProblem) {
+      patchSettings({ saveError: secretProblem });
+      return;
+    }
     try {
+      if (copy) {
+        await saveProvider.mutateAsync({ body: mine });
+        notify("Feed provider duplicated");
+        go("providers", provider.id);
+        return;
+      }
       const sourceConfigChanged = isSourceDraftDirty({ ...source, plugin: source.plugin && changingEdits(source.plugin) });
       const sourceEdited =
         sourceConfigChanged ||
@@ -3306,9 +3333,11 @@ function ProviderSettingsForm({
   return (
     <>
       <InlineEdit
-        dirty={dirty}
+        dirty={dirty || copy !== undefined}
+        unsaved={dirty}
+        submit={copy && "Create provider"}
         error={saveError}
-        cancel={resetForm}
+        cancel={copy ? copy.cancel : resetForm}
         saving={saveProvider.isPending}
         apply={() => handleSave(null)}
         footerNote={
@@ -3325,6 +3354,7 @@ function ProviderSettingsForm({
           )
         }
       >
+        {copy?.note}
         <Section title="Provider settings">
           <ProviderPresetSection
             provider={activeProvider}
@@ -3343,7 +3373,7 @@ function ProviderSettingsForm({
             onDetach={() => updateDraft((d) => ({ ...d, detached: true }))}
             onKeepPreset={() => updateDraft((d) => ({ ...d, detached: false }))}
           />
-          <Field label="Name">
+          <Field label="Name" error={serverErrors.name}>
             <input value={name} maxLength={100} onChange={(e) => updateDraft((d) => ({ ...d, name: e.target.value }))} />
           </Field>
           <Toggle label="Enabled" value={enabled} onChange={(v) => updateDraft((d) => ({ ...d, enabled: v }))} />
@@ -3396,6 +3426,7 @@ function ProviderSettingsTab({
   onClearDrafts,
   onSourceEdited,
   onSourceConflict,
+  onDuplicate,
   go,
 }: Readonly<{
   provider: FeedProviderDef & { id: string };
@@ -3405,6 +3436,7 @@ function ProviderSettingsTab({
   onClearDrafts: () => void;
   onSourceEdited: (sourceConfigChanged: boolean) => void;
   onSourceConflict: () => void;
+  onDuplicate: () => void;
   go: Go;
 }>) {
   const { notify } = useLiveSession();
@@ -3457,6 +3489,15 @@ function ProviderSettingsTab({
         onSourceConflict={onSourceConflict}
       />
 
+      {resolvedQuery.data && (
+        <DuplicateSection
+          noun="feed provider"
+          dirty={settingsState.editSnapshot !== null}
+          problem={copySource(resolvedQuery).problem}
+          onDuplicate={onDuplicate}
+        />
+      )}
+
       <LiveDeleteSection
         noun="provider"
         name={provider.name || provider.id}
@@ -3471,6 +3512,61 @@ function ProviderSettingsTab({
   );
 }
 
+/** The form for a copy of the provider, with what the original sets but not the files that are its feeds. */
+function DuplicateProviderPanel({
+  source,
+  status,
+  feeds,
+  providers,
+  copy,
+  go,
+  onClose,
+}: Readonly<{
+  source: FeedProviderDef;
+  status: ProviderStatus | undefined;
+  feeds: readonly FeedDef[];
+  providers: readonly FeedProviderDef[];
+  copy: ProviderCopy<FeedProviderDef>;
+  go: Go;
+  onClose: () => void;
+}>) {
+  const [settingsState, setSettingsState] = useState(initialProviderSettingsState);
+  const count = feeds.filter((f) => f.provider === source.id).length;
+  const excluded = copy.provider.exclude?.length ?? 0;
+  const patterns = filePatterns(source).map((f) => f.match);
+  const note = (
+    <>
+      <MissingSecretsNote missing={copy.missing} />
+      <Note title="The copy starts without feeds">
+        <p>
+          {count > 0 && <>{escapeControl(source.name || source.id || "")} keeps its {countLabel(count, "feed")}. </>}
+          After you create the copy, choose its files under Files.
+          {patterns.length > 0 && <> The original adds feeds automatically for <code>{patterns.map(escapeControl).join(", ")}</code>. The copy doesn’t, unless you enter a pattern below.</>}
+          {excluded > 0 && <> The copy ignores the same files as the original.</>}
+        </p>
+      </Note>
+    </>
+  );
+  return (
+    <CopyPanel title="Duplicate feed provider" onClose={onClose}>
+      {(close) => (
+        <ProviderSettingsForm
+          provider={copy.provider}
+          listsFiles={status?.lists_files}
+          waiting={status?.waiting}
+          go={go}
+          resolved={copy.resolved}
+          settingsState={settingsState}
+          onSettingsStateChange={setSettingsState}
+          onReload={() => Promise.resolve()}
+          onSourceEdited={() => {}}
+          copy={{ providers, missing: copy.missing, note, cancel: close }}
+        />
+      )}
+    </CopyPanel>
+  );
+}
+
 function listsFilesCapabilityOf(
   status: ProviderStatus | undefined,
   isError: boolean,
@@ -3481,7 +3577,7 @@ function listsFilesCapabilityOf(
 
 export function LiveProviderInspector({
   providerId,
-  tab,
+  tab: routeTab,
   setTab,
   go,
   dismiss,
@@ -3492,6 +3588,8 @@ export function LiveProviderInspector({
   go: Go;
   dismiss: () => void;
 }>) {
+  // Until a copy can start, its settings say what is missing.
+  const tab = routeTab === "Duplicate" ? "Settings" : routeTab;
   const saveName = useRenameEntity("feed-providers", providerId);
   const qc = useQueryClient();
   const providersQuery = useEntities("feed-providers");
@@ -3596,6 +3694,29 @@ export function LiveProviderInspector({
     invalidateConfig(qc, "feed-providers");
   }
 
+  const { view: copyView } = copySource(useProviderResolved(providerId, routeTab === "Duplicate"));
+  const providers = providersQuery.data ?? [];
+  const copy = useCopySeed(
+    routeTab === "Duplicate",
+    // Files would make the same feeds again, or keep the copy from being saved once its source is another.
+    provider && copyView
+      ? () => ({ source: provider, ...providerCopy<FeedProviderDef>(provider, copyView, providers, { files: [], system: undefined }) })
+      : undefined,
+  );
+  if (copy) {
+    return (
+      <DuplicateProviderPanel
+        source={copy.source}
+        status={statusQuery.data}
+        feeds={feedsQuery.data ?? []}
+        providers={providers}
+        copy={copy}
+        go={go}
+        onClose={() => setTab("Settings")}
+      />
+    );
+  }
+
   function renderContent() {
     if (providersQuery.isPending) return <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Files", "Settings"], tab, "Loading provider…")} />;
     if (providersQuery.isError && !provider) {
@@ -3678,6 +3799,7 @@ export function LiveProviderInspector({
             }}
             onSourceEdited={handleSourceEdited}
             onSourceConflict={handleSourceConflict}
+            onDuplicate={() => setTab("Duplicate")}
             go={go}
           />
         ),

@@ -225,6 +225,7 @@ describe("console routes, links, and icon registry", () => {
       ["upstreams", "upstreams"],
       ["bundles", "bundles"],
       ["lookup-providers", "lookups"],
+      ["feed-providers", "providers"],
     ] as const) {
       const address = `/${path}/kids/duplicate`;
       const copy = readLiveRoute({ pathname: address, search: "" });
