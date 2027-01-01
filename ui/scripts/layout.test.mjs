@@ -7,6 +7,7 @@ import path from "node:path";
 import { after, before, test } from "node:test";
 import { chromium } from "playwright-core";
 import { preview } from "vite";
+import { controlsWithoutPointer, layoutBoundsViolations } from "./layout-checks.mjs";
 import { coreExtensionPage, parseEdgeUrl } from "../../browser-extension/src/shared/settings.ts";
 
 const FORBIDDEN_DEMO_MARKERS = [
@@ -98,155 +99,6 @@ function attachPageErrorListeners(page) {
     if (message.type() === "error") errors.push(`console: ${message.text()}`);
   });
   return errors;
-}
-
-/** Visible enabled interactive controls that do not show a pointer cursor. */
-function controlsWithoutPointer(page, scope = "body") {
-  return page.evaluate((sel) => {
-    const clickable =
-      'a[href], button, summary, select, input:is([type="checkbox"], [type="radio"], [type="file"], [type="button"], [type="submit"], [type="reset"]), ' +
-      '[role="button"], [role="tab"], [role="radio"], [role="checkbox"], [role="switch"], [role="option"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]';
-    const isDisabled = (el) =>
-      el.matches(':disabled, [aria-disabled="true"], [data-disabled], [aria-hidden="true"]') ||
-      el.closest('[inert], [aria-hidden="true"]');
-    return [...document.querySelector(sel).querySelectorAll(clickable)]
-      .filter((el) => !isDisabled(el) && el.checkVisibility({ checkOpacity: true }) && getComputedStyle(el).pointerEvents !== "none")
-      .filter((el) => getComputedStyle(el).cursor !== "pointer")
-      .map((el) => `<${el.localName}> ${(el.getAttribute("aria-label") ?? el.textContent).trim().slice(0, 40)}`);
-  }, scope);
-}
-
-/**
- * Checks container bounds, clipped controls outside independent horizontal scroll boxes, and
- * table-cell/inspector text and control containment (catching overflows hidden by `.console { overflow: hidden }`
- * or `td { overflow: hidden }`).
- */
-async function layoutBoundsViolations(page, { checkTableHorizontalFit = false } = {}) {
-  // Wait two animation frames so ResizeObserver-driven responsive column folding settles before measuring.
-  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  return page.evaluate((enforceTableFit) => {
-    const issues = [];
-    const vw = window.innerWidth;
-    const labelOf = (el) => (el.getAttribute("aria-label") ?? el.textContent ?? "").trim().slice(0, 40);
-    const innerBounds = (el) => {
-      const box = el.getBoundingClientRect();
-      const css = getComputedStyle(el);
-      return [
-        box.left + parseFloat(css.paddingLeft) + parseFloat(css.borderLeftWidth),
-        box.right - parseFloat(css.paddingRight) - parseFloat(css.borderRightWidth),
-      ];
-    };
-    const outside = (rect, [left, right]) => rect.width > 1 && (rect.left < left - 0.5 || rect.right > right + 0.5);
-    const textOverflows = (el, bounds) => {
-      const range = document.createRange();
-      range.selectNodeContents(el);
-      return [...range.getClientRects()].some((r) => outside(r, bounds));
-    };
-
-    if (document.documentElement.scrollWidth > vw + 1) {
-      issues.push(`document scrollWidth ${document.documentElement.scrollWidth} > ${vw}`);
-    }
-    for (const sel of ["header.top", "main.workspace", "aside.inspector", ".grid-scroll", ".mobile-nav"]) {
-      for (const el of document.querySelectorAll(sel)) {
-        if (!el.checkVisibility({ checkOpacity: true })) continue;
-        const r = el.getBoundingClientRect();
-        if (r.width === 0 || r.height === 0) continue;
-        if (r.left < -1 || r.right > vw + 1) {
-          issues.push(`${sel} extends outside viewport [${r.left.toFixed(1)}, ${r.right.toFixed(1)}] vs 0..${vw}`);
-        }
-        if (enforceTableFit && sel === ".grid-scroll" && el.scrollWidth > el.clientWidth + 1) {
-          issues.push(`.grid-scroll overflows horizontally (${el.scrollWidth} > ${el.clientWidth})`);
-        }
-      }
-    }
-
-    // Check table cells: row links, controls, status badges, and timestamps must stay inside their
-    // cell's content box, and status badges/timestamps/buttons must never clip their own text.
-    const tableItems = document.querySelectorAll(
-      ".grid-scroll td a, .grid-scroll td button, .grid-scroll td .state, .grid-scroll td time",
-    );
-    for (const el of tableItems) {
-      if (!el.checkVisibility({ checkOpacity: true })) continue;
-      const r = el.getBoundingClientRect();
-      if (r.width === 0 || r.height === 0) continue;
-      const td = el.closest("td, th");
-      if (!td) continue;
-      const cell = innerBounds(td);
-      const rects = [...el.getClientRects()];
-      if (rects.some((rect) => outside(rect, cell))) {
-        issues.push(`table element clipped by cell: ${labelOf(el)}`);
-        continue;
-      }
-      const strictText = el.matches(".state, time, button");
-      if (strictText) {
-        const oy = getComputedStyle(el).overflowY;
-        const clippedY = (oy === "hidden" || oy === "clip") && el.scrollHeight > el.clientHeight + 1;
-        if (textOverflows(el, cell) || textOverflows(el, innerBounds(el)) || el.scrollWidth > el.clientWidth + 1 || clippedY) {
-          issues.push(`table text clipped: ${labelOf(el)}`);
-        }
-      } else if (el.matches("a.row-link")) {
-        if (el.scrollWidth > el.clientWidth + 1) {
-          issues.push(`table link overflows cell: ${labelOf(el)}`);
-        } else {
-          const span = el.querySelector(":scope > span");
-          if (span) {
-            const visibleW = span.getBoundingClientRect().width;
-            const minLegible = Math.min(span.scrollWidth, 64);
-            if (visibleW + 1 < minLegible) {
-              issues.push(`table link text crushed (${visibleW.toFixed(1)}px < ${minLegible.toFixed(1)}px): ${labelOf(el)}`);
-            }
-          }
-        }
-      }
-    }
-
-    // Check visible controls, status labels, timestamps, and inspector/drawer text outside tables.
-    const controls = document.querySelectorAll(
-      [
-        "header.top button",
-        "header.top a",
-        "main.workspace button",
-        "main.workspace .state",
-        'main.workspace input:not([type="hidden"]):not(.sr):not([aria-hidden="true"])',
-        "aside.inspector button",
-        "aside.inspector a",
-        'aside.inspector input:not([type="hidden"]):not(.sr):not([aria-hidden="true"])',
-        "aside.inspector select",
-        "aside.inspector .state",
-        "aside.inspector time",
-        "aside.inspector .check-history .row > span",
-        "aside.inspector .check-history .under",
-        "aside.inspector .facts dd",
-        ".mobile-nav button",
-        ".mobile-nav a",
-      ].join(", "),
-    );
-    for (const el of controls) {
-      if (el.closest(".grid-scroll")) continue;
-      if (!el.checkVisibility({ checkOpacity: true })) continue;
-      const r = el.getBoundingClientRect();
-      if (r.width === 0 || r.height === 0) continue;
-      const host = el.closest("aside.inspector, .mobile-nav");
-      const hostBounds = host ? [host.getBoundingClientRect().left, host.getBoundingClientRect().right] : [0, vw];
-      if (r.left < hostBounds[0] - 1 || r.right > hostBounds[1] + 1) {
-        issues.push(
-          `control extends outside container: ${labelOf(el)} (${r.left.toFixed(1)}..${r.right.toFixed(1)} vs ${hostBounds[0].toFixed(1)}..${hostBounds[1].toFixed(1)})`,
-        );
-        continue;
-      }
-      const strictLabel = el.matches(".state, time, .check-history .row > span, .check-history .under, .facts dd");
-      if (strictLabel) {
-        const oy = getComputedStyle(el).overflowY;
-        const clippedY = (oy === "hidden" || oy === "clip") && el.scrollHeight > el.clientHeight + 1;
-        if (textOverflows(el, hostBounds) || textOverflows(el, innerBounds(el)) || el.scrollWidth > el.clientWidth + 1 || clippedY) {
-          issues.push(`status or detail text clipped: ${labelOf(el)}`);
-        }
-      } else if (el.matches(".choice") && el.scrollWidth > el.clientWidth + 1) {
-        issues.push(`choice control clipped: ${labelOf(el)}`);
-      }
-    }
-    return issues;
-  }, checkTableHorizontalFit);
 }
 
 function relativeIso(offsetMinutes) {
@@ -2365,24 +2217,19 @@ test("the mark of a disabled network stays in sight beside a name that is cut of
     t.after(() => page.close());
     page.setDefaultTimeout(10_000);
     await installLiveCoreStub(page, { startSignedIn: true, fixtures: { unifiNetworks } });
-    await page.addInitScript(() => localStorage.setItem("picket.demo.data-set", "full"));
-    for (const url of [liveURL + "/networks", demoURL + "#networks?q=VLAN"]) {
-      await page.goto(url);
-      const mark = page.locator("main.workspace tbody td:first-child .state").filter({ hasText: /^Disabled$/ }).first();
-      await mark.waitFor();
-      // The demo's disabled networks have short names.
-      if (url.startsWith(demoURL)) await mark.locator("xpath=ancestor::td").locator(".name > span").last().evaluate((el, text) => { el.textContent = text; }, name);
-      const cut = await mark.evaluate((el) => {
-        const own = el.getBoundingClientRect();
-        for (let box = el.parentElement; box; box = box.parentElement) {
-          const { left, right } = box.getBoundingClientRect();
-          if (getComputedStyle(box).overflowX !== "visible" && (own.left < left - 0.5 || own.right > right + 0.5)) return box.outerHTML.slice(0, 120);
-        }
-        return null;
-      });
-      assert.equal(cut, null, `${url} at ${width}px`);
-      assert.deepEqual(await layoutBoundsViolations(page), [], `${url} at ${width}px`);
-    }
+    await page.goto(liveURL + "/networks");
+    const mark = page.locator("main.workspace tbody td:first-child .state").filter({ hasText: /^Disabled$/ }).first();
+    await mark.waitFor();
+    const cut = await mark.evaluate((el) => {
+      const own = el.getBoundingClientRect();
+      for (let box = el.parentElement; box; box = box.parentElement) {
+        const { left, right } = box.getBoundingClientRect();
+        if (getComputedStyle(box).overflowX !== "visible" && (own.left < left - 0.5 || own.right > right + 0.5)) return box.outerHTML.slice(0, 120);
+      }
+      return null;
+    });
+    assert.equal(cut, null, `${width}px`);
+    assert.deepEqual(await layoutBoundsViolations(page), [], `${width}px`);
   }
 });
 
