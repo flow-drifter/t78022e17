@@ -57,6 +57,37 @@ function baseBundleDetail(overrides: Partial<BundleDetail> = {}): BundleDetail {
 }
 
 describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
+  it("says what uses the bundle, in one row each, and what for", async () => {
+    const use = (kind: string, id: string, field: string, name: string | null = null) => ({ kind, id, field, role: "", name, exists: true });
+    let used_by = [
+      use("lookup_provider", "q9", "scope.exclude_bundles", "Quad9"),
+      use("profile", "kids", "lookup_providers.exclude_bundles", "Kids"),
+      use("profile", "kids", "block", "Kids"),
+      use("settings", "settings", "safety_checks.security"),
+    ];
+    const bundle = { id: "blk-1", name: "Main Block", purpose: "block", feeds: [] };
+    mockApi([
+      { method: "GET", path: "/bundles", body: { items: [bundle], next_cursor: null } },
+      { method: "GET", path: "/bundle-status", body: [baseBundleDetail()] },
+      { method: "GET", path: "/bundles/blk-1/status", body: baseBundleDetail() },
+      { method: "GET", path: "/references", body: () => ({ kind: "bundle", id: "blk-1", used_by, uses: [], complete: true }) },
+    ]);
+    const related = async () => within((await screen.findByRole("heading", { name: "Related" })).closest("section")!);
+    const view = renderLive("/bundles/blk-1");
+    const card = await related();
+    await card.findByText("Blocks");
+    expect(card.getAllByRole("link").map((a) => [a.getAttribute("href"), a.textContent])).toEqual([
+      ["/profiles/kids", "KidsLookups skip theseBlocks"],
+      ["/lookup-providers/q9", "Quad9Skips these"],
+      [expect.stringMatching(/^\/settings/), "Safety checksChecks security feeds against it"],
+    ]);
+    view.unmount();
+
+    used_by = [];
+    renderLive("/bundles/blk-1");
+    expect(await (await related()).findByText("Nothing uses this bundle.")).toBeVisible();
+  });
+
   it("keeps admission details in Alerts and applies the suggested budget only to this bundle", async () => {
     const bundle = { id: "blk-1", name: "Main Block", purpose: "block", pattern_budget_mib: 32, revision: "rev-1", feeds: [] };
     const detail = baseBundleDetail({

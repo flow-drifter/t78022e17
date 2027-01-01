@@ -94,6 +94,7 @@ import { PageReadNote, ReadErrorNote } from "./read-note";
 import { useQueryPages } from "./query-pages";
 import { EntityConflictBanner, LiveDeleteSection } from "./references";
 import { BundleAlerts, BundleSafetySummary, BundleSafetyTab } from "./bundle-safety";
+import { BundleUsers } from "./bundle-users";
 import { LiveBundleTrialCard } from "./trials";
 import { mapWriteError } from "./write-feedback";
 
@@ -1484,6 +1485,8 @@ function BundleOverviewTab({
           <HeaderLink link={go.link("ids", bundle.id)} label="IDS integration" />
         )}
       </Section>
+
+      <BundleUsers bundleId={bundle.id} go={go} />
 
       {(effectiveStatus || statusPending) && <CompiledTotalsSection bundle={bundle} status={effectiveStatus} />}
 

@@ -1455,6 +1455,9 @@ strong + .facts {
   max-width: 40%;
   text-align: right;
 }
+.linkrow .purpose {
+  display: block;
+}
 .linkrow > .lucide:last-child {
   width: 13px;
   height: 13px;
