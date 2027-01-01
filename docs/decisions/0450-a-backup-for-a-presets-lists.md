@@ -24,7 +24,8 @@ configuration's history. Feeds, history, schedule and settings stay as they are,
 another account, and for at least three checks. Each check that fails then asks the backup too, and Core stays with it only if
 it works. So where the network or the proxy here is down, both fail and nothing changes. A rate limit, a missing route, a
 missing file and a list over the download limit are no reasons. Nor is an outage that the server answers with `503` and a time
-to wait: Core takes that for a pause, as everywhere.
+to wait: Core takes that for a pause, as everywhere. A check that is rate limited does count toward the hours and the three
+checks: only the one that asks the backup has to fail for another reason.
 
 Where the backup may be needed, the source that is read first has half of the check's time. So one whose downloads trickle in
 leaves the other its turn.
