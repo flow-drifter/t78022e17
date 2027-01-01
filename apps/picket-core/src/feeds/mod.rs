@@ -759,6 +759,9 @@ pub struct Feeds {
     /// How many reloads applied the definitions they read: [`Feeds::reload`] compares it before
     /// and after its own, under [`Feeds::reloading`], to tell whether it did.
     applied: std::sync::atomic::AtomicU64,
+    /// A feed or provider was deleted or switched off, and its alerts haven't been looked for since. So it is at the
+    /// start, as core may have stopped right after such a change.
+    ends_due: std::sync::atomic::AtomicBool,
 }
 
 /// The bundled catalogue, for unit tests; a running core uses the catalogue it was started
@@ -824,6 +827,7 @@ impl Feeds {
             upkeep: Arc::default(),
             reloading: Arc::default(),
             applied: std::sync::atomic::AtomicU64::new(0),
+            ends_due: std::sync::atomic::AtomicBool::new(true),
         }
     }
 
@@ -2832,12 +2836,10 @@ impl Feeds {
         let mut reingest = Vec::new();
         let mut start_manual = Vec::new();
         let mut removed = Vec::new();
-        let mut disabled = Vec::new();
-        let mut providers_gone = Vec::new();
-        let mut providers_disabled = Vec::new();
         let mut retargeted: Vec<String> = Vec::new();
         let mut touched: Vec<String> = Vec::new();
         let mut trigger_edits: Vec<String> = Vec::new();
+        let mut ended = false;
         self.with(|i| {
             // A queue without a poll generation has no state row yet: it isn't polled.
             i.sqs_queues = model
@@ -2852,6 +2854,7 @@ impl Feeds {
                 .filter(|(k, p)| p.def.is_some() && !model.feed_providers.contains_key(*k))
                 .map(|(k, _)| k.clone())
                 .collect();
+            ended |= !gone.is_empty();
             for k in &gone {
                 let checking = i.providers.get(k).is_some_and(|p| p.checking);
                 if checking {
@@ -2866,7 +2869,6 @@ impl Feeds {
                     i.providers.remove(k);
                 }
             }
-            providers_gone = gone;
             let reg = self.registry();
             let key = |d: &FeedProviderDef| {
                 reg.get(&d.module)
@@ -2952,7 +2954,7 @@ impl Feeds {
                         }
                         if old.enabled && !def.enabled {
                             p.end_check();
-                            providers_disabled.push(id.clone());
+                            ended = true;
                         }
                         if edit {
                             p.edited(Cause::Edit);
@@ -2984,6 +2986,7 @@ impl Feeds {
                 .filter(|(k, f)| f.def.is_some() && !model.feeds.contains_key(*k))
                 .map(|(k, _)| k.clone())
                 .collect();
+            ended |= !removed.is_empty();
             for k in &removed {
                 // A busy entry stays (without its definition) until its job ends: the purge of
                 // the deleted feed's data waits for it.
@@ -3031,9 +3034,7 @@ impl Feeds {
                                 None => start_manual.push(id.clone()),
                             }
                         }
-                        if old.enabled && !def.enabled {
-                            disabled.push(id.clone());
-                        }
+                        ended |= old.enabled && !def.enabled;
                     }
                 }
             }
@@ -3068,45 +3069,24 @@ impl Feeds {
         // before its alert resolves and its state ends, so a result of a request it still had in
         // flight writes nothing after that (`sqs::record`).
         sqs::sync(state).await;
-        let mut resolve: Vec<(String, &'static str)> = Vec::new();
+        let mut resolve = Vec::new();
+        if ended || self.ends_due.load(std::sync::atomic::Ordering::Relaxed) {
+            let found = state.db.read(alerts_without_cause).await;
+            // After a failure the next look tries again.
+            self.ends_due
+                .store(found.is_err(), std::sync::atomic::Ordering::Relaxed);
+            match found {
+                Ok(keys) => resolve = keys,
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "looking for alerts of feeds that are gone failed");
+                }
+            }
+        }
         // A bundle edit can end a held replay's need for approval.
         reingest.extend(replay::held_feeds(state).await);
         for id in &removed {
             self.replay_settled(state, id);
             self.drop_learner(id);
-            for kind in ["feed_down", "feed_held", "feed_stale", replay::ALERT] {
-                resolve.push((format!("{kind}:{id}"), "feed deleted"));
-            }
-        }
-        for id in &disabled {
-            // A disabled feed isn't checked: its source can't be "down" or stale.
-            resolve.push((format!("feed_down:{id}"), "feed disabled"));
-            resolve.push((format!("feed_stale:{id}"), "feed disabled"));
-        }
-        for p in providers_gone.iter().chain(providers_disabled.iter()) {
-            let by = if providers_gone.contains(p) {
-                "feed provider deleted"
-            } else {
-                "feed provider disabled"
-            };
-            for kind in [
-                "feed_provider_down",
-                "feed_files_failing",
-                "feed_provider_listing_incomplete",
-                "feed_provider_other_account",
-                "feed_provider_on_backup",
-            ] {
-                resolve.push((format!("{kind}:{p}"), by));
-            }
-            resolve.push((format!("feed_provider_other_account:{p}:backup"), by));
-            for f in model
-                .feeds
-                .values()
-                .filter(|f| f.provider.as_deref() == Some(p.as_str()))
-            {
-                resolve.push((format!("feed_down:{}", f.id), by));
-                resolve.push((format!("feed_stale:{}", f.id), by));
-            }
         }
         for p in &retargeted {
             for key in [
@@ -3114,7 +3094,7 @@ impl Feeds {
                 format!("feed_provider_other_account:{p}:backup"),
                 format!("feed_provider_on_backup:{p}"),
             ] {
-                resolve.push((key, "source edited"));
+                resolve.push((key, "source edited".into()));
             }
             for f in model
                 .feeds
@@ -3125,11 +3105,11 @@ impl Feeds {
             }
         }
         for (key, by) in resolve {
-            #[expect(clippy::let_underscore_must_use, reason = "best-effort alert state update")]
-            let _ = state
-                .alerts
-                .resolve(&key, Some(serde_json::json!({"by": by})))
-                .await;
+            let detail = serde_json::json!({"by": by});
+            if let Err(e) = state.alerts.resolve(&key, Some(detail)).await {
+                tracing::warn!(key, error = %e, "ending the alert of a feed that is gone failed");
+                self.ends_due.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         // A new epoch drops the staleness reference in the config transaction; an open
         // `feed_stale` without one resolves (feed-scheduling.md §8: reason retargeted).
@@ -3163,6 +3143,33 @@ impl Feeds {
         self.upkeep.wake.notify_one();
         self.applied.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
+}
+
+/// The unsettled alerts of feeds and providers that are deleted, or switched off and so not checked, and which of
+/// it is why. Read from the database, so the next start finds those that a stop of core right after the change left.
+fn alerts_without_cause(c: &rusqlite::Connection) -> anyhow::Result<Vec<(String, String)>> {
+    let mut st = c.prepare(
+        "WITH a AS (
+             SELECT dedupe_key, kind IN ('feed_down', 'feed_stale') AS source, kind NOT LIKE 'feed_provider_%'
+                     AND kind <> 'feed_files_failing' AS of_feed,
+                 replace(substr(dedupe_key, length(kind) + 2), ':backup', '') AS id
+             FROM alerts WHERE (state = 'open' OR resolved_by_hand = 1) AND dedupe_key LIKE kind || ':%'
+                 AND kind IN ('feed_down', 'feed_stale', 'feed_held', ?1, 'feed_provider_down', 'feed_files_failing',
+                     'feed_provider_listing_incomplete', 'feed_provider_other_account', 'feed_provider_on_backup')),
+         b AS (
+             SELECT a.dedupe_key, CASE
+                 WHEN of_feed AND f.id IS NULL THEN 'feed deleted'
+                 WHEN of_feed AND NOT source THEN NULL
+                 WHEN of_feed AND NOT f.enabled THEN 'feed disabled'
+                 WHEN of_feed AND f.provider_id IS NULL THEN NULL
+                 WHEN p.id IS NULL THEN 'feed provider deleted'
+                 WHEN NOT p.enabled THEN 'feed provider disabled' END AS why
+             FROM a LEFT JOIN feeds f ON of_feed AND f.id = a.id
+                 LEFT JOIN feed_providers p ON p.id = CASE WHEN of_feed THEN f.provider_id ELSE a.id END)
+         SELECT dedupe_key, why FROM b WHERE why IS NOT NULL",
+    )?;
+    let rows = st.query_map([replay::ALERT], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 impl Feeds {

@@ -140,3 +140,48 @@ async fn a_failed_read_after_an_edit_is_tried_again_without_another_edit() {
     })
     .await;
 }
+
+/// Core stopped right after a feed was deleted, and can't write to the alerts at its next start: its alert ends
+/// with the next look at the configuration, without another such change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gone_feeds_alert_that_cant_end_at_the_start_ends_with_the_next_change() {
+    use picket_core::alerts::{AlertState, RaiseSpec, Severity};
+
+    let (dir, _, _, _) = common::init_dir();
+    let shutdown = CancellationToken::new();
+    let core = opened_with_reads_failing(dir.path(), shutdown.clone()).await;
+    let state = core.state();
+    execute(state, BACK).await;
+    let key = "feed_down:gone";
+    let spec = RaiseSpec::new(
+        "feed_down",
+        Severity::Warning,
+        key,
+        "left open",
+        serde_json::json!({}),
+    );
+    state.alerts.raise(spec).await.unwrap();
+    execute(
+        state,
+        "CREATE TRIGGER busy BEFORE UPDATE ON alerts BEGIN SELECT RAISE(ABORT, 'busy'); END",
+    )
+    .await;
+    picket_core::feeds::start(state).await.unwrap();
+    let now = || async { state.alerts.get_by_key(key).await.unwrap().unwrap().state };
+    assert_eq!(now().await, AlertState::Open);
+
+    execute(state, "DROP TRIGGER busy").await;
+    state
+        .config
+        .patch_settings(
+            serde_json::json!({"feeds": {"max_download_mib": 2}}),
+            picket_core::config::Actor::cli(),
+        )
+        .await
+        .unwrap();
+    wait_until("the alert to end", || async {
+        now().await == AlertState::Resolved
+    })
+    .await;
+    shutdown.cancel();
+}
