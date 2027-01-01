@@ -159,8 +159,18 @@ try {
   await button(power, "Switch off").click();
   const switchOff = power.getByRole("dialog", { name: "Switch Example list off?" });
   assert.match(await switchOff.innerText(), /Example threats[^]*until the plugin is switched on/);
+  // The plugin is off before the dialog has closed, which must not ask the opposite then.
+  const asked = await power.evaluateHandle(() => {
+    const titles = new Set();
+    const look = () => titles.add(document.querySelector("[role=dialog] h2")?.textContent ?? "closed");
+    look();
+    new MutationObserver(look).observe(document.body, { subtree: true, childList: true, characterData: true });
+    return titles;
+  });
   await switchOff.getByRole("button", { name: "Switch off", exact: true }).click();
   await panelOf(power).getByText("This plugin is switched off").waitFor();
+  await power.getByRole("dialog").waitFor({ state: "detached" });
+  assert.deepEqual(await asked.evaluate((titles) => [...titles]), ["Switch Example list off?", "closed"]);
   // The button is another one now, and has the focus still.
   await power.locator("button:focus", { hasText: "Switch on" }).waitFor();
   await row(power, "Example list").filter({ hasText: "Switched off" }).waitFor();
