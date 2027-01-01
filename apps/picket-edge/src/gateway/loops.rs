@@ -227,13 +227,15 @@ pub fn find(cfg: &EdgeConfig, ctx: &Context) -> Vec<Reason> {
         .filter(|g| !g.is_empty())
         .collect();
     for p in cfg.lookup_providers.values() {
-        // A `dns` provider asks the servers in its own config and resolves no host name.
-        if p.module != picket_lookup_dns::ID
-            && p.proxy.is_none()
-            && let Some(g) = p.dns_group.as_deref().or(default_lookup_group)
-        {
-            general_groups.insert(g);
-        }
+        let group = if p.module == picket_lookup_dns::ID {
+            // It asks the servers in its own config, which can be a group's, and resolves no host name.
+            p.config.get("group").and_then(|g| g.as_str())
+        } else if p.proxy.is_none() {
+            p.dns_group.as_deref().or(default_lookup_group)
+        } else {
+            None
+        };
+        general_groups.extend(group);
     }
 
     let mut out = Vec::new();
@@ -960,6 +962,7 @@ mod tests {
     #[test]
     fn direct_lookup_provider_default_group_is_not_zone_only() {
         use picket_api::edge_config::{ForwardZone, LookupProviderConfig, UpstreamGroup};
+        use serde_json::json;
         let mut c = cfg(&["0.0.0.0:5300"], &[("local_dns", "192.168.1.1", 53)]);
         c.upstream_groups.insert(
             "only_zone".into(),
@@ -983,21 +986,26 @@ mod tests {
             find(&c, &x).is_empty(),
             "without lookup providers, `only_zone` is exempt from unrelated domain forwarders"
         );
-        let mut with = |module: &str| {
+        let mut with = |module: &str, config: serde_json::Value| {
             let provider = LookupProviderConfig {
                 module: module.into(),
+                config,
                 ..Default::default()
             };
             c.lookup_providers.insert("lp".into(), provider);
             find(&c, &x)
         };
         // A `dns` provider asks its own servers, so the group stays zone-only.
-        assert!(with("dns").is_empty());
+        assert!(with("dns", json!({"servers": []})).is_empty());
+        // Unless those are the group's.
+        let f = with("dns", json!({"servers": [], "group": "only_zone"}));
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(f[0].contains("forwards to this edge"), "{f:?}");
         // Adding a direct HTTP lookup provider inherits the first group (`only_zone`) for
         // provider hostname resolution, so it is no longer zone-only. Nor is it with a module that
         // this edge doesn't know.
         for module in ["http_json", "newer_module"] {
-            let f = with(module);
+            let f = with(module, json!({}));
             assert_eq!(f.len(), 1, "{module}: {f:?}");
             assert!(f[0].contains("forwards to this edge"), "{module}: {f:?}");
         }
