@@ -907,10 +907,10 @@ function allowedAnyway(s: DemoState, inv: Investigate, feed: string): components
   const allowed = s.feeds.find((f) => f.id === "picket--allow");
   if (!allowed || listing(allowed.id ?? "").length === 0 || !listing(feed).some((b) => b.def.purpose === "block")) return [];
   const own = inv.rules.filter((r) => r.feed === feed);
-  const covers = (r: Rule, name: string) => name === r.name || name.endsWith(`.${r.name}`);
+  const has = (allow: boolean, name: string) => own.some((r) => (r.does === "allow") === allow && covers(s, r, name));
   return inv.rules
     .filter((r) => r.feed === allowed.id)
-    .filter(({ name }) => own.some((r) => r.does === "block" && covers(r, name)) && !own.some((r) => r.does === "allow" && covers(r, name)))
+    .filter(({ name }) => has(false, name) && !has(true, name))
     .map(({ name }) => ({
       severity: "warning",
       entity: "feed",
