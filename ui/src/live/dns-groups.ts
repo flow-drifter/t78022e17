@@ -10,7 +10,7 @@ import type {
 } from "@/api/types";
 import {
   MAX_ASKED_MEMBERS,
-  crosscheckConflicts,
+  crosscheckOverlaps,
   encryptedGroupProblem,
   forwardingGroupProblem,
   forwardingUpstreams,
@@ -407,15 +407,17 @@ export function classifyLiveDnsGroups({
   const allUpstreams = [...upstreams];
   const forwarding = forwardingUpstreams([...profiles], [...zones], [...groups]);
   const byId = new Map<string, UpstreamGroupDef>();
-  const conflicts = new Map<string, string[]>();
+  const overlapping = new Set<string>();
 
   for (const group of groups) {
     const id = group.id ?? "";
     if (!id) continue;
     byId.set(id, group);
-    if (!encryptedGroupUnavailableReason(group, upstreams, proxies, { core: true })) {
-      const issues = crosscheckConflicts(group.upstreams ?? [], allUpstreams, forwarding);
-      if (issues.length > 0) conflicts.set(id, issues);
+    if (
+      !encryptedGroupUnavailableReason(group, upstreams, proxies, { core: true }) &&
+      crosscheckOverlaps(group.upstreams ?? [], allUpstreams, forwarding)
+    ) {
+      overlapping.add(id);
     }
   }
 
@@ -426,7 +428,7 @@ export function classifyLiveDnsGroups({
     const req: ProxyReachRequirement = { core: true, edges: opts.requireEdges ? edges : [] };
     const base = encryptedGroupUnavailableReason(group, upstreams, proxies, req);
     if (base) return base;
-    if (opts.crosscheck && id !== opts.allowPausedGroup && conflicts.has(id)) {
+    if (opts.crosscheck && id !== opts.allowPausedGroup && overlapping.has(id)) {
       return "Shares a provider with device DNS";
     }
     return undefined;
@@ -461,7 +463,7 @@ export function classifyLiveDnsGroups({
     if (base) {
       return `${base}. Choose an encrypted upstream group reachable from ${scopeHint}.`;
     }
-    if (opts.crosscheck && id !== opts.allowPausedGroup && conflicts.has(id)) {
+    if (opts.crosscheck && id !== opts.allowPausedGroup && overlapping.has(id)) {
       return "Shares a provider with device DNS. Choose an independent encrypted upstream group reachable from Core.";
     }
     return null;
@@ -486,7 +488,7 @@ export function classifyLiveDnsGroups({
     if (reason) {
       return `${reason}. Choose an encrypted upstream group reachable from ${scopeHint}.`;
     }
-    if (reqs.independent && crosscheckConflicts([...ids], mergedUpstreams, forwarding).length > 0) {
+    if (reqs.independent && crosscheckOverlaps([...ids], mergedUpstreams, forwarding)) {
       return "Shares a provider with device DNS. Choose an independent encrypted upstream group reachable from Core.";
     }
     return null;

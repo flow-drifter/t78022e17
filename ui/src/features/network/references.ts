@@ -90,30 +90,13 @@ export function forwardingUpstreams(profiles: ProfileDef[], zones: ForwardZoneDe
 }
 
 /**
- * Why core would refuse a group for the cross-check on independence, member by member: one that
- * forwards queries itself, or shares an operator or an IP address with an upstream that does
- * (config/validate.rs `crosscheck_independence`). The registrable TLS domain, which core checks
- * too, needs the public suffix list and is left to core.
+ * Whether core would refuse a group for the cross-check on independence: a member forwards queries itself, or shares
+ * an operator or an IP address with an upstream that does (config/validate.rs `crosscheck_conflicts`, which says why in
+ * words). The registrable TLS domain, which core checks too, needs the public suffix list and is left to core.
  */
-export function crosscheckConflicts(ids: string[], upstreams: UpstreamDef[], forwarding: Map<string, string[]>): string[] {
-  const by = new Map(upstreams.map((u) => [u.id ?? "", u]));
-  const out: string[] = [];
-  for (const id of ids) {
-    const c = by.get(id);
-    if (!c) continue;
-    // One that forwards queries itself is said so, alone: comparing it with its own group's other
-    // upstreams would only repeat that.
-    const own = forwarding.get(id);
-    if (own) {
-      out.push(`${c.name || id} also forwards your devices' queries (group ${own.join(", ")})`);
-      continue;
-    }
-    for (const [fid, via] of forwarding) {
-      const f = by.get(fid);
-      if (f) out.push(...pairConflicts({ ...c, id }, { ...f, id: fid }, via.join(", ")));
-    }
-  }
-  return [...new Set(out)];
+export function crosscheckOverlaps(ids: string[], upstreams: UpstreamDef[], forwarding: ReadonlyMap<string, unknown>): boolean {
+  const forwards = upstreams.filter((u) => forwarding.has(u.id ?? ""));
+  return upstreams.some((c) => ids.includes(c.id ?? "") && forwards.some((f) => f === c || sameOperator(c, f) || sameIp(c, f)));
 }
 
 const sameOperator = (a: UpstreamDef, b: UpstreamDef) => {
@@ -125,15 +108,6 @@ const sameIp = (a: UpstreamDef, b: UpstreamDef) => {
   const ip = canonicalIp(a.ip ?? "");
   return ip !== null && ip === canonicalIp(b.ip ?? "");
 };
-
-/** Why cross-check upstream `c` is not independent of forwarding upstream `f` (through `groups`), in words. */
-function pairConflicts(c: UpstreamDef & { id: string }, f: UpstreamDef & { id: string }, groups: string): string[] {
-  const name = c.name || c.id;
-  const out: string[] = [];
-  if (sameOperator(c, f)) out.push(`${name} is run by ${c.operator}, who also runs ${f.name || f.id} (group ${groups})`);
-  if (sameIp(f, c)) out.push(`${name} has the IP address of ${f.name || f.id} (group ${groups})`);
-  return out;
-}
 
 /** The profiles that list a forward zone. A zone no profile lists routes nothing. */
 export function zoneUsers(id: string, profiles: ProfileDef[]): Consumer[] {
