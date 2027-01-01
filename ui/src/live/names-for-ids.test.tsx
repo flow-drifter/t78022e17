@@ -82,3 +82,42 @@ it("names the group that manages an upstream", async () => {
   expect(screen.getByRole("link", { name: "Family DNS" })).toHaveAttribute("href", "/upstream-groups/g1");
   expect(screen.getByText("Group · Family DNS")).toBeInTheDocument();
 });
+
+it("names the queue of a feed provider's schedule, in the list and in its panel", async () => {
+  const provider = (id: string, name: string, queue: string) => ({ id, name, module: "github", enabled: true, trigger: { kind: "sqs", queue } });
+  open("/feed-providers", [
+    { method: "GET", path: "/feed-providers", body: list(provider("p1", "First", "q1"), provider("p2", "Second", "gone-queue")) },
+    { method: "GET", path: "/sqs-queues", body: list({ id: "q1", name: "Partner events", queue_url: "https://sqs.eu-west-1.amazonaws.com/123456789012/q" }) },
+  ]);
+  expect(await screen.findByText("SQS · Partner events")).toBeInTheDocument();
+  expect(screen.getByText("SQS · gone-queue")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("link", { name: "First" }));
+  await waitFor(() => expect(screen.getAllByText("SQS · Partner events")).toHaveLength(2));
+});
+
+describe("a preset", () => {
+  const preset = (id: string, title: string) => ({ id, title, description: "", params_schema: {} });
+
+  it("has its title in the Source of upstreams", async () => {
+    open("/upstreams", [
+      { method: "GET", path: "/upstream-presets", body: [preset("quad9", "Quad9 DNS")] },
+      {
+        method: "GET",
+        path: "/upstreams",
+        body: list({ id: "u1", name: "First", preset: { id: "quad9" } }, { id: "u2", name: "Second", preset: { id: "gone" } }),
+      },
+    ]);
+    expect(await screen.findByText("Preset · Quad9 DNS")).toBeInTheDocument();
+    expect(screen.getByText("Preset · gone")).toBeInTheDocument();
+  });
+
+  it("has its title in the Preset column of lookup providers", async () => {
+    open("/lookup-providers", [
+      { method: "GET", path: "/lookup-modules", body: [{ id: "dns", name: "DNS", presets: [preset("quad9", "Quad9 DNS")] }] },
+      { method: "GET", path: "/lookup-providers", body: list({ id: "l1", name: "First", module: "dns", preset: { id: "quad9" } }, { id: "l2", name: "Second", module: "dns" }) },
+    ]);
+    const cell = async (name: string) => (await screen.findByText(name)).closest("tr")!.querySelector("td:last-child");
+    await waitFor(async () => expect(await cell("First")).toHaveTextContent(/^Quad9 DNS$/));
+    expect(await cell("Second")).toHaveTextContent(/^Custom$/);
+  });
+});

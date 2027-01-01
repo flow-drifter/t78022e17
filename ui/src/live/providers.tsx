@@ -663,11 +663,11 @@ function providerStatusBadge(
   return { label: "Enabled", tone: "green" };
 }
 
-function triggerSummary(provider: FeedProviderDef): string {
+function triggerSummary(provider: FeedProviderDef, queues: readonly SqsQueueDef[] | undefined): string {
   const trigger = provider.trigger;
   if (!trigger) return CHECK_TRIGGER.dynamic?.label ?? "Automatic";
   if (trigger.kind === "cron") return `Cron · ${escapeControl(trigger.cron)}`;
-  if (trigger.kind === "sqs") return `SQS · ${escapeControl(trigger.queue)}`;
+  if (trigger.kind === "sqs") return `SQS · ${escapeControl(nameIn(queues, trigger.queue))}`;
   return CHECK_TRIGGER.dynamic?.label ?? "Automatic";
 }
 
@@ -1018,6 +1018,7 @@ export function LiveProvidersPage({
   const providersQuery = useEntities("feed-providers");
   const statusesQuery = useProviderStatuses();
   const modules = new Map(useDownloadModules().data?.map((m) => [m.id, m]));
+  const queues = useEntities("sqs-queues").data;
   const { notify, datasetReplaced } = useLiveSession();
   const [presetOutcome, setPresetOutcome] = useState<PresetInstallOutcome | null>(null);
   const stateFilter = asProviderStateFilter(filters?.state);
@@ -1054,7 +1055,7 @@ export function LiveProvidersPage({
       { column: "name", name: "Provider", value: (p) => p.name || p.id },
       { column: "module", name: "Module", className: "col-secondary", value: (p) => moduleLabel(p.module ?? "", modules.get(p.module ?? "")?.plugin, modules.get(p.module ?? "")?.name) },
       { column: "status", name: "Status", className: "col-status", value: (p) => stateValue(providerStatusBadge(p, statuses.get(p.id ?? ""), listStatusState, undefined, modules.get(p.module ?? "")?.off)) },
-      { column: "schedule", name: "Schedule", className: "col-secondary", value: (p) => triggerSummary(p) },
+      { column: "schedule", name: "Schedule", className: "col-secondary", value: (p) => triggerSummary(p, queues) },
       { column: "feeds", name: "Feeds", className: "col-secondary", value: (p) => statuses.get(p.id ?? "")?.feeds.length, desc: true },
       { column: "check", name: "Last check", className: "col-time", value: (p) => timeValue(statuses.get(p.id ?? "")?.last_check), desc: true },
     ],
@@ -1140,7 +1141,7 @@ export function LiveProvidersPage({
             <td>
               <State tone={badge.tone}>{badge.label}</State>
             </td>
-            <td className="col-secondary">{triggerSummary(p)}</td>
+            <td className="col-secondary">{triggerSummary(p, queues)}</td>
             <td className="col-secondary">
               {st ? fmt(st.feeds.length) : "—"}
               {pendingCount > 0 && (
@@ -1545,7 +1546,7 @@ function ProviderOverviewTab({
       <Section title="Status">
         <FactList
           rows={[
-            { label: "Schedule", value: triggerSummary(provider) },
+            { label: "Schedule", value: triggerSummary(provider, queues) },
             { label: "Next check", value: formatStatusTimestamp(status, status?.next_check, readState) },
             { label: "Last check", value: formatStatusRelative(status, status?.last_check, readState) },
             { label: "Feeds", value: feedCount },

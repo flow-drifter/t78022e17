@@ -618,7 +618,7 @@ function validatePresetParams(
   const schema = extractLookupPresetSchema(info.params_schema);
   const unknownKeys = Object.keys(preset.params).filter((k) => !schema.knownKeys.has(k));
   if (schema.deniesUnknown && unknownKeys.length > 0) {
-    const msg = `Preset “${escapeControl(preset.id)}” does not accept parameter(s): ${unknownKeys.map(escapeControl).join(", ")}.`;
+    const msg = `Preset “${escapeControl(info.title)}” does not accept parameter(s): ${unknownKeys.map(escapeControl).join(", ")}.`;
     addFieldError(fields, "preset", msg);
     summaries.push(msg);
   }

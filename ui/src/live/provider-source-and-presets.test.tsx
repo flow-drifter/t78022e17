@@ -76,6 +76,7 @@ function providerRoutes(
   const { id, name, module } = provider;
   const status = () => makeProviderStatus({ provider: id, name, module });
   return [
+    { path: "/feed-presets", body: [{ id: "hagezi-pro", title: "HaGeZi Pro", description: "", installed: true, pending: null }] },
     { path: "/feed-providers", method: "GET", body: () => ({ items: [resolvedView().effective] }) },
     { path: "/feed-provider-status", body: () => ({ items: [status()] }) },
     { path: `/feed-providers/${id}/status`, body: status },
@@ -548,6 +549,7 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
 
     // 1) preset_problem + inherited vs overridden labels shown from Core's resolved view.
     expect(await screen.findByText("Preset problem")).toBeInTheDocument();
+    expect(await screen.findByText("Using preset HaGeZi Pro")).toBeInTheDocument();
     expect(screen.getByText(/credential secret moved-token not found/)).toBeInTheDocument();
     expect(screen.getByRole("group", { name: "Repository owner · Preset" })).toBeInTheDocument();
     const repoFieldset = screen.getByRole("group", { name: "Repository name · Overridden" });
@@ -566,7 +568,7 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
 
     // 3) Detach from preset shows unresolved dependencies, supports Cancel without altering saved provider.
     fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
-    expect(await screen.findByText("Detaching from preset hagezi-pro")).toBeInTheDocument();
+    expect(await screen.findByText("Detaching from preset HaGeZi Pro")).toBeInTheDocument();
     expect(screen.getByText("Unresolved dependencies")).toBeInTheDocument();
     expect(screen.getByText(/Secret "moved-token" is missing or was moved/)).toBeInTheDocument();
     expect(document.body.innerHTML).not.toContain("${secret:");
@@ -574,7 +576,7 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
     const putsBeforeCancel = api.calls.filter((c) => c.method === "PUT").length;
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(api.calls.filter((c) => c.method === "PUT")).toHaveLength(putsBeforeCancel);
-    expect(screen.getByText("Using preset hagezi-pro")).toBeInTheDocument();
+    expect(screen.getByText("Using preset HaGeZi Pro")).toBeInTheDocument();
 
     // 4) Detach and Save -> retains effective settings, overrides, and credential references across reload.
     fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
@@ -729,7 +731,7 @@ describe("detach warnings for Core's missing-secret placeholders (#1511)", () =>
     expect(mock.api.calls.filter((c) => c.method === "PUT")).toHaveLength(0);
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(mock.api.calls.filter((c) => c.method === "PUT")).toHaveLength(0);
-    expect(screen.getByText("Using preset hagezi-pro")).toBeInTheDocument();
+    expect(screen.getByText("Using preset HaGeZi Pro")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
@@ -775,7 +777,7 @@ describe("detach warnings for Core's missing-secret placeholders (#1511)", () =>
     await waitFor(() => expect(qc.getQueryState(qk.secrets)?.status).toBe("error"));
 
     fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
-    expect(await screen.findByText("Detaching from preset hagezi-pro")).toBeInTheDocument();
+    expect(await screen.findByText("Detaching from preset HaGeZi Pro")).toBeInTheDocument();
     expect(screen.queryByText(/Secret "moved-token"/)).toBeNull();
     expect(screen.queryByText("Unresolved dependencies")).toBeNull();
 
@@ -815,14 +817,14 @@ describe("detaching after a reset to the preset shows what it saves (#1506)", ()
     fireEvent.click(within(repoFieldset).getByRole("button", { name: "Reset Repository name to preset" }));
     expect(screen.getByLabelText<HTMLInputElement>("Repository name").value).toBe("dns-blocklists");
     fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
-    expect(await screen.findByText("Detaching from preset hagezi-pro")).toBeInTheDocument();
+    expect(await screen.findByText("Detaching from preset HaGeZi Pro")).toBeInTheDocument();
     expect(screen.getByLabelText<HTMLInputElement>("Repository name").value).toBe("dns-blocklists");
     expect(screen.queryByRole("group", { name: "Repository name · Overridden" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Reset Repository name to preset" })).toBeNull();
 
     // Cancel drops both the reset and the detach.
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(screen.getByText("Using preset hagezi-pro")).toBeInTheDocument();
+    expect(screen.getByText("Using preset HaGeZi Pro")).toBeInTheDocument();
     const restored = screen.getByRole("group", { name: "Repository name · Overridden" });
     expect(within(restored).getByLabelText<HTMLInputElement>("Repository name").value).toBe("custom-fork");
     expect(puts()).toHaveLength(0);
@@ -830,7 +832,7 @@ describe("detaching after a reset to the preset shows what it saves (#1506)", ()
     // Reset, detach and save: the PUT carries the value the form showed.
     fireEvent.click(within(restored).getByRole("button", { name: "Reset Repository name to preset" }));
     fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
-    expect(await screen.findByText("Detaching from preset hagezi-pro")).toBeInTheDocument();
+    expect(await screen.findByText("Detaching from preset HaGeZi Pro")).toBeInTheDocument();
     expect(screen.getByLabelText<HTMLInputElement>("Repository name").value).toBe("dns-blocklists");
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Provider saved")).toBeInTheDocument();

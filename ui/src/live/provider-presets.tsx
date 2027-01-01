@@ -15,7 +15,7 @@ import { secretRefs } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
 import { Choice, FactList, Note } from "../../console/primitives";
 import { type Go } from "../../console/routes";
-import { nameIn } from "./entity-name";
+import { nameIn, presetTitleIn } from "./entity-name";
 import { Field } from "./field";
 import { ReadErrorNote } from "./read-note";
 import { secretPresence } from "./references";
@@ -288,6 +288,8 @@ export function ProviderPresetSection({
   onKeepPreset: () => void;
 }>) {
   const presetId = presetIdOf(provider.preset);
+  const presets = useFeedPresets(presetId !== undefined).data;
+  const presetTitle = presetId && escapeControl(presetTitleIn(presets, presetId));
   const unresolved = detached ? collectUnresolvedDependencies(provider, deps) : [];
 
   return (
@@ -299,7 +301,7 @@ export function ProviderPresetSection({
       )}
       {presetId && !detached && (
         <Note
-          title={`Using preset ${escapeControl(presetId)}`}
+          title={`Using preset ${presetTitle}`}
           action={
             <button type="button" className="text-link" onClick={onDetach}>
               Detach from preset
@@ -315,7 +317,7 @@ export function ProviderPresetSection({
       {presetId && detached && (
         <>
           <Note
-            title={`Detaching from preset ${escapeControl(presetId)}`}
+            title={`Detaching from preset ${presetTitle}`}
             action={
               <button type="button" className="text-link" onClick={onKeepPreset}>
                 Keep preset

@@ -10,6 +10,11 @@ export function nameIn(items: ReadonlyArray<{ id?: string | null; name?: string 
   return items?.find((item) => item.id === id)?.name || id;
 }
 
+/** The same for a preset, which has a title. */
+export function presetTitleIn(presets: ReadonlyArray<{ id: string; title: string }> | undefined, id: string): string {
+  return presets?.find((preset) => preset.id === id)?.title || id;
+}
+
 export function useNamed(kind: EntityKind, id: string) {
   const query = useEntities(kind);
   const items = query.data as ReadonlyArray<{ id?: string; name?: string }> | undefined;

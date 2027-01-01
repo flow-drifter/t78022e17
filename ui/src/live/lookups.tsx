@@ -77,6 +77,7 @@ import {
   useCopySeed,
   type ProviderCopy,
 } from "./duplicate";
+import { presetTitleIn } from "./entity-name";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";
 import { sortedList, stateValue, type ListRoute } from "./sorting";
@@ -90,6 +91,7 @@ import {
   lookupStateLabel,
   lookupStateTone,
   omitKey,
+  parsePresetRef,
   useLatestAsync,
   type PresetRef,
 } from "./helpers";
@@ -1466,6 +1468,11 @@ export function LiveLookupsPage({
     [statusesQuery.data],
   );
 
+  const presets = (modulesQuery.data ?? []).flatMap((m) => m.presets);
+  const presetOf = (p: LookupProviderDef) => {
+    const preset = parsePresetRef(p.preset);
+    return preset ? presetTitleIn(presets, preset.id) : "Custom";
+  };
   const statusOf = (p: LookupProviderDef) => statusByProvider.get(p.id ?? "");
   const list = sortedList(
     providers,
@@ -1505,7 +1512,7 @@ export function LiveLookupsPage({
         },
       },
       { column: "category", name: "Category", className: "col-secondary", value: (p) => p.category },
-      { column: "preset", name: "Preset", className: "col-secondary", value: (p) => asString(asRecord(p.preset).id) || "Custom" },
+      { column: "preset", name: "Preset", className: "col-secondary", value: presetOf },
     ],
     route,
   );
@@ -1536,7 +1543,6 @@ export function LiveLookupsPage({
       >
         {list.rows.map((p) => {
           const id = p.id ?? "";
-          const presetId = asString(asRecord(p.preset).id);
           const summary = statusByProvider.get(id);
           const module = moduleOf(modulesQuery.data, p.module);
           return (
@@ -1552,7 +1558,7 @@ export function LiveLookupsPage({
               <td className="col-secondary">{renderProviderActivityCell(summary, statusesQuery.isPending)}</td>
               <td className="col-secondary">{escapeControl(moduleLabel(p.module ?? "—", module?.plugin, module?.name))}</td>
               <td className="col-secondary">{escapeControl(p.category ?? "—")}</td>
-              <td className="col-secondary">{presetId ? escapeControl(presetId) : "Custom"}</td>
+              <td className="col-secondary">{escapeControl(presetOf(p))}</td>
             </ListRow>
           );
         })}
