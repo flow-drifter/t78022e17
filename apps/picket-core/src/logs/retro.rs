@@ -204,8 +204,14 @@ struct Group {
 }
 
 /// Whether `r`'s answer led the device nowhere ([`picket_wire::log::leads_nowhere`]) or was a refusal, as
-/// when its upstream blocks the name.
+/// when its upstream blocks the name, or the upstream says that it does.
 fn blocked_upstream(r: &Rec) -> bool {
+    if r.answer_wire
+        .as_deref()
+        .is_some_and(super::record::upstream_blocked)
+    {
+        return true;
+    }
     let v = r.answer_values();
     if v.addrs.is_empty() && v.targets.is_empty() && r.rcode != "NOERROR" {
         return r.rcode == "REFUSED";
