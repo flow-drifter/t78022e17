@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { BundleDef, BundleDetail, FeedDef, VersionView } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
@@ -119,26 +119,25 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
     ]);
     const puts = () => api.calls.filter((c) => c.method === "PUT");
 
-    renderLive("/bundles/blk-1/settings");
-    expect(await screen.findByText("0 of 1 selected")).toBeInTheDocument();
-    fireEvent.click(screen.getByText("Find or add feeds…"));
-    fireEvent.click(await screen.findByRole("option", { name: /Ad list/ }));
-    fireEvent.click(screen.getByRole("button", { name: "Done" }));
-    expect(screen.getByText("1 of 1 selected")).toBeInTheDocument();
+    renderLive("/bundles/blk-1/feeds");
+    // Feeds and Settings both show the one draft's buttons: look at the open tab.
+    const shown = () => within(screen.getByRole("tabpanel"));
+    fireEvent.click(await screen.findByRole("button", { name: "Add Ad list" }));
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
 
-    expect(await screen.findByText("This change makes 3 broad blocks effective")).toBeInTheDocument();
-    expect(screen.getByText("||pl.ua^").closest("li")).toHaveTextContent("||pl.ua^ in Ad list, line 7 (public suffix)");
-    expect(screen.getByText("||com^")).toBeInTheDocument();
-    expect(screen.getByText("And 1 more.")).toBeInTheDocument();
-    expect(screen.queryByText(/changed elsewhere/)).not.toBeInTheDocument();
+    expect(await shown().findByText("This change makes 3 broad blocks effective")).toBeInTheDocument();
+    expect(shown().getByText("||pl.ua^").closest("li")).toHaveTextContent("||pl.ua^ in Ad list, line 7 (public suffix)");
+    expect(shown().getByText("||com^")).toBeInTheDocument();
+    expect(shown().getByText("And 1 more.")).toBeInTheDocument();
+    expect(shown().queryByText(/changed elsewhere/)).not.toBeInTheDocument();
 
-    // Another edit asks for a new review, and the edit undone shows this one again.
+    // Another edit asks for a new review, and the edit undone shows this one again. Settings edits the same draft.
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Renamed" } });
-    expect(screen.queryByText("||pl.ua^")).not.toBeInTheDocument();
+    expect(shown().queryByText("||pl.ua^")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Save anyway" })).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Main Block" } });
-    expect(screen.getByText("||pl.ua^")).toBeInTheDocument();
+    expect(shown().getByText("||pl.ua^")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Renamed" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     fireEvent.click(await screen.findByRole("button", { name: "Save anyway" }));
@@ -223,20 +222,34 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
     expect(nameInput.maxLength).toBe(128);
     expect(screen.queryByLabelText("Description")).not.toBeInTheDocument();
     expect(screen.getByText(/For feeds whose storage is/i)).toBeInTheDocument();
+
+    // The feeds have a tab of their own. One search finds those in the bundle and those to add.
+    fireEvent.click(screen.getByRole("tab", { name: "Feeds" }));
+    const ads = () => screen.getByRole("button", { name: /^Ads Feed/ });
+    const unsaved = () => screen.queryByRole("button", { name: "Apply Changes" });
+    expect(ads().closest("tr")).toHaveTextContent(/^Ads FeedDNSOn disk/);
+    expect(screen.getByRole("button", { name: "Add Sec Feed" })).toBeInTheDocument();
+    const search = screen.getByRole("searchbox", { name: "Find or add feeds…" });
+    fireEvent.change(search, { target: { value: "ads" } });
+    expect(screen.queryByText("Sec Feed")).not.toBeInTheDocument();
+    // It stands in the bundle's form: Enter must not save that.
+    expect(fireEvent.keyDown(search, { key: "Enter" })).toBe(false);
+
+    // A feed that is removed stays in sight, and comes back with its storage and rule types.
+    fireEvent.click(ads());
+    fireEvent.click(screen.getByRole("button", { name: "Remove from bundle" }));
+    expect(screen.queryByLabelText("Ads Feed: dns")).not.toBeInTheDocument();
+    expect(unsaved()).toBeInTheDocument();
+    const undo = screen.getByRole("button", { name: "Undo removing Ads Feed" });
+    expect(undo).toHaveFocus();
+    expect(undo.closest("tr")).toHaveAttribute("data-edited");
+    fireEvent.click(undo);
+    expect(ads()).toHaveFocus();
+    expect(unsaved()).not.toBeInTheDocument();
+
+    fireEvent.click(ads());
     // Inherited Core default for modes.browser is drop, so the Browser toggle is hidden until enabled.
     expect(screen.queryByLabelText("Ads Feed: browser")).not.toBeInTheDocument();
-
-    // Only selected feeds render rows. Searching and re-adding preserves tier and rule types.
-    expect(screen.queryByText("Sec Feed")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Remove Ads Feed from bundle" }));
-    expect(screen.queryByLabelText("Ads Feed: dns")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByText("Find or add feeds…"));
-    const search = await screen.findByLabelText("Search feeds");
-    expect(await screen.findByRole("option", { name: /Sec Feed/ })).toBeInTheDocument();
-    fireEvent.change(search, { target: { value: "ads" } });
-    await waitFor(() => expect(screen.queryByRole("option", { name: /Sec Feed/ })).not.toBeInTheDocument());
-    fireEvent.click(screen.getByRole("option", { name: /Ads Feed/ }));
-    fireEvent.keyDown(search, { key: "Escape" });
     expect(screen.getByRole("button", { name: "Ads Feed: dns", pressed: true })).toHaveAttribute("aria-disabled", "true");
     const ip = screen.getByRole("button", { name: "Ads Feed: ip", pressed: false });
     fireEvent.click(ip);
@@ -332,21 +345,15 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
       },
     ]);
 
-    renderLive("/bundles/scope-1/settings");
+    renderLive("/bundles/scope-1/feeds");
 
-    // Lookup scope exposes DNS only (hides IP and dropped Browser), marks disabled feed, warns on empty effective membership.
-    expect(await screen.findByLabelText("Adblock Dropped Browser: dns")).toBeInTheDocument();
+    // Lookup scope has no storage and exposes DNS only (hides IP and dropped Browser).
+    fireEvent.click(await screen.findByRole("button", { name: /^Adblock Dropped Browser/ }));
+    expect(screen.getByLabelText("Adblock Dropped Browser: dns")).toBeInTheDocument();
     expect(screen.queryByLabelText("Adblock Dropped Browser: ip")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Adblock Dropped Browser: browser")).not.toBeInTheDocument();
-    expect(screen.getByText("Disabled")).toBeInTheDocument();
-    expect(screen.getByText("The feed is off, but the entries it has stay in effect.")).toBeInTheDocument();
-    fireEvent.click(screen.getByText("Find or add feeds…"));
-    const paused = await screen.findByRole("option", { name: /Paused Feed.*Disabled/, selected: true });
-    fireEvent.click(paused);
-    expect(await screen.findByRole("option", { name: /Paused Feed.*Disabled/, selected: false })).toBeInTheDocument();
-    fireEvent.click(paused);
-    fireEvent.click(screen.getByRole("button", { name: "Done" }));
-    expect(screen.getByText(/No effective rules from this feed will enter this bundle/i)).toBeInTheDocument();
+    expect(screen.queryByRole("columnheader", { name: "Storage" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
 
     // Cancel reverts a draft Name edit cleanly without sending PUT.
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Temporary Draft" } });
@@ -358,12 +365,12 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Renamed Scope" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
 
-    expect(await screen.findByText("Bundle changed elsewhere")).toBeInTheDocument();
+    expect(await within(screen.getByRole("tabpanel")).findByText("Bundle changed elsewhere")).toBeInTheDocument();
     expect(screen.getByLabelText<HTMLInputElement>("Name").value).toBe("Renamed Scope");
     expect(screen.getByRole("button", { name: "Apply Changes" })).toBeDisabled();
 
     fireEvent.click(screen.getByRole("button", { name: "Save mine over it" }));
-    expect(await screen.findByText("Bundle changed again elsewhere")).toBeInTheDocument();
+    expect(await within(screen.getByRole("tabpanel")).findByText("Bundle changed again elsewhere")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Save mine over it" }));
     expect(await screen.findByText("Lookup scopes evaluate DNS rules only.")).toBeInTheDocument();
