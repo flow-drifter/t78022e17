@@ -312,8 +312,10 @@ pub fn new_feed_identity(
         };
         (!taken(&p.id)).then_some((p.id.clone(), name))
     } else {
+        // Above, a provider that an earlier release stored as `new` still gets its one feed.
+        let taken = |c: &str| c == validate::NEW_ID || taken(c);
         // A path can be longer than a name.
-        Some((feed_id(&p.id, file, taken), display_name(file, None)))
+        Some((feed_id(&p.id, file, &taken), display_name(file, None)))
     }
 }
 
@@ -1446,6 +1448,34 @@ mod tests {
             templates[0].1,
             Some(json!({"format": "plain", "category": "security"}))
         );
+    }
+
+    /// The API refuses it for a provider too, but an earlier release could store one with it.
+    #[test]
+    fn a_selected_file_gives_no_feed_the_id_of_the_page_that_adds_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(dir.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let mut c = crate::db::open_connection(&opts, 1024).unwrap();
+        let tx = c.transaction().unwrap();
+        let now = jiff::Timestamp::UNIX_EPOCH;
+        let p = json!({"id": "new", "name": "New", "module": "github", "config": {"owner": "o", "repo": "r"},
+            "files": [{"match": "_.txt", "feed": {"format": "adblock"}}]});
+        let p: FeedProviderDef = serde_json::from_value(p).unwrap();
+        crate::config::store::write_feed_provider(&tx, &Default::default(), &p).unwrap();
+        let mut model = crate::config::store::load_selected(&tx, None, &Default::default()).unwrap();
+        let listing = Listing {
+            files: vec!["_.txt".into()],
+            whole: true,
+            adds: false,
+        };
+        let applied = apply_in(&tx, now, &mut model, "new", Some(&listing)).unwrap();
+        assert_eq!(applied.created, ["new-2"]);
+        // One with a fixed file, whose feed has the provider's id, still gets it.
+        let http = crate::modules::download::builtin().get("http").unwrap();
+        let file = http.fixed_file().unwrap();
+        let (id, _) = new_feed_identity(&p, http.as_ref(), file, &|_| false).unwrap();
+        assert_eq!(id, "new");
     }
 
     #[test]
