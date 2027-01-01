@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import {
   Check,
@@ -25,6 +25,7 @@ import {
   useAlertKinds,
   useAlertMutation,
   useAlerts,
+  useResolvedAlerts,
   useOpenAlertsPreview,
   type AlertFilter,
 } from "@/api/queries/alerts";
@@ -74,6 +75,7 @@ import {
   type PanelItem,
 } from "../../console/primitives";
 import {
+  cleanLiveFilters,
   diagEdgeRouteId,
   fmt,
   type Go,
@@ -140,6 +142,7 @@ import { ListPage, ListRow } from "./list-page";
 import { alertNetworkId, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
 import { PageReadGap, PageReadNote, ReadErrorNote, useAlreadyShown } from "./read-note";
+import { WaysOn } from "./ways-on";
 import { resolveVerifiedDeviceTarget } from "./unifi-identity";
 import { UnifiLeftBehindMemberships } from "./unifi-writes";
 import { mapWriteError } from "./write-feedback";
@@ -3073,6 +3076,13 @@ function alertListEmptyMessage(filter: AlertFilter, loadedCount: number, hasSear
   return `No matching alerts in the ${fmt(loadedCount)} loaded alerts.`;
 }
 
+/** How many resolved alerts a search finds under the list's other filters, and whether there can be more. */
+function useResolvedMatches({ state, ...others }: AlertFilter, needle: string, matches: (alert: Alert) => boolean) {
+  const enabled = needle.length > 0 && state !== undefined;
+  const found = useResolvedAlerts(others, enabled).data;
+  return { count: enabled ? (found?.items.filter(matches).length ?? 0) : 0, more: found?.truncated ?? false };
+}
+
 function alertListPagerSummary(
   visibleCount: number,
   loadedCount: number,
@@ -3196,16 +3206,34 @@ export function LiveAlertsPage({
     [openAlertsQuery.data?.items, allItems],
   );
   const needle = search.trim().toLowerCase();
-  const visible = useMemo(
-    () =>
-      allItems.filter((a) =>
-        matchesAlertSearch(a, needle, kindTitleByKind.get(a.kind), a.edge ? edgeNameById.get(a.edge) : undefined),
-      ),
-    [allItems, needle, kindTitleByKind, edgeNameById],
+  const matches = useCallback(
+    (a: Alert) =>
+      matchesAlertSearch(a, needle, kindTitleByKind.get(a.kind), a.edge ? edgeNameById.get(a.edge) : undefined),
+    [needle, kindTitleByKind, edgeNameById],
   );
+  const visible = useMemo(() => allItems.filter(matches), [allItems, matches]);
+  const resolved = useResolvedMatches(filter, needle, matches);
 
   const hasSearch = needle.length > 0;
   const emptyMessage = alertListEmptyMessage(filter, allItems.length, hasSearch, alertsQuery.hasNextPage);
+  const showResolved = stateFilter === "open" && resolved.count > 0 && (
+    <WaysOn
+      ways={[
+        {
+          label: `Show ${fmt(resolved.count)}${resolved.more ? "+" : ""} resolved ${resolved.count === 1 ? "match" : "matches"}`,
+          go: () => onRouteChange({ filters: cleanLiveFilters({ ...filters, state: "resolved" }) }),
+        },
+      ]}
+    />
+  );
+  // The link above promised matches, which can be on a later page.
+  const { hasNextPage, isFetching, error: failed, fetchNextPage } = alertsQuery;
+  const findsMore =
+    stateFilter === "resolved" && resolved.count > 0 && visible.length === 0 && hasNextPage && !isFetching && !failed;
+  useEffect(() => {
+    if (findsMore) void fetchNextPage();
+  }, [findsMore, fetchNextPage]);
+
   const pagerSummary = alertListPagerSummary(visible.length, allItems.length, hasSearch, alertsQuery.hasNextPage);
 
   return (
@@ -3257,10 +3285,17 @@ export function LiveAlertsPage({
       ]}
       query={alertsQuery}
       loading="Loading alerts…"
-      empty={visible.length === 0 && emptyMessage}
+      empty={
+        visible.length === 0 && (
+          <>
+            {emptyMessage} {showResolved}
+          </>
+        )
+      }
       count={pagerSummary}
       more={
         <div className="live-banner-actions">
+          {visible.length > 0 && showResolved}
           {alertsQuery.hasNextPage && (
             <button
               type="button"

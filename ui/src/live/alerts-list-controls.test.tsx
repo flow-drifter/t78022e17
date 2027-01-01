@@ -468,3 +468,43 @@ describe("Alerts list default: open alerts, the most severe first", () => {
     expect(await screen.findByText("No alerts.")).toBeInTheDocument();
   });
 });
+
+it("says how many resolved alerts a search finds, leads to them, and reads on until the first one shows", async () => {
+  const open = [makeAlert({ id: 1, title: "Cabin is offline" })];
+  const resolved = [
+    makeAlert({ id: 2, title: "Office is offline", state: "resolved" }),
+    makeAlert({ id: 3, title: "Feed is stale", state: "resolved" }),
+    makeAlert({ id: 4, title: "Feed is stale again", state: "resolved", severity: "critical" }),
+  ];
+  mockApi([
+    {
+      path: "/alerts",
+      body: ({ query }: Call) => {
+        if (query.get("state") === "open") return { items: open, next_cursor: null };
+        const severity = query.get("severity");
+        if (query.get("limit") === "500") {
+          return { items: resolved.filter((a) => !severity || a.severity === severity), next_cursor: null };
+        }
+        const at = Number(query.get("cursor") ?? 0);
+        return { items: resolved.slice(at, at + 1), next_cursor: at < 2 ? String(at + 1) : null };
+      },
+    },
+  ]);
+  renderLive("/alerts?q=is%20offline");
+  const beside = await screen.findByRole("button", { name: "Show 1 resolved match" });
+  expect(beside.closest("footer")).not.toBeNull();
+  cleanup();
+
+  renderLive("/alerts?q=stale&severity=warning");
+  expect(await screen.findByRole("button", { name: "Show 1 resolved match" })).toBeInTheDocument();
+  cleanup();
+
+  renderLive("/alerts?q=stale");
+  const link = await screen.findByRole("button", { name: "Show 2 resolved matches" });
+  expect(link.closest("p")).toHaveTextContent("No matching alerts in the 1 loaded alerts.");
+  fireEvent.click(link);
+  expect(await screen.findByText("Feed is stale")).toBeInTheDocument();
+  const address = new URLSearchParams(window.location.search);
+  expect([address.get("state"), address.get("q")]).toEqual(["resolved", "stale"]);
+  expect(screen.queryByRole("button", { name: /resolved match/ })).not.toBeInTheDocument();
+});
