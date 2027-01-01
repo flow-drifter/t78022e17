@@ -704,6 +704,21 @@ async fn lookup_provider_log_filter_returns_per_provider_verdicts() {
             .clone()
     };
 
+    // Of prov_a's two blocked queries, prov_b blocked one.
+    for (providers, blocked) in [
+        ("prov_a", json!(1)),
+        ("prov_b", json!(1)),
+        ("prov_a,prov_b", Value::Null),
+    ] {
+        let (_, t) = get(&c, &format!("/logs/totals?lookup_provider={providers}")).await;
+        assert_eq!(
+            t["by_decision"]["block"],
+            if providers == "prov_b" { 1 } else { 2 },
+            "{t}"
+        );
+        assert_eq!(t["blocked_by_lookup"], blocked, "{providers}: {t}");
+    }
+
     let multi_a = by_name(items_a, "multi-outcome.example");
     assert_eq!(multi_a["decision"], "block");
     assert_eq!(multi_a["reason"]["provider"], "prov_b");
@@ -1239,6 +1254,10 @@ async fn background_trace_filtering_in_logs_and_totals() {
     let (st, bg_totals) = get(&c, "/logs/totals?lookup_provider=prov_bg").await;
     assert_eq!(st, StatusCode::OK, "{bg_totals}");
     assert_eq!(bg_totals["total"], 3);
+    assert_eq!(
+        bg_totals["blocked_by_lookup"], 0,
+        "a verdict after the answer blocked none"
+    );
 
     // Unfiltered /logs populates has_background_lookups on traced background rows and leaves untraced q7 unset.
     let (st, all_logs) = get(&c, "/logs").await;

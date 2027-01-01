@@ -6343,6 +6343,12 @@ export type LogRecord = {
  */
 export type LogTotals = {
     /**
+     * The records that the lookup provider blocked, also where it didn't answer and
+     * `fail_mode: closed` blocked the name. A record it checked that something else blocked isn't
+     * one. Null unless `lookup_provider` names exactly one.
+     */
+    blocked_by_lookup?: number | null;
+    /**
      * Every decision is present.
      */
     by_decision: {
