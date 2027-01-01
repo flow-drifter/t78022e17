@@ -67,7 +67,7 @@ const sharedParts = [
 ];
 
 export default tseslint.config(
-  { ignores: ["dist", "dist-demo", "dist-old-demo", "node_modules", "src/api/schema.d.ts", "coverage"] },
+  { ignores: ["dist", "dist-demo", "node_modules", "src/api/schema.d.ts", "coverage"] },
   {
     files: ["src/**/*.{ts,tsx}"],
     extends: [
@@ -101,7 +101,7 @@ export default tseslint.config(
     rules: { "no-restricted-syntax": ["error", ...htmlSinks, ...safetyBans, ...compositionBan, ...sharedParts] },
   },
   {
-    files: ["*.config.{js,ts}", "build/**/*.ts", "demo/**/*.{ts,tsx}", "dev/**/*.ts", "console/**/*.{ts,tsx}"],
+    files: ["*.config.{js,ts}", "build/**/*.ts", "dev/**/*.ts", "console/**/*.{ts,tsx}"],
     extends: [js.configs.recommended, ...tseslint.configs.recommended],
     languageOptions: { ecmaVersion: 2023, globals: globals.node },
     rules: {
@@ -111,12 +111,6 @@ export default tseslint.config(
         { argsIgnorePattern: "^_", varsIgnorePattern: "^_", caughtErrorsIgnorePattern: "^_" },
       ],
     },
-  },
-  {
-    files: ["console/verify*.mjs"],
-    extends: [js.configs.recommended],
-    languageOptions: { ecmaVersion: 2023, globals: { ...globals.node, ...globals.browser } },
-    rules: { "no-restricted-syntax": ["error", ...htmlSinks] },
   },
   {
     // Node automation scripts (ES modules). The HTML-sink bans are left out: they would flag
@@ -148,7 +142,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ["build/**/*.ts", "demo/**/*.{ts,tsx}", "dev/**/*.ts"],
+    files: ["build/**/*.ts", "dev/**/*.ts"],
     languageOptions: {
       parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname },
     },

@@ -4,7 +4,7 @@ import { applyEvent } from "@/api/events";
 import type { SecretView } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
-import { HOME_CA_PEM } from "../../demo/home-ca";
+import { HOME_CA_PEM } from "@/test/home-ca";
 import { LiveApp } from "./app";
 import { buildSecretOptions } from "./references";
 

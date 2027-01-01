@@ -1,4 +1,4 @@
-/** Two self-signed home CAs, made once with openssl (their keys thrown away): the demo's trust store. */
+/** Two self-signed home CAs, made once with openssl (their keys thrown away). */
 export const HOME_CA_PEM = `-----BEGIN CERTIFICATE-----
 MIIBszCCAVmgAwIBAgIUEOFsqTXVet8TrIAxRUzIE69EPEgwCgYIKoZIzj0EAwIw
 LjEaMBgGA1UECgwRRXhhbXBsZSBob3VzZWhvbGQxEDAOBgNVBAMMB0hvbWUgQ0Ew

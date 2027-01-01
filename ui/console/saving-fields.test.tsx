@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { useState } from "react";
+import { useContext, useState } from "react";
 import { describe, expect, it } from "vitest";
-import { InlineEdit, Toggle } from "./primitives";
+import { ClearErrorContext, InlineEdit, Toggle } from "./primitives";
 
 /** A form whose save the test finishes, and that clears its draft then, as the settings forms do. */
 function heldSave() {
@@ -87,4 +87,19 @@ describe("fields while their draft is saved (#2055)", () => {
     rerender(<Form />);
     await waitFor(() => expect(name).toBeEnabled());
   });
+});
+
+it("forgets why a save failed once a choice in the form changes", async () => {
+  function Source() {
+    const clearError = useContext(ClearErrorContext);
+    return <button type="button" onClick={clearError}>Secret</button>;
+  }
+  const refuse = () => {
+    throw new Error("Missing credential");
+  };
+  render(<InlineEdit dirty cancel={() => {}} apply={refuse}><Source /></InlineEdit>);
+  fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+  expect(screen.getByRole("alert")).toHaveTextContent("Missing credential");
+  fireEvent.click(screen.getByRole("button", { name: "Secret" }));
+  expect(screen.queryByRole("alert")).toBeNull();
 });

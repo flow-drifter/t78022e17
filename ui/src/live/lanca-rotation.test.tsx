@@ -6,7 +6,7 @@ import { makeQueryClient } from "@/lib/query-client";
 import fixtures from "@/test/fixtures/core.json";
 import { expirableSession } from "@/test/helpers";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
-import { HOME_CA_PEM } from "../../demo/home-ca";
+import { HOME_CA_PEM } from "@/test/home-ca";
 import { LiveApp } from "./app";
 
 const [ROOT_PEM_1, ROOT_PEM_2] = [

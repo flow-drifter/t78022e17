@@ -222,8 +222,7 @@ function findActiveLiveRewrite(
   for (const [index, bundleId] of blockOrder.entries()) {
     const res = Object.hasOwn(explanations, bundleId) ? explanations[bundleId] : undefined;
     if (!res) continue;
-    // Keep scanning past `block` outcomes so destinations in a later rewriting bundle stay
-    // excluded (matching `ui/console/query.tsx`).
+    // Keep scanning past `block` outcomes so destinations in a later rewriting bundle stay excluded.
     const rewriteKind = activeRewriteKind(blockResponseType, qtype, res.outcome);
     if (!rewriteKind) continue;
     const decisive = res.matches.find((m) => m.role === "decisive");

@@ -452,8 +452,6 @@ describe("live in-flight Load more guard and API error isolation", () => {
   it("never substitutes demo fixtures when live Core endpoints fail", async () => {
     const demoMarkers = [
       "Family tablet",
-      "garage-gateway",
-      "Demo only",
       "Reset demo data",
       "StevenBlack",
       "EXAMPLEPARTNERKEY01",
