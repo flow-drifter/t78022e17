@@ -85,6 +85,24 @@ describe("a block bundle's ignore bundle", () => {
     expect(saved[2]?.ignore).toBeNull();
   });
 
+  it("is saved together with the feeds", async () => {
+    const saved = open("/bundles/b/settings", [common, office, block("b", "Blocks")]);
+    await field("Picket default");
+    await choose("Ignore bundle", "Office ignores");
+    fireEvent.click(screen.getByRole("tab", { name: "Feeds" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Add My names" }));
+    apply();
+    await waitFor(() => expect(saved).toHaveLength(1));
+    expect(saved[0]).toMatchObject({ ignore: { bundle: "office" }, feeds: [{ feed: "ads" }, { feed: "own" }] });
+  });
+
+  it("goes along to a copy", async () => {
+    const saved = open("/bundles/b/duplicate", [common, office, block("b", "Blocks", { bundle: "office" })]);
+    expect(within(await field("Overridden")).getByRole("combobox")).toHaveTextContent("Office ignores");
+    fireEvent.click(screen.getByRole("button", { name: "Create bundle" }));
+    await waitFor(() => expect(saved[0]).toMatchObject({ purpose: "block", ignore: { bundle: "office" } }));
+  });
+
   it("is kept over a change made elsewhere only when it was edited", () => {
     const base = block("b", "Blocks");
     const now = block("b", "Renamed", { bundle: "office" });
@@ -102,13 +120,29 @@ describe("an ignore bundle", () => {
     await waitFor(() => expect(saved[0]).toMatchObject({ name: "Office ignores", purpose: "ignore" }));
   });
 
+  it("can be duplicated, without anything that a build needs", async () => {
+    const saved = open("/bundles/ignore-common/duplicate", [common]);
+    fireEvent.click(await screen.findByRole("button", { name: "Create bundle" }));
+    await waitFor(() => expect(saved[0]).toMatchObject({ purpose: "ignore", feeds: [{ feed: "manual-ignore" }] }));
+    expect(saved[0]).not.toHaveProperty("hot_max_mib");
+  });
+
   it("takes manual feeds only, without rule types or storage", async () => {
-    open("/bundles/ignore-common/settings", [common, block("b", "Blocks")]);
-    fireEvent.click(await screen.findByRole("combobox", { name: "Find or add feeds…" }));
-    const options = await screen.findAllByRole("option");
-    expect(options.map((o) => o.textContent)).toEqual([expect.stringContaining("Manual ignore"), expect.stringContaining("My names")]);
+    const saved = open("/bundles/ignore-common/feeds", [common, block("b", "Blocks")]);
+    await screen.findByRole("button", { name: "Manual ignore" });
+    const table = within(screen.getByRole("tabpanel")).getByRole("table", { name: "Feeds" });
+    expect([...table.querySelectorAll("[data-feed] strong")].map((name) => name.textContent)).toEqual(["Manual ignore", "My names"]);
+    fireEvent.click(within(table).getByRole("button", { name: "Manual ignore" }));
+    expect(await screen.findByRole("switch", { name: "In this bundle" })).toBeChecked();
     expect(screen.queryByText("Rule types")).toBeNull();
     expect(screen.queryByText("Storage")).toBeNull();
+    fireEvent.click(within(table).getByRole("button", { name: "Add My names" }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(saved[0]?.feeds).toEqual([{ feed: "manual-ignore" }, { feed: "own" }]));
+
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Apply Changes" })).toBeNull());
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    expect(await screen.findByLabelText("Name")).toHaveValue("Common ignores");
     expect(screen.queryByText("Pattern budget")).toBeNull();
     expect(screen.queryByRole("combobox", { name: "Ignore bundle" })).toBeNull();
   });
@@ -117,7 +151,8 @@ describe("an ignore bundle", () => {
     open("/bundles/ignore-common", [common, office, block("a", "By default"), block("b", "Chosen", { bundle: "ignore-common" }), block("c", "Other", { bundle: "office" }), block("d", "Without", { bundle: null })]);
     const users = (await screen.findByRole("heading", { name: "Block bundles that use it" })).closest("section");
     expect(within(users!).getAllByRole("link").map((a) => a.textContent)).toEqual([expect.stringContaining("By default"), expect.stringContaining("Chosen")]);
+    expect(screen.getByRole("link", { name: "1 feed" })).toHaveAttribute("href", "/bundles/ignore-common/feeds");
     for (const text of ["Build now", "Compiled totals", "Check a name", "Version"]) expect(screen.queryByText(text)).toBeNull();
-    expect(screen.getAllByRole("tab").map((tab) => tab.getAttribute("aria-label"))).toEqual(["Overview", "Settings"]);
+    expect(screen.getAllByRole("tab").map((tab) => tab.getAttribute("aria-label"))).toEqual(["Overview", "Feeds", "Settings"]);
   });
 });

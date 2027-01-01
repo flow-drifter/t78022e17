@@ -47,16 +47,18 @@ describe("Picket's entries of a bundle", () => {
         },
       },
     ]);
-    open("/bundles/block-common/settings");
-    expect(await screen.findByRole("button", { name: "Remove My blocks from bundle" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Remove Names Picket blocks from bundle" })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("switch", { name: "Names Picket blocks in this bundle" }));
+    open("/bundles/block-common/feeds");
+    fireEvent.click(await screen.findByRole("button", { name: /^My blocks/ }));
+    expect(screen.getByRole("button", { name: "Remove from bundle" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^Names Picket blocks/ }));
+    expect(screen.queryByRole("button", { name: "Remove from bundle" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("switch", { name: "In this bundle" }));
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(saved).toHaveLength(1));
     expect(saved[0]).toMatchObject({ feeds: [{ feed: "manual-block" }, { feed: "own" }], picket_off: ["picket--block"] });
 
-    expect(await screen.findByText("Picket default · Off")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("switch", { name: "Names Picket blocks in this bundle" }));
+    expect(await screen.findByText("Not in this bundle")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("switch", { name: "Names Picket blocks in this bundle", checked: false }));
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(saved).toHaveLength(2));
     expect(saved[1]).toMatchObject({ picket_off: [] });

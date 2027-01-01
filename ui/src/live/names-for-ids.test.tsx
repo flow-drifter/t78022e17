@@ -1,5 +1,5 @@
 // A provider, feed, bundle, group or gateway is shown by its name. Its ID stands in while no name is known.
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Route } from "@/test/mock-api";
@@ -39,14 +39,16 @@ describe("the Feeds list", () => {
   });
 });
 
-it("names the provider of a bundle's feeds, in its rows and where one is added", async () => {
-  open("/bundles/b1/settings");
-  const ads = (await screen.findByText("Ads", { selector: "strong" })).closest("div")!;
-  expect(await within(ads).findByText(/^GitHub lists · /)).toBeInTheDocument();
-  expect(within(screen.getByText("Trackers", { selector: "strong" }).closest("div")!).getByText(/^gone-lists · /)).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("combobox", { name: "Find or add feeds…" }));
-  expect(await screen.findByRole("option", { name: /Ads.*GitHub lists · / })).toBeInTheDocument();
-  expect(screen.getByRole("option", { name: /Own rules.*Manual · / })).toBeInTheDocument();
+it("finds a bundle's feeds by provider, and names it where two feeds have the same name", async () => {
+  const feeds = [...FEEDS, feed("f4", "Ads")];
+  open("/bundles/b1/feeds", [{ method: "GET", path: "/feeds", body: list(...feeds) }]);
+  const ads = await screen.findByRole("button", { name: /^Ads/ });
+  await waitFor(() => expect(ads).toHaveTextContent(/^AdsGitHub lists · DNS, IP$/));
+  expect(screen.getByRole("button", { name: /^Trackers/ })).toHaveTextContent(/^TrackersDNS, IP$/);
+  expect(screen.getByRole("button", { name: "Add Ads" }).closest("tr")).toHaveTextContent("Manual · DNS, IP");
+  fireEvent.change(screen.getByRole("searchbox", { name: "Find or add feeds…" }), { target: { value: "github" } });
+  expect(screen.queryByText("Trackers")).not.toBeInTheDocument();
+  expect(ads).toBeInTheDocument();
 });
 
 it("names the gateway of each network and device that uses a profile", async () => {

@@ -1593,6 +1593,7 @@ small .profile {
   transition: visibility 0s 0.45s;
 }
 .detail-tabs:has(.tab-body[data-panel="Records"] :is(.inline-footer, [data-dirty])) .tabs [role="tab"][aria-label="Records"]::after,
+.detail-tabs:has(.tab-body[data-panel="Feeds"] .inline-footer) .tabs [role="tab"][aria-label="Feeds"]::after,
 .detail-tabs:has(.tab-body[data-panel="Settings"] .inline-footer) .tabs [role="tab"][aria-label="Settings"]::after {
   content: "";
   position: absolute;
@@ -3746,18 +3747,9 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   margin-left: 0;
   text-align: left;
 }
-.inline-edit .choice.feed-picker {
-  justify-content: flex-start;
-  color: var(--muted);
-  gap: 8px;
-  font-weight: 440;
-}
-.feed-picker svg:last-child,
-.bundle-member .icon,
 .bundle-member .switch {
   margin-left: auto;
 }
-.multi-options .feed-option small,
 .bundle-member small {
   display: block;
   text-align: left;
@@ -3802,6 +3794,85 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
 }
 .member-rules button:not([aria-disabled="true"]):hover {
   border-color: var(--blue);
+}
+.member-feeds .member-storage {
+  width: 82px;
+}
+.member-feeds .member-records {
+  width: 66px;
+  text-align: right;
+}
+.member-feeds .member-use {
+  width: 46px;
+  text-align: right;
+}
+.member-use svg {
+  margin-left: auto;
+}
+.member-feeds tr {
+  position: relative;
+}
+.member-name {
+  display: grid;
+  gap: 1px;
+  width: 100%;
+  padding-block: 7px;
+  text-align: left;
+}
+/* The whole row opens it. */
+button.member-name::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+.member-name strong {
+  font-weight: 530;
+}
+.member-name small,
+.member-details .row > small {
+  color: var(--muted);
+}
+.member-feeds tr:has(.member-name:is(:hover, [aria-expanded="true"])) :is(strong, .member-use) {
+  color: var(--blue);
+}
+.member-feeds tr:has([aria-expanded="true"]) .member-use svg {
+  transform: rotate(180deg);
+}
+.member-feeds tr:has([aria-expanded="true"]) td {
+  border-bottom: 0;
+}
+.member-out td:not(.member-use),
+.member-out[data-edited] strong,
+.member-others {
+  color: var(--muted);
+}
+.grid.member-feeds .member-others td {
+  padding-top: 18px;
+  font-weight: 540;
+}
+.grid.member-feeds .member-others:hover {
+  background: none;
+}
+.member-details td > * + * {
+  margin-top: 10px;
+}
+.grid.member-feeds .member-details td {
+  padding-block: 2px 12px;
+}
+.member-details .text-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+/* Clear of the mark of an unsaved row. */
+.grid.member-feeds :is(th, td):first-child {
+  padding-left: 9px;
+}
+.section :is(.record-tools, .member-feeds th) {
+  background: var(--surface2);
+}
+.member-details .row > small {
+  width: 74px;
 }
 .multi-check {
   display: grid;

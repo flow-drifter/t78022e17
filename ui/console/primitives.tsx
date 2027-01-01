@@ -50,6 +50,7 @@ import {
   ShieldAlert,
   Settings,
   Network,
+  Rss,
 } from "lucide-react";
 import { ActionHint } from "./hint";
 import { FieldError, revealSetting } from "./setting-focus";
@@ -388,8 +389,8 @@ function SearchListPopup({
 
 /** Chooses several of a list. The closed control names what is chosen. */
 export function MultiChoice({
-  value, onChange, prompt, ...props
-}: Readonly<SearchListProps & { value: readonly string[]; onChange: (ids: string[]) => void; prompt?: string }>) {
+  value, onChange, ...props
+}: Readonly<SearchListProps & { value: readonly string[]; onChange: (ids: string[]) => void }>) {
   const active = useShellOverlay();
   const clearError = useContext(ClearErrorContext);
   const actions = useRef<Combobox.Root.Actions>(null);
@@ -408,8 +409,8 @@ export function MultiChoice({
         onChange(ids);
       }}
     >
-      <Combobox.Trigger ref={steady.trigger} {...editMark(props.edited)} className={prompt ? "choice feed-picker" : "choice"} aria-label={prompt ?? props.label}>
-        {prompt ? <><Search size={15} />{prompt}</> : <span className="choice-value">{selectionLabel([...list.byId.values()], value)}</span>}
+      <Combobox.Trigger ref={steady.trigger} {...editMark(props.edited)} className="choice" aria-label={props.label}>
+        <span className="choice-value">{selectionLabel([...list.byId.values()], value)}</span>
         <ChevronDown size={14} />
       </Combobox.Trigger>
       <SearchListPopup {...props} list={list} steady={steady} several>
@@ -665,6 +666,7 @@ const panelIcons = {
   Activity: ChartColumn,
   Performance: Gauge,
   Records: List,
+  Feeds: Rss,
   File,
   Files,
   Settings,
@@ -712,7 +714,7 @@ export function Panels({
         })}
       </Tabs.List>
       {items.map(({ label: n, content }) => (
-        <Tabs.Panel data-panel={n} keepMounted={n === "Settings" || n === "Records"} className="tab-body" value={n} key={n}>
+        <Tabs.Panel data-panel={n} keepMounted={n === "Settings" || n === "Records" || n === "Feeds"} className="tab-body" value={n} key={n}>
           {content}
         </Tabs.Panel>
       ))}

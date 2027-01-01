@@ -196,9 +196,10 @@ describe("duplicating a bundle", () => {
     const form = within(await panel("Duplicate bundle"));
     expect(form.getByLabelText("Name")).toHaveValue("Kids copy 2");
     expect(form.getByLabelText("Memory cap (MiB)")).toHaveValue(64);
-    expect(await form.findByRole("button", { name: "Remove Feed ads from bundle" })).toBeInTheDocument();
+    fireEvent.click(await form.findByRole("button", { name: /^Feed ads/ }));
+    expect(form.getByRole("button", { name: "Remove from bundle" })).toBeInTheDocument();
     expect(form.queryByRole("switch")).toBeNull();
-    expect(form.queryByText("Feed off")).toBeNull();
+    expect(form.getByRole("button", { name: "Add Feed off" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Delete bundle" })).toBeNull();
 
     create("Create bundle");
@@ -219,7 +220,8 @@ describe("duplicating a bundle", () => {
     create("Create bundle");
     expect(await screen.findByText("Another bundle has this name.")).toBeInTheDocument();
     fireEvent.change(form.getByLabelText("Name"), { target: { value: "Guests" } });
-    fireEvent.click(await form.findByRole("button", { name: "Remove Manual from bundle" }));
+    fireEvent.click(await form.findByRole("button", { name: /^Manual/ }));
+    fireEvent.click(form.getByRole("button", { name: "Remove from bundle" }));
     create("Create bundle");
     expect(await screen.findByText("Bundle duplicated")).toBeInTheDocument();
     expect(api.posts).toMatchObject([{ name: "Guests", purpose: "allow", feeds: [] }]);
