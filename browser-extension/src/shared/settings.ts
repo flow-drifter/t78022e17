@@ -77,7 +77,10 @@ export function parseCoreUrl(raw: string): UrlCheck | { ok: true; url: null } {
   return { ok: true, url: u.href };
 }
 
-/** Browser integration lists Core's extension builds, SHA-256 sums and install steps. */
+/**
+ * Browser integration lists Core's extension builds, SHA-256 sums and install steps. Its address is
+ * `/browser-integration` since 1.0.6, but a Core of 1.0.5 has only this one, which still leads there.
+ */
 export function coreExtensionPage(coreUrl: string): string {
   return new URL('/browser', coreUrl).href;
 }

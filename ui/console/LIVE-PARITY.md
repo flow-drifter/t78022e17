@@ -12,11 +12,12 @@ The 53 literal `page()` calls in the baseline route modules comprise 47
 replacements, the shared device destination restored in #1261, and five
 consolidations or retirements (trial detail, Check, DNSSEC, safety and history).
 These are feature mappings. The live console uses paths and the offline file uses
-hashes. Older bookmarks are not guaranteed to work.
+hashes. The live console replaces the addresses of 1.0.5 with today's; older
+bookmarks are not guaranteed to work.
 
 | Previous routes | Live destination and scope | Evidence in ui/src/live or scope decision |
 | --- | --- | --- |
-| `/`, `/system`, `/system/queues` | Overview and System status (/health) show traffic, attention including work without alerts, jobs and queues. The detailed retries dashboard is retired. | #1330, telemetry.test.tsx |
+| `/`, `/system`, `/system/queues` | Overview and System status (`/status`) show traffic, attention including work without alerts, jobs and queues. The detailed retries dashboard is retired. | #1330, telemetry.test.tsx |
 | `/system/diagnostics` | Diagnostics with Core and Edge scopes, follow, search and export. | #1330, diagnostics-parity.test.tsx |
 | `/alerts`, `/alerts/$alertId` | Alerts with individual actions, replay, retained copies, current list checks and snapshot export. | #1332, alert-evidence.test.tsx |
 | `/queries`, `/queries/$recordId` | Queries with filters, Follow, lookup traces, timeline export and temporary and permanent rules. | #1331, queries-investigation.test.tsx |
@@ -26,14 +27,14 @@ hashes. Older bookmarks are not guaranteed to work.
 | `/profiles`, `/new/profile`, `/profiles/$profileId` | Profiles with DNS controls, routing, membership, named endpoints, duplication and trials. | #1334, profile-routing-and-warnings.test.tsx |
 | `/profiles/$profileId/trials/$bundleId` | Consolidated into profile trial cards and matching Queries. | #1334, profile-trials-and-overview.test.tsx |
 | `/check` | Consolidated into saved-profile and bundle name checks. The general simulator, draft comparisons and live lookups are retired. | #1058, profile-safety-and-check.test.tsx |
-| `/browser-extension` | Browser integration (/browser) has downloads and subscriptions. IDS integration (/ids) has the rules files of original Suricata signatures. | #1336, publication-and-filters-parity.test.tsx |
+| `/browser-extension` | Browser integration (`/browser-integration`) has downloads and subscriptions. IDS integration (`/ids-integration`) has the rules files of original Suricata signatures. | #1336, publication-and-filters-parity.test.tsx |
 | `/feed-providers`, `/new/feed-provider`, `/feed-providers/$providerId` | Feed providers with presets, triggers, connection edits, check history, discovery, probing and file selection. | #1335, provider-discoveries-and-drafts.test.tsx |
 | `/feeds`, `/new/feed`, `/feeds/$feedId` | Feeds with manual files, import and export, update gates, held runs and rejection details. | #1336, feeds-import-and-editor.test.tsx |
 | `/bundles`, `/new/bundle`, `/bundles/$bundleId` | Bundles with checks, builds, findings, guardrail detail and version paging. Per-gateway delivery lists and revision comparisons are retired. | #1336, bundles-parity.test.tsx |
 | `/dnssec`, `/safety-checks`, `/history` | Three standalone destinations retired. Use Alerts, Queries, bundle findings and Settings. Configuration change history has no replacement page. | DEMO-GAPS §1, alert-findings.test.tsx |
 | `/lookup-providers`, `/new/lookup-provider`, `/lookup-providers/$providerId` | Lookup providers, draft resolution, tests, cache flush and effective profile scopes. | #1333, network-lookups.test.tsx |
 | `/upstreams`, `/upstreams/$upstreamId`, `/new/upstream`, `/upstream-groups/$groupId`, `/new/upstream-group` | Upstreams and Groups with presets, draft resolution, health and route checks. | #1333, dns-groups.test.tsx |
-| `/forward-zones/$zoneId`, `/new/forward-zone` | Forward zones (/zones) with creation, editing, deletion and profile assignment. | #1057, zones.test.tsx |
+| `/forward-zones/$zoneId`, `/new/forward-zone` | Forward zones with creation, editing, deletion and profile assignment. | #1057, zones.test.tsx |
 | `/settings`, `/lan-ca` | Settings, Administration, LAN CA and Backup and recovery. Theme is in the header. | #1326, #1327, administration.test.tsx |
 | `/plugins` | Manage → System → Plugins. A provider’s form for a plugin comes from the plugin’s own description of its settings. A lookup plugin also shows its process, and profiles ask its providers only after answering. | #2991, #2993, plugins.test.tsx, provider-plugin.test.tsx, lookup-plugin.test.tsx |
 | `/proxies`, `/sqs-queues`, `/secrets`, `/trust-stores`, `/trust-stores/$storeId`, `/new/trust-store` | Proxies, SQS queues, Secrets and Trust stores with shared resource creation. | #1326, #1327, #1335, nested-create.test.tsx |
@@ -41,10 +42,9 @@ hashes. Older bookmarks are not guaranteed to work.
 The four baseline `moved()` redirects were `/profiles/$profileId/trial/$bundleId`
 to plural trials, `/query-log` to Queries, and both `/upstream-groups` and
 `/forward-zones` to Upstreams. Today the last two features have their own
-`/groups` and `/zones` destinations. `console/routing.test.ts` verifies the
-unknown-tab fallback, prototype keys and the distinction between a real ID
-`new` and `/new/<page>` for unifi, profiles, zones, secrets, stores, proxies
-and queues. Other create dialogs do not imply a creation URL.
+pages again, at these addresses. A list adds a record at `/<list>/new`, and no
+new record gets the ID `new`. `console/routing.test.ts` verifies this, the
+addresses of 1.0.5, the unknown-tab fallback and prototype keys.
 
 [DEMO-GAPS](DEMO-GAPS.md) and [DEMO-REVIEW](DEMO-REVIEW.md) record the
 earlier comparison and agreed cuts. Use their archived instructions for
