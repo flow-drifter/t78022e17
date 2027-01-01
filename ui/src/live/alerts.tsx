@@ -105,6 +105,7 @@ import {
   BundleGuardrailSection,
   EdgeKeyMismatchSection,
   FeedAddedSection,
+  FeedHeldAlertActions,
   FeedHeldAlertSection,
   FeedRedirectAddedSection,
   FeedRulesDroppedSection,
@@ -2063,6 +2064,14 @@ function SecurityProviderAttributionSection({
   );
 }
 
+/** The name that was asked for, and the domain that the alert groups it under. */
+function trafficNames(d: Record<string, unknown>) {
+  return {
+    rawQueryName: normalizeDomainOrRoot(strField(d, "name") ?? strField(d, "qname")),
+    rawDomain: normalizeDomainOrRoot(strField(d, "domain") ?? strField(d, "zone")),
+  };
+}
+
 function SecurityAlertSection({
   detail,
   edges,
@@ -2088,8 +2097,7 @@ function SecurityAlertSection({
   const d = asRecord(alert.details);
   const providerAttribution = parseProviderAttribution(alert.kind, d);
   const edgeId = alert.edge ?? strField(d, "edge");
-  const rawQueryName = normalizeDomainOrRoot(strField(d, "name") ?? strField(d, "qname"));
-  const rawDomain = normalizeDomainOrRoot(strField(d, "domain") ?? strField(d, "zone"));
+  const { rawQueryName, rawDomain } = trafficNames(d);
   const queryName = rawQueryName ?? rawDomain;
   const groupedDomain =
     rawDomain && rawQueryName && rawDomain.toLowerCase() !== rawQueryName.toLowerCase() ? rawDomain : undefined;
@@ -2142,13 +2150,6 @@ function SecurityAlertSection({
         />
         <ResolutionHint kindInfo={kindInfo} />
       </Section>
-
-      <TrafficAlertPolicyActions
-        alert={alert}
-        exactName={rawQueryName}
-        groupedDomain={rawDomain}
-        flagged={flagged}
-      />
 
       {alert.kind === "dnssec_bogus" && <DnssecBogusDetailsBlock alert={alert} flagged={flagged} go={go} />}
       {alert.kind === "upstream_disagrees" && <UpstreamDisagreesDetailsBlock alert={alert} flagged={flagged} go={go} />}
@@ -2568,6 +2569,17 @@ function AlertStateAction({
   );
 }
 
+/** What its kind offers to do about the alert, before it is resolved or reopened. */
+function AlertKindActions({
+  alert,
+  flagged,
+  onError,
+}: Readonly<{ alert: Alert; flagged: ReadonlySet<string>; onError: (message: string) => void }>) {
+  if (alert.kind === "feed_held") return <FeedHeldAlertActions alert={alert} onError={onError} />;
+  const { rawQueryName, rawDomain } = trafficNames(asRecord(alert.details));
+  return <TrafficAlertPolicyActions alert={alert} exactName={rawQueryName} groupedDomain={rawDomain} flagged={flagged} />;
+}
+
 function AlertKindBody({
   detail,
   edges,
@@ -2729,6 +2741,7 @@ function AlertInspectorBody({
   coverageState,
   flagged,
   actionError,
+  onActionError,
   busy,
   onAction,
   selectedEvidenceRecord,
@@ -2749,6 +2762,7 @@ function AlertInspectorBody({
   coverageState: ReplayCoverageState;
   flagged: ReadonlySet<string>;
   actionError: string;
+  onActionError: (message: string) => void;
   busy: boolean;
   onAction: (kind: "resolve" | "reopen" | "delete", id: number) => Promise<void>;
   selectedEvidenceRecord: string | null | undefined;
@@ -2811,6 +2825,11 @@ function AlertInspectorBody({
         </div>
       )}
 
+      <QuickActions>
+        <AlertKindActions key={a.id} alert={a} flagged={flagged} onError={onActionError} />
+        <AlertStateAction alert={a} busy={busy} onAction={(kind, id) => void onAction(kind, id)} />
+      </QuickActions>
+
       <OmittedNote alert={a} />
 
       <AlertKindBody
@@ -2824,10 +2843,6 @@ function AlertInspectorBody({
         selectCopy={selectCopy}
         go={go}
       />
-
-      <QuickActions>
-        <AlertStateAction alert={a} busy={busy} onAction={(kind, id) => void onAction(kind, id)} />
-      </QuickActions>
 
       <div className="delete-row">
         <Action
@@ -2990,6 +3005,7 @@ export function LiveAlertInspector({
         coverageState={coverageState}
         flagged={flagged}
         actionError={actionError}
+        onActionError={setActionError}
         busy={busy}
         onAction={runAction}
         selectedEvidenceRecord={selectedCopy}

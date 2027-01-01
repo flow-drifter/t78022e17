@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { AlertDetail, FeedStatus } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
@@ -178,7 +178,9 @@ describe("Held feed alert review (#1204)", () => {
     expect(screen.getByText(/\+150 \/ -0/)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Adblock list.*Feed/i })).toHaveAttribute("href", "/feeds/adblock");
 
-    fireEvent.click(screen.getByRole("button", { name: "Accept update" }));
+    const actions = within(screen.getByRole("heading", { name: "Quick actions" }).parentElement!);
+    expect(actions.getByRole("button", { name: "Resolve" })).toBeInTheDocument();
+    fireEvent.click(actions.getByRole("button", { name: "Accept update" }));
     const confirmButtons = await screen.findAllByRole("button", { name: "Accept update" });
     fireEvent.click(confirmButtons[confirmButtons.length - 1]!);
 
@@ -332,7 +334,9 @@ describe("Held feed alert review (#1204)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByRole("button", { name: "Accept update" })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Accept update" }));
+    const actions = within(screen.getByRole("heading", { name: "Quick actions" }).parentElement!);
+    expect(actions.getByRole("button", { name: "Resolve" })).toBeInTheDocument();
+    fireEvent.click(actions.getByRole("button", { name: "Accept update" }));
     const confirmButtons = await screen.findAllByRole("button", { name: "Accept update" });
     fireEvent.click(confirmButtons[confirmButtons.length - 1]!);
 

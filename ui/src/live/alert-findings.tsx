@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { type ReactNode } from "react";
 import {
   FolderGit2,
   KeyRound,
@@ -28,7 +28,6 @@ import {
   HeaderLink,
   LinkRow,
   Note,
-  QuickActions,
   Section,
   State,
 } from "../../console/primitives";
@@ -350,6 +349,32 @@ function FeedHeldStatusNotice({
   );
 }
 
+/** The update that the alert is about, and whether it still waits on its feed. */
+function useHeldUpdate(alert: Alert) {
+  const d = asRecord(alert.details);
+  const feedId = alert.feed ?? strVal(d, "feed");
+  const recordedPending = parsePendingUpdate(d.pending_update);
+  const runId = numField(d, "run") ?? recordedPending?.run;
+  const statusQuery = useFeedStatus(feedId);
+  const livePending = statusQuery.isSuccess ? statusQuery.data.pending_update : undefined;
+  const waiting = pendingMatchesAlert(livePending, runId, recordedPending) ? livePending : undefined;
+  return { feedId, recordedPending, runId, statusQuery, waiting };
+}
+
+/** What can be done with the update of a `feed_held` alert while it waits. */
+export function FeedHeldAlertActions({ alert, onError }: Readonly<{ alert: Alert; onError: (message: string) => void }>) {
+  const { feedId, statusQuery, waiting } = useHeldUpdate(alert);
+  if (!waiting || !feedId) return null;
+  return (
+    <FeedPendingReviewActions
+      feedId={feedId}
+      feedLabel={statusQuery.data?.name || feedId}
+      pending={waiting}
+      onError={onError}
+    />
+  );
+}
+
 export function FeedHeldAlertSection({
   alert,
   kindInfo,
@@ -359,19 +384,13 @@ export function FeedHeldAlertSection({
   kindInfo: AlertKindView | undefined;
   go: Go;
 }>) {
-  const [actionError, setActionError] = useState("");
   const d = asRecord(alert.details);
-  const feedId = alert.feed ?? strVal(d, "feed");
-  const recordedPending = parsePendingUpdate(d.pending_update);
-  const runId = numField(d, "run") ?? recordedPending?.run;
+  const { feedId, recordedPending, runId, statusQuery, waiting } = useHeldUpdate(alert);
   const recordedStatus = strVal(d, "status") ?? recordedPending?.status;
   const recordedGate = strVal(d, "gate") ?? recordedPending?.gate ?? undefined;
   const recordedReason = strVal(d, "reason") ?? recordedPending?.reason ?? undefined;
 
-  const statusQuery = useFeedStatus(feedId);
   const feedDeleted = statusQuery.error instanceof ApiError && statusQuery.error.status === 404;
-  const livePending = statusQuery.isSuccess ? statusQuery.data.pending_update : undefined;
-  const matchesLive = statusQuery.isSuccess && pendingMatchesAlert(livePending, runId, recordedPending);
   const feedLabel = statusQuery.data?.name || feedId;
 
   const facts = buildFeedHeldFacts(feedLabel, runId, recordedStatus, recordedGate, recordedReason);
@@ -379,24 +398,8 @@ export function FeedHeldAlertSection({
 
   return (
     <>
-      {actionError && (
-        <div role="alert">
-          <Note severity="warning">{actionError}</Note>
-        </div>
-      )}
-
-      {matchesLive && feedId && (
-        <>
-          <FeedPendingUpdateBanner feedId={feedId} pending={livePending} relatedAlertId={undefined} go={go} />
-          <QuickActions>
-            <FeedPendingReviewActions
-              feedId={feedId}
-              feedLabel={feedLabel || feedId}
-              pending={livePending}
-              onError={setActionError}
-            />
-          </QuickActions>
-        </>
+      {waiting && feedId && (
+        <FeedPendingUpdateBanner feedId={feedId} pending={waiting} relatedAlertId={undefined} go={go} />
       )}
 
       <FeedHeldStatusNotice
@@ -404,7 +407,7 @@ export function FeedHeldAlertSection({
         runId={runId}
         statusQuery={statusQuery}
         recordedPending={recordedPending}
-        matchesLive={matchesLive}
+        matchesLive={waiting !== undefined}
       />
 
       <Section
@@ -414,10 +417,10 @@ export function FeedHeldAlertSection({
         }
       >
         <FactList rows={facts} />
-        {!matchesLive && recordedPending && recordedPending.changes.length > 0 && (
+        {!waiting && recordedPending && recordedPending.changes.length > 0 && (
           <TypeChangeSummaryList changes={recordedPending.changes} />
         )}
-        {!matchesLive && recordedPending?.parse && (recordedPending.parse.errors ?? 0) > 0 && (
+        {!waiting && recordedPending?.parse && (recordedPending.parse.errors ?? 0) > 0 && (
           <p className="under">
             Recorded parse errors: {fmt(recordedPending.parse.errors ?? 0)} unreadable
             {recordedPending.parse.rule_lines !== undefined
@@ -1796,20 +1799,18 @@ export function TrafficAlertPolicyActions({
     : "No specific profile was recorded on this alert. Review the affected bundles and profiles below before saving.";
 
   return (
-    <QuickActions>
-      <LivePermanentRule
-        action={action}
-        name={defaultName}
-        literalRule={defaultLiteral}
-        targetChoices={targetChoices}
-        suggestedFeed={suggestedFeed}
-        showUnavailable
-        buttonLabel={isAnswered ? "Block domain" : "Allow permanently"}
-        contextNote={contextNote}
-        log={log}
-        flagged={flagged}
-      />
-    </QuickActions>
+    <LivePermanentRule
+      action={action}
+      name={defaultName}
+      literalRule={defaultLiteral}
+      targetChoices={targetChoices}
+      suggestedFeed={suggestedFeed}
+      showUnavailable
+      buttonLabel={isAnswered ? "Block domain" : "Allow permanently"}
+      contextNote={contextNote}
+      log={log}
+      flagged={flagged}
+    />
   );
 }
 
