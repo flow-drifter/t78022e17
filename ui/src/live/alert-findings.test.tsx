@@ -4,7 +4,7 @@ import openapi from "@/api/openapi.json";
 import type { AlertDetail } from "@/api/types";
 import alertKindsFixture from "@/test/fixtures/alert-kinds.json";
 import { makeQueryClient } from "@/lib/query-client";
-import { mockApi } from "@/test/mock-api";
+import { mockApi, reply } from "@/test/mock-api";
 import { LiveApp } from "./app";
 
 afterEach(cleanup);
@@ -223,6 +223,21 @@ describe("Non-traffic security findings (#1203)", () => {
       "/feed-providers/p-main",
     );
     expect(screen.queryByText("Investigation links")).not.toBeInTheDocument();
+  });
+
+  it("says nothing of a gateway's state while the list of gateways couldn't be read", async () => {
+    const detail = makeDetail({
+      id: 103, kind: "edge_key_mismatch", type: "security", area: "health", severity: "critical", edge: "e-home", title: "Another key",
+      details: { edge: "e-home", claimed_name: "Home gateway", key: "SHA256:abcd", addr: "192.0.2.88" },
+    });
+    mockApi([
+      { method: "GET", path: "/alerts/103", body: detail },
+      { method: "GET", path: "/edges", body: reply(500, { error: { code: "internal", message: "no gateways" } }) },
+    ]);
+    renderLive("/alerts/103");
+    expect(await screen.findByText("Gateway key mismatch")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /^e-home\s*Gateway$/i })).toBeInTheDocument();
+    expect(screen.queryByText(/Gateway · Offline/)).toBeNull();
   });
 
   it("renders ui_auth_failures, feed_redirect_added, edge_key_mismatch, broad_allow, upstream_invalid_spike, and transition_false_allow", async () => {
