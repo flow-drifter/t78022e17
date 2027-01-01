@@ -60,6 +60,7 @@ import type {
   LogRecord,
   ProfileDef,
   PicketRule,
+  SaveResult,
 } from "../src/api/types";
 import type {
   AsyncWaterfall,
@@ -2235,8 +2236,9 @@ export function session(dataSet: DataSet = "basic") {
       }
       return entries.length;
     },
-    addRule(feed: string, text: string) {
-      const saved = api("/feeds/" + feed + "/file/lines", "POST", { lines: [text] }) as { changed: boolean };
+    /** Returns the warnings of the save. */
+    addRule(feed: string, text: string): string[] {
+      const saved = api("/feeds/" + feed + "/file/lines", "POST", { lines: [text] }) as SaveResult;
       if (saved.changed) {
         const rule = investigation.rules.at(-1);
         if (rule?.feed === feed) seen.set(rule, new Date().toISOString());
@@ -2244,6 +2246,7 @@ export function session(dataSet: DataSet = "basic") {
         if (file !== undefined) files.set(feed, appendSource(file, text));
         refreshChecks();
       }
+      return saved.warnings.map((w) => w.message);
     },
     edgeView(id: string) {
       const view = api("/edges/" + id + "/resolved") as ResolvedView;

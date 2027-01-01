@@ -452,8 +452,8 @@ function applyPermanentRule(params: {
   if (latest.rules.some((r) => r.feed === feedId && r.text === line)) {
     throw new Error(`This rule is already in ${current.feed.name}.`);
   }
-  demo.addRule(feedId, line);
-  changed("Rule added to " + current.feed.name);
+  const warnings = demo.addRule(feedId, line);
+  changed([`Rule added to ${current.feed.name}`, ...warnings].join(". "), warnings.length > 0);
 }
 
 function unavailableDestinationReason(
