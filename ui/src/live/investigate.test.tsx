@@ -81,7 +81,7 @@ describe("live query investigations, timelines, expired logs, and coverage (#100
       profile: "family",
       selected: "network_profile",
       assignment: "asgn-99",
-      refusal: null,
+      refusal: "unresolved_identity",
       qname: "bad.evil.example",
       qtype: "A",
       rcode: "NOERROR",
@@ -389,6 +389,7 @@ describe("live query investigations, timelines, expired logs, and coverage (#100
     // Open query inspector: verify recorded context, assignment, un-defanged rule, 410 head explain, DNSSEC, additional records, and window preservation.
     fireEvent.click(screen.getByRole("link", { name: /bad\[\.\]evil\[\.\]example/ }));
     expect(await screen.findByText("asgn-99")).toBeInTheDocument();
+    expect(screen.getByText("Unverified identity")).toBeInTheDocument();
     expect(screen.getByText("Profile changed since this query")).toBeInTheDocument();
     expect(screen.getByText("||evil.example^")).toBeInTheDocument();
     expect(screen.getByText("Additional records (1)")).toBeInTheDocument();
