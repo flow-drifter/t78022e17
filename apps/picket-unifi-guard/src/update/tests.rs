@@ -686,6 +686,11 @@ fn a_further_update_that_fails_early_leaves_the_trial_to_the_self_test() {
     sim.assert_installed("1.0.4");
     let trial = sim.paths.trial().unwrap().unwrap();
     assert_eq!((trial.version.as_str(), trial.phase), ("1.0.4", Phase::Untested));
+    let why = wait(&sim, &sim.paths).unwrap_err().to_string();
+    assert!(
+        why.starts_with("the guard 1.0.5 wasn't kept: ") && why.ends_with("timed out"),
+        "{why}"
+    );
 
     let refuses = Guard {
         refuses: Some("enforce".to_string()),
