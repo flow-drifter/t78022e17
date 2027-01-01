@@ -1759,7 +1759,6 @@ function FeedDeleteSection({
     return ids.some((bid) => affectedBundleIds.has(bid));
   });
   const refsPending = refsQuery.isPending;
-  const refsError = refsQuery.isError && !refsQuery.data;
 
   async function handleDelete() {
     try {
@@ -1770,7 +1769,7 @@ function FeedDeleteSection({
           `removed from ${fmt(affectedBundles.length)} ${affectedBundles.length === 1 ? "bundle" : "bundles"}`,
         );
       }
-      if (affectedProfiles.length > 0) {
+      if (!profilesQuery.isError && affectedProfiles.length > 0) {
         parts.push(
           `${fmt(affectedProfiles.length)} ${affectedProfiles.length === 1 ? "profile" : "profiles"} affected`,
         );
@@ -1785,7 +1784,7 @@ function FeedDeleteSection({
     }
   }
 
-  if (refsError) {
+  if (refsQuery.isError) {
     return (
       <>
         <ReadErrorNote
@@ -1803,7 +1802,9 @@ function FeedDeleteSection({
   const bundleNames = affectedBundles.map((b) => escapeControl(b.name || b.id)).join(", ");
   const bundleNoun = affectedBundles.length === 1 ? "bundle" : "bundles";
   const profileNoun = affectedProfiles.length === 1 ? "profile" : "profiles";
-  const profileSuffix = profilesQuery.data ? ` Affects ${fmt(affectedProfiles.length)} ${profileNoun}.` : "";
+  let profileSuffix = "";
+  if (profilesQuery.isError) profileSuffix = " Could not check affected profiles.";
+  else if (profilesQuery.data) profileSuffix = ` Affects ${fmt(affectedProfiles.length)} ${profileNoun}.`;
 
   return (
     <div className="delete-row">
