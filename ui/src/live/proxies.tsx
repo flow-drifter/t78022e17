@@ -11,7 +11,7 @@ import { PROTOCOLS, isProtocol, protocolLabel } from "@/features/proxies/proxy-e
 import { idFromName, isSlug } from "@/lib/ids";
 import { isIpAddress } from "@/lib/ip";
 import { merge3Together } from "@/lib/merge";
-import { pemProblem } from "@/lib/pem";
+import { holdsPrivateKey, pemProblem, PRIVATE_KEY_DISCARDED } from "@/lib/pem";
 import { secretNameOf, secretReference } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
 import {
@@ -34,6 +34,7 @@ import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../consol
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
 import { Loading, loadingPanels } from "./loading";
+import { copyableList, CopyPanel, copyName, copyNameProblem, DuplicateSection, freeId, useCopySeed } from "./duplicate";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { probeLabel, probeTone } from "./helpers";
@@ -656,6 +657,9 @@ const CORE_REACH_HELP =
 
 export function ProxyForm({
   existing,
+  copy,
+  duplicateProblem,
+  onDuplicate,
   coreRequired = false,
   edgesRequired = false,
   isActive,
@@ -663,6 +667,10 @@ export function ProxyForm({
   onCancel,
 }: Readonly<{
   existing?: ProxyDef;
+  /** What a new proxy starts with, as a copy of another, and all proxies. */
+  copy?: { start: ProxyDef; proxies: readonly ProxyDef[] };
+  duplicateProblem?: string;
+  onDuplicate?: () => void;
   coreRequired?: boolean;
   edgesRequired?: boolean;
   isActive?: () => boolean;
@@ -681,7 +689,7 @@ export function ProxyForm({
     () => ({ coreRequired, edgesRequired }),
     [coreRequired, edgesRequired],
   );
-  const savedDraft = useMemo(() => draftFromProxy(existing, defaultOpts), [existing, defaultOpts]);
+  const savedDraft = useMemo(() => draftFromProxy(copy?.start ?? existing, defaultOpts), [copy?.start, existing, defaultOpts]);
   const [editState, setEditState] = useState<{ base?: ProxyDef; draft: ProxyDraftState } | null>(null);
   const [idEdited, setIdEdited] = useState(false);
   const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
@@ -732,6 +740,10 @@ export function ProxyForm({
   }
 
   function patchDraft(patch: Partial<ProxyDraftState>) {
+    if (holdsPrivateKey(patch.clientCert ?? "")) {
+      setFieldErrors((prev) => ({ ...prev, "authentication.client_certificate": PRIVATE_KEY_DISCARDED }));
+      return;
+    }
     setSaveError("");
     setStaleEntity(null);
     clearFieldErrorsForKeys((Object.keys(patch) as (keyof ProxyDraftState)[]).flatMap((key) => DRAFT_TO_ERROR_KEYS[key]));
@@ -767,8 +779,9 @@ export function ProxyForm({
     setStaleEntity(null);
 
     const validated = validateProxyDraft(draft, { existingId: existing?.id, coreRequired });
-    if (!validated.body) {
-      setFieldErrors(validated.errors);
+    const nameProblem = copy && copyNameProblem("proxy", draft.name, copy.proxies);
+    if (!validated.body || nameProblem) {
+      setFieldErrors(nameProblem ? { ...validated.errors, name: nameProblem } : validated.errors);
       setSaveError("Fix the highlighted fields before saving.");
       return;
     }
@@ -787,7 +800,8 @@ export function ProxyForm({
       setFieldErrors({});
       setSaveError("");
       setStaleEntity(null);
-      notify(isNew ? "Proxy created" : "Proxy saved");
+      if (copy) notify("Proxy duplicated");
+      else notify(isNew ? "Proxy created" : "Proxy saved");
       onSaved?.(validated.body.id);
     } catch (e) {
       if (stillActive()) handleSaveError(e);
@@ -816,7 +830,7 @@ export function ProxyForm({
             const nextName = e.target.value;
             patchDraft({
               name: nextName,
-              ...(isNew && !idEdited ? { id: idFromName(nextName) } : {}),
+              ...(isNew && !idEdited ? { id: freeId(idFromName(nextName), copy?.proxies ?? []) } : {}),
             });
           }}
         />
@@ -957,6 +971,7 @@ export function ProxyForm({
         }
       >
         <Section title="Proxy settings">{fields}</Section>
+        {onDuplicate && <DuplicateSection noun="proxy" dirty={dirty} problem={duplicateProblem} onDuplicate={onDuplicate} />}
       </InlineEdit>
       <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
     </>
@@ -1030,10 +1045,14 @@ function ProxyReachabilityTest({ proxyId }: Readonly<{ proxyId: string }>) {
   );
 }
 
+function copyOfProxy(source: ProxyDef, proxies: readonly ProxyDef[]): ProxyDef {
+  const name = copyName(source, proxies);
+  return { ...source, name, id: freeId(idFromName(name), proxies) };
+}
 
 export function LiveProxyInspector({
   proxyId,
-  tab,
+  tab: routeTab,
   setTab,
   go,
   dismiss,
@@ -1044,12 +1063,17 @@ export function LiveProxyInspector({
   go: Go;
   dismiss: () => void;
 }>) {
+  // Until a copy can start, its settings say what is missing.
+  const tab = routeTab === "Duplicate" ? "Settings" : routeTab;
   const saveName = useRenameEntity("proxies", proxyId);
   const { notify } = useLiveSession();
   const proxiesQuery = useEntities("proxies");
   const openAlertsQuery = useOpenAlerts();
   const refsQuery = useReferences("proxy", proxyId, proxyId !== CREATE_ID);
   const deleteProxy = useDeleteEntity("proxies");
+  const proxy = proxiesQuery.data?.find((p) => p.id === proxyId);
+  const { data: proxies, problem: duplicateProblem } = copyableList(proxiesQuery);
+  const copy = useCopySeed(routeTab === "Duplicate", proxy && proxies ? () => copyOfProxy(proxy, proxies) : undefined);
   if (proxyId === CREATE_ID) {
     return (
       <InspectorShell title="New proxy" dismiss={dismiss}>
@@ -1063,7 +1087,20 @@ export function LiveProxyInspector({
     );
   }
 
-  const proxy = proxiesQuery.data?.find((p) => p.id === proxyId);
+  if (copy) {
+    return (
+      <CopyPanel title="Duplicate proxy" onClose={() => setTab("Settings")}>
+        {(close) => (
+          <ProxyForm
+            copy={{ start: copy, proxies: proxiesQuery.data ?? [] }}
+            onSaved={(id) => go("proxies", id)}
+            onCancel={close}
+          />
+        )}
+      </CopyPanel>
+    );
+  }
+
   const matchingAlerts = alertsForProxy(openAlertsQuery.data ?? [], proxyId);
 
   async function handleDelete() {
@@ -1125,6 +1162,8 @@ export function LiveProxyInspector({
                 <ProxyForm
                   key={proxy.id}
                   existing={proxy}
+                  duplicateProblem={duplicateProblem}
+                  onDuplicate={() => setTab("Duplicate")}
                   onCancel={dismiss}
                 />
                 <LiveDeleteSection

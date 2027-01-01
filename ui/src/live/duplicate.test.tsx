@@ -436,6 +436,69 @@ describe("duplicating a forward zone", () => {
   });
 });
 
+describe("duplicating a proxy", () => {
+  const egress = {
+    id: "egress", name: "Egress", protocol: "https", address: "192.0.2.10:3128",
+    reachable_from: { core: false, edges: ["gw-1"] },
+    authentication: { username: "picket", password_secret: "${secret:key}" },
+    tls_server_name: "proxy.example", trust_store: "roots",
+  };
+  const routes = (proxy: Rec = egress): Route[] => [
+    list("/proxies", [proxy, { id: "egress-copy", name: "Other", address: "192.0.2.11:3128" }]),
+    list("/trust-stores", [{ id: "roots", name: "Roots" }]),
+    list("/secrets", [{ name: "key" }]),
+  ];
+
+  it("copies every setting and refers to the same stored secret", async () => {
+    const api = open("/proxies/egress/settings", "proxies", routes());
+    await duplicate("proxy");
+    const form = within(await panel("Duplicate proxy"));
+    expect(form.getByLabelText("Name")).toHaveValue("Egress copy");
+    expect(form.getByLabelText("ID")).toHaveValue("egress-copy-2");
+    create("Create proxy");
+    expect(await screen.findByText("Proxy duplicated")).toBeInTheDocument();
+    expect(api.posts).toEqual([{ ...egress, id: "egress-copy-2", name: "Egress copy" }]);
+    // Nothing that uses the original is changed, and the copy isn't tested.
+    expect(api.writes()).toHaveLength(1);
+    await waitFor(() => expect(window.location.pathname).toBe("/proxies/egress-copy-2"));
+  });
+
+  it("copies the client certificate of an mTLS tunnel with its key's secret", async () => {
+    const certificate = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+    const relay = { ...egress, protocol: "mtls_tunnel", reachable_from: { core: true, edges: "all" }, authentication: { client_certificate: certificate, client_key_secret: "${secret:key}" } };
+    const api = open("/proxies/egress/duplicate", "proxies", routes(relay));
+    await panel("Duplicate proxy");
+    create("Create proxy");
+    expect(await screen.findByText("Proxy duplicated")).toBeInTheDocument();
+    expect(api.posts).toEqual([{ ...relay, id: "egress-copy-2", name: "Egress copy" }]);
+  });
+
+  it("discards a private key that is pasted with the client certificate", async () => {
+    const certificate = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    const relay = { ...egress, protocol: "mtls_tunnel", authentication: { client_certificate: certificate, client_key_secret: "${secret:key}" } };
+    open("/proxies/egress/duplicate", "proxies", routes(relay));
+    await panel("Duplicate proxy");
+    const field = screen.getByLabelText("Client certificate (PEM)");
+    const key = "-----BEGIN PRIVATE KEY-----\nbm90IGEga2V5\n-----END PRIVATE KEY-----\n";
+    fireEvent.change(field, { target: { value: certificate + key } });
+    expect(field).toHaveValue(certificate);
+    expect(screen.getByText(/That text holds a private key, so it was discarded/)).toBeInTheDocument();
+    fireEvent.change(field, { target: { value: certificate.replace("AAAA", "BBBB") } });
+    expect(screen.queryByText(/private key, so it was discarded/)).toBeNull();
+  });
+
+  it("asks for a password that isn't a stored secret, and refuses a name that is taken", async () => {
+    const api = open("/proxies/egress/duplicate", "proxies", routes({ ...egress, authentication: { username: "picket", password_secret: "<redacted>" } }));
+    const form = within(await panel("Duplicate proxy"));
+    fireEvent.change(form.getByLabelText("Name"), { target: { value: "egress" } });
+    create("Create proxy");
+    expect(await screen.findByText("Select a secret holding the proxy password.")).toBeInTheDocument();
+    expect(screen.getByText("Another proxy has this name.")).toBeInTheDocument();
+    expect(document.body).not.toHaveTextContent("<redacted>");
+    expect(api.writes()).toEqual([]);
+  });
+});
+
 describe("duplicating a profile", () => {
   it("suggests a name and an ID that are free", async () => {
     const kids = { id: "kids", name: "Kids", upstream_group: "cloudflare" };
