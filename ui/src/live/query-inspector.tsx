@@ -690,7 +690,7 @@ function buildQueryContextFacts(
   if (detail.device) rows.push({ label: "Device MAC", value: escapeControl(detail.device) });
   if (detail.device_id) rows.push({ label: "Controller device ID", value: escapeControl(detail.device_id) });
   if (detail.assignment) rows.push({ label: "Assignment ID", value: escapeControl(detail.assignment) });
-  if (detail.refusal) rows.push({ label: "Profile refusal", value: escapeControl(detail.refusal) });
+  if (detail.refusal) rows.push({ label: "Profile refusal", value: escapeControl(assignmentReason(detail.refusal)) });
   if (detail.device_context) {
     rows.push({
       label: "Device context at query time",
