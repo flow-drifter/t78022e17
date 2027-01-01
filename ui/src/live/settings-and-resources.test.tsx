@@ -169,7 +169,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
       },
     ]);
 
-    renderLive("/admin");
+    renderLive("/administration");
     await screen.findByRole("heading", { name: "Administration" });
     expect(await screen.findByText("https://192.0.2.10:7443")).toBeInTheDocument();
     expect(screen.getByText("https://picket.home.arpa:8444")).toBeInTheDocument();
@@ -454,7 +454,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     expect(screen.queryByRole("link", { name: "Download CRT" })).not.toBeInTheDocument();
   });
 
-  it("allows single-label and zone-change rotation on default installs where edge_dns.name is not stored, and opens a secret named 'new' without colliding with /new/secrets", async () => {
+  it("allows single-label and zone-change rotation on default installs where edge_dns.name is not stored, and opens a secret named 'new' without colliding with /secrets/new", async () => {
     mockApi([
       { method: "GET", path: "/identity", pure: true, body: () => baseIdentity() },
       {
@@ -507,8 +507,8 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     expect(screen.getByRole("button", { name: "Review zone rotation" })).toBeEnabled();
     unmount();
 
-    // /secrets/new opens the existing secret named "new" rather than the create form.
-    renderLive("/secrets/new");
+    // /secrets/new/overview opens the existing secret named "new" rather than the create form.
+    renderLive("/secrets/new/overview");
     expect(await screen.findByText("Secret literally named new", { selector: "strong" })).toBeInTheDocument();
     expect(screen.queryByText("New secret", { selector: "strong" })).not.toBeInTheDocument();
   });
@@ -599,7 +599,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
       },
     ]);
 
-    renderLive("/unifi/e-1/settings");
+    renderLive("/unifi-devices/e-1/settings");
     const urlInput = await screen.findByDisplayValue("https://192.168.1.1");
     fireEvent.change(urlInput, { target: { value: "https://192.168.1.2" } });
     fireEvent.click(screen.getByRole("button", { name: "Save controller" }));

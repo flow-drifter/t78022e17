@@ -257,7 +257,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       },
     ]);
 
-    const { qc } = renderLive("/new/gateway");
+    const { qc } = renderLive("/unifi-devices/new");
 
     // Sidebar nav badge shows pending count without creating an alert.
     const unifiNav = await screen.findByRole("link", { name: "UniFi Devices, 2 pending keys" });
@@ -299,7 +299,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     );
     expect(approveCalls).toHaveLength(2);
     expect(approveCalls[1]?.body).toEqual({ name: "Lab Primary" });
-    await waitFor(() => expect(window.location.pathname).toBe("/unifi/e-lab"));
+    await waitFor(() => expect(window.location.pathname).toBe("/unifi-devices/e-lab"));
     await waitFor(() => expect(screen.getByRole("link", { name: "UniFi Devices" })).toBeInTheDocument());
 
     // Never-connected gateway shows Connect to Core with first-report guidance.
@@ -370,7 +370,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       { method: "GET", path: "/unifi/writes", pure: true, body: [] },
     ]);
 
-    renderLive("/unifi/e1/settings");
+    renderLive("/unifi-devices/e1/settings");
     const nameInput = await screen.findByLabelText("Gateway name");
     const keyInput = screen.getByLabelText("Key fingerprint");
     const help = screen.getByRole("button", { name: "Help for Key fingerprint" });
@@ -486,7 +486,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
 
   it("keeps a name and key changed elsewhere when only a setting was edited, without asking about the key", async () => {
     const core = gatewaySettings({ id: "e1", name: "Home gateway", key: FP_A, bundle_budget_mib: 64 });
-    const { qc } = renderLive("/unifi/e1/settings");
+    const { qc } = renderLive("/unifi-devices/e1/settings");
     const nameInput = await screen.findByLabelText("Gateway name");
     fireEvent.change(screen.getByLabelText("Bundles (MiB)"), { target: { value: "128" } });
     // A name and key typed back to their start, or the same key without padding, are not edits.
@@ -514,7 +514,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     core.listAfter = new Promise(() => {});
     let read = () => {};
     core.settingsAfter = new Promise((done) => (read = done));
-    renderLive("/unifi/e1/settings");
+    renderLive("/unifi-devices/e1/settings");
     fireEvent.change(await screen.findByLabelText("Key fingerprint"), { target: { value: FP_B } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Replace key" }));
@@ -532,7 +532,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     const core = gatewaySettings({ id: "e1", name: "Office gateway", key: FP_A });
     let read = () => {};
     core.settingsAfter = new Promise((done) => (read = done));
-    renderLive("/unifi/e1/settings");
+    renderLive("/unifi-devices/e1/settings");
     const name = await screen.findByLabelText("Gateway name");
     fireEvent.change(name, { target: { value: "Attic gateway" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
@@ -549,7 +549,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     const core = gatewaySettings({ id: "e1", name: "Office gateway", key: FP_A });
     core.refuse = true;
     core.listAfter = new Promise(() => {});
-    renderLive("/unifi/e1/settings");
+    renderLive("/unifi-devices/e1/settings");
     const name = await screen.findByLabelText("Gateway name");
     fireEvent.change(name, { target: { value: "Attic gateway" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
@@ -560,7 +560,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
 
   it("takes no edit while a save from the conflict notice runs (#2055)", async () => {
     const core = gatewaySettings({ id: "e1", name: "Home gateway", key: FP_A });
-    renderLive("/unifi/e1/settings");
+    renderLive("/unifi-devices/e1/settings");
     const nameInput = await screen.findByLabelText("Gateway name");
     fireEvent.change(nameInput, { target: { value: "Attic" } });
     core.stored = { ...core.stored, bundle_budget_mib: 128 };
@@ -583,7 +583,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
 
   it("asks about an edited key on overwrite against the key now stored, and keeps a name changed elsewhere", async () => {
     const core = gatewaySettings({ id: "e1", name: "Home gateway", key: FP_A });
-    renderLive("/unifi/e1/settings");
+    renderLive("/unifi-devices/e1/settings");
     fireEvent.change(await screen.findByLabelText("Key fingerprint"), { target: { value: FP_B } });
     core.stored = { ...core.stored, name: "Renamed elsewhere", key: FP_PEND_1_DISPLAY };
     core.revision = "rev-2";
@@ -601,7 +601,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
 
   it("takes a rename back as an edit after someone else saved the drafted name", async () => {
     const core = gatewaySettings({ id: "e1", name: "Home gateway", key: FP_A });
-    const { qc } = renderLive("/unifi/e1/settings");
+    const { qc } = renderLive("/unifi-devices/e1/settings");
     const nameInput = await screen.findByLabelText("Gateway name");
     fireEvent.change(nameInput, { target: { value: "Attic" } });
     core.stored = { ...core.stored, name: "Attic" };
@@ -626,7 +626,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
   it("asks about an edited key against the key it replaces, not one the page read meanwhile", async () => {
     const start = { id: "e1", name: " Home gateway", key: FP_A };
     const core = gatewaySettings(start);
-    const { qc } = renderLive("/unifi/e1/settings");
+    const { qc } = renderLive("/unifi-devices/e1/settings");
     fireEvent.change(await screen.findByLabelText("Key fingerprint"), { target: { value: FP_B } });
     // Removing the space around the stored name is an edit.
     fireEvent.change(screen.getByLabelText("Gateway name"), { target: { value: "Home gateway" } });
@@ -690,7 +690,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       ...UNIFI_PAGE_ROUTES,
     ]);
 
-    renderLive("/unifi/e1/settings");
+    renderLive("/unifi-devices/e1/settings");
     let gwSection = (await screen.findByLabelText("Gateway name")).closest("section") as HTMLElement;
     let nameInput = within(gwSection).getByLabelText("Gateway name");
     let keyInput = within(gwSection).getByLabelText("Key fingerprint");
@@ -826,7 +826,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       ...CONTROLLER_FORM_ROUTES,
     ]);
 
-    renderLive("/unifi/e1/settings");
+    renderLive("/unifi-devices/e1/settings");
     // The controller section shows a loading placeholder under the same heading first: wait for its form.
     let urlInput = await screen.findByLabelText("Console URL");
     let ctlSection = urlInput.closest("section") as HTMLElement;
@@ -963,7 +963,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     const core = controllerSettings();
     const pinA = "a".repeat(64);
     const pinB = "b".repeat(64);
-    renderLive("/unifi/e1/settings");
+    renderLive("/unifi-devices/e1/settings");
     const urlInput = await screen.findByLabelText("Console URL");
     const section = within(urlInput.closest("section") as HTMLElement);
     const pinInput = section.getByLabelText("Certificate SHA-256 pin");
@@ -1022,7 +1022,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
 
   it("forgets a controller edit typed back to what is saved", async () => {
     const core = controllerSettings();
-    const { qc } = renderLive("/unifi/e1/settings");
+    const { qc } = renderLive("/unifi-devices/e1/settings");
     const urlInput = await screen.findByLabelText("Console URL");
     fireEvent.change(urlInput, { target: { value: "https://198.51.100.3" } });
     fireEvent.change(urlInput, { target: { value: "https://198.51.100.2" } });
@@ -1164,7 +1164,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
         { method: "GET", path: "/trust-stores", pure: true, body: { items: [{ id: "ca-1", name: "Private CA" }], next_cursor: null } },
       ]);
 
-      renderLive("/unifi/e1/settings");
+      renderLive("/unifi-devices/e1/settings");
       const gwSection = (await screen.findByLabelText("Gateway name")).closest("section") as HTMLElement;
       const gwName = within(gwSection).getByLabelText("Gateway name");
 
@@ -1376,7 +1376,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       },
     ]);
 
-    const { qc } = renderLive("/unifi/e1/settings");
+    const { qc } = renderLive("/unifi-devices/e1/settings");
     const gwName = await screen.findByLabelText("Gateway name");
 
     // 1. Dirty gateway settings blocks deletion before any DELETE is sent.
@@ -1460,11 +1460,11 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     dialog = await screen.findByRole("dialog");
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete gateway" }));
     expect(await within(dialog).findByText(/Delete failed temporarily/i)).toBeInTheDocument();
-    expect(window.location.pathname).toBe("/unifi/e1/settings");
+    expect(window.location.pathname).toBe("/unifi-devices/e1/settings");
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete gateway" }));
     expect(await screen.findByText("Gateway deleted")).toBeInTheDocument();
-    await waitFor(() => expect(window.location.pathname).toBe("/unifi"));
+    await waitFor(() => expect(window.location.pathname).toBe("/unifi-devices"));
     expect(deletedEdges).toEqual(["e1"]);
 
     const invalidatedKeys = invalidateSpy.mock.calls.map((args) => JSON.stringify(args[0]?.queryKey));
@@ -1573,7 +1573,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       { method: "GET", path: "/unifi/known-devices", body: [] },
       ...routes,
     ]);
-    const missingView = renderLive("/unifi/ghost-edge/settings");
+    const missingView = renderLive("/unifi-devices/ghost-edge/settings");
     const missingInspector = await screen.findByRole("complementary", { name: "Details" });
     expect(await within(missingInspector).findByText(/is not registered on Core/i)).toBeInTheDocument();
     expect(within(missingInspector).queryByLabelText("Gateway name")).not.toBeInTheDocument();
@@ -1587,7 +1587,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
 
     // 2. Existing gateway with unavailable controllers shows error (not blank create form) while gateway settings work.
     mockApi(routes);
-    const e1View = renderLive("/unifi/e1/settings");
+    const e1View = renderLive("/unifi-devices/e1/settings");
     expect(await screen.findByText("Could not load UniFi devices")).toBeInTheDocument();
     const { qc } = e1View;
     const gwName = await screen.findByLabelText("Gateway name");
@@ -1672,7 +1672,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       { method: "GET", path: "/unifi/network-policies", pure: true, body: [] },
       { method: "GET", path: "/unifi/writes", pure: true, body: [] },
     ]);
-    const freshView = renderLive("/unifi/e-fresh/settings");
+    const freshView = renderLive("/unifi-devices/e-fresh/settings");
     const freshGwName = await screen.findByLabelText("Gateway name");
     expect(freshGwName).toHaveValue("Newly added gateway");
     expect(staleEdgeReads).toBeGreaterThanOrEqual(2);
@@ -1773,10 +1773,10 @@ describe("a pending key that is answered while lists are read slowly (#2900)", (
     const never = () => new Promise(() => {});
     // The new gateway isn't taken for another device, which would be looked up there.
     pendingRoutes({ edges: never, devices: never });
-    renderLive("/new/gateway");
+    renderLive("/unifi-devices/new");
     await press(FP_PEND_1_DISPLAY, "Approve gateway");
     expect(await screen.findByText("Gateway approved")).toBeInTheDocument();
-    await waitFor(() => expect(window.location.pathname).toBe("/unifi/e-lab"));
+    await waitFor(() => expect(window.location.pathname).toBe("/unifi-devices/e-lab"));
     const details = await screen.findByRole("complementary", { name: "Details" });
     expect(await within(details).findByText("Never connected")).toBeInTheDocument();
     expect(screen.queryByText("Gateway not found")).not.toBeInTheDocument();
@@ -1784,7 +1784,7 @@ describe("a pending key that is answered while lists are read slowly (#2900)", (
 
   it("removes the card of a dismissed key with the message, before the keys are read again", async () => {
     const api = pendingRoutes({ pending: () => new Promise(() => {}) });
-    renderLive("/new/gateway");
+    renderLive("/unifi-devices/new");
     await press(FP_PEND_2_DISPLAY, "Dismiss");
     expect(await screen.findByText("Pending key dismissed")).toBeInTheDocument();
     expect(screen.queryByText(FP_PEND_2_DISPLAY)).not.toBeInTheDocument();
@@ -1800,7 +1800,7 @@ describe("a pending key that is answered while lists are read slowly (#2900)", (
     });
     const api = pendingRoutes({ edges: () => slow });
     // As one that was added in another session a moment ago.
-    renderLive("/unifi/e-lab");
+    renderLive("/unifi-devices/e-lab");
     expect(await screen.findByText("Never connected")).toBeInTheDocument();
     const reads = (path: string) => api.calls.filter((c) => c.method === "GET" && c.path === path).length;
     // The status and settings are here. Give a loop of reads the time to show.

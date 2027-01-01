@@ -75,7 +75,7 @@ describe("Core can't be reached", () => {
   });
 
   it("says it once in a gateway's inspector, its hidden Settings tab included", async () => {
-    const { core, readAgain } = await renderLive("/unifi/e-cacc845b");
+    const { core, readAgain } = await renderLive("/unifi-devices/e-cacc845b");
     expect(await inspector().findByText("Software")).toBeInTheDocument();
     core.down = true;
     await readAgain();

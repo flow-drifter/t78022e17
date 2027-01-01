@@ -19,7 +19,7 @@ describe("panels with an address", () => {
       { path: "/trust-stores", body: EMPTY },
     ]);
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
-    open("/new/upstreams");
+    open("/upstreams/new");
     const panel = () => screen.findByRole("dialog", { name: "New upstream" });
     fireEvent.click(within(await panel()).getByRole("button", { name: "Close" }));
     await waitFor(() => expect(window.location.pathname).toBe("/upstreams"));
@@ -38,11 +38,11 @@ describe("panels with an address", () => {
 
   it("asks before it drops what was typed into a new bundle", async () => {
     mockApi([{ path: "/bundles", body: EMPTY }, { path: "/bundle-status", body: [] }, { path: "/feeds", body: EMPTY }]);
-    open("/new/bundles");
+    open("/bundles/new");
     const panel = await screen.findByRole("dialog", { name: "New bundle" });
     fireEvent.change(within(panel).getByLabelText("Name"), { target: { value: "Draft" } });
     fireEvent.click(within(panel).getByRole("button", { name: "Close details" }));
     expect(await screen.findByText("Discard unsaved changes?")).toBeInTheDocument();
-    expect(window.location.pathname).toBe("/new/bundles");
+    expect(window.location.pathname).toBe("/bundles/new");
   });
 });

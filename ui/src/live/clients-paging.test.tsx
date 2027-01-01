@@ -32,7 +32,7 @@ it("counts queries from every page, retries only the page that failed, and lists
       },
     }),
   );
-  renderLive("/clients");
+  renderLive("/client-devices");
   await screen.findByText("Could not load query counts");
   expect(rowOf("Office laptop").getByText("7 (0 blocked)")).toBeInTheDocument();
   expect(rowOf("Office printer").getByText("—", { selector: "td:nth-child(7)" })).toBeInTheDocument();
@@ -51,7 +51,7 @@ it("counts queries from every page, retries only the page that failed, and lists
 
 it("says that counts are missing when Core's scan stopped at its limit", async () => {
   mockApi(makeClientRoutes({ clients, seen: () => ({ items: [first], next_cursor: null, total: 1, complete: false }) }));
-  renderLive("/clients");
+  renderLive("/client-devices");
   expect(await screen.findByText("Query counts incomplete")).toBeInTheDocument();
   expect(screen.getByText(/\(1\+ active in/)).toBeInTheDocument();
 });
@@ -66,7 +66,7 @@ it("keeps the clients when the range is outside the retained history, and resets
           : { items: [first], next_cursor: null, total: 1, complete: true },
     }),
   );
-  renderLive("/clients?from=2025-01-01T00:00:00Z&to=2025-01-02T00:00:00Z");
+  renderLive("/client-devices?from=2025-01-01T00:00:00Z&to=2025-01-02T00:00:00Z");
   await screen.findByText("Outside retained history");
   expect(screen.getByRole("link", { name: "Office laptop" })).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Reset to last 24 hours" }));
@@ -101,8 +101,8 @@ function queryRecord(qname: string) {
 }
 
 it.each([
-  { view: "client", path: "/clients/e1%7Cc1/activity" },
-  { view: "gateway", path: "/unifi/e1/activity" },
+  { view: "client", path: "/client-devices/e1%7Cc1/activity" },
+  { view: "gateway", path: "/unifi-devices/e1/activity" },
 ])("a $view's recent queries are the five newest, follow the range, and leave the rest to Queries", async ({ path }) => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   let newest = "first.example";
@@ -171,7 +171,8 @@ it.each([
   const section = within(screen.getByRole("heading", { name: "DNS activity" }).closest("section")!);
   const all = new URL(section.getByRole("link", { name: "View in Queries" }).getAttribute("href")!, window.location.href);
   expect(all.pathname).toBe("/queries");
-  for (const key of ["edge", "device"]) expect(all.searchParams.get(key)).toBe(read.query.get(key));
+  expect(all.searchParams.get("gateway")).toBe(read.query.get("edge"));
+  expect(all.searchParams.get("device")).toBe(read.query.get("device"));
 
   // A decision chosen in the chart above applies to both.
   fireEvent.click(within(screen.getByRole("group", { name: "Filter by decision" })).getByRole("button", { name: /Allowed/ }));
@@ -191,7 +192,7 @@ it("keeps a client's counts while the next window is read", async () => {
       },
     }),
   );
-  renderLive("/clients");
+  renderLive("/client-devices");
   await screen.findByText("7 (0 blocked)");
   const windows = () => new Set(api.calls.filter((c) => c.path === "/devices").map((c) => c.query.get("to"))).size;
   const before = windows();

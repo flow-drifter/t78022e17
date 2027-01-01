@@ -240,12 +240,12 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
     const cabinApLink = screen.getByRole("link", { name: /Cabin AP/i });
     const gatewayLink = screen.getByRole("link", { name: /Office UDM/i });
 
-    expect(officeTabletLink).toHaveAttribute("href", "/clients/cli-e1");
-    expect(cabinTabletLink).toHaveAttribute("href", "/clients/cli-e2");
-    expect(printerLink).toHaveAttribute("href", "/clients/aa:bb:cc:dd:ee:30");
-    expect(officeApLink).toHaveAttribute("href", "/unifi/ap-shared");
-    expect(cabinApLink).toHaveAttribute("href", "/unifi/ap-shared");
-    expect(gatewayLink).toHaveAttribute("href", "/unifi/gw-e1");
+    expect(officeTabletLink).toHaveAttribute("href", "/client-devices/cli-e1");
+    expect(cabinTabletLink).toHaveAttribute("href", "/client-devices/cli-e2");
+    expect(printerLink).toHaveAttribute("href", "/client-devices/aa:bb:cc:dd:ee:30");
+    expect(officeApLink).toHaveAttribute("href", "/unifi-devices/ap-shared");
+    expect(cabinApLink).toHaveAttribute("href", "/unifi-devices/ap-shared");
+    expect(gatewayLink).toHaveAttribute("href", "/unifi-devices/gw-e1");
 
     // 1. Client on e2 (overlapping 192.168.10.20 with e1) opens Cabin Tablet, never Office Tablet or not found.
     fireEvent.click(cabinTabletLink);
@@ -292,22 +292,22 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
 
     // 6. Direct MAC-based URLs resolve strictly within the named gateway and never bleed across gateways,
     // and bare unscoped IDs do not arbitrarily pick across gateways when ambiguous.
-    window.history.pushState(null, "", "/clients/e1%7Caa%3Abb%3Acc%3Add%3Aee%3A10");
+    window.history.pushState(null, "", "/client-devices/e1%7Caa%3Abb%3Acc%3Add%3Aee%3A10");
     window.dispatchEvent(new PopStateEvent("popstate"));
     expect(await screen.findByRole("heading", { name: "Office Tablet" })).toBeInTheDocument();
     expect(screen.getByText("aa:bb:cc:dd:ee:10")).toBeInTheDocument();
 
-    window.history.pushState(null, "", "/clients/e2%7Caa%3Abb%3Acc%3Add%3Aee%3A10");
+    window.history.pushState(null, "", "/client-devices/e2%7Caa%3Abb%3Acc%3Add%3Aee%3A10");
     window.dispatchEvent(new PopStateEvent("popstate"));
     expect(await screen.findByText("UniFi doesn't list this client")).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Office Tablet" })).not.toBeInTheDocument();
 
-    window.history.pushState(null, "", "/unifi/dev%3Ae1%3Abb%3A00%3A00%3A00%3A00%3A01");
+    window.history.pushState(null, "", "/unifi-devices/dev%3Ae1%3Abb%3A00%3A00%3A00%3A00%3A01");
     window.dispatchEvent(new PopStateEvent("popstate"));
     expect(await screen.findByRole("heading", { name: "Office AP" })).toBeInTheDocument();
     expect(screen.getByText("bb:00:00:00:00:01")).toBeInTheDocument();
 
-    window.history.pushState(null, "", "/unifi/dev%3Ae2%3Abb%3A00%3A00%3A00%3A00%3A01");
+    window.history.pushState(null, "", "/unifi-devices/dev%3Ae2%3Abb%3A00%3A00%3A00%3A00%3A01");
     window.dispatchEvent(new PopStateEvent("popstate"));
     expect(await screen.findByText("UniFi device not found")).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Office AP" })).not.toBeInTheDocument();
@@ -334,7 +334,7 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
       { method: "GET", path: "/allow-grants", body: { items: [], next_cursor: null } },
       { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
     ]);
-    const bareView = renderLive("/clients/cli-shared");
+    const bareView = renderLive("/client-devices/cli-shared");
     expect(await screen.findByText("UniFi doesn't list this client")).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Office Tablet" })).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Cabin Tablet" })).not.toBeInTheDocument();
@@ -551,7 +551,7 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
       },
     ]);
 
-    const { qc } = renderLive("/clients/e1%7Ccli-e1");
+    const { qc } = renderLive("/client-devices/e1%7Ccli-e1");
 
     // 1. Loading state: does not claim empty temporary access.
     expect(await screen.findByText("Loading temporary access…")).toBeInTheDocument();
@@ -740,7 +740,7 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
     profView.unmount();
 
     // 2. UniFi device load failure shows error + Retry, not "UniFi device not found".
-    const devView = renderLive("/unifi/dev%3Ae1%3Aap-shared");
+    const devView = renderLive("/unifi-devices/dev%3Ae1%3Aap-shared");
     expect(await screen.findByText("Could not load UniFi device")).toBeInTheDocument();
     expect(screen.queryByText("UniFi device not found")).not.toBeInTheDocument();
     deviceFail = false;
@@ -750,7 +750,7 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
     devView.unmount();
 
     // 3. Client load failure shows error + Retry, and subsequent failed refresh keeps stale client details until Retry.
-    const cliView = renderLive("/clients/e1%7Ccli-e1");
+    const cliView = renderLive("/client-devices/e1%7Ccli-e1");
     expect(await screen.findByText("Could not load client")).toBeInTheDocument();
     expect(screen.queryByText("Client not found")).not.toBeInTheDocument();
     clientFail = false;
@@ -771,7 +771,7 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
     cliView.unmount();
 
     // 4. Gateway temporary allow grants keep stale items on failed refresh and recover on Retry.
-    const edgeView = renderLive("/unifi/e1");
+    const edgeView = renderLive("/unifi-devices/e1");
     expect(await screen.findByText("denied.example")).toBeInTheDocument();
     edgeGrantsMode = "fail";
     await edgeView.qc.invalidateQueries({ queryKey: ["allow-grants"] });

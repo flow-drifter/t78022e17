@@ -172,7 +172,7 @@ describe("Browser integration error/size states and browser_list invalidation (#
       },
     ]);
 
-    renderLive("/browser");
+    renderLive("/browser-integration");
     // Failed builds read must NOT show "Build unavailable"; failed lists read must NOT claim "no browser rules"
     expect(await screen.findByText("Could not load extension builds")).toBeInTheDocument();
     expect(await screen.findByText("Could not load browser lists")).toBeInTheDocument();
@@ -198,7 +198,7 @@ describe("Browser integration error/size states and browser_list invalidation (#
     // Now simulate missing downloads URL on a fresh render: must mention downloads.public_url via API, never Administration
     cleanup();
     downloadsUrl = undefined;
-    renderLive("/browser");
+    renderLive("/browser-integration");
     expect(await screen.findByText("Downloads address unavailable")).toBeInTheDocument();
     expect(await screen.findByText(/download packaged extension builds/i)).toHaveTextContent(/reverse proxy.*Host.*Core accepts.*403/i);
     expect(await screen.findByText(/copy subscription links/i)).toHaveTextContent(/reverse proxy.*Host.*Core accepts.*403/i);
@@ -253,7 +253,7 @@ describe("IDS integration error states (#1276, #1336 #7)", () => {
       },
     ]);
 
-    renderLive("/ids");
+    renderLive("/ids-integration");
     expect(await screen.findByText("Could not load bundles")).toBeInTheDocument();
     expect(screen.queryByText(/Add a Suricata feed to a bundle/i)).not.toBeInTheDocument();
 
@@ -270,7 +270,7 @@ describe("IDS integration error states (#1276, #1336 #7)", () => {
     // Without the statuses, no bundle is known to lack a rules file, and a link still opens its bundle.
     cleanup();
     failStatuses = true;
-    renderLive("/ids");
+    renderLive("/ids-integration");
     expect(await screen.findByText("Could not load bundle statuses")).toBeInTheDocument();
     expect(screen.queryByText(/Add a Suricata feed to a bundle/i)).not.toBeInTheDocument();
     cleanup();
@@ -287,13 +287,13 @@ describe("IDS integration error states (#1276, #1336 #7)", () => {
       { method: "GET", path: "/bundle-status", body: () => [{ bundle: "ids", rules_file: rulesFile }] },
       { method: "GET", path: "/bundles/ids/status", body: () => ({ bundle: "ids", rules_file: rulesFile, compiled_totals: EMPTY_TOTALS }) },
     ]);
-    renderLive("/ids");
+    renderLive("/ids-integration");
     expect(await screen.findByText(/No original Suricata signatures are published/)).toBeInTheDocument();
     expect(screen.queryByText("Original signatures of every feed (.rules)")).not.toBeInTheDocument();
 
     cleanup();
     rulesFile = "/lists/ids.rules";
-    renderLive("/ids");
+    renderLive("/ids-integration");
     expect(await screen.findByText("https://picket.home.arpa:8444/lists/suricata/all.rules")).toBeInTheDocument();
     expect(await screen.findByText("https://picket.home.arpa:8444/lists/ids.rules")).toBeInTheDocument();
   });

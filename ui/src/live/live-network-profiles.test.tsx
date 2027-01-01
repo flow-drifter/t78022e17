@@ -132,7 +132,7 @@ describe("live console #997 and #998 flows", () => {
       },
     ]);
 
-    renderLive("/unifi");
+    renderLive("/unifi-devices");
     expect(await screen.findByText("Home gateway")).toBeInTheDocument();
     expect(await screen.findByText("Hallway AP")).toBeInTheDocument();
     expect(screen.getByText(/1 pending gateway key awaiting approval/i)).toBeInTheDocument();
@@ -352,7 +352,7 @@ describe("live console #997 and #998 flows", () => {
       },
     ]);
 
-    renderLive("/clients");
+    renderLive("/client-devices");
     expect(await screen.findByText("Family tablet")).toBeInTheDocument();
     // The query log has this address, but no client of UniFi has it.
     expect(await screen.findByText(/^Showing 1 client /)).toBeInTheDocument();
@@ -718,7 +718,7 @@ describe("live console #997 and #998 flows", () => {
       { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
     ]);
 
-    renderLive("/clients/e1%7Cc1");
+    renderLive("/client-devices/e1%7Cc1");
     expect(await screen.findByText("No active temporary allows or recent grants.")).toBeInTheDocument();
     expect(screen.queryByText("other-device.example")).not.toBeInTheDocument();
 
@@ -742,12 +742,12 @@ describe("live console #997 and #998 flows", () => {
     expect(await screen.findByText("blocked-name.example")).toBeInTheDocument();
   });
 
-  describe("live gateway creation route and legal edge ID 'new' (#1064)", () => {
+  describe("live gateway creation route and an edge ID 'new' (#1064)", () => {
     afterEach(() => {
       vi.restoreAllMocks();
     });
 
-    it("registers, opens, edits, reloads, and navigates Back with gateway ID 'new' without colliding with /new/unifi", async () => {
+    it("opens, edits, reloads, and navigates Back with gateway ID 'new' of an earlier release without colliding with /unifi-devices/new", async () => {
       const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
       const existingKey = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
       const newKey = "SHA256:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=";
@@ -880,20 +880,20 @@ describe("live console #997 and #998 flows", () => {
       ];
 
       mockApi(routes);
-      const first = renderLive("/unifi");
+      const first = renderLive("/unifi-devices");
       expect(await screen.findByText("Home gateway")).toBeInTheDocument();
 
-      // PendingKeysBanner "Review keys" opens /new/unifi (not /unifi/new).
+      // PendingKeysBanner "Review keys" opens the form.
       fireEvent.click(screen.getByRole("button", { name: "Review keys" }));
-      await waitFor(() => expect(window.location.pathname).toBe("/new/gateway"));
+      await waitFor(() => expect(window.location.pathname).toBe("/unifi-devices/new"));
       let inspector = await screen.findByRole("complementary", { name: "Details" });
       expect(within(inspector).getByText("New gateway", { selector: "strong" })).toBeInTheDocument();
       fireEvent.click(within(inspector).getByRole("button", { name: "Close details" }));
-      await waitFor(() => expect(window.location.pathname).toBe("/unifi"));
+      await waitFor(() => expect(window.location.pathname).toBe("/unifi-devices"));
 
-      // Click "New gateway" -> /new/unifi, register gateway receiving ID "new".
+      // Click "New gateway" -> /unifi-devices/new, register a gateway. Core stands for one of an earlier release, which gave it the ID "new".
       fireEvent.click(screen.getByRole("link", { name: /New gateway/i }));
-      await waitFor(() => expect(window.location.pathname).toBe("/new/gateway"));
+      await waitFor(() => expect(window.location.pathname).toBe("/unifi-devices/new"));
       inspector = await screen.findByRole("complementary", { name: "Details" });
       const registerSection = within(inspector)
         .getByRole("heading", { name: "Register by fingerprint" })
@@ -903,7 +903,7 @@ describe("live console #997 and #998 flows", () => {
       fireEvent.click(within(registerSection).getByRole("button", { name: "Register gateway" }));
 
       expect(await screen.findByText("Gateway registered")).toBeInTheDocument();
-      await waitFor(() => expect(window.location.pathname).toBe("/unifi/new"));
+      await waitFor(() => expect(window.location.pathname).toBe("/unifi-devices/new/overview"));
 
       // Opens saved gateway "new" (Overview tab with Gateway ID "new"), NOT the registration form.
       inspector = await screen.findByRole("complementary", { name: "Details" });
@@ -913,7 +913,7 @@ describe("live console #997 and #998 flows", () => {
 
       // Edit gateway "new" on Settings tab.
       fireEvent.click(within(inspector).getByRole("tab", { name: "Settings" }));
-      await waitFor(() => expect(window.location.pathname).toBe("/unifi/new/settings"));
+      await waitFor(() => expect(window.location.pathname).toBe("/unifi-devices/new/settings"));
       const gwNameInput = await within(inspector).findByLabelText<HTMLInputElement>("Gateway name");
       expect(gwNameInput.value).toBe("New");
       fireEvent.change(gwNameInput, { target: { value: "New Gateway Renamed" } });
@@ -931,31 +931,31 @@ describe("live console #997 and #998 flows", () => {
       // Back goes to the list: the new gateway took the place of its form.
       const gatewaysTable = screen.getByRole("table", { name: "UniFi Devices" });
       const renamedRow = within(gatewaysTable).getByRole("link", { name: "New Gateway Renamed" });
-      expect(renamedRow).toHaveAttribute("href", "/unifi/new/settings");
-      await stepBackTo("/unifi");
+      expect(renamedRow).toHaveAttribute("href", "/unifi-devices/new/settings");
+      await stepBackTo("/unifi-devices");
       await waitFor(() => expect(screen.queryByRole("complementary", { name: "Details" })).not.toBeInTheDocument());
       expect(confirmSpy).not.toHaveBeenCalled();
 
       // Open gateway "new" from list, switch to Home gateway, then press Back to return to saved gateway "new".
       fireEvent.click(renamedRow);
-      await waitFor(() => expect(window.location.pathname).toBe("/unifi/new"));
+      await waitFor(() => expect(window.location.pathname).toBe("/unifi-devices/new/overview"));
       inspector = await screen.findByRole("complementary", { name: "Details" });
       expect(await within(inspector).findByRole("heading", { name: "New Gateway Renamed" })).toBeInTheDocument();
       expect(within(inspector).getByText("Gateway ID").nextElementSibling).toHaveTextContent("new");
 
       fireEvent.click(within(gatewaysTable).getByRole("link", { name: "Home gateway" }));
-      await waitFor(() => expect(window.location.pathname).toBe("/unifi/e1"));
+      await waitFor(() => expect(window.location.pathname).toBe("/unifi-devices/e1"));
       expect(await within(inspector).findByRole("heading", { name: "Home gateway" })).toBeInTheDocument();
 
-      await stepBackTo("/unifi/new");
+      await stepBackTo("/unifi-devices/new/overview");
       inspector = await screen.findByRole("complementary", { name: "Details" });
       expect(await within(inspector).findByRole("heading", { name: "New Gateway Renamed" })).toBeInTheDocument();
       expect(within(inspector).queryByText("Register by fingerprint")).not.toBeInTheDocument();
       first.unmount();
 
-      // Reload at /unifi/new and /unifi/new/settings reopens the saved gateway, not the registration form.
+      // Reload at /unifi-devices/new/overview and /unifi-devices/new/settings reopens the saved gateway, not the registration form.
       mockApi(routes);
-      const reloaded = renderLive("/unifi/new");
+      const reloaded = renderLive("/unifi-devices/new/overview");
       inspector = await screen.findByRole("complementary", { name: "Details" });
       expect(await within(inspector).findByRole("heading", { name: "New Gateway Renamed" })).toBeInTheDocument();
       expect(within(inspector).getByText("Gateway ID").nextElementSibling).toHaveTextContent("new");
@@ -963,7 +963,7 @@ describe("live console #997 and #998 flows", () => {
       reloaded.unmount();
 
       mockApi(routes);
-      const reloadedSettings = renderLive("/unifi/new/settings");
+      const reloadedSettings = renderLive("/unifi-devices/new/settings");
       inspector = await screen.findByRole("complementary", { name: "Details" });
       expect((await within(inspector).findByLabelText<HTMLInputElement>("Gateway name")).value).toBe(
         "New Gateway Renamed",
@@ -971,9 +971,9 @@ describe("live console #997 and #998 flows", () => {
       expect(within(inspector).queryByText("Register by fingerprint")).not.toBeInTheDocument();
       reloadedSettings.unmount();
 
-      // Direct load/reload of /new/unifi opens the registration form even when a gateway with ID "new" exists.
+      // Direct load/reload of /unifi-devices/new opens the registration form even when a gateway with ID "new" exists.
       mockApi(routes);
-      const reloadedCreate = renderLive("/new/gateway");
+      const reloadedCreate = renderLive("/unifi-devices/new");
       inspector = await screen.findByRole("complementary", { name: "Details" });
       expect(await within(inspector).findByText("New gateway", { selector: "strong" })).toBeInTheDocument();
       expect(within(inspector).getByRole("heading", { name: "Register by fingerprint" })).toBeInTheDocument();

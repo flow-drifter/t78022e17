@@ -1150,7 +1150,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
       },
     ]);
 
-    renderLive("/admin");
+    renderLive("/administration");
     const idleInput = await screen.findByLabelText<HTMLInputElement>("Idle timeout");
     fireEvent.change(idleInput, { target: { value: "95m" } });
 
@@ -1210,7 +1210,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
       },
     ]);
 
-    renderLive("/admin");
+    renderLive("/administration");
     await screen.findByRole("heading", { name: "Administration" });
     const stateBeforeLogout = window.history.state as { picketIndex?: number } | null;
     expect(typeof stateBeforeLogout?.picketIndex).toBe("number");
@@ -1627,7 +1627,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
       },
     ]);
 
-    renderLive("/admin");
+    renderLive("/administration");
     await screen.findByRole("heading", { name: "Administration" });
     fireEvent.click(await screen.findByRole("button", { name: "Change password" }));
     const panel = await screen.findByRole("dialog", { name: "Change password" });
@@ -1768,7 +1768,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
       },
     ]);
 
-    renderLive("/admin");
+    renderLive("/administration");
     await screen.findByRole("heading", { name: "Set administrator password" });
 
     fireEvent.change(screen.getByLabelText("Current password"), { target: { value: "init" } });
@@ -1855,7 +1855,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
       value: new URL("http://198.51.100.20:8443/admin"),
     });
     try {
-      renderLive("/admin");
+      renderLive("/administration");
       // Bootstrap 403 shows "Access refused" (not "Unable to reach Picket Core"), and failed Log out stays unconfirmed.
       expect(await screen.findByRole("heading", { name: "Access refused" })).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "Log out" }));

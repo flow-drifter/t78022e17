@@ -65,7 +65,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
       }),
     );
 
-    const view = renderLive("/clients");
+    const view = renderLive("/client-devices");
     expect(await screen.findByRole("link", { name: "Roaming Tablet" })).toBeInTheDocument();
     // The query log has these, but UniFi lists neither as a client.
     expect(screen.queryByText("Cabin Laptop")).not.toBeInTheDocument();
@@ -95,10 +95,10 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     view.unmount();
 
     // Opening a direct /clients/<edge>|<ap-id> link guides to the proper UniFi Devices inspector.
-    const equipView = renderLive("/clients/e1%7Cap-1");
+    const equipView = renderLive("/client-devices/e1%7Cap-1");
     expect(await screen.findByText("Listed under UniFi Devices")).toBeInTheDocument();
     const openEquip = screen.getByRole("link", { name: /Hallway AP.*Open in UniFi Devices/i });
-    expect(openEquip).toHaveAttribute("href", "/unifi/ap-1");
+    expect(openEquip).toHaveAttribute("href", "/unifi-devices/ap-1");
     equipView.unmount();
   });
 
@@ -123,7 +123,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     );
 
     // 1. Observed resolves empty BEFORE controller finishes -> must stay loading, never flash empty!
-    const orderView = renderLive("/clients");
+    const orderView = renderLive("/client-devices");
     seenGate.resolve();
     await waitFor(() => expect(screen.getByText("Loading client devices…")).toBeInTheDocument());
     expect(screen.queryByText("UniFi lists no client devices yet.")).not.toBeInTheDocument();
@@ -139,9 +139,9 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
 
     // 2. A device that UniFi doesn't list has no page of its own. Its queries are found by its address.
     mockApi(makeClientRoutes({ clients: () => [makeClient({ id: "c1", name: "Studio Mac" })] }));
-    const unlistedView = renderLive("/clients/e1%7C192.0.2.88");
+    const unlistedView = renderLive("/client-devices/e1%7C192.0.2.88");
     expect(await screen.findByText("UniFi doesn't list this client")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "View in Queries" })).toHaveAttribute("href", "/queries?edge=e1&source_addr=192.0.2.88");
+    expect(screen.getByRole("link", { name: "View in Queries" })).toHaveAttribute("href", "/queries?gateway=e1&source_addr=192.0.2.88");
     unlistedView.unmount();
 
     // 3. Offline gateway + stale controller snapshot + pending assignment, plus active status with stale data.
@@ -160,7 +160,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
         }),
       }),
     );
-    const statusView = renderLive("/clients/e1%7Cc1");
+    const statusView = renderLive("/client-devices/e1%7Cc1");
     const ov = await findPanel("Overview");
     expect(await within(ov).findByText("Gateway offline")).toBeInTheDocument();
     expect(within(ov).getByText("Stale controller snapshot")).toBeInTheDocument();
@@ -183,7 +183,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
         }),
       }),
     );
-    const activeStaleView = renderLive("/clients/e1%7Cc1");
+    const activeStaleView = renderLive("/client-devices/e1%7Cc1");
     const activeStaleOv = await findPanel("Overview");
     expect(await within(activeStaleOv).findByText("Stale controller snapshot")).toBeInTheDocument();
     expect(within(activeStaleOv).queryByText("Gateway offline")).not.toBeInTheDocument();
@@ -206,7 +206,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
         }),
       }),
     );
-    const large = renderLive("/clients");
+    const large = renderLive("/client-devices");
     expect(await screen.findByText(/1,118 more offline clients than Picket/)).toBeInTheDocument();
     leftOut = [0, 0];
     await large.qc.invalidateQueries({ queryKey: ["unifi", "status"] });
@@ -239,7 +239,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
         ],
       }),
     );
-    renderLive(`/clients/c1/activity?${new URLSearchParams(range).toString()}`);
+    renderLive(`/client-devices/c1/activity?${new URLSearchParams(range).toString()}`);
     const activity = within(await findPanel("Activity"));
     const empty = await activity.findByText("No profile answered the 3 queries in this time range.");
     expect(within(empty.closest("section")!).getByText(/^Since /)).toBeInTheDocument();
@@ -260,7 +260,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
         ],
       }),
     );
-    renderLive("/clients/c1/activity");
+    renderLive("/client-devices/c1/activity");
     const activity = within(await findPanel("Activity"));
     expect(await activity.findByText("Loading profiles used…")).toBeInTheDocument();
     expect(activity.queryByText("No queries in this time range.")).toBeNull();
@@ -315,7 +315,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
       }),
     );
 
-    const actView = renderLive("/clients/e1%7Cc1/activity");
+    const actView = renderLive("/client-devices/e1%7Cc1/activity");
     const actPanel = await findPanel("Activity");
     expect(await within(actPanel).findByText("Profiles used")).toBeInTheDocument();
     expect(await within(actPanel).findByRole("link", { name: /Home.*7 queries/i })).toBeInTheDocument();
@@ -440,7 +440,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     );
 
     // 1. At 0 active allows, pending grant STILL shows in Client Devices table!
-    const zeroActiveView = renderLive("/clients");
+    const zeroActiveView = renderLive("/client-devices");
     const row = (await screen.findByRole("link", { name: "Workstation" })).closest("tr")!;
     expect(within(row).getByText("1 pending")).toBeInTheDocument();
     zeroActiveView.unmount();
@@ -450,7 +450,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     activeList = [dnsAllow, extAllow, unstatedAllow, ipAllow];
     grantsList = [pendingGrant];
     truncateAllows = true;
-    const view = renderLive("/clients/e1%7Cc1");
+    const view = renderLive("/client-devices/e1%7Cc1");
     const ov = await findPanel("Overview");
     expect(await within(ov).findByText("Temporary access results truncated")).toBeInTheDocument();
     expect(within(ov).getByText("docs.example.org")).toBeInTheDocument();
@@ -464,7 +464,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     const unstatedCard = within(ov).getByText("old.example.org").closest<HTMLElement>(".live-card")!;
     const ipCard = within(ov).getByText("198.51.100.10").closest<HTMLElement>(".live-card")!;
     const queryLink = within(dnsCard).getByRole("link", { name: /Open in Queries/i });
-    expect(queryLink.getAttribute("href")).toContain("edge=e1");
+    expect(queryLink.getAttribute("href")).toContain("gateway=e1");
     expect(queryLink.getAttribute("href")).toContain("device=c1");
     expect(queryLink.getAttribute("href")).toContain("qname=docs.example.org");
     expect(queryLink.getAttribute("href")).toContain("match=suffix");
@@ -588,12 +588,12 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     );
 
     // 1. Client table sorting, hostname when aliased, and verified uplink link.
-    const cliView = renderLive("/clients/e1%7Cc1");
+    const cliView = renderLive("/client-devices/e1%7Cc1");
     const ov = await findPanel("Overview");
     expect(await within(ov).findByText("real-host")).toBeInTheDocument();
     expect(within(ov).getByText("Wired · Port 4 (Desk Jack)")).toBeInTheDocument();
     const uplinkLink = within(ov).getByRole("link", { name: /Core Switch.*Uplink switch/i });
-    expect(uplinkLink).toHaveAttribute("href", "/unifi/sw-1");
+    expect(uplinkLink).toHaveAttribute("href", "/unifi-devices/sw-1");
 
     // Sort Client column descending and verify aria-sort updates.
     const clientHeader = screen.getByRole("columnheader", { name: /Client/i });
@@ -603,29 +603,29 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     cliView.unmount();
 
     // 2. UniFi equipment inspector exposes Connected clients linking back to the client.
-    const swView = renderLive("/unifi/dev%3Ae1%3Asw-1");
+    const swView = renderLive("/unifi-devices/dev%3Ae1%3Asw-1");
     expect(await screen.findByText("Connected clients (1)")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Alias Name.*Online · Desk Jack/i })).toHaveAttribute("href", "/clients/c1");
+    expect(screen.getByRole("link", { name: /Alias Name.*Online · Desk Jack/i })).toHaveAttribute("href", "/client-devices/c1");
     swView.unmount();
 
     // 3. Refused temporary allow alert links directly to the verified client device.
     const alertView = renderLive("/alerts/77");
-    expect(await screen.findByRole("link", { name: /Alias Name.*Client device/i })).toHaveAttribute("href", "/clients/c1");
+    expect(await screen.findByRole("link", { name: /Alias Name.*Client device/i })).toHaveAttribute("href", "/client-devices/c1");
     alertView.unmount();
 
-    // 4. Cross-inventory /devices/<id> resolver redirects uniquely, disambiguates collisions without guessing, and scopes with ?edge=.
+    // 4. Cross-inventory /devices/<id> resolver redirects uniquely, disambiguates collisions without guessing, and scopes with ?gateway=.
     const uniqueView = renderLive("/devices/sw-1");
-    await waitFor(() => expect(window.location.pathname).toBe("/unifi/sw-1"));
+    await waitFor(() => expect(window.location.pathname).toBe("/unifi-devices/sw-1"));
     uniqueView.unmount();
 
     const ambigView = renderLive("/devices/shared-id");
     expect(await screen.findByText("Multiple gateways list this device ID")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Office Shared/i })).toHaveAttribute("href", "/clients/shared-id");
-    expect(screen.getByRole("link", { name: /Cabin Shared/i })).toHaveAttribute("href", "/clients/shared-id");
+    expect(screen.getByRole("link", { name: /Office Shared/i })).toHaveAttribute("href", "/client-devices/shared-id");
+    expect(screen.getByRole("link", { name: /Cabin Shared/i })).toHaveAttribute("href", "/client-devices/shared-id");
     ambigView.unmount();
 
-    const scopedView = renderLive("/devices/shared-id?edge=e2");
-    await waitFor(() => expect(window.location.pathname).toBe("/clients/shared-id"));
+    const scopedView = renderLive("/devices/shared-id?gateway=e2");
+    await waitFor(() => expect(window.location.pathname).toBe("/client-devices/shared-id"));
     scopedView.unmount();
   });
 });

@@ -287,7 +287,7 @@ describe("Non-traffic security findings (#1203)", () => {
     expect(await screen.findByText("Repeated UI sign-in failures")).toBeInTheDocument();
     expect(screen.getByText("198.51.100.4")).toBeInTheDocument();
     expect(screen.getByText("10m")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Administration · Password & sessions/i })).toHaveAttribute("href", "/admin");
+    expect(screen.getByRole("link", { name: /Administration · Password & sessions/i })).toHaveAttribute("href", "/administration");
     expect(screen.queryByText("Investigation links")).not.toBeInTheDocument();
 
     cleanup();
@@ -295,7 +295,7 @@ describe("Non-traffic security findings (#1203)", () => {
     expect(await screen.findByText("Gateway key mismatch")).toBeInTheDocument();
     expect(screen.getByText("SHA256:abcd")).toBeInTheDocument();
     expect(screen.getByText("192.0.2.88")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Home gateway.*Gateway · Online/i })).toHaveAttribute("href", "/unifi/e-home");
+    expect(screen.getByRole("link", { name: /Home gateway.*Gateway · Online/i })).toHaveAttribute("href", "/unifi-devices/e-home");
 
     cleanup();
     renderLive("/alerts/104");

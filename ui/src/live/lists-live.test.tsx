@@ -878,7 +878,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     ]);
 
     // 1. Browser integration: verified URLs, ONE HTTP warning, profile lists.
-    const first = renderLive("/browser");
+    const first = renderLive("/browser-integration");
     expect(await screen.findByRole("link", { name: "Download for Brave" })).toHaveAttribute(
       "href",
       "http://picket.home.arpa:8444/browser-extension/picket-0.2.0-brave.zip",

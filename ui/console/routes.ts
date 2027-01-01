@@ -131,6 +131,15 @@ export type ViewState = Partial<Record<ViewKey, string>>;
 /** Pages without records show their view themselves, the others in the inspector. */
 const PAGE_VIEWS = new Set<Page>(["overview", "browser"]);
 
+/** What an address calls a key of the filters or the view, where that isn't its name in code. */
+const ADDRESS_KEYS: Partial<Record<LiveFilterKey | ViewKey, string>> = {
+  edge: "gateway",
+  source: "gateway",
+  parentFrom: "parent_from",
+  parentTo: "parent_to",
+};
+const addressKey = (key: LiveFilterKey | ViewKey) => ADDRESS_KEYS[key] ?? key;
+
 export function viewKeys(page: Page, id: string | undefined, tab = "Overview"): readonly ViewKey[] {
   if (!id && !PAGE_VIEWS.has(page)) return [];
   return (VIEW_KEYS as Partial<Record<Page, Partial<Record<string, readonly ViewKey[]>>>>)[page]?.[tab] ?? [];
@@ -138,7 +147,7 @@ export function viewKeys(page: Page, id: string | undefined, tab = "Overview"): 
 
 export function readView(params: URLSearchParams, keys: readonly ViewKey[]): ViewState | undefined {
   const found = keys.flatMap((key) => {
-    const value = params.get(key);
+    const value = params.get(addressKey(key));
     return value ? [[key, value]] : [];
   });
   return found.length > 0 ? (Object.fromEntries(found) as ViewState) : undefined;
@@ -147,7 +156,7 @@ export function readView(params: URLSearchParams, keys: readonly ViewKey[]): Vie
 export function writeView(params: URLSearchParams, keys: readonly ViewKey[], view: ViewState | undefined) {
   for (const key of keys) {
     const value = view?.[key];
-    if (value) params.set(key, value);
+    if (value) params.set(addressKey(key), value);
   }
 }
 
@@ -287,22 +296,24 @@ export const TIME_SCOPED_PAGES = new Set<Page>(["overview", "health", "unifi", "
 
 /** Pages whose address says more than their short name in code. */
 const PAGE_PATHS: Partial<Record<Page, string>> = {
+  clients: "client-devices",
+  unifi: "unifi-devices",
   providers: "feed-providers",
   lookups: "lookup-providers",
+  browser: "browser-integration",
+  ids: "ids-integration",
   groups: "upstream-groups",
   zones: "forward-zones",
   stores: "trust-stores",
   queues: "sqs-queues",
   ca: "lan-ca",
   health: "status",
+  admin: "administration",
 };
 const pagePath = (page: Page) => PAGE_PATHS[page] ?? page;
 const PAGE_BY_PATH = new Map((Object.keys(pages) as Page[]).map((page) => [pagePath(page), page]));
 
-/** What `/new/<path>` creates. On UniFi Devices that is a gateway. */
-const createPath = (page: Page) => (page === "unifi" ? "gateway" : pagePath(page));
-
-/** Reserved route sentinel for `/new/<path>` creation routes (cannot collide with valid Core slugs). */
+/** The id of a route that adds a record, at `/<list>/new`. No record can have it. */
 export const CREATE_ID = "$new";
 
 export type DiagSourceRef = { kind: "core"; id: "core" } | { kind: "edge"; id: string };
@@ -353,25 +364,35 @@ export function cleanLiveFilters(raw?: LiveFilters): LiveFilters | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+/** Pages whose address says what they show in its query, as they have no records of their own. */
+const CHOICE_KEYS: Partial<Record<Page, LiveFilterKey>> = { diagnostics: "edge", ids: "bundle" };
+
+/** What the address calls the keys that the page or its view uses itself. No filter is read from them. */
+export function ownKeys(page: Page, view: readonly ViewKey[]): ReadonlySet<string> {
+  const choice = CHOICE_KEYS[page];
+  return new Set([...view, ...(choice ? [choice] : [])].map(addressKey));
+}
+
 function isRangeFilterKey(key: LiveFilterKey): boolean {
   return key === "window" || key === "from" || key === "to";
 }
 
-/** The filters that an address of the page can hold, except for those that its view uses itself. */
+/** The filters that an address of the page can hold, except for those that the page or its view uses itself. */
 function filterKeys(page: Page, view: readonly ViewKey[]): LiveFilterKey[] {
   const timeScoped = TIME_SCOPED_PAGES.has(page);
+  const own = ownKeys(page, view);
   return LIVE_FILTER_KEYS.filter(
     (key) =>
       !(timeScoped && isRangeFilterKey(key)) &&
       (FILTER_PAGES[key]?.includes(page) ?? true) &&
-      !(view as readonly string[]).includes(key),
+      !own.has(addressKey(key)),
   );
 }
 
 function readLiveFilters(params: URLSearchParams, keys: readonly LiveFilterKey[]): LiveFilters | undefined {
   const filters: LiveFilters = {};
   for (const key of keys) {
-    const value = params.get(key);
+    const value = params.get(addressKey(key));
     if (value) filters[key] = value;
   }
   return Object.keys(filters).length > 0 ? filters : undefined;
@@ -411,7 +432,7 @@ export const LIVE_CREATE_PAGES: ReadonlySet<Page> = new Set<Page>([
   "plugins",
 ]);
 
-/** What opens over a list in a panel at `/new/<path>`, or `/new/<path>/<kind>` for anything but a new record. */
+/** What opens over a list in a panel, at `/<list>/new` or `/<list>/import`. */
 export type PanelKind = "New" | "Import";
 export const PANEL_PAGES: Partial<Record<Page, readonly PanelKind[]>> = {
   bundles: ["New"],
@@ -441,71 +462,116 @@ function routeQueryState(
   };
 }
 
-function liveRouteField(
-  page: Page,
-  second?: string,
-  third?: string,
-  fourth?: string,
-): { id?: string; tab?: string; field?: string; copy?: string } {
-  if (LIVE_STANDALONE_FIELD_PAGES.has(page)) {
-    return { id: undefined, tab: undefined, field: second };
-  }
-  if (page === "settings") {
-    return { id: second, tab: undefined, field: third };
-  }
-  if (page === "diagnostics" && second === "gateways" && third) {
-    return { id: diagEdgeRouteId(third), tab: undefined, field: undefined };
-  }
+/** What an address says besides its search, filters and view. The console and its demo share it. */
+export type RoutePath = { page: Page; id?: string; tab?: string; field?: string; copy?: string };
+
+/** The panel that adds a record to the page's list. Core gives no new record the id `new`, nor a feed `import`. */
+function panelAt(page: Page, name: string | undefined): PanelKind | undefined {
+  if (!LIVE_CREATE_PAGES.has(page)) return undefined;
+  return name === "new" ? "New" : PANEL_PAGES[page]?.find((kind) => kind.toLowerCase() === name);
+}
+
+/** What a page of `CHOICE_KEYS` shows, by its address. */
+function readChoice(page: Page, key: LiveFilterKey, params: URLSearchParams): RoutePath {
+  const chosen = params.get(addressKey(key)) || undefined;
+  return { page, id: chosen && page === "diagnostics" ? diagEdgeRouteId(chosen) : chosen };
+}
+
+/** Undefined when no page has the address. */
+export function readPath(pathname: string, params: URLSearchParams): RoutePath | undefined {
+  const segments = trimSlashes(pathname).split("/").map(decodeSegment);
+  const [first, second, third, fourth] = segments;
+  const page = first ? PAGE_BY_PATH.get(first) : "overview";
+  if (!page) return undefined;
+  const choice = CHOICE_KEYS[page];
+  if (choice) return second ? undefined : readChoice(page, choice, params);
+  const panel = segments.length === 2 ? panelAt(page, second) : undefined;
+  if (panel) return { page, id: CREATE_ID, tab: panel === "New" ? undefined : panel };
+  if (LIVE_STANDALONE_FIELD_PAGES.has(page)) return { page, field: second };
+  if (page === "settings") return { page, id: second, field: third };
+  return recordPath(page, second, third, fourth);
+}
+
+function recordPath(page: Page, id?: string, mode?: string, detail?: string): RoutePath {
   return {
-    id: second,
-    tab: third ? routeModes.get(third) : undefined,
-    field: third === "settings" ? fourth : undefined,
-    copy: page === "alerts" && third === "evidence" ? fourth : undefined,
+    page,
+    id,
+    tab: mode ? routeModes.get(mode) : undefined,
+    field: mode === "settings" ? detail : undefined,
+    copy: page === "alerts" && mode === "evidence" ? detail : undefined,
   };
 }
 
-/** The page and panel that `/new/<path>` or `/new/<path>/<kind>` opens. */
-function createdAt(segments: readonly string[], path: string | undefined, kind: string | undefined) {
-  const page = [...LIVE_CREATE_PAGES].find((p) => createPath(p) === path);
-  if (!page || segments.length === 2) return page && { page, tab: undefined };
-  const tab = PANEL_PAGES[page]?.find((k) => k !== "New" && k.toLowerCase() === kind);
-  return tab && segments.length === 3 ? { page, tab } : undefined;
+/** The pages that 1.0.5 had at another path. `currentAddress` and `currentPath` read only its addresses. */
+// until-floor: 1.0.6
+const OLD_PATHS = new Map<string | undefined, string>([
+  ["clients", "client-devices"],
+  ["unifi", "unifi-devices"],
+  ["ids", "ids-integration"],
+  ["admin", "administration"],
+  // This one stays: every browser extension opens it.
+  ["browser", "browser-integration"],
+]);
+
+/** The path of an address of 1.0.5 today. It moves what is in the query now. */
+function currentPath(segments: string[], params: URLSearchParams): string[] {
+  const [first, second, third] = segments;
+  if (first === "new") {
+    const list = second === "gateway" ? "unifi-devices" : second;
+    const page = list && PAGE_BY_PATH.get(list);
+    const name = third ?? "new";
+    return page && segments.length <= 3 && panelAt(page, name) ? [list, name] : segments;
+  }
+  if (first === "diagnostics" && second === "core") return [first];
+  if (first === "diagnostics" && second === "gateways" && third) {
+    params.set("gateway", decodeSegment(third) ?? third);
+    return [first];
+  }
+  if (first === "ids" && second) {
+    params.set("bundle", decodeSegment(second) ?? second);
+    return ["ids-integration"];
+  }
+  const path = OLD_PATHS.get(first);
+  return path ? [path, ...segments.slice(1)] : segments;
+}
+
+/** An address of 1.0.5 as it is today, and any other one as it is. */
+export function currentAddress({ pathname, search }: Pick<Location, "pathname" | "search">): Pick<Location, "pathname" | "search"> {
+  const params = new URLSearchParams(search);
+  const old = trimSlashes(pathname).split("/");
+  const path = currentPath(old, params);
+  const oldKeys = Object.entries(ADDRESS_KEYS).filter(([key]) => params.has(key));
+  for (const [key, name] of oldKeys) {
+    if (!params.has(name)) params.set(name, params.get(key) ?? "");
+    params.delete(key);
+  }
+  if (path === old && oldKeys.length === 0) return { pathname, search };
+  return { pathname: "/" + path.join("/"), search: queryOf(params) };
 }
 
 export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = window.location): LiveRoute {
-  const rawPath = trimSlashes(loc.pathname);
-  const rawQuery = loc.search.startsWith("?") ? loc.search.slice(1) : loc.search;
-  const params = new URLSearchParams(rawQuery);
+  const address = currentAddress(loc);
+  const rawPath = trimSlashes(address.pathname);
+  const params = new URLSearchParams(address.search);
   const search = params.get("q") ?? "";
-  if (!rawPath) {
-    return { page: "overview", search, ...routeQueryState("overview", params) };
-  }
 
-  const segments = rawPath.split("/");
-  const [firstRaw = "", secondRaw, thirdRaw, fourthRaw] = segments;
-  const first = decodeSegment(firstRaw) ?? "";
-  const second = decodeSegment(secondRaw);
-  const third = decodeSegment(thirdRaw);
-  const fourth = decodeSegment(fourthRaw);
-
-  const created = first === "new" && createdAt(segments, second, third);
-  if (created) return { ...created, id: CREATE_ID, search, ...routeQueryState(created.page, params) };
-
-  if (segments.length === 2 && first === "devices" && second) {
+  const [first, device, ...rest] = rawPath.split("/");
+  if (first === "devices" && device && rest.length === 0) {
     return {
       page: "clients",
-      deviceResolveId: second,
+      deviceResolveId: decodeSegment(device),
       search,
       ...routeQueryState("clients", params),
     };
   }
 
-  const page = PAGE_BY_PATH.get(first);
-  if (!page) {
+  const path = readPath(rawPath, params);
+  // Only a profile can be copied.
+  if (!path || (path.tab === "Duplicate" && path.page !== "profiles")) {
     const range = parseRangeSearchOptional(params);
     return { page: "overview", search, ...(range ? { range } : {}), notFound: "/" + rawPath };
   }
-  const { id, tab, field, copy: pathCopy } = liveRouteField(page, second, third, fourth);
+  const { page, id, tab, field, copy: pathCopy } = path;
   const closed = page === "alerts" && tab === "Recorded evidence" && params.get("copy") === "none";
   const copy = pathCopy ?? (closed ? null : undefined);
   return {
@@ -529,21 +595,38 @@ function addressFilters(page: Page, filters: LiveFilters | undefined): LiveFilte
 function liveQueryString({ page, id, tab, search, filters, range, view }: LiveRoute, closed: boolean): string {
   const params = new URLSearchParams();
   const keys = viewKeys(page, id, tab);
+  writeChoice(params, page, id);
   if (search) params.set("q", search);
   if (closed) params.set("copy", "none");
   const shown = addressFilters(page, filters);
   for (const key of filterKeys(page, keys)) {
     const value = shown?.[key];
-    if (value) params.set(key, value);
+    if (value) params.set(addressKey(key), value);
   }
   writeView(params, keys, view);
   if (TIME_SCOPED_PAGES.has(page) && range) writeRangeSearch(params, range);
-  const qs = readable(params.toString());
-  return qs ? "?" + qs : "";
+  return queryOf(params);
 }
 
 /** What an address leaves readable that needs no encoding there. */
 const readable = (encoded: string) => encoded.replaceAll("%3A", ":").replaceAll("%2C", ",");
+
+function queryOf(params: URLSearchParams): string {
+  const query = readable(params.toString());
+  return query ? "?" + query : "";
+}
+
+/** Writes what a page of `CHOICE_KEYS` shows. Diagnostics shows Core's log without a choice. */
+export function writeChoice(params: URLSearchParams, page: Page, id: string | undefined) {
+  const choice = CHOICE_KEYS[page];
+  const chosen = page === "diagnostics" ? gatewayOf(id) : id;
+  if (choice && chosen) params.set(addressKey(choice), chosen);
+}
+
+function gatewayOf(source: string | undefined): string | undefined {
+  const { kind, id } = parseDiagSourceId(source);
+  return kind === "edge" ? id : undefined;
+}
 
 /**
  * Clients, UniFi devices and networks are known by their gateway and an ID. The ID says enough in an
@@ -566,21 +649,21 @@ function liveFourthSegment(
   return undefined;
 }
 
-function livePathSegments(
-  page: Page,
-  id: string | undefined,
-  tab: string | undefined,
-  field: string | undefined,
-  copy: string | undefined,
-): (string | undefined)[] {
+function pathSegments({ page, id, tab, field, copy }: RoutePath): (string | undefined)[] {
   const path = pagePath(page);
+  if (CHOICE_KEYS[page]) return [path];
+  if (id === CREATE_ID && LIVE_CREATE_PAGES.has(page)) return [path, tab?.toLowerCase() ?? "new"];
   if (LIVE_STANDALONE_FIELD_PAGES.has(page)) return [path, field];
   if (page === "settings") return [path, id, field];
-  if (page === "diagnostics" && id?.startsWith(DIAG_EDGE_PREFIX)) {
-    return [path, "gateways", id.slice(DIAG_EDGE_PREFIX.length)];
-  }
-  const mode = tab ? tabPaths.get(tab) : undefined;
+  // `/<list>/new` adds a record. One of 1.0.5 can have that id, and a plugin can.
+  const mode = tabPaths.get(tab ?? "") ?? (id === "new" ? "overview" : undefined);
   return [path, id, mode, liveFourthSegment(page, mode, field, copy)];
+}
+
+/** The path of a route, with its id as it is. */
+export function writePath(route: RoutePath): string {
+  const parts = pathSegments(route).filter((s): s is string => Boolean(s));
+  return "/" + parts.map((segment) => readable(encodeURIComponent(segment))).join("/");
 }
 
 export function livePathOf(route: LiveRoute): string {
@@ -590,13 +673,7 @@ export function livePathOf(route: LiveRoute): string {
   if (deviceResolveId) {
     return `/devices/${encodeURIComponent(deviceResolveId)}` + query;
   }
-  if (id === CREATE_ID && LIVE_CREATE_PAGES.has(page)) {
-    return `/new/${createPath(page)}${tab ? "/" + tab.toLowerCase() : ""}` + query;
-  }
-  const parts = livePathSegments(page, id, tab, field, copy ?? undefined)
-    .filter((s): s is string => Boolean(s))
-    .map((segment, i) => readable(encodeURIComponent(i === 1 && segment === id ? addressId(page, segment) : segment)));
-  return "/" + parts.join("/") + query;
+  return writePath({ page, id: id && addressId(page, id), tab, field, copy: copy ?? undefined }) + query;
 }
 
 export function navigationIndex(state: unknown): number | undefined {

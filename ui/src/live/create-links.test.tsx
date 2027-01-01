@@ -14,13 +14,13 @@ function renderLive(path: string) {
 }
 
 const CREATE_LINKS = [
-  ["/unifi", "New gateway", "/new/gateway"],
-  ["/profiles", "New profile", "/new/profiles"],
-  ["/forward-zones", "New forward zone", "/new/forward-zones"],
-  ["/proxies", "New proxy", "/new/proxies"],
-  ["/sqs-queues", "New SQS queue", "/new/sqs-queues"],
-  ["/secrets", "New secret", "/new/secrets"],
-  ["/trust-stores", "New trust store", "/new/trust-stores"],
+  ["/unifi-devices", "New gateway", "/unifi-devices/new"],
+  ["/profiles", "New profile", "/profiles/new"],
+  ["/forward-zones", "New forward zone", "/forward-zones/new"],
+  ["/proxies", "New proxy", "/proxies/new"],
+  ["/sqs-queues", "New SQS queue", "/sqs-queues/new"],
+  ["/secrets", "New secret", "/secrets/new"],
+  ["/trust-stores", "New trust store", "/trust-stores/new"],
 ] as const;
 
 const details = () => screen.queryByRole("complementary", { name: "Details" });
@@ -78,9 +78,9 @@ describe("live New header links", () => {
     mockApi([{ path: "/plugins", body: { items: [], max_size: 1 } }]);
     renderLive("/plugins?window=1h");
     const link = await screen.findByRole("link", { name: "Upload plugin" });
-    expect(link).toHaveAttribute("href", "/new/plugins?window=1h");
+    expect(link).toHaveAttribute("href", "/plugins/new?window=1h");
     fireEvent.click(link);
-    await waitFor(() => expect(window.location.pathname).toBe("/new/plugins"));
+    await waitFor(() => expect(window.location.pathname).toBe("/plugins/new"));
     expect(window.location.search).toBe("?window=1h");
   });
 
@@ -107,7 +107,7 @@ describe("live New header links", () => {
 
     fireEvent.click(link);
     fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: /Discard/i }));
-    await waitFor(() => expect(window.location.pathname).toBe("/new/profiles"));
+    await waitFor(() => expect(window.location.pathname).toBe("/profiles/new"));
     expect(await screen.findByLabelText<HTMLInputElement>("Profile name")).toHaveValue("");
   });
 });

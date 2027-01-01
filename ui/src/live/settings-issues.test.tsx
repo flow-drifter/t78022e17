@@ -133,7 +133,7 @@ describe("LiveSettingsPage configuration issues banner", () => {
     // Known entities and settings sections map to console links.
     expect(within(note).getByRole("link", { name: /Profile kids/ })).toHaveAttribute("href", "/profiles/kids");
     expect(within(note).getByRole("link", { name: /Proxy corp-proxy/ })).toHaveAttribute("href", "/proxies/corp-proxy");
-    expect(within(note).getByRole("link", { name: /Settings web\.port/ })).toHaveAttribute("href", "/admin");
+    expect(within(note).getByRole("link", { name: /Settings web\.port/ })).toHaveAttribute("href", "/administration");
     expect(within(note).getByRole("link", { name: /Settings lanca\.zones/ })).toHaveAttribute("href", "/lan-ca");
     expect(within(note).getByRole("link", { name: /Settings dnssec\.group/ })).toHaveAttribute(
       "href",
@@ -225,7 +225,7 @@ describe("LiveSettingsPage configuration issues banner", () => {
     fail = false;
     fireEvent.click(within(errNote).getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("Configuration issues")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Gateway gw-1/ })).toHaveAttribute("href", "/unifi/gw-1");
+    expect(screen.getByRole("link", { name: /Gateway gw-1/ })).toHaveAttribute("href", "/unifi-devices/gw-1");
   });
 
   it("links bare dnssec and safety_checks settings issues and caps long lists", async () => {

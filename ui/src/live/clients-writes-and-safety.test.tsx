@@ -21,7 +21,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     const status = makeEdgeStatus();
     const clients = [makeClient()];
     const api = mockApi(makeClientRoutes({ clients: () => clients, status: () => ({ edges: [status] }) }));
-    const { qc } = renderLive("/clients");
+    const { qc } = renderLive("/client-devices");
     await screen.findByRole("link", { name: "Desk Laptop" });
     openSocket();
     await waitFor(() => expect(qc.isFetching()).toBe(0));
@@ -38,7 +38,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     clients.push(makeClient({ id: "c2", name: "New tablet", mac: "02:00:00:00:02:02" }));
     status.last_complete_read!.read_id = "r2";
     heartbeat();
-    expect(await screen.findByRole("link", { name: "New tablet" })).toHaveAttribute("href", "/clients/c2");
+    expect(await screen.findByRole("link", { name: "New tablet" })).toHaveAttribute("href", "/client-devices/c2");
     expect(reads("/unifi/clients")).toBe(before + 1);
   });
 
@@ -81,7 +81,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
       }),
     );
 
-    const first = renderLive("/clients/e1%7Cc1/settings");
+    const first = renderLive("/client-devices/e1%7Cc1/settings");
     const settings = await findPanel("Settings");
     const aliasInput = await within(settings).findByLabelText("Client name");
     expect(aliasInput).toHaveValue("Studio Laptop");
@@ -171,7 +171,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     // Remounting with already-confirmed historical receipts does NOT trigger repeated client inventory refreshes.
     first.unmount();
     const readsAtRemount = api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/clients").length;
-    const second = renderLive("/clients/e1%7Cc1/settings");
+    const second = renderLive("/client-devices/e1%7Cc1/settings");
     const secondSettings = await findPanel("Settings");
     expect(await within(secondSettings).findByLabelText("Client name")).toHaveValue("Studio Laptop");
     await waitFor(() =>
@@ -194,7 +194,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     second.unmount();
 
     // Second client on another gateway (e2) remains completely unaffected.
-    const otherGw = renderLive("/clients/e2%7Cc2/settings");
+    const otherGw = renderLive("/client-devices/e2%7Cc2/settings");
     const otherSettings = await findPanel("Settings");
     expect(await within(otherSettings).findByLabelText("Client name")).toHaveValue("Cabin Phone");
     otherGw.unmount();
@@ -233,7 +233,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
       }),
     );
 
-    const view = renderLive("/clients/e1%7Cc1/settings");
+    const view = renderLive("/client-devices/e1%7Cc1/settings");
     const settings = await findPanel("Settings");
 
     // 1. Failed /unifi/writes blocks both Rename and Profile Assignment with Retry while read-only Overview stays usable.
@@ -436,7 +436,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
 
     // 1. Table shows named-only access without discarding it, shows each effective profile once with readable names,
     // and shows conflict without rendering "None" on refused named access.
-    const namedView = renderLive("/clients/e1%7Cc-named");
+    const namedView = renderLive("/client-devices/e1%7Cc-named");
     const namedRow = (await screen.findByRole("link", { name: "Named Only Tablet" })).closest("tr")!;
     expect(within(namedRow).getByText("Kids").closest("td")).toHaveTextContent(/^Kids$/);
     const inheritRow = screen.getByRole("link", { name: "Living Room TV" }).closest("tr")!;
@@ -446,14 +446,14 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     expect(within(ov).getByRole("link", { name: "Kids" })).toBeInTheDocument();
     namedView.unmount();
 
-    const conflictView = renderLive("/clients/e1%7Cc-conflict");
+    const conflictView = renderLive("/client-devices/e1%7Cc-conflict");
     const conflictOv = await findPanel("Overview");
     expect(await within(conflictOv).findByText("Conflicting default profiles")).toBeInTheDocument();
     expect(within(conflictOv).getByText(/Refused — Several profiles of its own/)).toBeInTheDocument();
     conflictView.unmount();
 
     // 2. Settings starts with the name, as on other resources, then shows what comes from the network.
-    const inheritView = renderLive("/clients/e1%7Cc-inherit/settings");
+    const inheritView = renderLive("/client-devices/e1%7Cc-inherit/settings");
     const settings = await findPanel("Settings");
     const defaultProfile = () => within(settings).getByRole("combobox", { name: "Default profile" });
     await waitFor(() => expect(within(defaultProfile()).getByText("Home")).toHaveClass("profile"));

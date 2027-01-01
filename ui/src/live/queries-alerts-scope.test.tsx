@@ -345,16 +345,16 @@ describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering
     fireEvent.keyDown(slider, { key: "ArrowRight", shiftKey: true });
     fireEvent.keyDown(slider, { key: "Enter" });
 
-    await waitFor(() => expect(shownFilters().get("parentFrom")).toBe("2026-11-23T20:00:00Z"));
+    await waitFor(() => expect(shownFilters().get("parent_from")).toBe("2026-11-23T20:00:00Z"));
     const zoomedParams = shownFilters();
-    expect(zoomedParams.get("parentTo")).toBe("2026-11-24T02:00:00Z");
+    expect(zoomedParams.get("parent_to")).toBe("2026-11-24T02:00:00Z");
     expect(zoomedParams.get("from")).toBe("2026-11-23T20:00:00Z");
     expect(zoomedParams.get("to")).toBe("2026-11-23T23:00:00Z");
     expect(screen.getByRole("button", { name: "Reset zoom" })).toBeInTheDocument();
 
     // Reset zoom restores the parent window and clears parentFrom/parentTo.
     fireEvent.click(screen.getByRole("button", { name: "Reset zoom" }));
-    await waitFor(() => expect(shownFilters().get("parentFrom")).toBeNull());
+    await waitFor(() => expect(shownFilters().get("parent_from")).toBeNull());
     expect(shownFilters().get("from")).toBe("2026-11-23T20:00:00Z");
     expect(shownFilters().get("to")).toBe("2026-11-24T02:00:00Z");
     expect(shownFilters().get("window")).toBe("6h");
@@ -363,7 +363,7 @@ describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering
     window.history.replaceState(
       { picketIndex: 1 },
       "",
-      "/queries?window=6h&from=2026-11-23T20%3A00%3A00Z&to=2026-11-23T23%3A00%3A00Z&parentFrom=2026-11-23T20%3A00%3A00Z&parentTo=2026-11-24T02%3A00%3A00Z",
+      "/queries?window=6h&from=2026-11-23T20%3A00%3A00Z&to=2026-11-23T23%3A00%3A00Z&parent_from=2026-11-23T20%3A00%3A00Z&parent_to=2026-11-24T02%3A00%3A00Z",
     );
     act(() => {
       window.dispatchEvent(new PopStateEvent("popstate", { state: { picketIndex: 1 } }));
@@ -404,7 +404,7 @@ describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering
     );
 
     renderLive(
-      "/queries?from=2026-11-24T00:00:00Z&to=2026-11-24T02:00:00Z&edge=e-home&source_addr=192.0.2.15&bundle=block-common&qname=direct.example&match=exact&exclude_device=dev-gw",
+      "/queries?from=2026-11-24T00:00:00Z&to=2026-11-24T02:00:00Z&gateway=e-home&source_addr=192.0.2.15&bundle=block-common&qname=direct.example&match=exact&exclude_device=dev-gw",
     );
     await screen.findByText("direct.example");
 
@@ -621,7 +621,7 @@ describe("alert replay links across retained, partially retained, and expired co
     const nameHref = nameLink.getAttribute("href") ?? "";
     expect(nameHref).toContain("from=2026-11-24T09:59:00Z");
     expect(nameHref).toContain("to=2026-11-24T10:06:00Z");
-    expect(nameHref).toContain("edge=e-home");
+    expect(nameHref).toContain("gateway=e-home");
     expect(nameHref).toContain("device=dev-tablet");
     expect(nameHref).toContain("qname=sub.malware.example");
 
@@ -629,7 +629,7 @@ describe("alert replay links across retained, partially retained, and expired co
     const domainHref = domainLink.getAttribute("href") ?? "";
     expect(domainHref).toContain("from=2026-11-24T09:59:00Z");
     expect(domainHref).toContain("to=2026-11-24T10:06:00Z");
-    expect(domainHref).toContain("edge=e-home");
+    expect(domainHref).toContain("gateway=e-home");
     expect(domainHref).toContain("qname=malware.example");
     expect(domainHref).not.toContain("device=");
 
@@ -637,7 +637,7 @@ describe("alert replay links across retained, partially retained, and expired co
     const deviceHref = deviceLink.getAttribute("href") ?? "";
     expect(deviceHref).toContain("from=2026-11-24T09:59:00Z");
     expect(deviceHref).toContain("to=2026-11-24T10:06:00Z");
-    expect(deviceHref).toContain("edge=e-home");
+    expect(deviceHref).toContain("gateway=e-home");
     expect(deviceHref).toContain("device=dev-tablet");
     expect(deviceHref).not.toContain("qname=");
     expect(screen.queryByText("Original query interval expired")).not.toBeInTheDocument();
@@ -678,7 +678,7 @@ describe("alert replay links across retained, partially retained, and expired co
       const href = el.getAttribute("href") ?? "";
       expect(href).not.toContain("from=");
       expect(href).not.toContain("to=");
-      expect(href).toContain("edge=e-home");
+      expect(href).toContain("gateway=e-home");
       expect(el.textContent).toContain("Recent retained queries");
     }
     expect(nameLink.getAttribute("href")).toContain("qname=sub.malware.example");
@@ -737,7 +737,7 @@ describe("alert replay links across retained, partially retained, and expired co
     expect(await screen.findByText("Original query interval expired")).toBeInTheDocument();
     const addrLink = screen.getByRole("link", { name: /Address queries · 192\.0\.2\.55/i });
     const addrHref = addrLink.getAttribute("href") ?? "";
-    expect(addrHref).toContain("edge=e-home");
+    expect(addrHref).toContain("gateway=e-home");
     expect(addrHref).toContain("source_addr=192.0.2.55");
     expect(addrHref).not.toContain("from=");
     expect(addrHref).not.toContain("to=");

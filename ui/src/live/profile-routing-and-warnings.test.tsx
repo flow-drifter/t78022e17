@@ -93,7 +93,7 @@ describe("profile routing dependencies, nested upstream group create, and warnin
 
     // 1) Create flow: user types name BEFORE delayed upstream-groups response arrives.
     failDeps = false;
-    const { unmount } = renderLive("/new/profiles");
+    const { unmount } = renderLive("/profiles/new");
     const nameInput = await screen.findByLabelText("Profile name");
     fireEvent.change(nameInput, { target: { value: "IoT" } });
     expect(screen.getByText(/Loading upstream groups/i)).toBeInTheDocument();
@@ -199,7 +199,7 @@ describe("profile routing dependencies, nested upstream group create, and warnin
       },
     ]);
 
-    renderLive("/new/profiles");
+    renderLive("/profiles/new");
     expect(await screen.findByText(/No upstream groups configured yet/i)).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Profile name"), { target: { value: "Guest" } });
 
@@ -318,7 +318,7 @@ describe("profile routing dependencies, nested upstream group create, and warnin
       },
     ]);
 
-    renderLive("/new/profiles");
+    renderLive("/profiles/new");
     const groupCombo = await screen.findByRole("combobox", { name: "Upstream group" });
     await waitFor(() => expect(groupCombo).toHaveTextContent("Cloudflare"));
 

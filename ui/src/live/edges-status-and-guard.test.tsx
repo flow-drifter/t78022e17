@@ -166,7 +166,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     };
     let bound = true;
     mockApi([route, ...makeGatewayRoutes({ status: () => makeEdgeStatus() })]);
-    const { qc } = renderLive("/unifi/e1");
+    const { qc } = renderLive("/unifi-devices/e1");
     const summary = (title: string) => screen.getByText(title, { selector: "summary > span" });
     await screen.findByText("Loading Software…");
     fireEvent.click(summary("Software"));
@@ -193,7 +193,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     });
     mockApi(makeGatewayRoutes({ status: () => status }));
 
-    renderLive("/unifi/e1");
+    renderLive("/unifi-devices/e1");
     expect(await screen.findByText("Offered release blocked on this gateway")).toBeInTheDocument();
     expect(screen.getByText(/An update to 1\.2\.1 failed/)).toHaveTextContent("To install it anyway, install it directly on the device.");
     expect(screen.getByText(/was interrupted twice/)).toHaveTextContent("Version 1.2.1 was interrupted twice");
@@ -245,7 +245,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
       named("/upstream-groups", [{ id: group, name: "Encrypted DNS", upstreams: [] }]),
     ];
     mockApi(makeGatewayRoutes({ status, extraRoutes }));
-    const { qc } = renderLive("/unifi/e1");
+    const { qc } = renderLive("/unifi-devices/e1");
     const page = await screen.findByRole("complementary", { name: "Details" });
     const read = () => page.textContent;
     for (const text of [
@@ -285,7 +285,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     const reader = { reason: null, names: 1200, dropped: 7, packets: 9000, lost: 0 };
     let view: EdgeStatusView["name_reader"] = { status: reader, names, alerts: 2, max_alerts: 1000 };
     mockApi(makeGatewayRoutes({ status: () => makeEdgeStatus({ name_reader: view }) }));
-    const first = renderLive("/unifi/e1");
+    const first = renderLive("/unifi-devices/e1");
     const section = async () => (await screen.findByRole("heading", { name: "Names of connections" })).closest("section")!;
     const working = within(await section());
     expect(working.getByText("Working")).toBeInTheDocument();
@@ -296,7 +296,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     first.unmount();
 
     view = { ...view, status: { ...reader, reason: "accounting_off", lost: 3 } };
-    const second = renderLive("/unifi/e1");
+    const second = renderLive("/unifi-devices/e1");
     const down = within(await section());
     expect(down.getByText("Not working")).toBeInTheDocument();
     expect(down.getByText(/names are missing/)).toBeInTheDocument();
@@ -304,7 +304,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     second.unmount();
 
     view = null;
-    renderLive("/unifi/e1");
+    renderLive("/unifi-devices/e1");
     await screen.findByText("Operational details");
     expect(screen.queryByRole("heading", { name: "Names of connections" })).not.toBeInTheDocument();
   });
@@ -352,7 +352,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     ];
     mockApi(makeGatewayRoutes({ status: () => status, alerts: () => alerts }));
 
-    const view = renderLive("/unifi/e1");
+    const view = renderLive("/unifi-devices/e1");
     expect(await screen.findByText("Explicit Core downgrade required")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /install update/i })).toBeNull();
     expect(screen.getByText(/no device-only downgrade/i)).toBeInTheDocument();
@@ -374,7 +374,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     status = makeEdgeStatus();
     alerts = [];
     view.unmount();
-    renderLive("/unifi/e1");
+    renderLive("/unifi-devices/e1");
     expect(
       await screen.findByText(/All published configuration, bundles, verdict sets, and secrets are active/i),
     ).toBeInTheDocument();
@@ -386,7 +386,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
       makeAlert({ id: i + 1, kind: "dnssec_bogus", area: "traffic", type: "security", title: `Gateway alert ${i + 1}` }),
     );
     const api = mockApi(makeGatewayRoutes({ status: () => makeEdgeStatus(), alerts: () => alerts }));
-    renderLive("/unifi/e1");
+    renderLive("/unifi-devices/e1");
     const title = await screen.findByText("Recorded open alerts (12)");
     const preview = within(title.closest("section")!);
     expect(preview.getAllByRole("link", { name: /Gateway alert / })).toHaveLength(6);
@@ -440,7 +440,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     ];
     mockApi(makeGatewayRoutes({ status: () => status, alerts: () => alerts }));
 
-    renderLive("/unifi/e1");
+    renderLive("/unifi-devices/e1");
     expect(await screen.findByText(/Gateway refuses UniFi-assigned DNS: assignment lease expired/)).toBeInTheDocument();
     const critNote = screen.getByText(/Gateway refuses UniFi-assigned DNS: assignment lease expired/).closest(".note");
     expect(critNote).toHaveClass("red");
@@ -502,7 +502,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
       }),
     );
 
-    const view = renderLive("/unifi/e1");
+    const view = renderLive("/unifi-devices/e1");
     const flushTrigger = await screen.findByRole("button", { name: "Flush cache" });
     fireEvent.click(flushTrigger);
 
@@ -528,7 +528,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     // Reload while pending and offline -> still pending, offline-queued message, no duplicate allowed.
     status = makeEdgeStatus({ online: false, requests: status.requests });
     view.unmount();
-    const view2 = renderLive("/unifi/e1");
+    const view2 = renderLive("/unifi-devices/e1");
     expect(await screen.findByText(/Core keeps this flush queued until the gateway reconnects/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Flush cache pending/ })).toBeDisabled();
 
@@ -538,7 +538,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
       requests: [{ kind: "flush_dns", provider: null, request_id: "fl-1", requested_at: T1, version: null, pending: false, state: "applied", retired_reason: null, retired_at: null }],
     });
     view2.unmount();
-    const view3 = renderLive("/unifi/e1");
+    const view3 = renderLive("/unifi-devices/e1");
     expect(await screen.findByText("Acknowledged")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Flush cache" })).toBeEnabled();
 
@@ -548,7 +548,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
       requests: [{ kind: "flush_dns", provider: null, request_id: "fl-2", requested_at: T1, version: null, pending: false, state: "retired", retired_reason: "release_not_offered", retired_at: T1 }],
     });
     view3.unmount();
-    renderLive("/unifi/e1");
+    renderLive("/unifi-devices/e1");
     expect(await screen.findByText("DNS cache flush request retired")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Flush cache" })).toBeEnabled();
   });
@@ -610,10 +610,10 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
       }),
     );
 
-    const view = renderLive("/unifi/e1/activity");
+    const view = renderLive("/unifi-devices/e1/activity");
     const openLink = await screen.findByRole("link", { name: /View in Queries/i });
     const ownHref = openLink.getAttribute("href") ?? "";
-    expect(ownHref).toContain("edge=e1");
+    expect(ownHref).toContain("gateway=e1");
     expect(ownHref).toContain("device=gw-1");
     expect(ownHref).not.toContain("exclude_device=");
     // The last 24 hours are what Queries opens with, so the link does not name them.
@@ -636,7 +636,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     const cliRowLink = await screen.findByRole("link", { name: /client-app\.example/i });
     const cliHref = cliRowLink.getAttribute("href") ?? "";
     expect(cliHref).toContain("/queries/rec-cli-1");
-    expect(cliHref).toContain("edge=e1");
+    expect(cliHref).toContain("gateway=e1");
     expect(cliHref).toContain("exclude_device=gw-1");
 
     fireEvent.click(cliRowLink);
@@ -650,10 +650,10 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     // Missing gateway_id fallback preserves edge=e1 without device or exclude_device.
     gatewayId = null;
     view.unmount();
-    renderLive("/unifi/e1/activity");
+    renderLive("/unifi-devices/e1/activity");
     const fallbackLink = await screen.findByRole("link", { name: /View in Queries/i });
     const fallbackHref = fallbackLink.getAttribute("href") ?? "";
-    expect(fallbackHref).toContain("edge=e1");
+    expect(fallbackHref).toContain("gateway=e1");
     expect(fallbackHref).not.toContain("device=");
     expect(fallbackHref).not.toContain("exclude_device=");
   });
@@ -689,7 +689,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     });
     mockApi(makeGatewayRoutes({ status: () => status, alerts: () => [apGuardAlert] }));
 
-    const view = renderLive("/unifi/e1");
+    const view = renderLive("/unifi-devices/e1");
     await screen.findByText("Operational details");
     const guardSection = screen.getByText("Picket Guard").closest("details");
     expect(guardSection).not.toBeNull();
@@ -722,7 +722,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
       external_health: [{ name: "picket-unifi-guard", status: "stale", checked_at_unix: 1797700000, max_age_secs: 900 }],
     });
     view.unmount();
-    renderLive("/unifi/e1");
+    renderLive("/unifi-devices/e1");
     expect(await screen.findByText("Installation probe and report differ")).toBeInTheDocument();
     expect(screen.queryByText("Not installed")).toBeNull();
   });
@@ -837,7 +837,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
       }),
     );
 
-    renderLive(`/unifi/${encodeURIComponent("dev:e1:sw-1")}`);
+    renderLive(`/unifi-devices/${encodeURIComponent("dev:e1:sw-1")}`);
     expect(await screen.findByText("Temporary access (3)")).toBeInTheDocument();
     expect(screen.getByText("firmware.example")).toBeInTheDocument();
     expect(screen.getByText("telemetry.example")).toBeInTheDocument();
@@ -911,7 +911,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
       }),
     );
 
-    renderLive("/unifi/e1");
+    renderLive("/unifi-devices/e1");
     const cardOf = async (target: string) => (await screen.findByText(target)).closest(".live-card") as HTMLElement;
     fireEvent.click(within(await cardOf("203.0.113.9")).getByRole("button", { name: "Revoke" }));
     let dialog = await screen.findByRole("dialog");
@@ -936,7 +936,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
 
     mockApi(makeGatewayRoutes({ status: () => status }));
 
-    renderLive("/unifi/e1");
+    renderLive("/unifi-devices/e1");
     openSocket();
     await waitFor(() => {
       expect(screen.getAllByText("Online").length).toBeGreaterThanOrEqual(2);

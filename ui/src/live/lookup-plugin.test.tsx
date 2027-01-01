@@ -57,7 +57,7 @@ const save = () => fireEvent.click(screen.getByRole("button", { name: "Apply Cha
 describe("a lookup provider of a plugin", () => {
   it("is created with only what was set", async () => {
     const sent = setUp({ modules: [...BUILT_IN, plugin(), { ...plugin(REMOVED), id: "gone_plugin" }] });
-    renderLive("/new/lookup-providers");
+    renderLive("/lookup-providers/new");
     const panel = await screen.findByRole("dialog", { name: "New lookup provider" });
     fireEvent.click(await within(panel).findByRole("combobox", { name: "Module" }));
     await screen.findByRole("option", { name: "name_reputation · plugin" });
@@ -98,7 +98,7 @@ describe("a lookup provider of a plugin", () => {
     const inherited = { ...DEFAULTS, config: { After: on } };
     const resolve = (c: Call) => ({ stored: c.body, effective: inherited, inherited, provenance: {}, chain: [] });
     const sent = setUp({ routes: [{ path: "/lookup-modules", body: () => modules }, { method: "POST", path: "/lookup-modules/name_reputation/resolve", body: resolve }] });
-    const { qc } = renderLive("/new/lookup-providers");
+    const { qc } = renderLive("/lookup-providers/new");
     const panel = await screen.findByRole("dialog", { name: "New lookup provider" });
     await within(panel).findByRole("combobox", { name: "Module" });
     await chooseComboboxOption("Module", "name_reputation · plugin");

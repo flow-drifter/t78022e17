@@ -173,7 +173,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
       },
     ]);
 
-    const { qc } = renderLive("/clients/e1%7Cc1/settings");
+    const { qc } = renderLive("/client-devices/e1%7Cc1/settings");
     const nameInput = await screen.findByLabelText("Client name");
     expect(nameInput).toHaveValue("Family tablet");
 
@@ -256,8 +256,8 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
   });
 
   it.each([
-    { kind: "client", path: "/clients/e1%7Cc1", name: "Family tablet", field: "Client name", op: "rename_client", mac: "aa:bb:cc:dd:ee:10" },
-    { kind: "device", path: "/unifi/dev%3Ae1%3Aap-1", name: "Hallway AP", field: "UniFi device name", op: "rename_device", mac: "aa:bb:cc:dd:ee:20" },
+    { kind: "client", path: "/client-devices/e1%7Cc1", name: "Family tablet", field: "Client name", op: "rename_client", mac: "aa:bb:cc:dd:ee:10" },
+    { kind: "device", path: "/unifi-devices/dev%3Ae1%3Aap-1", name: "Hallway AP", field: "UniFi device name", op: "rename_device", mac: "aa:bb:cc:dd:ee:20" },
   ])("queues a $kind rename from the title once and shows it in Settings", async ({ path, name, field, op, mac }) => {
     let writes: WriteView[] = [];
     let answer: "refuse" | "accept" = "refuse";
@@ -421,7 +421,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
       },
     ]);
 
-    renderLive("/unifi/dev:e1:ap-1");
+    renderLive("/unifi-devices/dev:e1:ap-1");
     expect(await screen.findByRole("heading", { name: "Hallway AP" })).toBeInTheDocument();
     const overview = panel("Overview");
     expect(within(overview).getByText("Expired")).toBeInTheDocument();
@@ -654,7 +654,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
       },
     ]);
 
-    const first = renderLive("/clients/e1%7Cc1/settings");
+    const first = renderLive("/client-devices/e1%7Cc1/settings");
     const help = await screen.findByRole("button", { name: "Help for Additional profiles" });
     fireEvent.click(help);
     expect(await screen.findByText(/DoH URL or the DoT server name.*default profile stays the same/)).toBeInTheDocument();
@@ -679,7 +679,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     expect(within(settings).queryByText("Active on gateway")).not.toBeInTheDocument();
     first.unmount();
 
-    const remounted = renderLive("/clients/e1%7Cc1");
+    const remounted = renderLive("/client-devices/e1%7Cc1");
     expect(await screen.findByRole("tab", { name: "Overview" })).toBeInTheDocument();
     expect(await within(panel("Overview")).findByText("Not active on gateway")).toBeInTheDocument();
     expect(within(panel("Overview")).queryByText("Awaiting gateway activation")).not.toBeInTheDocument();
@@ -847,7 +847,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
       { method: "GET", path: "/trust-stores", body: { items: [], next_cursor: null } },
     ]);
 
-    const { qc, unmount } = renderLive("/unifi/e1");
+    const { qc, unmount } = renderLive("/unifi-devices/e1");
     // Selects ONLY edge.gateway_id ("gw-1", UDM-Pro) even when a second gateway device is listed first.
     expect(await screen.findByText("Edge-verified gateway-originated traffic only")).toBeInTheDocument();
     expect(
@@ -890,7 +890,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     // In LiveUnifiDeviceInspector, only the edge's configured gateway_id gets gateway-scoped copy,
     // not a second is_gateway device on the same controller.
     gatewayId = "gw-1";
-    const secondaryView = renderLive(`/unifi/${encodeURIComponent("dev:e1:gw-1b")}`);
+    const secondaryView = renderLive(`/unifi-devices/${encodeURIComponent("dev:e1:gw-1b")}`);
     expect(await screen.findByRole("heading", { name: "Standby UDM" })).toBeInTheDocument();
     expect(
       within(panel("Overview")).queryByText("Edge-verified gateway-originated traffic only"),
@@ -900,7 +900,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     expect(within(panel("Settings")).queryByText("Gateway’s own profiles")).not.toBeInTheDocument();
     secondaryView.unmount();
 
-    const primaryView = renderLive(`/unifi/${encodeURIComponent("dev:e1:gw-1")}`);
+    const primaryView = renderLive(`/unifi-devices/${encodeURIComponent("dev:e1:gw-1")}`);
     expect(await screen.findByRole("heading", { name: "UDM-Pro" })).toBeInTheDocument();
     expect(await within(panel("Overview")).findByText("Edge-verified gateway-originated traffic only")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
@@ -945,7 +945,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
       { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
     ]);
 
-    const { qc } = renderLive("/unifi/dev:e1:ap-1");
+    const { qc } = renderLive("/unifi-devices/dev:e1:ap-1");
     expect(await screen.findByRole("heading", { name: "Hallway AP" })).toBeInTheDocument();
     const query = qc.getQueryCache().find<WriteView[]>({ queryKey: ["unifi", "writes", "e1"] });
     const intervalFn = query?.observers[0]?.options.refetchInterval;
@@ -990,7 +990,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
       },
     ]);
 
-    const { qc } = renderLive("/clients/e1%7Cc1/settings");
+    const { qc } = renderLive("/client-devices/e1%7Cc1/settings");
     const renameInput = await screen.findByLabelText("Client name");
     const renameSection = screen.getByRole("heading", { name: "Client settings" }).closest("section")!;
     const profileSection = screen.getByRole("heading", { name: "Profiles" }).closest("section")!;
@@ -1123,7 +1123,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
       },
     ]);
 
-    const { qc } = renderLive("/unifi/dev:e1:ap-1");
+    const { qc } = renderLive("/unifi-devices/dev:e1:ap-1");
     expect(await screen.findByRole("heading", { name: "Hallway AP" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     const settings = panel("Settings");
@@ -1341,7 +1341,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
       },
     ]);
 
-    const { qc } = renderLive("/clients/e1%7Cc1/settings");
+    const { qc } = renderLive("/client-devices/e1%7Cc1/settings");
     const renameSection = (await screen.findByRole("heading", { name: "Client settings" })).closest("section")!;
     const profileSection = screen.getByRole("heading", { name: "Profiles" }).closest("section")!;
 
@@ -1415,7 +1415,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
       },
     ]);
 
-    const { qc } = renderLive("/clients/e1%7Cc1/settings");
+    const { qc } = renderLive("/client-devices/e1%7Cc1/settings");
     const renameSection = (await screen.findByRole("heading", { name: "Client settings" })).closest("section")!;
     const renameInput = within(renameSection).getByLabelText("Client name");
     const writesQuery = qc.getQueryCache().find<WriteView[]>({ queryKey: ["unifi", "writes", "e1"] });
@@ -1623,7 +1623,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
       }),
     );
 
-    const { qc } = renderLive("/clients/e1%7Cc1");
+    const { qc } = renderLive("/client-devices/e1%7Cc1");
     expect(await screen.findByRole("tab", { name: "Overview" })).toBeInTheDocument();
     const overview = panel("Overview");
     // While w-readback-2 is in intermediate readback, w-active-1 stays Active on gateway (NOT Superseded).

@@ -67,30 +67,30 @@ const sorted = (column: string, order: "ascending" | "descending"): Control => (
 });
 
 const STATES: [path: string, control: Control, address: string][] = [
-  ["/clients", choice("State filter", "Online"), "/clients?state=online"],
-  ["/clients", choice("Connection filter", "Wired"), "/clients?connection=wired"],
-  ["/clients", choice("Temporary access filter", "Active allows"), "/clients?temporary=active"],
-  ["/clients", choice("Profile filter", "Kids"), "/clients?profile=kids"],
-  ["/clients", choice("Gateway filter", "Cabin"), "/clients?edge=e2"],
-  ["/clients", sorted("Queries", "descending"), "/clients?sort=-queries"],
-  ["/clients?state=online", sorted("Client", "descending"), "/clients?state=online&sort=-name"],
+  ["/client-devices", choice("State filter", "Online"), "/client-devices?state=online"],
+  ["/client-devices", choice("Connection filter", "Wired"), "/client-devices?connection=wired"],
+  ["/client-devices", choice("Temporary access filter", "Active allows"), "/client-devices?temporary=active"],
+  ["/client-devices", choice("Profile filter", "Kids"), "/client-devices?profile=kids"],
+  ["/client-devices", choice("Gateway filter", "Cabin"), "/client-devices?gateway=e2"],
+  ["/client-devices", sorted("Queries", "descending"), "/client-devices?sort=-queries"],
+  ["/client-devices?state=online", sorted("Client", "descending"), "/client-devices?state=online&sort=-name"],
   ["/networks", sorted("Gateway", "ascending"), "/networks?sort=gateway"],
   ["/networks", pressed("Unassigned"), "/networks?state=unassigned"],
-  ["/diagnostics/core", choice("Minimum severity", "Error only"), "/diagnostics/core?severity=error"],
-  ["/diagnostics/core", choice("Log range", "Last hour"), "/diagnostics/core?window=1h"],
+  ["/diagnostics", choice("Minimum severity", "Error only"), "/diagnostics?severity=error"],
+  ["/diagnostics", choice("Log range", "Last hour"), "/diagnostics?window=1h"],
   ["/feeds/manual-block/records", search(/^Search records/, "example"), "/feeds/manual-block/records?find=example"],
   ["/feeds/manual-block/records", choice("Record type", "IP"), "/feeds/manual-block/records?kind=ip"],
   ["/feeds/manual-block/history", expanded("Details for run #2"), "/feeds/manual-block/history?update=2"],
   ["/feed-providers/hagezi/files", search(/^Search files/, "light"), "/feed-providers/hagezi/files?find=light"],
   ["/feed-providers/hagezi/files", choice("Filter file status", "Excluded"), "/feed-providers/hagezi/files?status=excluded"],
   ["/bundles/block-common/safety", choice("Finding type", "Overridden by an allow (3)"), "/bundles/block-common/safety?finding=allow"],
-  ["/upstreams/cloudflare--dot-v4a", choice("Health source", "Office gateway"), "/upstreams/cloudflare--dot-v4a?source=e1"],
-  ["/upstream-groups/cloudflare", choice("Health source", "Office gateway"), "/upstream-groups/cloudflare?source=e1"],
-  ["/unifi/e1/activity", pressed("Client requests"), "/unifi/e1/activity?traffic=clients"],
-  ["/unifi/e1/activity?traffic=clients", decision("Blocked"), "/unifi/e1/activity?traffic=clients&decision=block"],
-  ["/clients/c1/activity", decision("Blocked"), "/clients/c1/activity?decision=block"],
+  ["/upstreams/cloudflare--dot-v4a", choice("Health source", "Office gateway"), "/upstreams/cloudflare--dot-v4a?gateway=e1"],
+  ["/upstream-groups/cloudflare", choice("Health source", "Office gateway"), "/upstream-groups/cloudflare?gateway=e1"],
+  ["/unifi-devices/e1/activity", pressed("Client requests"), "/unifi-devices/e1/activity?traffic=clients"],
+  ["/unifi-devices/e1/activity?traffic=clients", decision("Blocked"), "/unifi-devices/e1/activity?traffic=clients&decision=block"],
+  ["/client-devices/c1/activity", decision("Blocked"), "/client-devices/c1/activity?decision=block"],
   ["/profiles/kids", decision("Blocked"), "/profiles/kids?decision=block"],
-  ["/browser", choice("Profile", "Kids"), "/browser?profile=kids"],
+  ["/browser-integration", choice("Profile", "Kids"), "/browser-integration?profile=kids"],
 ];
 
 function api() {
@@ -145,7 +145,7 @@ describe("the state of a page in its address", () => {
     expect(livePathOf({ ...records, id: undefined, tab: undefined })).toBe("/feeds?q=block");
     expect(at("/profiles?connection=wired&temporary=any").filters).toBeUndefined();
     // The list's own filter of the same name isn't the inspector's.
-    expect(at("/browser?profile=kids")).toEqual({ page: "browser", id: undefined, tab: undefined, search: "", view: { profile: "kids" } });
+    expect(at("/browser-integration?profile=kids")).toEqual({ page: "browser", id: undefined, tab: undefined, search: "", view: { profile: "kids" } });
   });
 
   it("shows no list's filters under a key that its inspector uses", () => {
@@ -158,13 +158,13 @@ describe("the state of a page in its address", () => {
 
 describe("links that keep a list", () => {
   it.each([
-    ["/unifi", "New gateway", "/new/gateway"],
-    ["/profiles", "New profile", "/new/profiles"],
-    ["/forward-zones", "New forward zone", "/new/forward-zones"],
-    ["/proxies", "New proxy", "/new/proxies"],
-    ["/sqs-queues", "New SQS queue", "/new/sqs-queues"],
-    ["/secrets", "New secret", "/new/secrets"],
-    ["/trust-stores", "New trust store", "/new/trust-stores"],
+    ["/unifi-devices", "New gateway", "/unifi-devices/new"],
+    ["/profiles", "New profile", "/profiles/new"],
+    ["/forward-zones", "New forward zone", "/forward-zones/new"],
+    ["/proxies", "New proxy", "/proxies/new"],
+    ["/sqs-queues", "New SQS queue", "/sqs-queues/new"],
+    ["/secrets", "New secret", "/secrets/new"],
+    ["/trust-stores", "New trust store", "/trust-stores/new"],
   ])("%s: %s", async (list, name, path) => {
     api();
     open(`${list}?q=kid`);

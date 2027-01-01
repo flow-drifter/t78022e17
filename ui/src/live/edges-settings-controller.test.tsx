@@ -249,7 +249,7 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
       { method: "GET", path: "/unifi/writes", pure: true, body: [] },
     ]);
 
-    renderLive("/unifi/e1/settings");
+    renderLive("/unifi-devices/e1/settings");
     const gwSection = (await screen.findByLabelText("Gateway name")).closest("section") as HTMLElement;
 
     // Read-only retention and verdict memory impact warning (24 MiB sync providers > 16 MiB budget).
@@ -365,7 +365,7 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
 
     // 1. New gateway form picks up Core's changed default (45 ms) and omits untouched firewall wait.
     mockApi(routes);
-    const createView = renderLive("/new/gateway");
+    const createView = renderLive("/unifi-devices/new");
     const ackCreate = await screen.findByLabelText("Firewall acknowledgement wait (ms)");
     await waitFor(() => expect(ackCreate).toHaveValue("45"));
     expect(screen.getByRole("group", { name: "Firewall acknowledgement wait (ms) · Picket default" })).toBeInTheDocument();
@@ -380,7 +380,7 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
 
     // 2. Invalid values (blank, whitespace, fractional, negative, >2000) fail cleanly; 0 and 2000 pass.
     mockApi(routes);
-    const createInvalidView = renderLive("/new/gateway");
+    const createInvalidView = renderLive("/unifi-devices/new");
     const ack2 = await screen.findByLabelText("Firewall acknowledgement wait (ms)");
     await waitFor(() => expect(ack2).toHaveValue("45"));
     fireEvent.change(screen.getByLabelText("Gateway name"), { target: { value: "Zero gateway" } });
@@ -403,7 +403,7 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
 
     // 3. Edit form: blank does NOT become 0; explicit 0 persists distinct from inheritance; unrelated edit preserves inheritance.
     mockApi(routes);
-    renderLive("/unifi/e1/settings");
+    renderLive("/unifi-devices/e1/settings");
     const gwSection = (await screen.findByLabelText("Gateway name")).closest("section") as HTMLElement;
     const ackEdit = within(gwSection).getByLabelText("Firewall acknowledgement wait (ms)");
     expect(ackEdit).toHaveValue("45");
@@ -508,7 +508,7 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
     ]);
 
     // 1. New controller: omits refresh_s/max_age_s (system defaults), validates malformed PEM, derives SHA-256 pin from valid PEM.
-    const { qc } = renderLive("/unifi/e1/settings");
+    const { qc } = renderLive("/unifi-devices/e1/settings");
     const ctlSection = (await screen.findByLabelText("Console URL")).closest("section") as HTMLElement;
     expect(within(ctlSection).queryByLabelText("Refresh interval (seconds)")).not.toBeInTheDocument();
     expect(within(ctlSection).queryByLabelText("Assignment max age (seconds)")).not.toBeInTheDocument();
@@ -769,7 +769,7 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
       { method: "GET", path: "/unifi/writes", pure: true, body: [] },
     ]);
 
-    const { qc } = renderLive("/unifi/dev:e1:sw-1");
+    const { qc } = renderLive("/unifi-devices/dev:e1:sw-1");
     const table = await screen.findByRole("table", { name: "UniFi Devices" });
     // List separates Online connection from Pending adoption badge.
     expect(await within(table).findByText("Core Switch")).toBeInTheDocument();

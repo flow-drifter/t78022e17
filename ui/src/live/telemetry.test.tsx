@@ -213,7 +213,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     // Active device & profile counters and links come from Core.
     expect(await screen.findByText("1 / 1")).toBeInTheDocument();
     expect(await screen.findByRole("link", { name: /Work laptop.*151 queries/i })).toHaveAttribute(
-      "href", "/clients/dev-laptop",
+      "href", "/client-devices/dev-laptop",
     );
     const family = await screen.findByRole("link", { name: /Family.*151 queries/i });
     expect(family).toHaveAttribute("href", "/profiles/family");
@@ -663,7 +663,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
       { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
     ]);
 
-    renderLive("/unifi/e-home/activity");
+    renderLive("/unifi-devices/e-home/activity");
     await screen.findByRole("heading", { name: "UniFi Devices" });
 
     // Default scope is Gateway's own (`device=gw-unifi-1`).
@@ -794,7 +794,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
       { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
     ]);
 
-    renderLive("/clients");
+    renderLive("/client-devices");
     await screen.findByRole("heading", { name: "Client Devices" });
     fireEvent.click(await screen.findByRole("link", { name: /Kitchen phone/i }));
     expect(await screen.findByText("Device details")).toBeInTheDocument();
@@ -1172,7 +1172,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
       { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
     ]);
 
-    renderLive(`/unifi/e-cabin/performance?from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}`);
+    renderLive(`/unifi-devices/e-cabin/performance?from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}`);
     await screen.findByText("Cache hit rate");
     // Only 08:30-08:45 (80% hit rate, 2 ms latency) is admitted; partial 08:45-09:00 is excluded as a gap.
     expect(await screen.findByText("80%")).toBeInTheDocument();
@@ -1485,7 +1485,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     const allFeeds = await screen.findByRole("link", { name: /All feeds/i });
     expect(allFeeds).toHaveAttribute("href", "/feeds");
     const devices = screen.getByRole("heading", { name: "Devices" }).closest("section")!;
-    expect(within(devices).getByRole("link", { name: "Clients" })).toHaveAttribute("href", "/clients");
+    expect(within(devices).getByRole("link", { name: "Clients" })).toHaveAttribute("href", "/client-devices");
     expect(await within(devices).findByText(/No listed clients/)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "All profiles" })).toHaveAttribute("href", "/profiles");
     expect(screen.queryByRole("heading", { name: /Gateways|Picket Core/ })).not.toBeInTheDocument();
@@ -1652,10 +1652,10 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     expect(await screen.findByRole("link", { name: /Core clock is not synchronised/i })).toHaveAttribute("href", "/status");
     expect(screen.getByRole("link", { name: /Core can't write to its disk.*read-only/i })).toHaveAttribute("href", "/status");
     expect(screen.getByRole("link", { name: /1 configuration error, 2 warnings/i })).toHaveAttribute("href", "/settings");
-    expect(screen.getByRole("link", { name: /2 gateways awaiting enrollment/i })).toHaveAttribute("href", "/new/gateway");
+    expect(screen.getByRole("link", { name: /2 gateways awaiting enrollment/i })).toHaveAttribute("href", "/unifi-devices/new");
     expect(screen.getByRole("link", { name: /1 secret has no value/i })).toHaveAttribute("href", "/secrets");
     expect(screen.getByText("Pending alerts")).toBeInTheDocument();
-    expect(await screen.findByRole("link", { name: /Gateway offline · Home gateway/i })).toHaveAttribute("href", "/unifi/e-home");
+    expect(await screen.findByRole("link", { name: /Gateway offline · Home gateway/i })).toHaveAttribute("href", "/unifi-devices/e-home");
     // Sidebar nav badges reflect pending work without open alerts.
     expect(screen.getByRole("link", { name: "UniFi Devices, 2 pending keys" })).toBeInTheDocument();
     view1.unmount();
@@ -1672,7 +1672,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     expect(screen.getByRole("link", { name: /Gateway gw-1 is offline \(×3\)/i })).toHaveAttribute("href", "/alerts/101");
     expect(screen.getByText("Showing 6 of 7 grouped causes.")).toBeInTheDocument();
     // Watched condition with a distinct condition_key on the same gateway/kind remains visible.
-    expect(screen.getByRole("link", { name: /Gateway offline · gw-1/i })).toHaveAttribute("href", "/unifi/gw-1");
+    expect(screen.getByRole("link", { name: /Gateway offline · gw-1/i })).toHaveAttribute("href", "/unifi-devices/gw-1");
     view2.unmount();
 
     // 3. Recovery after resolution returns to clean empty state.

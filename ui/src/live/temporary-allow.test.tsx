@@ -461,7 +461,7 @@ describe("live temporary allows from blocked queries (#1059)", () => {
       },
     ]);
 
-    renderLive("/clients/e-off%7Cc1");
+    renderLive("/client-devices/e-off%7Cc1");
     expect(await screen.findByText("Pending")).toBeInTheDocument();
     expect(screen.getByText(/Queued on Core while this gateway is offline/i)).toBeInTheDocument();
     expect(screen.getByText("Acknowledged · Revoke pending")).toBeInTheDocument();
@@ -870,7 +870,7 @@ describe("live temporary allows from blocked queries (#1059)", () => {
         },
       ]);
 
-      renderLive(`/clients/${encodeURIComponent(unifiClientRowId({ edge: "e-off", id: "cli-1", mac: "aa:bb:cc:dd:ee:01" }))}`);
+      renderLive(`/client-devices/${encodeURIComponent(unifiClientRowId({ edge: "e-off", id: "cli-1", mac: "aa:bb:cc:dd:ee:01" }))}`);
       expect(await screen.findByRole("heading", { name: "Living Room TV" })).toBeInTheDocument();
       expect(await screen.findByText("Pending")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Cancel request" })).toBeInTheDocument();

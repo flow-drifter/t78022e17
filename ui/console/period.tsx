@@ -25,8 +25,8 @@ export function readQueryWindow(): { period: TimeSpan; zoom?: TimeSpan } {
       return { from, to };
   }
   const range = span("from", "to");
-  const parent = span("parentFrom", "parentTo");
-  const hasParent = params.has("parentFrom") || params.has("parentTo");
+  const parent = span("parent_from", "parent_to");
+  const hasParent = params.has("parent_from") || params.has("parent_to");
   const zoom = range && parent && range.from >= parent.from && range.to <= parent.to ? range : undefined;
   const base = zoom ? parent : range;
   const presetHours = parsePresetHours(params.get("window"));
@@ -46,8 +46,8 @@ export function writeQueryWindow(params: URLSearchParams, period: TimeSpan, zoom
   params.set("from", new Date(range.from).toISOString());
   params.set("to", new Date(range.to).toISOString());
   if (zoom) {
-    params.set("parentFrom", new Date(period.from).toISOString());
-    params.set("parentTo", new Date(period.to).toISOString());
+    params.set("parent_from", new Date(period.from).toISOString());
+    params.set("parent_to", new Date(period.to).toISOString());
   }
   if (period.hours !== undefined && hours.includes(period.hours)) {
     params.set("window", `${period.hours}h`);

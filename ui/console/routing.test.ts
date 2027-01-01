@@ -9,6 +9,7 @@ import {
   CREATE_ID,
   LIVE_CREATE_PAGES,
   TIME_SCOPED_PAGES,
+  currentAddress,
   decodeSegment,
   diagEdgeRouteId,
   livePathOf,
@@ -90,6 +91,11 @@ describe("console routes, links, and icon registry", () => {
 
     // An address has the page's own name, not the short one in code.
     for (const [page, path] of [
+      ["clients", "/client-devices"],
+      ["unifi", "/unifi-devices"],
+      ["browser", "/browser-integration"],
+      ["ids", "/ids-integration"],
+      ["admin", "/administration"],
       ["providers", "/feed-providers"],
       ["lookups", "/lookup-providers"],
       ["groups", "/upstream-groups"],
@@ -101,10 +107,11 @@ describe("console routes, links, and icon registry", () => {
     ] as const) {
       expect(livePathOf({ page, search: "" })).toBe(path);
       expect(readLiveRoute({ pathname: path, search: "" }).page).toBe(page);
-      expect(readLiveRoute({ pathname: `/${page}`, search: "" }).notFound).toBe(`/${page}`);
     }
     for (const key of Object.keys(pages) as (keyof typeof pages)[]) {
       const standaloneField = key === "admin" || key === "ca";
+      // They have what they show in the query.
+      if (key === "diagnostics" || key === "ids") continue;
       const built = livePathOf(
         standaloneField
           ? { page: key, field: "item/a b", search: "filter term" }
@@ -135,6 +142,7 @@ describe("console routes, links, and icon registry", () => {
     }
 
     for (const [slug, label] of routeModes.entries()) {
+      if (label === "Duplicate") continue;
       const built = livePathOf({ page: "alerts", id: "42", tab: label, search: "" });
       expect(built).toBe(`/alerts/42/${slug}`);
       expect(readLiveRoute({ pathname: built, search: "" })).toEqual({
@@ -160,32 +168,19 @@ describe("console routes, links, and icon registry", () => {
     expect(() => readLiveRoute({ pathname: "/alerts/%E0%A4%A", search: "" })).not.toThrow();
     expect(readLiveRoute({ pathname: "/alerts/%E0%A4%A", search: "" }).id).toBe("%E0%A4%A");
 
-    // Every live creation page uses /new/<page> and stays distinct from the legal slug/profile ID "new".
+    // Every list adds a record at /<list>/new. One of 1.0.5 that has the id "new" has its own pages below that.
     expect(LIVE_CREATE_PAGES.has("profiles")).toBe(true);
     expect(LIVE_CREATE_PAGES.has("unifi")).toBe(true);
     for (const page of LIVE_CREATE_PAGES) {
-      const list = livePathOf({ page, search: "" });
-      const create = page === "unifi" ? "/new/gateway" : `/new${list}`;
-      expect(livePathOf({ page, id: CREATE_ID, search: "" }), page).toBe(create);
-      expect(readLiveRoute({ pathname: create, search: "" }), page).toEqual({
-        page,
-        id: CREATE_ID,
-        tab: undefined,
-        search: "",
-      });
-      expect(livePathOf({ page, id: "new", search: "" }), page).toBe(`${list}/new`);
-      expect(readLiveRoute({ pathname: `${list}/new`, search: "" }), page).toEqual({
-        page,
-        id: "new",
-        tab: undefined,
-        search: "",
-      });
-      expect(readLiveRoute({ pathname: `${list}/new/settings`, search: "" }), page).toEqual({
-        page,
-        id: "new",
-        tab: "Settings",
-        search: "",
-      });
+      const create = `${livePathOf({ page, search: "" })}/new`;
+      for (const [id, tab, address] of [
+        [CREATE_ID, undefined, create],
+        ["new", undefined, `${create}/overview`],
+        ["new", "Settings", `${create}/settings`],
+      ] as const) {
+        expect(livePathOf({ page, id, tab, search: "" }), page).toBe(address);
+        expect(readLiveRoute({ pathname: address, search: "" }), page).toEqual({ page, id, tab, search: "" });
+      }
       if (TIME_SCOPED_PAGES.has(page)) {
         const range = presetRange(6, Date.parse("2026-12-19T12:00:00.000Z"));
         const builtCreate = livePathOf({ page, id: CREATE_ID, search: "", range });
@@ -198,32 +193,29 @@ describe("console routes, links, and icon registry", () => {
       }
     }
 
-    // Diagnostics routes distinguish Core from gateways with legal IDs "core" or "edges" while keeping legacy /diagnostics/<edge> working.
-    expect(livePathOf({ page: "diagnostics", id: "core", search: "" })).toBe("/diagnostics/core");
-    expect(parseDiagSourceId(readLiveRoute({ pathname: "/diagnostics/core", search: "" }).id)).toEqual({
-      kind: "core",
-      id: "core",
-    });
-    for (const edgeId of ["core", "edges", "e-home"]) {
-      const built = livePathOf({ page: "diagnostics", id: diagEdgeRouteId(edgeId), search: "" });
-      expect(built).toBe(`/diagnostics/gateways/${edgeId}`);
-      const parsed = readLiveRoute({ pathname: built, search: "" });
-      expect(parsed.page).toBe("diagnostics");
-      expect(parsed.id).toBe(diagEdgeRouteId(edgeId));
-      expect(parseDiagSourceId(parsed.id)).toEqual({ kind: "edge", id: edgeId });
-    }
-    expect(parseDiagSourceId(readLiveRoute({ pathname: "/diagnostics/e-home", search: "" }).id)).toEqual({
-      kind: "edge",
-      id: "e-home",
-    });
-    expect(decodeSegment("%E0")).toBe("%E0");
-    expect(readLiveRoute({ pathname: "/diagnostics/gateways/%E0", search: "" }).id).toBe(diagEdgeRouteId("%E0"));
+    expect(livePathOf({ page: "feeds", id: CREATE_ID, tab: "Import", search: "" })).toBe("/feeds/import");
+    expect(readLiveRoute({ pathname: "/feeds/import", search: "" })).toMatchObject({ page: "feeds", id: CREATE_ID, tab: "Import" });
 
-    for (const badCreate of ["/new/profiles/extra", "/new/profiles//extra", "/new/alerts", "/new"]) {
-      const parsed = readLiveRoute({ pathname: badCreate, search: "" });
-      expect(parsed.notFound, badCreate).toBe(badCreate);
-      expect(parsed.page, badCreate).toBe("overview");
+    // Diagnostics distinguishes Core from a gateway with the legal ID "core".
+    expect(livePathOf({ page: "diagnostics", id: "core", search: "" })).toBe("/diagnostics");
+    expect(parseDiagSourceId(readLiveRoute({ pathname: "/diagnostics", search: "" }).id)).toEqual({ kind: "core", id: "core" });
+    for (const edgeId of ["core", "e-home", "%E0"]) {
+      const built = livePathOf({ page: "diagnostics", id: diagEdgeRouteId(edgeId), search: "" });
+      expect(built).toBe(`/diagnostics?gateway=${encodeURIComponent(edgeId)}`);
+      const { pathname, search } = new URL(built, "https://picket.test");
+      expect(readLiveRoute({ pathname, search })).toEqual({ page: "diagnostics", id: diagEdgeRouteId(edgeId), search: "" });
     }
+    expect(livePathOf({ page: "ids", id: "b1", search: "" })).toBe("/ids-integration?bundle=b1");
+    expect(readLiveRoute({ pathname: "/ids-integration", search: "?bundle=b1" })).toEqual({ page: "ids", id: "b1", search: "" });
+    expect(decodeSegment("%E0")).toBe("%E0");
+
+    // Only a list that adds records has the address for it, and only a profile can be copied.
+    for (const bad of ["/new/profiles/extra", "/new/profiles//extra", "/new/alerts", "/new", "/diagnostics/other", "/bundles/b1/duplicate"]) {
+      const parsed = readLiveRoute({ pathname: bad, search: "" });
+      expect(parsed.notFound, bad).toBe(bad);
+      expect(parsed.page, bad).toBe("overview");
+    }
+    expect(readLiveRoute({ pathname: "/profiles/kids/duplicate", search: "" })).toMatchObject({ page: "profiles", id: "kids", tab: "Duplicate" });
 
     // Live Queries zoom bounds, multi-decision, lookup_provider, and exclude_device round-trip in URL params.
     const queryRoute = {
@@ -247,6 +239,56 @@ describe("console routes, links, and icon registry", () => {
       id: undefined,
       tab: undefined,
     });
+  });
+});
+
+describe("addresses of 1.0.5", () => {
+  const at = (address: string) => {
+    const url = new URL(address, "https://picket.test");
+    const { pathname, search } = currentAddress({ pathname: url.pathname, search: url.search });
+    return pathname + search;
+  };
+
+  it.each([
+    ["/new/gateway", "/unifi-devices/new"],
+    ["/new/feed-providers", "/feed-providers/new"],
+    ["/new/plugins?window=1h", "/plugins/new?window=1h"],
+    ["/new/feeds/import", "/feeds/import"],
+    ["/clients", "/client-devices"],
+    ["/clients/e1%7Cc1/activity?decision=block", "/client-devices/e1%7Cc1/activity?decision=block"],
+    ["/unifi/gw-1/settings/gateway-name", "/unifi-devices/gw-1/settings/gateway-name"],
+    ["/browser?profile=kids", "/browser-integration?profile=kids"],
+    ["/ids", "/ids-integration"],
+    ["/ids/b1", "/ids-integration?bundle=b1"],
+    ["/admin/administration-port", "/administration/administration-port"],
+    ["/diagnostics/core?q=a,b", "/diagnostics?q=a,b"],
+    ["/diagnostics/gateways/e-home?process=helper", "/diagnostics?process=helper&gateway=e-home"],
+    ["/alerts?state=open&edge=e1", "/alerts?state=open&gateway=e1"],
+    ["/upstreams/u1?source=e1", "/upstreams/u1?gateway=e1"],
+    ["/queries/r1?from=a&parentFrom=b&parentTo=c", "/queries/r1?from=a&parent_from=b&parent_to=c"],
+  ])("%s is now %s", (old, now) => {
+    expect(at(old)).toBe(now);
+    expect(at(now)).toBe(now);
+  });
+
+  it("leaves every other address as it is", () => {
+    for (const address of ["/", "/profiles/new", "/new/alerts", "/queries?q=%20a%3Ab", "/constructor", "/diagnostics/"]) expect(at(address)).toBe(address);
+  });
+});
+
+describe("the paths that Core keeps for itself", () => {
+  it("has no page under one of them", () => {
+    const source = readFileSync(path.resolve(import.meta.dirname, "../../apps/picket-core/src/web/protect.rs"), "utf8");
+    const classify = /\npub fn classify\(.*?\n\}/s.exec(source)?.[0] ?? "";
+    const api = /const API: &str = "([^"]+)"/.exec(source)?.[1];
+    const kept = [api ?? "", ...Array.from(classify.matchAll(/"(\/[^"]+)"/g), (m) => m[1]!)];
+    expect(kept).toEqual(expect.arrayContaining(["/api/ui/v1", "/browser-extension/", "/lists", "/lists/", "/lanca/"]));
+    for (const page of Object.keys(pages) as (keyof typeof pages)[]) {
+      const address = new URL(livePathOf({ page, search: "" }), "https://picket.test").pathname;
+      // Core serves a path of the top level that looks like a file's from its own build.
+      expect(address).not.toContain(".");
+      for (const prefix of ["/assets", ...kept]) expect(address === prefix || `${address}/`.startsWith(prefix.replace(/\/?$/, "/")), `${address} ${prefix}`).toBe(false);
+    }
   });
 });
 
@@ -361,8 +403,8 @@ describe("retained time windows in URL hash", () => {
     const mismatchedZoom = new URLSearchParams({
       from: new Date(now - 30 * 60_000).toISOString(),
       to: new Date(now - 10 * 60_000).toISOString(),
-      parentFrom: new Date(now - 2 * 3600_000).toISOString(),
-      parentTo: new Date(now).toISOString(),
+      parent_from: new Date(now - 2 * 3600_000).toISOString(),
+      parent_to: new Date(now).toISOString(),
       window: "1h",
     });
     window.location.hash = "#queries?" + mismatchedZoom.toString();
@@ -374,8 +416,8 @@ describe("retained time windows in URL hash", () => {
     const invalidParent = new URLSearchParams({
       from: new Date(now - 3600_000).toISOString(),
       to: new Date(now).toISOString(),
-      parentFrom: "invalid",
-      parentTo: "invalid",
+      parent_from: "invalid",
+      parent_to: "invalid",
       window: "1h",
     });
     window.location.hash = "#queries?" + invalidParent.toString();

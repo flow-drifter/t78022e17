@@ -887,7 +887,7 @@ describe("LiveBackupPage persistent transfers, failure recovery, and lifecycle s
       },
     ]);
 
-    renderLive("/admin");
+    renderLive("/administration");
     const idleInput = await screen.findByRole("textbox", { name: "Idle timeout" });
     expect(screen.queryByText("Core data replaced")).not.toBeInTheDocument();
 
