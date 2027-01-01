@@ -345,7 +345,11 @@ export function LiveNetworksPage({
 
   const bindingsUnavailable = (bindingsQuery.isPending || Boolean(bindingsQuery.error)) && bindingsQuery.data === undefined;
 
+  // Without the assignments, every network would look unassigned.
+  const filterBlocked = bindingsUnavailable && Boolean(stateFilter || profileFilter);
+
   const visible = useMemo(() => {
+    if (filterBlocked) return [];
     return allRows.filter((row) => {
       const protection = protections.get(row.key) ?? protectionOf(row);
       if (stateFilter === "assigned" && !row.primary) return false;
@@ -359,7 +363,7 @@ export function LiveNetworksPage({
       }
       return true;
     });
-  }, [allRows, protections, protectionOf, stateFilter, edgeFilter, profileFilter]);
+  }, [filterBlocked, allRows, protections, protectionOf, stateFilter, edgeFilter, profileFilter]);
 
   const list = sortedList(
     visible,
@@ -376,6 +380,10 @@ export function LiveNetworksPage({
   const initialLoading =
     allRows.length === 0 && (networksQuery.isPending || bindingsQuery.isPending || policiesQuery.isPending);
   const anyHardError = Boolean(networksQuery.error) && allRows.length === 0;
+  const awaitingAssignments = filterBlocked && bindingsQuery.isPending;
+  let emptyText = "No matching networks.";
+  if (allRows.length === 0) emptyText = "No UniFi networks reported yet. Connect a UniFi controller on a gateway.";
+  else if (filterBlocked) emptyText = "Network assignments could not be loaded. Retry above to use this filter.";
 
   return (
     <ListPage
@@ -422,14 +430,9 @@ export function LiveNetworksPage({
         </>
       }
       columns={list.columns}
-      query={{ isPending: initialLoading, error: anyHardError }}
-      loading="Loading networks…"
-      empty={
-        visible.length === 0 &&
-        (allRows.length === 0
-          ? "No UniFi networks reported yet. Connect a UniFi controller on a gateway."
-          : "No matching networks.")
-      }
+      query={{ isPending: initialLoading || awaitingAssignments, error: anyHardError }}
+      loading={initialLoading ? "Loading networks…" : "Loading network assignments…"}
+      empty={visible.length === 0 && emptyText}
       count={liveListCount(visible.length, allRows.length, "network", "networks")}
     >
       {list.rows.map((row) => (

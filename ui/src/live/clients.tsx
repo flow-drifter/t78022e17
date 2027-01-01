@@ -63,7 +63,7 @@ import {
   type FactRow,
 } from "../../console/primitives";
 import { fmt, lowerLabel, pages, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
-import { useListPage } from "../../console/table";
+import { capitalise, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, windowTime, type RangeAnswered, type TimeSpan } from "../../console/time-span";
 import { useDecisions } from "../../console/view-state";
@@ -541,7 +541,18 @@ export function LiveClientsPage({
     [rows, edgeNames, netNames, profiles, profilesQuery.data, unifiDevicesQuery.data, edges, allows, grants, edgeOfflineMap, asOfMs],
   );
 
+  // What a filter on temporary access goes by: without it, no client would match.
+  const { tempAccess } = filters;
+  let unreadAccess: { query: { isPending: boolean }; noun: string } | undefined;
+  if ((tempAccess === "any" || tempAccess === "active") && !allowsQuery.data) {
+    unreadAccess = { query: allowsQuery, noun: "temporary allows" };
+  } else if (tempAccess !== "all" && tempAccess !== "active" && !grantsQuery.data) {
+    unreadAccess = { query: grantsQuery, noun: "temporary allow requests" };
+  }
+  const filterBlocked = unreadAccess !== undefined;
+
   const visibleContexts = useMemo(() => {
+    if (filterBlocked) return [];
     return contexts.filter(
       (ctx) =>
         matchesClientFilters(ctx, filters) &&
@@ -551,10 +562,11 @@ export function LiveClientsPage({
           allows: ctx.allows,
         }),
     );
-  }, [contexts, filters, needle, edgeNames, netNames, profiles]);
+  }, [filterBlocked, contexts, filters, needle, edgeNames, netNames, profiles]);
   const list = sortedList(visibleContexts, CLIENT_COLUMNS, { filters: routeFilters, onRouteChange });
 
-  const emptyText = rows.length > 0 ? "No matching client devices." : "UniFi lists no client devices yet.";
+  let emptyText = rows.length > 0 ? "No matching client devices." : "UniFi lists no client devices yet.";
+  if (unreadAccess && rows.length > 0) emptyText = `${capitalise(unreadAccess.noun)} could not be loaded. Retry above to use this filter.`;
   const active = visibleContexts.filter(({ row }) => (row.seen?.queries ?? 0) > 0).length;
 
   return (
@@ -598,8 +610,11 @@ export function LiveClientsPage({
         />
       }
       columns={list.columns}
-      query={clientsQuery}
-      loading="Loading client devices…"
+      query={{
+        isPending: clientsQuery.isPending || (!clientsQuery.error && unreadAccess?.query.isPending === true),
+        error: clientsQuery.error,
+      }}
+      loading={clientsQuery.isPending || !unreadAccess ? "Loading client devices…" : `Loading ${unreadAccess.noun}…`}
       empty={visibleContexts.length === 0 && emptyText}
       count={formatClientsFooter({
         shown: visibleContexts.length,
