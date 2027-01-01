@@ -5141,7 +5141,7 @@ test("provider file paths and feed links share the row width above status and fo
   await page.goto(liveURL + "/feed-providers/gh-lists/files");
   const table = page.getByRole("table", { name: "Provider files" });
   const row = table.getByRole("row", { name: /compromised-domains-and-hosts/ });
-  const feed = row.getByRole("link", { name: "regional-threat-data-compromised-hosts" });
+  const feed = row.getByRole("link", { name: "Compromised hosts" });
   assert.equal(await feed.getAttribute("href"), "/feeds/regional-threat-data-compromised-hosts");
   await page.evaluate(() => document.fonts.ready);
   for (const width of [320, 399, 1280]) {

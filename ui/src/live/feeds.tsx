@@ -639,7 +639,7 @@ function ImportFeedPanel({
 
       const result = await importFeed.mutateAsync({ id: feed?.id, body, query });
       const leftOut = result.left_out ? `; lines left out: ${fmt(result.left_out)}` : "";
-      notify(`Imported into ${result.feed}${leftOut}`);
+      notify(`Imported into ${feed?.name || name.trim() || declared?.name || result.feed}${leftOut}`);
       if (!feed) go("feeds", result.feed);
     } catch (e) {
       if (isManualExisting && e instanceof ApiError && e.status === 409) {
@@ -874,6 +874,7 @@ export function LiveFeedsPage({
   const categoryFilter = asFeedCategoryFilter(filters?.category);
 
   const feeds = feedsQuery.data ?? [];
+  const sources = useEntities("feed-providers").data;
   const statusesLoaded = statusesQuery.data !== undefined;
   const bundlesLoaded = bundlesQuery.data !== undefined;
   const statuses = useMemo(
@@ -1002,7 +1003,7 @@ export function LiveFeedsPage({
             <td>
               <FeedStateLabel state={state} pending={statusesQuery.isPending} />
             </td>
-            <td className="col-secondary">{feedSource(f)}</td>
+            <td className="col-secondary">{feedSource(f, sources)}</td>
             <td className="col-secondary">{CATEGORY[f.category ?? "mixed"]?.label ?? escapeControl(f.category ?? "mixed")}</td>
             <td className="col-secondary">
               {total !== null ? (
@@ -1205,6 +1206,7 @@ function FeedPendingActions({
   const acceptRun = useAcceptFeedRun();
   const discardRun = useDiscardFeedRun();
   const checkProvider = useCheckProviderNow();
+  const providers = useEntities("feed-providers").data;
   const [pinnedAccept, setPinnedAccept] = useState<{ run: number; blob: string } | null>(null);
   const [pinnedDiscard, setPinnedDiscard] = useState<number | null>(null);
 
@@ -1256,7 +1258,7 @@ function FeedPendingActions({
     onActionError(null);
     try {
       await checkProvider.mutateAsync(feed.provider);
-      notify(`Check requested for ${feed.provider}`);
+      notify(`Check requested for ${feedSource(feed, providers)}`);
     } catch (e) {
       onActionError(mapWriteError(e).message);
     }
@@ -1375,7 +1377,7 @@ function FeedOverviewTab({
         <FeedStateLabel state={state} pending={statusPending} />
         <span>
           · {feedFormatLabel(feed.format)}
-          {isManual && ` · ${feedSource(feed)}`}
+          {isManual && ` · ${feedSource(feed, undefined)}`}
         </span>
       </Identity>
 

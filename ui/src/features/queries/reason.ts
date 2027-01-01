@@ -47,13 +47,13 @@ export interface ReasonWords {
  * The words for a name the edge refused because it could not check it. With a reason, an allow rule
  * decided, and the SERVFAIL is the firewall's or an upstream's.
  */
-export function uncheckedWords(decision: string | undefined, reason: unknown, unchecked: readonly string[]): ReasonWords | undefined {
+export function uncheckedWords(decision: string | undefined, reason: unknown, unchecked: readonly string[], nameOf: NameOf = (_, id) => id): ReasonWords | undefined {
   const [first] = unchecked;
   if (decision !== "servfail" || first === undefined || asReason(reason)) return undefined;
   return {
     short: "Refused: not checked",
     subject: { kind: "bundle", id: first },
-    sentence: `The edge could not check the name, or an address or alias in its answer, against ${unchecked.join(", ")}, so it refused it with SERVFAIL. It is not known to be blocked.`,
+    sentence: `The edge could not check the name, or an address or alias in its answer, against ${unchecked.map((id) => nameOf("bundle", id)).join(", ")}, so it refused it with SERVFAIL. It is not known to be blocked.`,
   };
 }
 
@@ -98,6 +98,9 @@ const NO_VERDICT: Record<string, string> = {
   unknown: "had no verdict on the name",
 };
 
+/** The name of an object that a reason names by its ID. */
+type NameOf = (kind: "bundle" | "provider" | "profile", id: string) => string;
+
 type Lookups = readonly { provider: string; verdict: string | null }[];
 
 function wordsWithoutReason(decision: string | undefined, by: string): ReasonWords {
@@ -107,8 +110,8 @@ function wordsWithoutReason(decision: string | undefined, by: string): ReasonWor
   return { short: "Not reported", sentence: "The edge did not report what decided this query." };
 }
 
-function lookupWords(decision: string | undefined, r: Reason, by: string, where: string, lookups: Lookups | undefined): ReasonWords {
-  const p = r.provider ?? "a lookup provider";
+function lookupWords(decision: string | undefined, r: Reason, by: string, where: string, lookups: Lookups | undefined, nameOf: NameOf): ReasonWords {
+  const p = r.provider ? nameOf("provider", r.provider) : "a lookup provider";
   const subject = r.provider ? { kind: "provider" as const, id: r.provider } : undefined;
   if (decision !== "block") return { short: "Lookup provider", subject, sentence: `The lookup provider ${p} decided this query.${where}` };
   const failed = NO_VERDICT[lookups?.find((l) => l.provider === r.provider)?.verdict ?? ""];
@@ -126,8 +129,9 @@ function lookupWords(decision: string | undefined, r: Reason, by: string, where:
   };
 }
 
-function bundleWords(decision: string | undefined, r: Reason, bundle: string, by: string, where: string): ReasonWords {
-  const subject = { kind: "bundle" as const, id: bundle };
+function bundleWords(decision: string | undefined, r: Reason, id: string, by: string, where: string, nameOf: NameOf): ReasonWords {
+  const subject = { kind: "bundle" as const, id };
+  const bundle = nameOf("bundle", id);
   const key = r.key ? ` on the entry ${r.key}` : "";
   const part = r.cold ? " The entry is in the bundle's on-disk part." : "";
   if (decision === "block")
@@ -162,9 +166,10 @@ export function reasonWords(
   reason: unknown,
   profile?: string | null,
   lookups?: Lookups,
+  nameOf: NameOf = (_, id) => id,
 ): ReasonWords {
   const r = asReason(reason);
-  const by = profile ? `the profile ${profile}` : "the profile";
+  const by = profile ? `the profile ${nameOf("profile", profile)}` : "the profile";
   if (!r) return wordsWithoutReason(decision, by);
   if (r.kind === "temp_allow" || r.allow_id) {
     return {
@@ -173,9 +178,9 @@ export function reasonWords(
       sentence: "A temporary allow let this through: the device had allowed the blocked name for itself for a limited time.",
     };
   }
-  if (r.kind === "lookup" || r.provider) return lookupWords(decision, r, by, whereMatched(r), lookups);
+  if (r.kind === "lookup" || r.provider) return lookupWords(decision, r, by, whereMatched(r), lookups, nameOf);
   if (r.kind === "forward") return { short: "Forward zone", sentence: "A forward zone answered this query. Filtering rules did not decide it." };
   if (r.kind === "local") return { short: "Answered by the edge", sentence: "The edge answers this special name itself. Filtering rules did not decide it." };
-  if (r.bundle) return bundleWords(decision, r, r.bundle, by, whereMatched(r));
+  if (r.bundle) return bundleWords(decision, r, r.bundle, by, whereMatched(r), nameOf);
   return wordsWithoutReason(r.step === 6 || decision === "allow" ? "allow" : undefined, by);
 }

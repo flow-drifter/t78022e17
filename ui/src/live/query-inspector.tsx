@@ -49,6 +49,7 @@ import {
 } from "../../console/primitives";
 import { fmt, type Go, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
+import { nameIn } from "./entity-name";
 import { InspectorShell } from "./inspector-shell";
 import { DecodedMessageSection } from "./dns-message";
 import { deviceContextLine, protocolLabel } from "./helpers";
@@ -547,6 +548,7 @@ function BundleHeadExplain({
   sourceAddr: string;
   tags: string | null | undefined;
 }>) {
+  const bundles = useEntities("bundles").data;
   const [mode, setMode] = useState<"idle" | "recorded" | "current">("idle");
   const headParam = mode === "recorded" ? (recordedHead ?? undefined) : undefined;
 
@@ -608,7 +610,7 @@ function BundleHeadExplain({
           <SearchCheck size={15} /> Check this bundle again
         </button>
       </div>
-      {mode !== "idle" && explainQuery.isPending && <Loading>Checking bundle {escapeControl(bundleId)}…</Loading>}
+      {mode !== "idle" && explainQuery.isPending && <Loading>Checking bundle {escapeControl(nameIn(bundles, bundleId))}…</Loading>}
       {mode !== "idle" && gone && (
         <Note severity="warning" title="Historical bundle version no longer retained">
           <p>
@@ -636,6 +638,7 @@ function formatOutcome(outcome: unknown): string {
 }
 
 function ExplainResultView({ data }: Readonly<{ data: Explanation }>) {
+  const feeds = useEntities("feeds").data;
   const rep = data.represents;
   const repLabel =
     rep.kind === "head"
@@ -656,7 +659,7 @@ function ExplainResultView({ data }: Readonly<{ data: Explanation }>) {
       {data.matches.map((m, i) => (
         <div key={`${m.feed}:${m.line ?? "none"}:${i}`}>
           <small>
-            {escapeControl(m.feed)}
+            {escapeControl(nameIn(feeds, m.feed))}
             {m.line != null ? ` · line ${fmt(m.line)}` : ""} ({matchRoleLabel(m.role)})
           </small>
           <code className="rule">{escapeControl(m.rule)}</code>
@@ -704,6 +707,8 @@ function buildQueryContextFacts(
 }
 
 function QueryAttributionBlock({ attr }: Readonly<{ attr: NonNullable<LogDetail["attribution"]> }>) {
+  const feeds = useEntities("feeds").data;
+  const bundles = useEntities("bundles").data;
   const attrWarning =
     attr.self_check === "mismatch" || attr.state === "unavailable" || attr.state === "incomplete";
   const selfCheckLabel = attr.self_check_reason
@@ -737,7 +742,7 @@ function QueryAttributionBlock({ attr }: Readonly<{ attr: NonNullable<LogDetail[
           <summary>Unavailable attribution inputs ({fmt(attr.unavailable.length)})</summary>
           {attr.unavailable.map((u, i) => (
             <p key={`${u.bundle}:${u.head}:${i}`}>
-              <strong>{escapeControl(u.bundle)}</strong> ({escapeControl(u.head.slice(0, 16))}) ·{" "}
+              <strong>{escapeControl(nameIn(bundles, u.bundle))}</strong> ({escapeControl(u.head.slice(0, 16))}) ·{" "}
               {escapeControl(u.reason)}
             </p>
           ))}
@@ -749,7 +754,7 @@ function QueryAttributionBlock({ attr }: Readonly<{ attr: NonNullable<LogDetail[
           {attr.matches.map((m, i) => (
             <div key={`${m.feed}:${m.line ?? "none"}:${i}`}>
               <small>
-                {escapeControl(m.feed)}
+                {escapeControl(nameIn(feeds, m.feed))}
                 {m.line != null ? ` · line ${fmt(m.line)}` : ""} ({matchRoleLabel(m.role, m.by)})
               </small>
               <code className="rule">{escapeControl(m.text)}</code>
@@ -765,7 +770,7 @@ function QueryAttributionBlock({ attr }: Readonly<{ attr: NonNullable<LogDetail[
           {attr.comparisons.map((c, i) => (
             <div key={`${c.cause}:${c.exception.entry}:${i}`}>
               <small>
-                {escapeControl(c.feed)}
+                {escapeControl(nameIn(feeds, c.feed))}
                 {c.exception.line != null ? ` · line ${fmt(c.exception.line)}` : ""} · {comparisonCause(c)}
               </small>
               <code className="rule">{escapeControl(c.exception.text)}</code>
@@ -813,7 +818,7 @@ function QueryContextSection({
       {context.since.bundle_changed.length > 0 && (
         <Note severity="warning" title="Bundles changed since this query">
           <p>
-            Changed bundles: {context.since.bundle_changed.map((b) => escapeControl(b)).join(", ")}.
+            Changed bundles: {context.since.bundle_changed.map((b) => escapeControl(nameIn(bundles, b))).join(", ")}.
           </p>
         </Note>
       )}
@@ -977,7 +982,7 @@ function QueryChecksSection({
   if (detail.cold_unchecked.length > 0) {
     checkRows.push({
       label: "Unchecked cold bundles",
-      value: detail.cold_unchecked.map((b) => escapeControl(b)).join(", "),
+      value: detail.cold_unchecked.map((b) => escapeControl(nameIn(bundles, b))).join(", "),
     });
   }
   if (detail.answer_missing) checkRows.push({ label: "Upstream answer", value: "Missing (preview only)" });
@@ -1252,7 +1257,13 @@ function QueryOverviewContent({
       }),
     [detail, allAlerts, dnssecEvidence.exactResult, dnssecEvidence.latestResults],
   );
-  const reason = uncheckedWords(detail.decision, detail.reason, detail.cold_unchecked) ?? reasonWords(detail.decision, detail.reason, detail.profile, detail.lookups);
+  const nameOf = (kind: "bundle" | "provider" | "profile", id: string) => {
+    if (kind === "provider") return providerNames.get(id) ?? id;
+    return nameIn(kind === "bundle" ? bundles : profiles, id);
+  };
+  const reason =
+    uncheckedWords(detail.decision, detail.reason, detail.cold_unchecked, nameOf) ??
+    reasonWords(detail.decision, detail.reason, detail.profile, detail.lookups, nameOf);
   const check = useCurrentProfileCheck({ detail, catalog: checkCatalog, flagged });
   const displayQname = displayText(detail.qname, flagged);
   const replyNote = [

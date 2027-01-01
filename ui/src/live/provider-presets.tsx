@@ -1,7 +1,9 @@
 import { useState } from "react";
+import { useEntities } from "@/api/queries/entities";
 import { useFeedPresets, useInstallFeedPreset } from "@/api/queries/lists";
 import type { Installed, Pending } from "@/api/schema";
 import type {
+  BundleDef,
   FeedProviderDef,
   PresetView,
   ProxyDef,
@@ -13,6 +15,7 @@ import { secretRefs } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
 import { Choice, FactList, Note } from "../../console/primitives";
 import { type Go } from "../../console/routes";
+import { nameIn } from "./entity-name";
 import { Field } from "./field";
 import { ReadErrorNote } from "./read-note";
 import { secretPresence } from "./references";
@@ -23,8 +26,8 @@ export interface PresetInstallOutcome {
   installed: Installed;
 }
 
-function pendingSummary(pending: Pending): { severity: "warning" | undefined; title: string; body: string } {
-  const bundle = escapeControl(pending.bundle);
+function pendingSummary(pending: Pending, bundles?: readonly BundleDef[]): { severity: "warning" | undefined; title: string; body: string } {
+  const bundle = escapeControl(nameIn(bundles, pending.bundle));
   if (pending.state === "source_changed") {
     return {
       severity: "warning",
@@ -54,7 +57,7 @@ function pendingSummary(pending: Pending): { severity: "warning" | undefined; ti
 }
 
 function PendingAttachmentDetails({ pending }: Readonly<{ pending: Pending }>) {
-  const info = pendingSummary(pending);
+  const info = pendingSummary(pending, useEntities("bundles").data);
   return (
     <>
       <p>{info.body}</p>
@@ -115,6 +118,8 @@ export function PresetInstallOutcomeBanner({
   const { preset, installed } = outcome;
   const header = outcomeTitle(preset, installed);
   const isManual = !installed.provider;
+  const providers = useEntities("feed-providers").data;
+  const feeds = useEntities("feeds").data;
 
   return (
     <div className="log-gap">
@@ -139,12 +144,12 @@ export function PresetInstallOutcomeBanner({
         <div className="live-banner-actions">
           {installed.provider && (
             <a className="text-link" {...go.link("providers", installed.provider)}>
-              Open provider {escapeControl(installed.provider)}
+              Open provider {escapeControl(nameIn(providers, installed.provider))}
             </a>
           )}
           {installed.feeds.map((feedId) => (
             <a key={feedId} className="text-link" {...go.link("feeds", feedId)}>
-              Open feed {escapeControl(feedId)}
+              Open feed {escapeControl(nameIn(feeds, feedId))}
             </a>
           ))}
         </div>
@@ -156,6 +161,7 @@ export function PresetInstallOutcomeBanner({
 /** The "Preset" field of a new feed provider or manual feed. Its settings can be changed once it is there. */
 export function useFeedPreset(creates: "provider" | "feed", onInstalled: (outcome: PresetInstallOutcome) => void) {
   const presetsQuery = useFeedPresets();
+  const bundles = useEntities("bundles").data;
   const installPreset = useInstallFeedPreset();
   const [chosenId, setChosenId] = useState("");
   const presets = (presetsQuery.data ?? []).filter((p) => Boolean(p.provider) === (creates === "provider"));
@@ -194,7 +200,7 @@ export function useFeedPreset(creates: "provider" | "feed", onInstalled: (outcom
       {chosen && (
         <>
           <p>{escapeControl(chosen.description)}</p>
-          {chosen.bundle && <FactList rows={[{ label: "Adds feeds to", value: escapeControl(chosen.bundle) }]} />}
+          {chosen.bundle && <FactList rows={[{ label: "Adds feeds to", value: escapeControl(nameIn(bundles, chosen.bundle)) }]} />}
           {chosen.installed && (
             <p>Restore puts back deleted feeds and file selections. It leaves your other settings as they are.</p>
           )}

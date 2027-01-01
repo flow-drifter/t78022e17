@@ -30,6 +30,7 @@ import type {
   ProfileDef,
 } from "@/api/types";
 import { PARTIAL_EXPLANATION, REWRITE_ORDER_UNKNOWN, validateBundleCheckInput } from "@/features/check/preview";
+import { feedSource } from "@/features/feeds/state";
 import { formatBytes, formatSeconds } from "@/lib/format";
 import { generateEntityId } from "@/lib/ids";
 import { BUILD_STATE, BUNDLE_PURPOSE, failedBuildEffect, label, matchRoleLabel, options, TIER } from "@/lib/terms";
@@ -59,10 +60,10 @@ import {
 import { bundlePurpose, fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
+import { nameIn } from "./entity-name";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { Loading, loadingFacts, loadingPanels } from "./loading";
 import { picketOff } from "@/features/bundles/picket";
-import { feedSource } from "@/features/feeds/state";
 import { BroadReviewNote, useBroadReview } from "./broad-review";
 import {
   classifyBundleCheck,
@@ -741,6 +742,7 @@ function MemberFeedPicker({
   onToggle: (id: string) => void;
 }>) {
   const members = new Set(selected.map((feed) => feed.id));
+  const sources = useEntities("feed-providers").data;
   return (
     <MultiChoice
       label="Compatible feeds"
@@ -749,11 +751,11 @@ function MemberFeedPicker({
       value={[...members]}
       options={feeds.map((feed) => ({
         value: feed.id,
-        search: [feed.name, feed.id, feedSource(feed), feedFormatLabel(feed.format)].join(" "),
+        search: [feed.name, feed.id, feed.provider, feedSource(feed, sources), feedFormatLabel(feed.format)].join(" "),
         label: (
           <span className="feed-option">
             {escapeControl(feed.name || feed.id)}
-            <small>{feedSource(feed)} · {memberRuleTypesSummary(feed, undefined, purpose, formats)}</small>
+            <small>{feedSource(feed, sources)} · {memberRuleTypesSummary(feed, undefined, purpose, formats)}</small>
           </span>
         ),
       }))}
@@ -790,6 +792,7 @@ function BundleMemberRow({
   onTierChange: (tier: BundleTier) => void;
 }>) {
   const name = escapeControl(feed.name || feed.id);
+  const sources = useEntities("feed-providers").data;
   const availableTypes = availableFeedRuleTypes(feed, purpose, formats);
   const effectiveTypes = effectiveMemberRuleTypes(feed, member, purpose, formats);
   const emptyEffective = purpose !== "ids" && effectiveTypes.length === 0;
@@ -801,7 +804,7 @@ function BundleMemberRow({
         <div>
           <strong>{name}</strong>
           {feed.enabled === false && purpose !== "ids" && <> <State tone="gray">Disabled</State></>}
-          <small>{picket ? "Picket default" : feedSource(feed)} · {meta}</small>
+          <small>{picket ? "Picket default" : feedSource(feed, sources)} · {meta}</small>
         </div>
         {picket ? (
           <Toggle inline label={`${name} in this bundle`} value onChange={onToggleMember} />
@@ -1476,7 +1479,7 @@ function BundleOverviewTab({
 
       {behindFeeds.length > 0 && (
         <Note severity="warning" title="Rebuild pending">
-          <p>Newer entries waiting from: {behindFeeds.map(escapeControl).join(", ")}.</p>
+          <p>Newer entries waiting from: {behindFeeds.map((id) => escapeControl(nameIn(feeds, id))).join(", ")}.</p>
         </Note>
       )}
 
@@ -1487,7 +1490,7 @@ function BundleOverviewTab({
               <span key={id}>
                 {i > 0 && ", "}
                 <a className="text-link" {...go.link("feeds", id)}>
-                  {escapeControl(id)}
+                  {escapeControl(nameIn(feeds, id))}
                 </a>
               </span>
             ))}

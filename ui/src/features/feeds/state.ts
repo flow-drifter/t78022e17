@@ -1,4 +1,4 @@
-import type { BundleDef, FeedDef, FeedStatus } from "@/api/types";
+import type { BundleDef, FeedDef, FeedProviderDef, FeedStatus } from "@/api/types";
 import { effectiveOptions, formatOptionKeys } from "@/lib/feed-formats";
 import type { DeclaredSettings } from "@/lib/import-file";
 import { escapeControl } from "@/lib/text";
@@ -8,9 +8,9 @@ type Counts = { dns?: number; ip?: number; browser?: number } | null | undefined
 /** A manual feed of the admin's own, whose file can be edited: no provider's, and none of Picket's own lists. */
 export const isOwnList = (feed: Pick<FeedDef, "provider" | "picket">) => !feed.provider && !feed.picket;
 
-/** Where a feed's rules come from. */
-export function feedSource(feed: Pick<FeedDef, "provider" | "picket">) {
-  if (feed.provider) return escapeControl(feed.provider);
+/** Where a feed's rules come from: its provider by name, or by ID while the name isn't known (deleted, or not read). */
+export function feedSource(feed: Pick<FeedDef, "provider" | "picket">, providers: readonly FeedProviderDef[] | undefined) {
+  if (feed.provider) return escapeControl(providers?.find((p) => p.id === feed.provider)?.name || feed.provider);
   return feed.picket ? "Picket" : "Manual";
 }
 

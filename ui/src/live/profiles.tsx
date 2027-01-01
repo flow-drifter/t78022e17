@@ -41,6 +41,7 @@ import {
   withOverride,
   withoutSystem,
   type Attachment,
+  type NameOf,
   type ProfileColour,
   type ProfileValues,
 } from "@/features/profiles/model";
@@ -74,6 +75,7 @@ import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
 import { useDecisions } from "../../console/view-state";
+import { nameIn } from "./entity-name";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
@@ -180,6 +182,7 @@ function formatConflictOverlaps(
   baseStored: unknown,
   mineBody: ProfileDef,
   mineValues: ProfileValues,
+  nameOf: NameOf,
 ): string[] {
   if (!isPlainObject(current.stored)) return [];
   const currentStored = withoutSystem(current.stored);
@@ -189,7 +192,7 @@ function formatConflictOverlaps(
     ? (current.effective as Partial<ProfileDef>)
     : (currentStored as Partial<ProfileDef>);
   const theirsValues = valuesOf(theirsEffective, overridesOf(currentStored));
-  return paths.map((path) => replacedLine(path, mineValues, theirsValues));
+  return paths.map((path) => replacedLine(path, mineValues, theirsValues, nameOf));
 }
 
 function collectLookupIssueFields(
@@ -219,6 +222,7 @@ function mapProfileSaveFailure(
     baseStored: unknown;
     mineBody: ProfileDef;
     mineValues: ProfileValues;
+    nameOf: NameOf;
   },
 ): {
   conflict?: ProfileConflictState;
@@ -233,7 +237,7 @@ function mapProfileSaveFailure(
   if (e instanceof StaleEntity) {
     const current = e.current as ResolvedView | undefined;
     const overlapLines = current
-      ? formatConflictOverlaps(current, ctx.baseStored, ctx.mineBody, ctx.mineValues)
+      ? formatConflictOverlaps(current, ctx.baseStored, ctx.mineBody, ctx.mineValues, ctx.nameOf)
       : [];
     const message = errorMessage(e);
     return {
@@ -520,6 +524,7 @@ function ProfileControllerObjectsSection({
   profileId: string;
   objects: readonly ProfileControllerObject[];
 }>) {
+  const edges = useEdges().data;
   if (objects.length === 0) return null;
   const safeId = escapeControl(profileId);
   return (
@@ -537,7 +542,7 @@ function ProfileControllerObjectsSection({
           const st = controllerObjectStateMeta(o.state);
           return {
             key: `${o.edge}:${o.kind}:${o.role}`,
-            label: `${escapeControl(o.edge)} · ${kindLabel}`,
+            label: `${escapeControl(nameIn(edges, o.edge))} · ${kindLabel}`,
             value: (
               <span className="row">
                 <code>{roleName}</code>
@@ -570,6 +575,7 @@ function ProfileAssignmentsPanel({
   onRetry: () => void;
   go: Go;
 }>) {
+  const edges = useEdges().data;
   const networksPage = useListPage(usage?.bindings ?? [], "networks");
   const devicesPage = useListPage(usage?.members ?? [], "devices");
   if (isPending && !hasData) {
@@ -639,7 +645,7 @@ function ProfileAssignmentsPanel({
               page="networks"
               id={encodeNetworkKey(b.edge, b.object)}
               label={escapeControl(b.name || b.name_at_bind || b.object)}
-              meta={`${escapeControl(b.edge)} · ${b.additional ? "Additional (named)" : "Default"}`}
+              meta={`${escapeControl(nameIn(edges, b.edge))} · ${b.additional ? "Additional (named)" : "Default"}`}
               icon={<Network size={16} />}
             />
           ))}
@@ -657,7 +663,7 @@ function ProfileAssignmentsPanel({
                 page={target.page}
                 id={target.id}
                 label={escapeControl(m.name || m.mac)}
-                meta={`${escapeControl(m.edge)} · ${escapeControl(m.role)}`}
+                meta={`${escapeControl(nameIn(edges, m.edge))} · ${escapeControl(m.role)}`}
                 icon={<MonitorSmartphone size={16} />}
               />
             );
@@ -689,6 +695,7 @@ function validateProfileSubmission(
     isNew: boolean;
     existingProfiles: readonly ProfileDef[];
     providers: readonly LookupProviderDef[];
+    bundles: readonly BundleDef[];
   },
 ): Record<string, string> {
   const otherProfiles = options.existingProfiles.filter((p) => p.id !== values.id);
@@ -707,7 +714,7 @@ function validateProfileSubmission(
     for (const bid of values.trial_bundles) {
       const scopes = syncScopesNaming(bid, values, options.providers);
       if (scopes.length > 0) {
-        errs.trial_bundles = `${escapeControl(bid)} is in the scope of before-answering lookup ${scopes.map(escapeControl).join(", ")} and cannot be on trial.`;
+        errs.trial_bundles = `${escapeControl(nameIn(options.bundles, bid))} is in the scope of before-answering lookup ${scopes.map((id) => escapeControl(nameIn(options.providers, id))).join(", ")} and cannot be on trial.`;
         break;
       }
     }
@@ -887,6 +894,7 @@ function ProfileDeleteBindingsNote({
   safeName: string;
   bindings: ProfileUsage["bindings"];
 }>) {
+  const edges = useEdges().data;
   return (
     <Note severity="warning" title="Assigned to networks">
       <p>
@@ -901,7 +909,7 @@ function ProfileDeleteBindingsNote({
           const inactive = b.state === "active" ? null : describeBindingState(b.state);
           return (
             <li key={`${b.edge}:${b.object}:${b.additional ? "add" : "def"}`}>
-              <strong>{label}</strong> ({escapeControl(b.edge)} · {role}
+              <strong>{label}</strong> ({escapeControl(nameIn(edges, b.edge))} · {role}
               {inactive ? ` · ${inactive}` : ""})
             </li>
           );
@@ -1268,7 +1276,7 @@ function ProfileEditorForm({
     setSaveError("");
     if (!forceOverwrite) setConflict(null);
     const normalized = normalizeProfileForSubmit(activeValues, initialValues, isNew);
-    const errs = validateProfileSubmission(normalized, { isNew, existingProfiles, providers });
+    const errs = validateProfileSubmission(normalized, { isNew, existingProfiles, providers, bundles });
     if (Object.keys(errs).length > 0) {
       setFieldErrors(errs);
       throw new Error("Fix the highlighted fields before saving.");
@@ -1286,6 +1294,7 @@ function ProfileEditorForm({
         baseStored,
         mineBody,
         mineValues: normalized,
+        nameOf: (kind, id) => nameIn({ bundle: bundles, provider: providers, group: groups }[kind], id),
       });
       if (failure.conflict) setConflict(failure.conflict);
       if (failure.fields) setFieldErrors(failure.fields);

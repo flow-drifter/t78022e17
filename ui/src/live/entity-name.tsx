@@ -5,6 +5,11 @@ import { escapeControl } from "@/lib/text";
 import type { LinkProps } from "../../console/routes";
 import { Loading } from "./loading";
 
+/** What a text calls a resource: its name, or its ID while no name is known (deleted, or not read). Not escaped. */
+export function nameIn(items: ReadonlyArray<{ id?: string | null; name?: string | null }> | undefined, id: string): string {
+  return items?.find((item) => item.id === id)?.name || id;
+}
+
 export function useNamed(kind: EntityKind, id: string) {
   const query = useEntities(kind);
   const items = query.data as ReadonlyArray<{ id?: string; name?: string }> | undefined;

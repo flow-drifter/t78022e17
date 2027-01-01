@@ -13,6 +13,18 @@ describe("why a query got its decision", () => {
     expect(reasonWords("rewrite", { bundle: "b1" }).short).toBe("Rewrite rule");
   });
 
+  it("calls what decided by its name, and still points to it by its ID", () => {
+    const names: Record<string, string> = { b1: "Everyday", p1: "Reputation", kids: "Children" };
+    const nameOf = (_: string, id: string) => names[id] ?? id;
+    const bundle = reasonWords("block", { step: 3, bundle: "b1" }, "kids", undefined, nameOf);
+    expect(bundle.sentence).toBe("The block bundle Everyday matched, and the profile Children uses that bundle, so the query was blocked.");
+    expect(bundle.subject).toEqual({ kind: "bundle", id: "b1" });
+    const lookup = reasonWords("block", { step: 4, provider: "p1" }, "kids", [{ provider: "p1", verdict: "timeout" }], nameOf);
+    expect(lookup.sentence).toContain("The lookup provider Reputation did not answer in time, and the profile Children blocks");
+    expect(lookup.subject).toEqual({ kind: "provider", id: "p1" });
+    expect(uncheckedWords("servfail", null, ["b1", "gone"], nameOf)?.sentence).toContain("against Everyday, gone, so");
+  });
+
   it("says an exception rule passed the name over its own bundle only, not that an allow bundle matched", () => {
     // Step 3 with an answer: an exception inside a block bundle (edge dns/filter.rs `ladder`).
     const r = reasonWords("allow", { step: 3, bundle: "b1", key: "ads.example" }, "kids");
