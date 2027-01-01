@@ -27,16 +27,13 @@ const unreadable = (page) => page.evaluate(() => {
   return wide > 0 ? [...found, `${wide}px too wide`] : found;
 });
 
-/** What is cut off today: the name in a row of Queries that tells of a lookup. */
-const isCutToday = (issue) => /^table link .*· (?:Inline|Background)/.test(issue);
-
 /** Names of records that a phone shows only in part. */
 const cutNames = (page) => page.locator("main.workspace:not(:has(.grid.queries)) a.row-link > span").evaluateAll((names) =>
   names.filter((el) => el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1).map((el) => `name cut: ${el.textContent}`));
 
 /** What doesn't fit on a page, and controls that don't look like one. */
 const misplaced = async (page) => [
-  ...(await layoutBoundsViolations(page)).filter((issue) => !isCutToday(issue)),
+  ...(await layoutBoundsViolations(page)),
   // A file input, which has no name here, has the pointer on its button. The boxes of discovered feeds lack it today.
   ...(await controlsWithoutPointer(page)).filter((control) => !/^<input> (?:$|Select discovered feed )/.test(control)).map((control) => `no pointer on ${control}`),
 ];

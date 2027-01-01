@@ -27,7 +27,7 @@ import { ChartFilters, ChartTotal } from "../../console/chart-filters";
 import { DECISIONS } from "../../console/decisions";
 import { ListSearch, Note } from "../../console/primitives";
 import { cleanLiveFilters, fmt, names, type LinkProps, type LiveFilters } from "../../console/routes";
-import { type FilterGroup, type FilterKind, type Selections } from "../../console/table";
+import { tablePane, type FilterGroup, type FilterKind, type Selections } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import {
   DEFAULT_PRESET_HOURS,
@@ -48,6 +48,8 @@ import { useListColumns } from "./list-columns";
 import { ListRow } from "./list-page";
 import { encodeNetworkKey, networkNames } from "./network-model";
 import { useLiveSession } from "./provider";
+import { availablePresetHours } from "./time-range";
+import { WaysOn, type WayOn } from "./ways-on";
 import { PageReadGap, ReadErrorNote, useAlreadyShown } from "./read-note";
 import { ProfileLabel, ProfileName } from "./profile-label";
 
@@ -1497,6 +1499,7 @@ function QueriesResultsTable({
   isPending,
   hasError,
   validBounds,
+  waysOn,
 }: Readonly<{
   shownColumns: string;
   rows: readonly LogRecord[];
@@ -1509,6 +1512,8 @@ function QueriesResultsTable({
   isPending: boolean;
   hasError: boolean;
   validBounds: boolean;
+  /** Offered while there are no rows. */
+  waysOn: readonly (WayOn | false)[];
 }>) {
   return (
     <>
@@ -1531,7 +1536,7 @@ function QueriesResultsTable({
                   <>
                     <span title={displayText(r.qname, flagged)}>{displayText(r.qname, flagged)}</span>
                     <small>{escapeControl(r.qtype)}</small>
-                    {lookupTag && <small>· {lookupTag}</small>}
+                    {lookupTag && <small title={lookupTag}>· {lookupTag}</small>}
                   </>
                 }
               >
@@ -1549,7 +1554,9 @@ function QueriesResultsTable({
         </tbody>
       </table>
       {!isPending && !hasError && validBounds && rows.length === 0 && (
-        <p className="log-empty">No matching queries in this interval.</p>
+        <p className="log-empty">
+          No matching queries in this interval. <WaysOn ways={waysOn} />
+        </p>
       )}
       {isPending && validBounds && rows.length === 0 && <Loading layout="list">Loading queries…</Loading>}
     </>
@@ -1694,9 +1701,10 @@ function useQueryWindowEffects(params: {
   win: ResolvedLiveQueryWindow;
   filters: LiveFilters | undefined;
   following: boolean;
+  onPauseFollow: () => void;
   onRouteChange: (patch: { search?: string; filters?: LiveFilters }, replace?: boolean) => void;
 }) {
-  const { win, filters, following, onRouteChange } = params;
+  const { win, filters, following, onPauseFollow, onRouteChange } = params;
   const { from, to, activeSpan } = win;
   const scrollFrame = useRef<HTMLDivElement>(null);
 
@@ -1714,8 +1722,21 @@ function useQueryWindowEffects(params: {
     const nextKey = `${from}:${to}`;
     if (prevWindowKey.current === nextKey) return;
     prevWindowKey.current = nextKey;
-    if (!following && scrollFrame.current) scrollFrame.current.scrollTop = 0;
+    const pane = tablePane(scrollFrame.current);
+    if (!following && pane) pane.scrollTop = 0;
   }, [from, to, following]);
+
+  useEffect(() => {
+    const frame = scrollFrame.current;
+    const page = frame?.closest(".workspace");
+    if (!following || !page) return;
+    // On a phone held sideways the page scrolls in place of the table's box.
+    const onScroll = ({ target }: Event) => {
+      if ((target === frame || target === page) && (target as Element).scrollTop > 0) onPauseFollow();
+    };
+    page.addEventListener("scroll", onScroll, true);
+    return () => page.removeEventListener("scroll", onScroll, true);
+  }, [following, onPauseFollow]);
 
   return scrollFrame;
 }
@@ -1842,10 +1863,6 @@ function loadMoreQueryLogs(following: boolean, onPauseFollow: () => void, fetchN
   fetchNext();
 }
 
-function pauseFollowOnScroll(following: boolean, scrollTop: number, onPauseFollow: () => void) {
-  if (following && scrollTop > 0) onPauseFollow();
-}
-
 function useQueryFollowView(params: {
   followSnapshot: FollowSnapshot | null;
   setFollowSnapshot: (snapshot: FollowSnapshot | null) => void;
@@ -1968,7 +1985,7 @@ export function LiveQueriesPage({
 
   const win = useMemo(() => readLiveQueryWindow(filters, fallbackSpan), [filters, fallbackSpan]);
   const { from, to, validBounds, activeSpan, zoomed } = win;
-  const scrollFrame = useQueryWindowEffects({ win, filters, following, onRouteChange });
+  const scrollFrame = useQueryWindowEffects({ win, filters, following, onPauseFollow, onRouteChange });
 
   const edge = filters?.edge ?? "";
   const device = filters?.device ?? "";
@@ -2235,9 +2252,10 @@ export function LiveQueriesPage({
     updateFilters(patch);
   }
 
-  function handleClearPopover() {
+  function handleClearPopover(more?: Partial<LiveFilters>) {
     updateFilters(
       {
+        ...more,
         edge: undefined,
         device: undefined,
         exclude_device: undefined,
@@ -2296,6 +2314,20 @@ export function LiveQueriesPage({
   const fullyExpired = !!chartPoints.at(-1)?.expiredBefore;
   const explained = fullyExpired || !!chartPoints.at(-1)?.beforeData;
   const canZoom = canZoomQuerySpan(validBounds, usingFollowFallback, displayedSpan);
+  const widest = availablePresetHours(logs?.query_logs.retention_s).at(-1) ?? DEFAULT_PRESET_HOURS;
+  const waysOn = [
+    (allChips.length > 0 || selectedDecisions.length > 0) && {
+      label: "Clear filters",
+      go: () => handleClearPopover({ decision: undefined }),
+    },
+    widest * 3_600_000 > activeSpan.to - activeSpan.from && {
+      label: `Show last ${widest} hours`,
+      go: () => {
+        onPauseFollow();
+        onRouteChange({ filters: buildQueryWindowFilters(filters, presetRange(widest, snapToSecond(Date.now()))) }, false);
+      },
+    },
+  ];
 
   const columns = useListColumns("Queries", COLUMN_NAMES);
 
@@ -2316,7 +2348,7 @@ export function LiveQueriesPage({
         filterGroups={filterGroups}
         popoverSelected={popoverSelected}
         onPopoverChange={handlePopoverFilterChange}
-        onClearPopover={handleClearPopover}
+        onClearPopover={() => handleClearPopover()}
         text={qname || sourceAddr}
         onTextChange={(value) => {
           const text = trimUnfang(value);
@@ -2364,7 +2396,6 @@ export function LiveQueriesPage({
       <div
         className="grid-scroll"
         ref={scrollFrame}
-        onScroll={(e) => pauseFollowOnScroll(following, e.currentTarget.scrollTop, onPauseFollow)}
       >
         <QueriesVolumeChart
           loading={loadingTotals}
@@ -2391,6 +2422,7 @@ export function LiveQueriesPage({
           isPending={logsQuery.isPending}
           hasError={fullyExpired || Boolean(logsQuery.error)}
           validBounds={validBounds}
+          waysOn={waysOn}
         />
       </div>
 

@@ -508,6 +508,7 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
 
     // Scroll down and pause Follow -> zero refetch, loaded rows, gaps, and scrollTop preserved.
     const scroller = document.querySelector(".grid-scroll") as HTMLDivElement;
+    scroller.style.overflow = "auto";
     scroller.scrollTop = 240;
     const countBeforePause = edgeRequests.length;
     const pinnedFrom = edgeRequests.at(-1)?.from;
@@ -1166,4 +1167,24 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     await waitFor(() => expect(window.location.search).toBe("?gateway=gw-1"));
     expect(screen.queryByRole("button", { name: /^Clear .* filter/ })).not.toBeInTheDocument();
   });
+});
+
+it("offers a way on from an empty log: without the filters, or with all entries that are kept", async () => {
+  setupDiagApi([
+    { method: "GET", path: "/diagnostics/sources", body: [coreSource()] },
+    { method: "GET", path: "/diagnostics/core", body: { items: [], next_cursor: null, gap: null } },
+  ]);
+  renderLive("/diagnostics?window=1h&severity=error&component=feeds");
+  fireEvent.change(await screen.findByRole("searchbox"), { target: { value: "nothing" } });
+  await waitFor(() => expect(window.location.search).toContain("q=nothing"));
+  const search = () => window.location.search;
+  fireEvent.click(await screen.findByRole("button", { name: "Show all kept entries" }));
+  await waitFor(() => expect(search()).toContain("window=all"));
+  expect(screen.queryByRole("button", { name: "Show all kept entries" })).not.toBeInTheDocument();
+
+  fireEvent.click(await screen.findByRole("button", { name: "Clear filters" }));
+  await waitFor(() => expect(search()).toBe("?window=all"));
+  expect(screen.getByRole("searchbox")).toHaveValue("");
+  expect(await screen.findByText("No matching log entries.")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Clear filters" })).not.toBeInTheDocument();
 });

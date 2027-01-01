@@ -234,3 +234,9 @@ export function RelatedList({ children, noun }: Readonly<{ children: ReactNode; 
   const { items, pager } = useListPage(Children.toArray(children), noun);
   return <>{items}{pager}</>;
 }
+
+/** What scrolls a page's table: the box around it, or the whole page on a screen too short for both. */
+export function tablePane(box: HTMLElement | null) {
+  if (!box || getComputedStyle(box).overflowY !== "visible") return box;
+  return box.closest<HTMLElement>(".workspace") ?? box;
+}

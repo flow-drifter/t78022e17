@@ -2250,3 +2250,30 @@ describe("inline and background lookup history and query investigation (#1190)",
     view3.unmount();
   });
 });
+
+it("offers a way on from an empty list: without the filters, or over all the time that is kept", async () => {
+  const asked: (string | null)[][] = [];
+  mockApi(
+    baseRoutes([
+      {
+        path: "/logs",
+        body: ({ query }: Call) => {
+          asked.push([query.get("qname"), query.get("decision")]);
+          return { items: [], next_cursor: null };
+        },
+      },
+      { path: "/logs/totals", body: () => makeTotals("2026-11-24T00:00:00Z", "2026-11-24T01:00:00Z") },
+    ]),
+  );
+  renderLive("/queries?window=1h&q=nothing.example&decision=block");
+  fireEvent.click(await screen.findByRole("button", { name: "Show last 72 hours" }));
+  await waitFor(() => expect(new URLSearchParams(window.location.search).get("window")).toBe("72h"));
+  expect(screen.queryByRole("button", { name: "Show last 72 hours" })).not.toBeInTheDocument();
+  expect(asked.at(-1)).toEqual(["nothing.example", "block"]);
+
+  fireEvent.click(await screen.findByRole("button", { name: "Clear filters" }));
+  await waitFor(() => expect(asked.at(-1)).toEqual([null, null]));
+  expect(await screen.findByText("No matching queries in this interval.")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Clear filters" })).not.toBeInTheDocument();
+  expect(new URLSearchParams(window.location.search).get("window")).toBe("72h");
+});
