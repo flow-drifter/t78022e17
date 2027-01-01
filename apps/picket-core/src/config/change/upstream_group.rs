@@ -26,6 +26,10 @@ impl Handler for UpstreamGroup {
     type Def = UpstreamGroupDef;
     const PRESETS: bool = true;
 
+    fn revision(m: &Model, id: &str) -> Option<[u8; 16]> {
+        m.upstream_groups.get(id).map(net_live::revision_of_group)
+    }
+
     fn decode(_m: &Model, body: Value, cx: &mut Decode) -> CoreResult<UpstreamGroupDef> {
         object(Self::KIND, &body)?;
         let mut body = body;

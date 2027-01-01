@@ -25,6 +25,10 @@ impl Handler for Upstream {
     type Def = UpstreamDef;
     const PRESETS: bool = true;
 
+    fn revision(m: &Model, id: &str) -> Option<[u8; 16]> {
+        m.upstreams.get(id).map(net_live::revision_of_upstream)
+    }
+
     fn decode(_m: &Model, body: Value, _cx: &mut Decode) -> CoreResult<UpstreamDef> {
         object(Self::KIND, &body)?;
         let (managed, stored) = net_live::split(net_live::Kind::Upstream, &body);

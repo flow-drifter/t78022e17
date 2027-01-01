@@ -8,24 +8,33 @@ import { LiveApp } from "./app";
 
 const LIST = { items: [], next_cursor: null };
 
-/** Core holding one entity of `kind`; `saved` is what it has now, and `down` fails the list's reads. */
+/**
+ * Core holding one entity of `kind`; `saved` is what it has now, `down` fails the list's reads, and `between` is
+ * what someone else saves while the next write is on its way.
+ */
 function serve<T extends { id: string }>(kind: string, first: T) {
-  const core = { saved: first, puts: 0, down: false };
-  const list = () => (core.down ? reply(500, { error: { code: "internal", message: "the list is away" } }) : { items: [core.saved], next_cursor: null });
+  const core = { saved: first, puts: 0, down: false, between: null as Partial<T> | null };
+  const revision = () => JSON.stringify(core.saved);
+  const list = () => (core.down ? reply(500, { error: { code: "internal", message: "the list is away" } }) : { items: [{ ...core.saved, revision: revision() }], next_cursor: null });
   mockApi([
     { method: "GET", path: `/${kind}`, pure: true, body: list },
-    { method: "GET", path: `/${kind}/${first.id}`, pure: true, body: () => core.saved },
+    { method: "GET", path: `/${kind}/${first.id}`, pure: true, body: () => ({ ...core.saved, revision: revision() }) },
     {
       method: "GET",
       path: `/${kind}/${first.id}/resolved`,
       pure: true,
-      body: () => (core.down ? list() : { stored: core.saved, effective: core.saved, inherited: {}, provenance: {}, chain: [], revision: JSON.stringify(core.saved) }),
+      body: () => (core.down ? list() : { stored: core.saved, effective: core.saved, inherited: {}, provenance: {}, chain: [], revision: revision() }),
     },
     {
       method: "PUT",
       path: `/${kind}/${first.id}`,
       body: (c: Call) => {
+        core.saved = { ...core.saved, ...core.between };
+        core.between = null;
+        const base = c.query.get("base_revision");
+        if (base !== revision()) return reply(409, { error: { code: "intent_changed", message: `sent from ${base}` } });
         core.saved = c.body as T;
+        delete (core.saved as { revision?: string }).revision;
         core.puts += 1;
         return { id: first.id, entity: core.saved, warnings: [] };
       },
@@ -74,6 +83,11 @@ const PROXY: ProxyDef = {
   authentication: { username: "picket", password_secret: "${secret:proxy_pass}" },
 };
 
+const STORE: TrustStoreDef = {
+  id: "lan-ca", name: "LAN CA", mozilla_roots: true,
+  pem: "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n",
+};
+
 describe("Save mine over it (#2138)", () => {
   it("keeps a proxy's address, reachability and login saved elsewhere", async () => {
     const core = serve("proxies", PROXY);
@@ -95,11 +109,9 @@ describe("Save mine over it (#2138)", () => {
   });
 
   it("keeps a trust store's root setting saved elsewhere", async () => {
-    const pem = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n";
-    const store: TrustStoreDef = { id: "lan-ca", name: "LAN CA", mozilla_roots: true, pem };
-    const core = serve("trust-stores", store);
+    const core = serve("trust-stores", STORE);
     await renameThenSaveOver("/trust-stores/lan-ca/settings", core, { mozilla_roots: false }, "Trust store changed elsewhere");
-    expect(core.saved).toEqual({ ...store, mozilla_roots: false, name: "Renamed here" });
+    expect(core.saved).toEqual({ ...STORE, mozilla_roots: false, name: "Renamed here" });
   });
 });
 
@@ -155,5 +167,26 @@ describe("Reload after a conflict", () => {
     await waitFor(() => expect(screen.getByLabelText("Name")).toHaveValue("Named elsewhere"));
     expect(screen.queryByText(title + " changed elsewhere")).toBeNull();
     expect(core.puts).toBe(0);
+  });
+});
+
+describe("A write that someone else's save overtakes", () => {
+  it.each([
+    ["Proxy", "proxies", "/proxies/egress/settings", "Name", PROXY, "name"],
+    ["SQS queue", "sqs-queues", "/sqs-queues/events/settings", "Name", QUEUE, "name"],
+    ["Trust store", "trust-stores", "/trust-stores/lan-ca/settings", "Name", STORE, "name"],
+    ["Forward zone", "forward-zones", "/forward-zones/lan/settings", "DNS zone", ZONE, "zone"],
+    ["Upstream", "upstreams", "/upstreams/quad9-1/settings", "Name", UPSTREAM, "name"],
+    ["Upstream group", "upstream-groups", "/upstream-groups/resolvers/settings", "Name", GROUP, "name"],
+  ] as const)("is refused for a %s, and the form shows the conflict", async (title, kind, path, label, saved, field) => {
+    const core = serve<{ id: string }>(kind, saved as { id: string });
+    window.history.replaceState(null, "", path);
+    render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
+    fireEvent.change(await screen.findByLabelText(label), { target: { value: "here.example" } });
+    core.between = { [field]: "elsewhere.example" };
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText(title + " changed elsewhere")).toBeInTheDocument();
+    expect(core.puts).toBe(0);
+    expect(core.saved).toEqual({ ...saved, [field]: "elsewhere.example" });
   });
 });

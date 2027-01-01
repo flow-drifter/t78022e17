@@ -277,6 +277,21 @@ impl IntentSaveQuery {
     }
 }
 
+/// The query string of a save with no other option than its base (upstreams, upstream groups, proxies, SQS
+/// queues, trust stores, forward zones).
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+pub struct BaseQuery {
+    /// The `revision` that the body was composed from: the resolved view's (`GET …/{id}/resolved`) for an
+    /// upstream or an upstream group, else the one `GET …/{id}` returns. The save is refused with
+    /// `409 intent_changed` unless the entity still has it, so nothing written since that read is
+    /// lost. Left out, the save is unconditional.
+    #[schemars(regex(pattern = REVISION_PATTERN))]
+    pub base_revision: Option<String>,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub no_others: NoOtherNames,
+}
+
 /// `PUT bundles/{id}`'s query string. A misspelt check would be skipped, so an unknown name is refused.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -564,12 +579,20 @@ fn entity_routes(r: EntityRoute) -> Routes {
             },
         ),
         _ => routes.route(
-            put,
+            put.query::<BaseQuery>().err(
+                "409",
+                "`intent_changed`: base_revision no longer matches the entity; read it again. Nothing changed.",
+            ),
             move |State(s): State<SharedState>,
                   peer: Option<axum::Extension<PeerAddr>>,
                   ApiPath(id): ApiPath<String>,
-                  ApiJson(body): ApiJson<Value>| {
-                update_entity(s, kind, actor(peer), id, Default::default(), body)
+                  ApiQuery(q): ApiQuery<BaseQuery>,
+                  ApiJson(body): ApiJson<Value>| async move {
+                let opts = crate::config::SaveOpts {
+                    base_revision: parse_revision("base_revision", q.base_revision.as_deref())?,
+                    ..Default::default()
+                };
+                update_entity(s, kind, actor(peer), id, opts, body).await
             },
         ),
     }

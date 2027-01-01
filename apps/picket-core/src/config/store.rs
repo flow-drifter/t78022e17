@@ -660,7 +660,6 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                     0 => None,
                     _ => Some(IgnoreChoice { bundle: r.get(11)? }),
                 },
-                revision: None,
                 feeds: vec![],
                 picket: vec![],
                 picket_off: vec![],
@@ -1214,6 +1213,10 @@ pub fn edge_module_issues(conn: &Connection, model: &Model) -> Result<Vec<Issue>
 /// An entity as the UI API returns it: a credential written in clear in a provider config (an
 /// older release's save; saves refuse them now) is masked (README §2 Secrets; security.md §4).
 pub fn for_ui(kind: EntityKind, mut v: Value) -> Value {
+    // Of the definition itself (`Handler::revision`), before anything is masked or added.
+    let revision = kind
+        .returns_revision()
+        .then(|| super::layers::revision_hex(super::layers::digest(&v)));
     for f in kind.credential_masked_fields() {
         if let Some(x) = v.get_mut(*f) {
             *x = super::credentials::mask(x);
@@ -1231,11 +1234,8 @@ pub fn for_ui(kind: EntityKind, mut v: Value) -> Value {
             );
         }
     }
-    if kind == EntityKind::Bundle {
-        let rev = super::layers::revision_hex(super::change::bundle_revision_value(&v));
-        if let Some(o) = v.as_object_mut() {
-            o.insert("revision".into(), Value::String(rev));
-        }
+    if let (Some(r), Some(o)) = (revision, v.as_object_mut()) {
+        o.insert("revision".into(), Value::String(r));
     }
     v
 }

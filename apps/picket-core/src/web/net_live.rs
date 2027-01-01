@@ -46,13 +46,18 @@ async fn upstream_resolved(
         .upstreams
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such upstream"))?;
-    let mut v = saved(EntityKind::Upstream, u.stored.as_ref(), None, || {
-        net_live::view(
-            Kind::Upstream,
-            &net_live::managed_of_upstream(u),
-            &net_live::stored_of_upstream(u),
-        )
-    })?;
+    let mut v = saved(
+        EntityKind::Upstream,
+        u.stored.as_ref(),
+        net_live::revision_of_upstream(u),
+        || {
+            net_live::view(
+                Kind::Upstream,
+                &net_live::managed_of_upstream(u),
+                &net_live::stored_of_upstream(u),
+            )
+        },
+    )?;
     // A preset that no longer builds, or an intent this release can't resolve, leaves the last
     // definition running: `effective` shows it.
     if v.preset_problem.is_some() || net_live::resolve_upstream_definition(u).is_err() {
@@ -75,13 +80,18 @@ async fn group_resolved(State(s): State<SharedState>, ApiPath(id): ApiPath<Strin
         .upstream_groups
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such upstream group"))?;
-    let mut v = saved(EntityKind::UpstreamGroup, g.stored.as_ref(), None, || {
-        net_live::view(
-            Kind::Group,
-            &net_live::managed_of_group(g),
-            &net_live::stored_of_group(g),
-        )
-    })?;
+    let mut v = saved(
+        EntityKind::UpstreamGroup,
+        g.stored.as_ref(),
+        net_live::revision_of_group(g),
+        || {
+            net_live::view(
+                Kind::Group,
+                &net_live::managed_of_group(g),
+                &net_live::stored_of_group(g),
+            )
+        },
+    )?;
     // A preset that no longer builds, or an intent this release can't resolve, leaves the last
     // definition running: `effective` shows it, with the members it keeps serving.
     if v.preset_problem.is_some() || net_live::resolve_group_definition(g).is_err() {

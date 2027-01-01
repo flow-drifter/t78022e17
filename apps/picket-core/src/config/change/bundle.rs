@@ -16,22 +16,13 @@ use serde_json::Value;
 use super::{Cascade, Decode, Handler, parse};
 use crate::config::model::{BundleDef, BundlePurpose, EntityKind, Model, Tier};
 use crate::config::store::write_bundle;
-use crate::config::{picket, system};
+use crate::config::{layers, picket, system};
 use crate::error::{CoreError, CoreResult};
 
-/// Content revision of a bundle definition (16 bytes of BLAKE3, rendered as 32 lowercase hex
-/// digits on [`BundleDef::revision`]). Changes whenever any stored field of the bundle changes.
+/// Content revision of a bundle definition (16 bytes of BLAKE3; a read returns it as `revision`, 32
+/// lowercase hex digits). Changes whenever any stored field of the bundle changes.
 pub(crate) fn revision(b: &BundleDef) -> [u8; 16] {
-    revision_of_value(&serde_json::to_value(b).unwrap_or_default())
-}
-
-/// Content revision of a serialised [`BundleDef`] without its read-only `revision` field (as held
-/// in the [`Model`]).
-pub(crate) fn revision_of_value(v: &Value) -> [u8; 16] {
-    let bytes = serde_json::to_vec(v).unwrap_or_default();
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&blake3::hash(&bytes).as_bytes()[..16]);
-    out
+    layers::digest(&serde_json::to_value(b).unwrap_or_default())
 }
 
 pub(crate) struct Bundle;
@@ -40,15 +31,9 @@ impl Handler for Bundle {
     const KIND: EntityKind = EntityKind::Bundle;
     type Def = BundleDef;
 
-    fn revision(m: &Model, id: &str) -> Option<[u8; 16]> {
-        m.bundles.get(id).map(revision)
-    }
-
     fn decode(_m: &Model, body: Value, cx: &mut Decode) -> CoreResult<BundleDef> {
         cx.picket_off_given = body.get("picket_off").is_some();
         let mut b: BundleDef = parse(Self::KIND, body)?;
-        // Read-only: computed from the stored definition on read.
-        b.revision = None;
         // `hot` is the default tier; store it as unset so non-block bundles stay clean.
         for f in &mut b.feeds {
             if f.tier == Some(Tier::Hot) && b.purpose == BundlePurpose::Block {

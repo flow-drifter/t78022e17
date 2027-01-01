@@ -6,7 +6,10 @@ import { pageOf } from "./paging";
 import { REF_KIND, refuseIfUsed } from "./references";
 import { found, invalid, notFound, Refusal, type Routes, type Schemas } from "./routes";
 
-type Described = { id?: string | null; name?: string | null; system?: boolean };
+type Described = { id?: string | null; name?: string | null; system?: boolean; revision?: string | null };
+
+/** The kinds without live defaults: a read has the revision itself, as there is no resolved view to give it. */
+const RETURNS_REVISION: readonly Kind[] = ["bundles", "forward-zones", "proxies", "sqs-queues", "trust-stores"];
 
 /** What an area adds to the saves of one kind of entity. */
 export interface Hooks<K extends Kind> {
@@ -48,12 +51,16 @@ export function entityRoutes<K extends Kind>(kind: K, hooks: Hooks<K> = {}): Ent
   const of = (core: Core) => core.config[kind] as unknown as {
     list: () => Def[]; get: (id: string) => Def | undefined; has: (id: string) => boolean; save: (def: Def) => Def; remove: (id: string) => void; revision: (id: string) => string | undefined;
   };
-  const show = (core: Core, def: Def) => hooks.shown?.(core, def) ?? def;
+  const show = (core: Core, def: Def) => {
+    const shown = hooks.shown?.(core, def) ?? def;
+    return RETURNS_REVISION.includes(kind) ? { ...shown, revision: of(core).revision((def as Described).id ?? "") } : shown;
+  };
 
   const store = (core: Core, body: Def, id: string | undefined): Schemas["Outcome"] => {
     const collection = of(core);
     const before = id === undefined ? undefined : found(collection.get(id), what);
-    const given = body as Described;
+    const given = { ...(body as Described) };
+    delete given.revision;
     const key = id ?? given.id ?? uuid(`${kind}:${core.now()}`);
     // A forward zone is known by its domain.
     if (kind !== "forward-zones" && !given.name?.trim()) throw invalid(entity, key, "name", "a name is required", "required");
