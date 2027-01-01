@@ -1573,7 +1573,7 @@ jobs:
           npm run build
           junit=(--test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit '--test-reporter-destination={junit}')
           ../scripts/ci-repeat.sh layout node --test "${junit[@]}" scripts/layout.test.mjs
-          ../scripts/ci-repeat.sh demo node --test "${junit[@]}" scripts/demo.test.mjs
+          ../scripts/ci-repeat.sh demo node --test "${junit[@]}" scripts/demo*.test.mjs
 
       - name: Upload JUnit reports
         if: ${{ !cancelled() && github.event_name != 'pull_request' }}

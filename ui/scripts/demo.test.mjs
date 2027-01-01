@@ -6,7 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { build } from "vite";
-import { go, loaded, open, url } from "./demo-browser.mjs";
+import { demo, go, loaded, open } from "./demo-browser.mjs";
 import { controlsWithoutPointer, layoutBoundsViolations } from "./layout-checks.mjs";
 
 const PAGES = [
@@ -50,7 +50,7 @@ async function walk(t, { sample, width = 1280, compact = false, depth = "records
   const problems = [];
   const visit = async () => {
     const { page, errors } = await open(t, { viewport: { width, height: 800 } });
-    await page.goto(`${url}/overview?sample=${sample}`);
+    await page.goto(`${demo.url}/overview?sample=${sample}`);
     await loaded(page);
     if (compact) await chooseCompactRows(page);
     const check = async (at) => {
@@ -108,7 +108,7 @@ for (const [width, depth] of [[320, "forms"], [390, "first"], [640, "first"], [7
 
 test("compact rows are lower, and every page fits with them", async (t) => {
   const { page } = await open(t);
-  await page.goto(url + "/feeds?sample=full");
+  await page.goto(demo.url + "/feeds?sample=full");
   await loaded(page);
   const height = async () => (await page.locator("main.workspace tbody tr").first().boundingBox()).height;
   const before = await height();
@@ -119,7 +119,7 @@ test("compact rows are lower, and every page fits with them", async (t) => {
 
 test("the account menu chooses the sample data, which a reload keeps and a reset starts again", async (t) => {
   const { page, errors } = await open(t);
-  await page.goto(url + "/feeds?sample=new");
+  await page.goto(demo.url + "/feeds?sample=new");
   await loaded(page);
   assert.equal(new URL(page.url()).search, "", "the choice doesn't stay in the address");
   const rows = () => page.locator("main.workspace tbody tr").count();
@@ -142,7 +142,7 @@ test("the account menu chooses the sample data, which a reload keeps and a reset
 
 test("the account menu makes reads fail, saves conflict and Core unreachable, and ends it again", async (t) => {
   const { page } = await open(t);
-  await page.goto(url + "/profiles/kids/settings?sample=basic");
+  await page.goto(demo.url + "/profiles/kids/settings?sample=basic");
   await loaded(page);
   const toggle = async (name) => {
     await page.locator(".avatar").click();
@@ -159,7 +159,7 @@ test("the account menu makes reads fail, saves conflict and Core unreachable, an
   await page.keyboard.press("Escape");
   await toggle("Saves conflict");
 
-  await page.goto(url + "/feeds");
+  await page.goto(demo.url + "/feeds");
   await loaded(page);
   await toggle("Reads fail");
   await page.reload();
@@ -178,7 +178,7 @@ test("the account menu makes reads fail, saves conflict and Core unreachable, an
 
 test("a list keeps its columns over a reload, and the arrow keys open the next record at the same place", async (t) => {
   const { page, errors } = await open(t);
-  await page.goto(url + "/feeds?sample=full");
+  await page.goto(demo.url + "/feeds?sample=full");
   await loaded(page);
   const heading = (name) => page.locator("main.workspace th", { hasText: name });
   await page.getByRole("button", { name: "Columns" }).click();
@@ -221,7 +221,7 @@ test("a list keeps its columns over a reload, and the arrow keys open the next r
 
 test("short lists can be filtered, the search opens the exact name, and the disk warning says when it was raised", async (t) => {
   const { page, errors } = await open(t);
-  await page.goto(url + "/proxies?sample=full");
+  await page.goto(demo.url + "/proxies?sample=full");
   await loaded(page);
   const rows = page.locator("main.workspace tbody tr");
   const all = await rows.count();
@@ -263,8 +263,8 @@ test("short lists can be filtered, the search opens the exact name, and the disk
 test("the files of Core's downloads port are saved here, and no click leaves the page", async (t) => {
   const { page, errors } = await open(t);
   const left = [];
-  page.on("request", (request) => new URL(request.url()).origin !== url && /^http/.test(request.url()) && left.push(request.url()));
-  await page.goto(url + "/browser-integration");
+  page.on("request", (request) => new URL(request.url()).origin !== demo.url && /^http/.test(request.url()) && left.push(request.url()));
+  await page.goto(demo.url + "/browser-integration");
   await loaded(page);
   const saved = page.waitForEvent("download");
   await page.locator("main.workspace a[download]").first().click();
@@ -275,7 +275,7 @@ test("the files of Core's downloads port are saved here, and no click leaves the
 
 test("signing out asks for a password, and any but a wrong one signs in", async (t) => {
   const { page } = await open(t);
-  await page.goto(url + "/feeds?sample=basic");
+  await page.goto(demo.url + "/feeds?sample=basic");
   await loaded(page);
   await page.locator(".avatar").click();
   await page.getByRole("menuitem", { name: "Log out" }).click();

@@ -13,7 +13,7 @@
     "lint": "eslint --max-warnings 0 .",
     "unused": "../scripts/check-unused-js.sh",
     "test": "vitest run",
-    "test:demo": "node --test scripts/demo.test.mjs",
+    "test:demo": "node --test scripts/demo*.test.mjs",
     "test:layout": "node --test scripts/layout.test.mjs",
     "test:live-core": "node --test --test-timeout=180000 scripts/live-core.test.mjs",
     "test:watch": "vitest",
