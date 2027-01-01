@@ -857,13 +857,21 @@ describe("live manual file editor for new feeds, load errors, and version confli
       },
     ]);
 
-    renderLive("/feeds/manual-imp/records");
+    const { qc } = renderLive("/feeds/manual-imp/records");
     await clickFeedTransfer("Import");
 
     // 1. Failed version read blocks Import and offers Retry.
     expect(await screen.findByText("Could not check current file version")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Import content"), { target: { value: "||a.example^\n" } });
     expect(submitImportButton()).toBeDisabled();
+
+    // What is read in the background doesn't decide for the person: Retry stays.
+    const readError = fileMode;
+    fileMode = "ok";
+    await act(() => qc.invalidateQueries({ queryKey: qk.manualFile("manual-imp") }));
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(submitImportButton()).toBeDisabled();
+    fileMode = readError;
 
     // 2. Retry succeeds with 404 (brand-new empty manual feed): allows import without base_version and warns on replace.
     fileMode = "404";
@@ -903,14 +911,18 @@ describe("live manual file editor for new feeds, load errors, and version confli
     fireEvent.change(await screen.findByLabelText("Import content"), { target: { value: "||next.example^\n" } });
     await waitFor(() => expect(submitImportButton()).toBeEnabled());
 
+    // Somebody saves, and the console reads the file again in the background: the import is still for the version from when the dialog opened.
     fileMode = "conflict";
+    await act(() => qc.invalidateQueries({ queryKey: qk.manualFile("manual-imp") }));
     fireEvent.click(submitImportButton());
     expect(await screen.findByText(/file changed elsewhere/i)).toBeInTheDocument();
 
     await waitFor(() => {
       const fileGets = api.calls.filter((c) => c.method === "GET" && c.path === "/feeds/manual-imp/file");
-      expect(fileGets.length).toBeGreaterThanOrEqual(4);
+      expect(fileGets.length).toBeGreaterThanOrEqual(5);
     });
+    expect(api.calls.filter((c) => c.path === "/feeds/manual-imp/import").at(-1)?.query.get("base_version")).toBe("ver-1");
+    await waitFor(() => expect(submitImportButton()).toBeEnabled());
     fireEvent.click(submitImportButton());
     await waitFor(() => {
       const imps = api.calls.filter((c) => c.method === "POST" && c.path === "/feeds/manual-imp/import");
