@@ -126,7 +126,8 @@ jobs:
   report:
     name: Report a scheduled failure
     needs: gates
-    if: failure() && github.event_name == 'schedule'
+    # A job that runs into its time limit counts as cancelled, not as failed. `cancelled()` is about the whole run.
+    if: ${{ !cancelled() && (failure() || needs.gates.result == 'cancelled') && github.event_name == 'schedule' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
@@ -138,10 +139,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           GATES: ${{ needs.gates.outputs.gates }}
+          RESULT: ${{ needs.gates.result }}
         run: |
           title="The weekly activation gates failed"
           # A failure before the gates ran is a broken run, not a regression the gates found.
-          if [ "$GATES" = failure ]; then
+          if [ "$RESULT" = cancelled ]; then
+            body="The weekly activation gate run reached its time limit, so there is no parity result this week: $RUN_URL"
+          elif [ "$GATES" = failure ]; then
             body="An activation parity gate failed at its long seed count: $RUN_URL (the failure names every violating seed and phase, and the coverage the run reached)"
           else
             body="The weekly activation gate run failed before the gates ran (a setup step, so no parity result this week): $RUN_URL"
