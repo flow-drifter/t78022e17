@@ -456,6 +456,64 @@ describe("Access, advertised addresses, bind addresses, plain-HTTP port, and res
     });
     await waitFor(() => expect(screen.queryByText("Restart Core to apply certificate changes")).not.toBeInTheDocument());
   });
+
+  it("refuses names that Core's certificates can't cover, and a DoH and DoT name that Core uses itself", async () => {
+    let state = adminSettings();
+    const puts: unknown[] = [];
+    mockApi([
+      { method: "GET", path: "/identity", pure: true, body: adminIdentity() },
+      { method: "GET", path: "/settings", pure: true, body: () => state },
+      {
+        method: "PUT",
+        path: "/settings",
+        body: (c: Call) => {
+          puts.push(c.body);
+          const b = c.body as { web?: { names?: string[] }; edge_dns?: { name?: string } };
+          const next = structuredClone(state);
+          next.version = `v${puts.length + 1}`;
+          if (b.web?.names) next.settings.web.names = b.web.names;
+          if (b.edge_dns?.name !== undefined) next.settings.edge_dns.name = b.edge_dns.name;
+          state = next;
+          return next;
+        },
+      },
+    ]);
+    renderLive("/administration");
+    const names = await screen.findByLabelText<HTMLInputElement>("Core hostnames");
+    const dns = screen.getByLabelText<HTMLInputElement>("Encrypted DNS hostname");
+    const section = names.closest("section")!;
+    const apply = () => fireEvent.click(saveBar(section).getByRole("button", { name: "Apply Changes" }));
+    const refused = async (input: HTMLInputElement, value: string, why: RegExp) => {
+      const saved = input.value;
+      fireEvent.change(input, { target: { value } });
+      apply();
+      expect(await screen.findByText(why), value).toBeInTheDocument();
+      fireEvent.change(input, { target: { value: saved } });
+      await waitFor(() => expect(screen.queryByText(why)).not.toBeInTheDocument());
+    };
+
+    for (const name of ["picket.example.com", "picket.home.arpa, other.example.com", "my_picket!.home.arpa", "nothome.arpa"]) {
+      await refused(names, name, /^Use hostnames under a permitted LAN CA zone \(home\.arpa\)/);
+    }
+    for (const name of ["dns.example.com", "d_ns!.home.arpa", "nothome.arpa"]) {
+      await refused(dns, name, /^Use a DNS hostname under a permitted LAN CA zone \(home\.arpa\)/);
+    }
+    // Core's own name, the domain that it is in, and the zone itself.
+    fireEvent.change(names, { target: { value: "core.lan.home.arpa" } });
+    for (const name of ["core.lan.home.arpa", "lan.home.arpa", "home.arpa"]) {
+      await refused(dns, name, /wildcard certificate cannot cover Core/);
+    }
+    expect(puts).toHaveLength(0);
+
+    fireEvent.change(names, { target: { value: " Core.Lan.home.arpa., core.lan.home.arpa second.home.arpa" } });
+    fireEvent.change(dns, { target: { value: "Secure.home.arpa." } });
+    apply();
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0]).toMatchObject({
+      web: { names: ["core.lan.home.arpa", "second.home.arpa"] },
+      edge_dns: { name: "secure.home.arpa" },
+    });
+  });
 });
 
 describe("Settings conflicts with failed reload and sibling Access/Core-ports saves (#1326 checklist #1 and #5)", () => {

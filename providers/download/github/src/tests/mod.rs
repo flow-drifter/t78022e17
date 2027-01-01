@@ -268,6 +268,12 @@ async fn gits_rate_limit() {
         (Reply::status(429).header("retry-after", "120"), 2),
         (Reply::status(429), 1),
         (
+            Reply::status(429).header("x-ratelimit-reset", &(at(NOW).as_second() + 180).to_string()),
+            3,
+        ),
+        (Reply::status(403).header("retry-after", "120"), 2),
+        (Reply::status(403).header("x-ratelimit-remaining", "0"), 1),
+        (
             Reply::status(403)
                 .header("x-ratelimit-remaining", "0")
                 .header("retry-after", "18000"),
@@ -292,7 +298,12 @@ async fn gits_rate_limit() {
         assert!(run(&cfg(), 0).await.0.unwrap().contains("git answered HTTP 4"));
         repo.lock().unwrap().instead = None;
         let (error, asked) = run(&cfg(), minutes - 1).await;
-        assert!(error.unwrap().contains("no more git requests until") && asked == 0);
+        let until = time::format_secs(&(at(NOW) + SignedDuration::from_mins(minutes)));
+        let wanted = format!("no more git requests until {until}");
+        assert!(
+            error.as_ref().unwrap().contains(&wanted) && asked == 0,
+            "{error:?}"
+        );
         let ctx = d.ctx(&srv).with_clock(ManualClock::new(at(NOW)));
         let e = module.history(&ctx, &cfg(), TIF).await.unwrap_err();
         assert!(
@@ -301,6 +312,28 @@ async fn gits_rate_limit() {
         );
         assert_eq!(run(&token, 0).await.0, None, "another limit");
         assert_eq!(run(&cfg(), minutes).await.0, None);
+    }
+}
+
+/// Only a 429, or a 403 that speaks of a limit, holds git back. After any other answer the next check asks again.
+#[tokio::test]
+async fn a_refusal_that_is_no_rate_limit() {
+    let (srv, repo) = fake().await;
+    repo.lock().unwrap().set("||a.example^\n");
+    for reply in [
+        Reply::status(403),
+        Reply::status(403).header("x-ratelimit-remaining", "5"),
+        Reply::status(503).header("retry-after", "120"),
+    ] {
+        let (module, d) = (Module::default(), Staging::new());
+        let ctx = d
+            .ctx(&srv)
+            .with_clock(ManualClock::new(at(NOW)))
+            .with_now(at(NOW), Some(at(NOW)));
+        repo.lock().unwrap().instead = Some(reply);
+        assert!(module.check(&ctx, &cfg(), None, &[], &[]).await.is_err());
+        repo.lock().unwrap().instead = None;
+        assert!(module.check(&ctx, &cfg(), None, &[], &[]).await.is_ok());
     }
 }
 
@@ -424,6 +457,84 @@ async fn lists_without_git() {
     assert_eq!(
         paths(branch).await,
         "/hagezi/dns-blocklists/refs/heads/a/b/adblock/tif.txt"
+    );
+}
+
+/// What git gave counts, even if it failed for another list: that one isn't read by the branch's name. If git failed for
+/// each of them, they are, and what the provider keeps of its repository stays.
+#[tokio::test]
+async fn git_that_fails_for_some_lists() {
+    let (srv, repo) = fake().await;
+    let lists = ["a.txt", "b.txt"];
+    let old = last("||old.example^\n");
+    for (answers, spare) in [(3, false), (2, true)] {
+        {
+            let mut r = repo.lock().unwrap();
+            *r = Repo::default();
+            let files = plain(&lists.map(|f| (f, "||git.example^\n")));
+            r.head = r
+                .git
+                .commit(&files, &[], at("2026-12-31T08:12:29Z").as_second(), "");
+            r.raw = Some("||raw.example^\n".into());
+            // The head and the listing, and then the first list or none.
+            r.limit_after = Some(answers);
+        }
+        srv.clear();
+        let d = Staging::new();
+        let ok = at(NOW) - SignedDuration::from_mins(90);
+        let clock = ManualClock::new(at(NOW));
+        let ctx = d.ctx(&srv).with_clock(clock).with_now(at(NOW), Some(ok));
+        let feeds = lists.map(|file| FileCheck {
+            file: file.into(),
+            last: Some(old.clone()),
+        });
+        let pc = Module::default()
+            .check(&ctx, &cfg(), None, &feeds, &[])
+            .await
+            .unwrap();
+        let texts: Vec<Option<String>> = pc
+            .files
+            .iter()
+            .map(|(_, r)| match r {
+                Ok(CheckOutcome::Changed { file, .. }) => Some(std::fs::read_to_string(file.path()).unwrap()),
+                _ => None,
+            })
+            .collect();
+        let asked = srv
+            .seen()
+            .iter()
+            .filter(|s| s.host == "raw.githubusercontent.com")
+            .count();
+        if spare {
+            assert_eq!(texts, [(); 2].map(|()| Some("||raw.example^\n".to_owned())));
+            assert_eq!(asked, 2);
+        } else {
+            assert_eq!(texts, [Some("||git.example^\n".to_owned()), None]);
+            assert!(matches!(pc.files[1].1, Err(CheckError::Failed(_))));
+            assert_eq!(asked, 0);
+        }
+    }
+
+    // Git that fails as a whole.
+    repo.lock().unwrap().instead = Some(Reply::status(503));
+    let d = Staging::new();
+    let ok = at(NOW) - SignedDuration::from_mins(90);
+    let clock = ManualClock::new(at(NOW));
+    let ctx = d.ctx(&srv).with_clock(clock).with_now(at(NOW), Some(ok));
+    let feed = FileCheck {
+        file: "a.txt".into(),
+        last: Some(old),
+    };
+    let missing = json!({"head": H1, "files": ["c.txt"]});
+    let state = json!({"listed_head": H1, "missing": missing});
+    let pc = Module::default()
+        .check(&ctx, &cfg(), Some(&state), &[feed], &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        pc.state,
+        json!({"missing": missing}),
+        "only the listing is asked for again"
     );
 }
 
