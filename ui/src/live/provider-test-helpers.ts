@@ -15,7 +15,7 @@ export async function chooseFilter(option: string, group?: string) {
   fireEvent.click(await screen.findByRole("button", { name: "Filter" }));
   const panel = within(await screen.findByRole("dialog", { name: "Filter" }));
   // A group's name is followed by how many are chosen in it.
-  if (group) fireEvent.click(panel.getByRole("button", { name: new RegExp(`^${group}\\d*$`) }));
+  if (group) fireEvent.click(panel.getByRole("button", { name: new RegExp(String.raw`^${group}\d*$`) }));
   fireEvent.click(await panel.findByRole("button", { name: option }));
   fireEvent.keyDown(panel.getByText("Clear all"), { key: "Escape" });
   await waitFor(() => expect(screen.queryByRole("dialog", { name: "Filter" })).not.toBeInTheDocument());
