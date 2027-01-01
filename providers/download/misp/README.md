@@ -29,8 +29,10 @@ The events of a [MISP](https://www.misp-project.org/) server, one file per event
   - The state of a feed holds its event's UUID. The provider's state holds those of all feeds, because
     a check is only given the feeds that are due. A new feed is in it from the listing that added it,
     and the names of deleted feeds stay.
-  - Core clears both states when the provider's settings or connection are edited. After that, a feed
-    takes the event whose title is its file's name, and reports the file missing if there is none.
+  - An edit of the provider's settings, proxy or trust store clears the states of the feeds, so that
+    each event is read again, but not the provider's. Another server or path in `url` clears that too: a
+    feed then takes the event whose title is its file's name, and reports the file missing if there is
+    none.
 - **Check:** one `GET /events/index` lists the events with their `timestamp`, the time the event
   or any of its attributes last changed. An event whose timestamp and filter are the ones its
   file was converted with is unchanged without another request. Any other is fetched

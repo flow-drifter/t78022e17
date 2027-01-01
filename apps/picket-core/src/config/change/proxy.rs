@@ -124,7 +124,7 @@ impl Handler for Proxy {
                 || old.tls_server_name != proxy.tls_server_name
                 || old.trust_store != proxy.trust_store
         }) {
-            invalidate_consumers(tx, id, set_off)?;
+            invalidate_consumers(tx, after, id, set_off)?;
         }
         Ok(())
     }
@@ -138,6 +138,7 @@ impl Handler for Proxy {
 /// Discards in-flight observations and HTTP validators of every consumer of a changed route.
 pub(super) fn invalidate_consumers(
     tx: &Transaction<'_>,
+    m: &Model,
     proxy: &str,
     set_off: &mut Vec<SetOff>,
 ) -> Result<()> {
@@ -146,7 +147,7 @@ pub(super) fn invalidate_consumers(
         .query_map([proxy], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<_>>()?;
     for id in ids {
-        invalidate_provider_route(tx, &id, set_off)?;
+        invalidate_provider_route(tx, m, &id, set_off)?;
     }
     let mut queues = tx.prepare("SELECT id FROM sqs_queues WHERE proxy_id = ?1")?;
     let ids: Vec<String> = queues

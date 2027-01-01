@@ -182,6 +182,10 @@ impl DownloadModule for Plugin {
     fn keeps_slot_while_downloading(&self) -> bool {
         self.module.keeps_slot_while_downloading
     }
+    /// The host doesn't ask the plugin.
+    fn keeps_state_after_edit(&self) -> bool {
+        false
+    }
 
     fn normalize_config(&self, config: &Value) -> Result<Normalized, String> {
         match (self.answer(config), self.waiting()) {

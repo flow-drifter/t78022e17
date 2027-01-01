@@ -86,14 +86,14 @@ impl Handler for TrustStore {
                 .query_map([id], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<_>>()?;
             for provider in ids {
-                invalidate_provider_route(tx, &provider, set_off)?;
+                invalidate_provider_route(tx, after, &provider, set_off)?;
             }
             for proxy in after
                 .proxies
                 .values()
                 .filter(|p| p.trust_store.as_deref() == Some(id))
             {
-                super::proxy::invalidate_consumers(tx, &proxy.id, set_off)?;
+                super::proxy::invalidate_consumers(tx, after, &proxy.id, set_off)?;
             }
         }
         Ok(())
