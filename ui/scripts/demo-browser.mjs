@@ -11,7 +11,8 @@ const mode = "demo";
 /** A folder of its own, so that two runs at once don't share one. */
 const outDir = path.resolve(`../target/demo-${process.pid}`);
 
-export let url;
+/** Where the demo is served, once the tests start. */
+export const demo = { url: "" };
 let server;
 let browser;
 
@@ -21,7 +22,7 @@ before(async () => {
   assert.ok(policy, "Core CSP unavailable");
   await build({ mode, logLevel: "silent", build: { outDir } });
   server = await preview({ mode, build: { outDir }, preview: { host: "127.0.0.1", port: 0, headers: { "Content-Security-Policy": policy } } });
-  url = server.resolvedUrls.local[0].replace(/\/$/, "");
+  demo.url = server.resolvedUrls.local[0].replace(/\/$/, "");
   browser = await chromium.launch();
 });
 
@@ -41,7 +42,7 @@ export async function open(t, { from = browser, ...options } = {}) {
   await context.clock.setFixedTime(NOW);
   const page = await context.newPage();
   const errors = [];
-  const note = (text) => errors.push(`${page.url().slice(url.length)}: ${text}`);
+  const note = (text) => errors.push(`${page.url().slice(demo.url.length)}: ${text}`);
   page.on("pageerror", (error) => note(error.message));
   page.on("console", (message) => message.type() === "error" && note(message.text()));
   page.on("request", (request) => ["fetch", "xhr"].includes(request.resourceType()) && note(`asked for ${request.url()}`));
