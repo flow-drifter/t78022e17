@@ -234,4 +234,31 @@ describe("A write that someone else's save overtakes", () => {
     expect(core.puts).toBe(0);
     expect(core.saved).toEqual({ ...saved, [field]: "elsewhere.example" });
   });
+
+  it.each([
+    ["proxy", "proxies", "/proxies/egress", PROXY, { address: "192.0.2.11:3128" }],
+    ["upstream", "upstreams", "/upstreams/quad9-1", UPSTREAM, { port: 8853 }],
+  ])("ends the rename of a %s if it changed the name, and goes on if it changed something else", async (_, kind, path, saved, other) => {
+    const core = serve<{ id: string; name: string; address?: string; port?: number }>(kind, saved);
+    window.history.replaceState(null, "", path);
+    render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
+    const rename = async (from: string, to: string) => {
+      fireEvent.click(await screen.findByRole("button", { name: `Rename ${from}` }));
+      const input = screen.getByRole("textbox", { name: "Rename" });
+      fireEvent.change(input, { target: { value: to } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      return input;
+    };
+    core.between = other;
+    await rename(saved.name, "First");
+    expect(await screen.findByRole("button", { name: "Rename First" })).toBeInTheDocument();
+    expect(core.saved).toEqual({ ...saved, ...other, name: "First" });
+
+    core.between = { name: "Elsewhere" };
+    const input = await rename("First", "Second");
+    expect(await screen.findByText("It was renamed to “Elsewhere” in the meantime.")).toBeInTheDocument();
+    expect(input).toHaveValue("Second");
+    expect(core.puts).toBe(1);
+    expect(core.saved).toEqual({ ...saved, ...other, name: "Elsewhere" });
+  });
 });

@@ -107,8 +107,37 @@ describe("renaming from the inspector title", () => {
     expect(screen.getByText(/renamed to “Elsewhere” in the meantime/)).toBeInTheDocument();
     fireEvent.change(input, { target: { value: "Lab Proxy" } });
     fireEvent.blur(input);
-    expect(await screen.findByRole("button", { name: "Rename Elsewhere" })).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "Rename Elsewhere" }));
+
+    // The name typed here is the one that it got elsewhere.
+    const again = screen.getByRole("textbox", { name: "Rename" });
+    api.changeElsewhere({ name: "Mine" });
+    await act(() => qc.invalidateQueries());
+    expect(await screen.findAllByText("Mine")).not.toHaveLength(0);
+    fireEvent.change(again, { target: { value: "Mine" } });
+    fireEvent.keyDown(again, { key: "Enter" });
+    expect(await screen.findByRole("button", { name: "Rename Mine" })).toBeInTheDocument();
     expect(api.puts).toEqual([]);
+  });
+
+  it("doesn't write over a name saved elsewhere that the page hasn't read yet, unless it is the same", async () => {
+    const api = serve();
+    renderLive("/proxies/px-1");
+    const input = await openTitle();
+    api.changeElsewhere({ name: "Elsewhere" });
+    fireEvent.change(input, { target: { value: "Mine" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(await screen.findByText("It was renamed to “Elsewhere” in the meantime.")).toBeInTheDocument();
+    expect(input).toHaveValue("Mine");
+    expect(api.puts).toEqual([]);
+
+    fireEvent.keyDown(input, { key: "Escape" });
+    const again = await openTitle("Elsewhere");
+    api.changeElsewhere({ name: "Mine" });
+    fireEvent.change(again, { target: { value: "Mine" } });
+    fireEvent.keyDown(again, { key: "Enter" });
+    expect(await screen.findByRole("button", { name: "Rename Mine" })).toBeInTheDocument();
+    expect(api.puts).toEqual([{ ...PROXY, name: "Mine" }]);
   });
 
   it("goes on saving when the inspector closes, and reports a failure", async () => {
