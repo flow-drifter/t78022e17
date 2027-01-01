@@ -545,8 +545,8 @@ function OfflineRecoverySection({
         Offline recovery
       </h2>
       <p>
-        Restores run offline with Core stopped (there is no browser upload restore). Use a Core release with the same
-        database schema version.
+        Restores run offline with Core stopped (there is no browser upload restore). Use the Core
+        release that made the backup, or a later one that can still upgrade it.
       </p>
       <InstallationSelector container={container} onSelectContainer={onSelectContainer} />
       <div className="backup-guidance">
