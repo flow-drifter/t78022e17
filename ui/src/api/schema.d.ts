@@ -2247,6 +2247,11 @@ export type Coverage = {
      */
     dnssec_results: StoreCoverage;
     /**
+     * When the query log began, as far as Core can tell: retention deleted nothing from before it, unless its
+     * time was once shorter.
+     */
+    logs_began?: string | null;
+    /**
      * The metrics (`/metrics`).
      */
     metrics: StoreCoverage;

@@ -912,6 +912,9 @@ pub struct StoreCoverage {
 pub struct Coverage {
     /// The query log (`/logs`, `/top`, `/query-summary`, `/trial-results`, `/devices`).
     pub query_logs: StoreCoverage,
+    /// When the query log began, as far as Core can tell: retention deleted nothing from before it, unless its
+    /// time was once shorter.
+    pub logs_began: Option<String>,
     /// The metrics (`/metrics`).
     pub metrics: StoreCoverage,
     /// Alerts (resolved alerts age out under `retention.long_term`; open alerts stay until resolved).
@@ -923,31 +926,37 @@ pub struct Coverage {
 async fn coverage(State(s): State<SharedState>) -> ApiResult<Json<Coverage>> {
     let settings = s.settings();
     let store = s.logs.writer().store().clone();
-    let oldest_log = tokio::task::spawn_blocking(move || store.list().ok()?.first().map(|(h, _)| *h))
+    let logs = tokio::task::spawn_blocking(move || store.list())
         .await
-        .ok()
-        .flatten();
+        .map_err(anyhow::Error::from)??;
+    let oldest_log = logs.first().map(|(h, _)| *h);
     let oldest_point: Option<i64> = s
         .metrics_db
         .read(|c| {
             Ok::<_, crate::error::CoreError>(c.query_row("SELECT min(ts) FROM samples", [], |r| r.get(0))?)
         })
         .await?;
-    let (alerts, dnssec): (Option<String>, Option<String>) =
+    let (since, alerts, dnssec): (String, Option<String>, Option<String>) =
         s.db.read(|c| {
             Ok::<_, crate::error::CoreError>((
+                c.query_row("SELECT since FROM dataset", [], |r| r.get(0))?,
                 c.query_row("SELECT min(first_seen) FROM alerts", [], |r| r.get(0))?,
                 c.query_row("SELECT min(at) FROM dnssec_results", [], |r| r.get(0))?,
             ))
         })
         .await?;
+    let cutoff = crate::util::window_start(s.clock.now(), settings.retention.short_term.as_duration());
+    let logs_began = crate::util::parse_ts(&since).map(|since| {
+        // The hour of the setup began before it. An older one holds what a gateway delivered later.
+        let setup_hour = crate::logs::partition::hour_start(&since);
+        let first = oldest_log.filter(|hour| *hour != setup_hour).unwrap_or(since);
+        // Retention can have deleted the first records of data that is older than it.
+        crate::util::ts(&if since < cutoff { first.min(since) } else { first })
+    });
     Ok(Json(Coverage {
+        logs_began,
         query_logs: StoreCoverage {
-            retained_from: oldest_log.map(|hour| {
-                let cutoff =
-                    crate::util::window_start(s.clock.now(), settings.retention.short_term.as_duration());
-                crate::util::ts(&hour.max(cutoff))
-            }),
+            retained_from: oldest_log.map(|hour| crate::util::ts(&hour.max(cutoff))),
             retention_s: Some(settings.retention.short_term.as_secs()),
             sample_s: None,
         },

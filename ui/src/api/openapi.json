@@ -4437,6 +4437,13 @@
             "$ref": "#/components/schemas/StoreCoverage",
             "description": "DNSSEC validation results."
           },
+          "logs_began": {
+            "description": "When the query log began, as far as Core can tell: retention deleted nothing from before it, unless its\ntime was once shorter.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "metrics": {
             "$ref": "#/components/schemas/StoreCoverage",
             "description": "The metrics (`/metrics`)."
