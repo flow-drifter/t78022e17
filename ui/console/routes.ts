@@ -294,6 +294,9 @@ export function link(href: string, activate: MouseEventHandler<HTMLAnchorElement
 
 export const TIME_SCOPED_PAGES = new Set<Page>(["overview", "health", "unifi", "clients", "profiles", "plugins"]);
 
+/** Pages with a search of their own, kept in the address. The global search finds the records of the others. */
+export const SEARCH_PAGES: ReadonlySet<Page> = new Set<Page>(["queries", "alerts", "clients", "diagnostics"]);
+
 /** Pages whose address says more than their short name in code. */
 const PAGE_PATHS: Partial<Record<Page, string>> = {
   clients: "client-devices",
@@ -553,14 +556,14 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
   const address = currentAddress(loc);
   const rawPath = trimSlashes(address.pathname);
   const params = new URLSearchParams(address.search);
-  const search = params.get("q") ?? "";
+  const term = params.get("q") ?? "";
 
   const [first, device, ...rest] = rawPath.split("/");
   if (first === "devices" && device && rest.length === 0) {
     return {
       page: "clients",
       deviceResolveId: decodeSegment(device),
-      search,
+      search: term,
       ...routeQueryState("clients", params),
     };
   }
@@ -569,9 +572,10 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
   // Only a profile can be copied.
   if (!path || (path.tab === "Duplicate" && path.page !== "profiles")) {
     const range = parseRangeSearchOptional(params);
-    return { page: "overview", search, ...(range ? { range } : {}), notFound: "/" + rawPath };
+    return { page: "overview", search: "", ...(range ? { range } : {}), notFound: "/" + rawPath };
   }
   const { page, id, tab, field, copy: pathCopy } = path;
+  const search = SEARCH_PAGES.has(page) ? term : "";
   const closed = page === "alerts" && tab === "Recorded evidence" && params.get("copy") === "none";
   const copy = pathCopy ?? (closed ? null : undefined);
   return {

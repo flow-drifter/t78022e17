@@ -22,6 +22,7 @@ import { useSecrets, useSettings } from "@/api/queries/core";
 import { useEdges, usePendingEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { usePlugins } from "@/api/queries/plugins";
+import { useDownloadModules } from "@/api/queries/lists";
 import { useLookupModules } from "@/api/queries/lookups";
 import {
   useKnownDevices,
@@ -36,7 +37,7 @@ import { hasDraft, useDiscardPrompt } from "../../console/drafts";
 import { handleFinderInputKey, showFirstResult } from "../../console/finder-input";
 import { isComposingKey } from "../../console/keyboard";
 import { icons } from "../../console/icons";
-import { SaveDock, ShellOverlayContext, UnreachableShown, useShellOverlay } from "../../console/overlay-context";
+import { HeadingActions, SaveDock, ShellOverlayContext, UnreachableShown, useShellOverlay } from "../../console/overlay-context";
 import { AlertIcon, LinkRow, Note, Panels, Section, Toggle } from "../../console/primitives";
 import {
   cleanLiveFilters,
@@ -147,21 +148,24 @@ function moveFinderFocus(e: ReactKeyboardEvent<HTMLElement>, input: HTMLInputEle
 function LiveFinderRow({
   result,
   go,
-  onSelectSetting,
+  onNarrow,
   onNavigate,
   onKeyDown,
 }: Readonly<{
   result: FinderResult;
   go: Go;
-  onSelectSetting: (hit: LiveSettingHit) => void;
+  onNarrow: (to: { setting?: LiveSettingHit; page?: Page }) => void;
   onNavigate: () => void;
   onKeyDown: (e: ReactKeyboardEvent<HTMLElement>) => void;
 }>) {
   const Icon = icons[result.page];
-  if (result.setting) {
-    const hit = result.setting;
+  if (result.setting || result.all) {
     return (
-      <button type="button" onKeyDown={onKeyDown} onClick={() => onSelectSetting(hit)}>
+      <button
+        type="button"
+        onKeyDown={onKeyDown}
+        onClick={() => onNarrow(result.setting ? { setting: result.setting } : { page: result.page })}
+      >
         <Icon size={16} />
         <span>{result.name}</span>
         <small>{result.detail}</small>
@@ -200,6 +204,7 @@ function LiveFinder({
   const navigating = useRef(false);
   const [term, setTerm] = useState("");
   const [chosen, setChosen] = useState<LiveSettingHit>();
+  const [listed, setListed] = useState<Page>();
   const [objectTerm, setObjectTerm] = useState("");
   const trimmed = term.trim();
 
@@ -225,6 +230,7 @@ function LiveFinder({
   const queuesQuery = useEntities("sqs-queues");
   const pluginsQuery = usePlugins();
   const lookupModulesQuery = useLookupModules();
+  const downloadModulesQuery = useDownloadModules();
   const alerts = alertsQuery.data?.items;
   const results = useMemo(
     () =>
@@ -253,9 +259,11 @@ function LiveFinder({
             queues: queuesQuery.data,
             plugins: pluginsQuery.data?.items,
             lookupModules: lookupModulesQuery.data,
-          }),
+            downloadModules: downloadModulesQuery.data,
+          }, listed),
     [
       chosen,
+      listed,
       objectTerm,
       term,
       edgesQuery.data,
@@ -280,11 +288,14 @@ function LiveFinder({
       queuesQuery.data,
       pluginsQuery.data,
       lookupModulesQuery.data,
+      downloadModulesQuery.data,
     ],
   );
 
-  function selectSetting(hit?: LiveSettingHit) {
-    setChosen(hit);
+  /** Without a target it goes back to the whole search. */
+  function narrow({ setting, page }: { setting?: LiveSettingHit; page?: Page } = {}) {
+    setChosen(setting);
+    setListed(page);
     setObjectTerm("");
     input.current?.focus();
     const list = input.current?.parentElement?.nextElementSibling;
@@ -296,9 +307,10 @@ function LiveFinder({
     trimmed.length > 0 &&
     (unifiClientsQuery.isPending || unifiDevicesQuery.isPending);
 
+  const scope = chosen?.page ?? listed;
   let emptyMessage = "No matching pages or live items.";
   if (searching) emptyMessage = "Searching…";
-  else if (chosen) emptyMessage = "No matching records.";
+  else if (scope) emptyMessage = "No matching records.";
 
   const active = useShellOverlay();
 
@@ -313,8 +325,8 @@ function LiveFinder({
         >
           <Dialog.Title className="sr">Search Picket</Dialog.Title>
           <div className="find-input">
-            {chosen ? (
-              <button type="button" className="icon" aria-label="Back to search" onClick={() => selectSetting()}>
+            {scope ? (
+              <button type="button" className="icon" aria-label="Back to search" onClick={() => narrow()}>
                 <ArrowLeft size={18} />
               </button>
             ) : (
@@ -324,8 +336,8 @@ function LiveFinder({
               ref={input}
               aria-label="Search everywhere"
               placeholder={
-                chosen
-                  ? "Search " + lowerLabel(pages[chosen.page])
+                scope
+                  ? "Search " + lowerLabel(pages[scope])
                   : "Search pages, settings, clients, UniFi devices, alerts, feeds and resources"
               }
               value={chosen ? objectTerm : term}
@@ -345,6 +357,7 @@ function LiveFinder({
                 {chosen.name} · {pages[chosen.page]}
               </div>
             )}
+            {listed && <div className="setting-context">{pages[listed]}</div>}
             {results.length === 0 && <p>{emptyMessage}</p>}
             {results.map((r) => (
               <LiveFinderRow
@@ -355,7 +368,7 @@ function LiveFinder({
                 }
                 result={r}
                 go={go}
-                onSelectSetting={selectSetting}
+                onNarrow={narrow}
                 onNavigate={() => {
                   navigating.current = true;
                 }}
@@ -850,8 +863,6 @@ function LivePageContent({
         <LiveUnifiPage
           selectedId={id}
           rowLink={rowLink("unifi")}
-          search={search}
-          onSearchChange={onSearchChange}
           go={go}
         />
       );
@@ -860,8 +871,6 @@ function LivePageContent({
         <LiveNetworksPage
           selectedId={id}
           rowLink={rowLink("networks")}
-          search={search}
-          onSearchChange={onSearchChange}
           filters={filters}
           onRouteChange={updateRoute}
         />
@@ -884,8 +893,6 @@ function LivePageContent({
         <LiveProfilesPage
           selectedId={id}
           rowLink={rowLink("profiles")}
-          search={search}
-          onSearchChange={onSearchChange}
           range={range}
           onRangeChange={onRangeChange}
           go={go}
@@ -896,8 +903,6 @@ function LivePageContent({
         <LiveBundlesPage
           selectedId={id}
           rowLink={rowLink("bundles")}
-          search={search}
-          onSearchChange={onSearchChange}
           filters={filters}
           onRouteChange={updateRoute}
           go={go}
@@ -908,8 +913,6 @@ function LivePageContent({
         <LiveFeedsPage
           selectedId={id}
           rowLink={rowLink("feeds")}
-          search={search}
-          onSearchChange={onSearchChange}
           filters={filters}
           onRouteChange={updateRoute}
           go={go}
@@ -920,8 +923,6 @@ function LivePageContent({
         <LiveProvidersPage
           selectedId={id}
           rowLink={rowLink("providers")}
-          search={search}
-          onSearchChange={onSearchChange}
           filters={filters}
           onRouteChange={updateRoute}
           go={go}
@@ -932,8 +933,6 @@ function LivePageContent({
         <LiveUpstreamsPage
           selectedId={id}
           rowLink={rowLink("upstreams")}
-          search={search}
-          onSearchChange={onSearchChange}
           go={go}
         />
       );
@@ -942,8 +941,6 @@ function LivePageContent({
         <LiveUpstreamGroupsPage
           selectedId={id}
           rowLink={rowLink("groups")}
-          search={search}
-          onSearchChange={onSearchChange}
           go={go}
         />
       );
@@ -952,8 +949,6 @@ function LivePageContent({
         <LiveForwardZonesPage
           selectedId={id}
           rowLink={rowLink("zones")}
-          search={search}
-          onSearchChange={onSearchChange}
           go={go}
         />
       );
@@ -962,8 +957,6 @@ function LivePageContent({
         <LiveProxiesPage
           selectedId={id}
           rowLink={rowLink("proxies")}
-          search={search}
-          onSearchChange={onSearchChange}
           go={go}
         />
       );
@@ -972,8 +965,6 @@ function LivePageContent({
         <LiveLookupsPage
           selectedId={id}
           rowLink={rowLink("lookups")}
-          search={search}
-          onSearchChange={onSearchChange}
           go={go}
         />
       );
@@ -982,8 +973,6 @@ function LivePageContent({
         <LiveSecretsPage
           selectedId={id}
           rowLink={rowLink("secrets")}
-          search={search}
-          onSearchChange={onSearchChange}
           go={go}
         />
       );
@@ -992,8 +981,6 @@ function LivePageContent({
         <LiveTrustStoresPage
           selectedId={id}
           rowLink={rowLink("stores")}
-          search={search}
-          onSearchChange={onSearchChange}
           go={go}
         />
       );
@@ -1002,8 +989,6 @@ function LivePageContent({
         <LiveQueuesPage
           selectedId={id}
           rowLink={rowLink("queues")}
-          search={search}
-          onSearchChange={onSearchChange}
           go={go}
         />
       );
@@ -1012,8 +997,6 @@ function LivePageContent({
         <LivePluginsPage
           selectedId={id}
           rowLink={rowLink("plugins")}
-          search={search}
-          onSearchChange={onSearchChange}
           go={go}
         />
       );
@@ -1053,6 +1036,9 @@ function leavesLiveEditor(current: LiveRoute, next: LiveRoute): boolean {
   // The form for a copy and the record's settings each have a draft of their own.
   return (current.tab === "Duplicate") !== (next.tab === "Duplicate");
 }
+
+/** The first control of a list: what adds a record, a search or a filter. */
+const LIST_START = ".workspace :is(.heading-actions, .log-tools) :is(a, button, input)";
 
 function selectedRowLink() {
   return document.querySelector<HTMLAnchorElement>(".workspace tr[aria-selected=true] a.row-link");
@@ -1570,7 +1556,7 @@ function useLiveRouter(
 
   function closeInspector(deleted: boolean) {
     guard(() => {
-      focusRow.current = selectedRowLink() ?? document.querySelector<HTMLElement>('.workspace input[type="search"]');
+      focusRow.current = selectedRowLink() ?? document.querySelector<HTMLElement>(LIST_START);
       returnToList(deleted);
     }, page);
   }
@@ -1896,6 +1882,7 @@ function LiveAuthenticatedShell({
   const [dismissedHttpWarning, setDismissedHttpWarning] = useState(false);
   const panel = useRef<HTMLElement>(null);
   const [dock, setDock] = useState<HTMLElement | null>(null);
+  const [headingActions, setHeadingActions] = useState<HTMLElement | null>(null);
   const [passwordHandle] = useState(() => Dialog.createHandle());
   const passwordOpener = useRef<HTMLButtonElement>(null);
   const changePassword = (from: HTMLButtonElement | null) => {
@@ -2090,6 +2077,7 @@ function LiveAuthenticatedShell({
         {(notFound || page !== "diagnostics") && (
           <div className="page-heading">
             <h1>{notFound ? "Page not found" : pages[page]}</h1>
+            <div className="heading-actions" ref={setHeadingActions} />
             {!notFound && page === "queries" && (
               <>
                 <Toggle label="Follow" value={queriesFollowing} onChange={setQueriesFollowEnabled} />
@@ -2107,20 +2095,22 @@ function LiveAuthenticatedShell({
           {/* A panel opens into the console, which is there after the first render. */}
           <CreateRouteContext value={dock ? createRoutes : { ...createRoutes, kind: undefined }}>
             <ViewContext value={viewRoute}>
-              <LivePageContent
-                route={route}
-                range={range}
-                queriesFallbackSpan={queriesFallbackSpan}
-                queriesFollowing={queriesFollowing}
-                onPauseQueriesFollow={pauseQueriesFollow}
-                onRangeChange={setRange}
-                onPendingRootChange={onPendingRootChange}
-                go={go}
-                rowLink={rowLink}
-                updateRoute={updateRoute}
-                replaceDeviceTarget={replaceDeviceTarget}
-                onChangePassword={changePassword}
-              />
+              <HeadingActions value={headingActions}>
+                <LivePageContent
+                  route={route}
+                  range={range}
+                  queriesFallbackSpan={queriesFallbackSpan}
+                  queriesFollowing={queriesFollowing}
+                  onPauseQueriesFollow={pauseQueriesFollow}
+                  onRangeChange={setRange}
+                  onPendingRootChange={onPendingRootChange}
+                  go={go}
+                  rowLink={rowLink}
+                  updateRoute={updateRoute}
+                  replaceDeviceTarget={replaceDeviceTarget}
+                  onChangePassword={changePassword}
+                />
+              </HeadingActions>
             </ViewContext>
           </CreateRouteContext>
         </SaveDock>

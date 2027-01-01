@@ -39,7 +39,6 @@ import {
   InheritedField,
   InlineEdit,
   LinkRow,
-  ListSearch,
   Note,
   Panels,
   Section,
@@ -51,7 +50,7 @@ import {
   type Dependency,
   type FactRow,
 } from "../../console/primitives";
-import { countLabel, fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { countLabel, fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { useView } from "../../console/view-state";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import {
@@ -79,7 +78,7 @@ import {
   formatEndpoint,
   healthLabel,
   healthTone,
-  liveListCount,
+  liveCountText,
   normalizeOperator,
   omitKey,
   parsePresetRef,
@@ -1375,14 +1374,10 @@ function NewUpstreamDialog({
 export function LiveUpstreamsPage({
   selectedId,
   rowLink,
-  search,
-  onSearchChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  search: string;
-  onSearchChange: (next: string) => void;
   go: Go;
 }>) {
   const upstreamsQuery = useEntities("upstreams");
@@ -1391,30 +1386,16 @@ export function LiveUpstreamsPage({
   const create = useCreateRoute();
 
   const upstreams = upstreamsQuery.data ?? [];
-  const needle = search.trim().toLowerCase();
-  const visible = upstreams.filter((u) => {
-    if (!needle) return true;
-    return [u.name, u.id, u.ip, u.operator, u.protocol]
-      .filter((v): v is string => typeof v === "string")
-      .some((v) => v.toLowerCase().includes(needle));
-  });
 
   return (
     <>
       <ListPage
         label="Upstreams"
         className="upstreams"
-        tools={
-          <>
-            <ListSearch
-              label={"Search " + lowerLabel(pages.upstreams)}
-              value={search}
-              onChange={(e) => onSearchChange(e.target.value)}
-            />
-            <a className="action secondary" {...create.link}>
-              <Plus size={14} /> New upstream
-            </a>
-          </>
+        actions={
+          <a className="action secondary" {...create.link}>
+            <Plus size={14} /> New upstream
+          </a>
         }
         notes={<PageReadNote query={upstreamsQuery} severity="critical" title="Could not load upstreams" />}
         columns={[
@@ -1425,10 +1406,10 @@ export function LiveUpstreamsPage({
         ]}
         query={upstreamsQuery}
         loading="Loading upstreams…"
-        empty={visible.length === 0 && (upstreams.length > 0 ? "No matching upstreams." : "No upstreams configured.")}
-        count={liveListCount(visible.length, upstreams.length, "upstream", "upstreams")}
+        empty={upstreams.length === 0 && "No upstreams configured."}
+        count={liveCountText(upstreams.length, "upstream", "upstreams")}
       >
-        {visible.map((u) => {
+        {upstreams.map((u) => {
           const id = u.id ?? "";
           const preset = parsePresetRef(u.preset);
           let sourceText = "Custom";
@@ -2907,14 +2888,10 @@ export function NewUpstreamGroupDialog({
 export function LiveUpstreamGroupsPage({
   selectedId,
   rowLink,
-  search,
-  onSearchChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  search: string;
-  onSearchChange: (next: string) => void;
   go: Go;
 }>) {
   const groupsQuery = useEntities("upstream-groups");
@@ -2925,30 +2902,16 @@ export function LiveUpstreamGroupsPage({
   const groups = groupsQuery.data ?? [];
   const upstreams = upstreamsQuery.data ?? [];
   const proxies = proxiesQuery.data ?? [];
-  const needle = search.trim().toLowerCase();
-  const visible = groups.filter((g) => {
-    if (!needle) return true;
-    return [g.name, g.id, g.strategy, g.proxy]
-      .filter((v): v is string => typeof v === "string")
-      .some((v) => v.toLowerCase().includes(needle));
-  });
 
   return (
     <>
       <ListPage
         label="Upstream groups"
         className="groups"
-        tools={
-          <>
-            <ListSearch
-              label={"Search " + lowerLabel(pages.groups)}
-              value={search}
-              onChange={(e) => onSearchChange(e.target.value)}
-            />
-            <a className="action secondary" {...create.link}>
-              <Plus size={14} /> New upstream group
-            </a>
-          </>
+        actions={
+          <a className="action secondary" {...create.link}>
+            <Plus size={14} /> New upstream group
+          </a>
         }
         notes={<PageReadNote query={groupsQuery} severity="critical" title="Could not load upstream groups" />}
         columns={[
@@ -2959,10 +2922,10 @@ export function LiveUpstreamGroupsPage({
         ]}
         query={groupsQuery}
         loading="Loading upstream groups…"
-        empty={visible.length === 0 && (groups.length > 0 ? "No matching upstream groups." : "No upstream groups configured.")}
-        count={liveListCount(visible.length, groups.length, "group", "groups")}
+        empty={groups.length === 0 && "No upstream groups configured."}
+        count={liveCountText(groups.length, "group", "groups")}
       >
-        {visible.map((g) => {
+        {groups.map((g) => {
           const id = g.id ?? "";
           const proxy = proxies.find((p) => p.id === g.proxy);
           const kind = groupTransport(g.upstreams ?? [], upstreams);

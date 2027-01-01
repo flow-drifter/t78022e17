@@ -61,7 +61,6 @@ import {
   Identity,
   InlineEdit,
   LinkRow,
-  ListSearch,
   Note,
   Panels,
   MultiChoice,
@@ -70,7 +69,7 @@ import {
   State,
   type Dependency,
 } from "../../console/primitives";
-import { CREATE_ID, fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { CREATE_ID, fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
@@ -351,39 +350,25 @@ function ProfilesTableRow({
 }
 
 function formatProfilesFooter(
-  shown: number,
   total: number,
   activeCount: number,
   truncated: boolean,
   range: TimeSpan,
 ): string {
-  const countPart = shown === total ? fmt(shown) : `${fmt(shown)} of ${fmt(total)}`;
   const noun = total === 1 ? "profile" : "profiles";
   const activePart = `${fmt(activeCount)}${truncated ? "+" : ""}`;
-  return `Showing ${countPart} ${noun} (${activePart} active in ${rangeLabel(range)})`;
-}
-
-function matchesProfileSearch(p: ProfileDef, needle: string, groupName: string): boolean {
-  if (!needle) return true;
-  const { label: colourLabel } = resolveProfileColour(p.colour);
-  return [p.id, p.name, p.dns_name, p.upstream_group, groupName, colourLabel]
-    .filter((v): v is string => typeof v === "string")
-    .some((v) => v.toLowerCase().includes(needle));
+  return `Showing ${fmt(total)} ${noun} (${activePart} active in ${rangeLabel(range)})`;
 }
 
 export function LiveProfilesPage({
   selectedId,
   rowLink,
-  search,
-  onSearchChange,
   range,
   onRangeChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  search: string;
-  onSearchChange: (next: string) => void;
   range: TimeSpan;
   onRangeChange: (next: TimeSpan) => void;
   go: Go;
@@ -413,33 +398,16 @@ export function LiveProfilesPage({
     return map;
   }, [topProfiles]);
 
-  const needle = search.trim().toLowerCase();
-  const visible = useMemo(
-    () =>
-      profiles.filter((p) => {
-        const gName = p.upstream_group ? (groupNames.get(p.upstream_group) ?? "") : "";
-        return matchesProfileSearch(p, needle, gName);
-      }),
-    [profiles, needle, groupNames],
-  );
   const activeCount = profiles.filter((p) => (countsByProfile.get(p.id ?? "") ?? 0) > 0).length;
-  const emptyText = profiles.length === 0 ? "No profiles configured." : "No matching profiles.";
 
   return (
     <ListPage
       label="Profiles"
       className="profiles"
-      tools={
-        <>
-          <ListSearch
-            label={"Search " + lowerLabel(pages.profiles)}
-            value={search}
-            onChange={(e) => onSearchChange(e.target.value)}
-          />
-          <a className="action secondary" {...go.link("profiles", CREATE_ID)}>
-            <Plus size={15} /> New profile
-          </a>
-        </>
+      actions={
+        <a className="action secondary" {...go.link("profiles", CREATE_ID)}>
+          <Plus size={15} /> New profile
+        </a>
       }
       notes={
         <>
@@ -497,9 +465,8 @@ export function LiveProfilesPage({
       ]}
       query={profilesQuery}
       loading="Loading profiles…"
-      empty={visible.length === 0 && emptyText}
+      empty={profiles.length === 0 && "No profiles configured."}
       count={formatProfilesFooter(
-        visible.length,
         profiles.length,
         activeCount,
         truncatedTopProfiles || partialTotals,
@@ -507,7 +474,7 @@ export function LiveProfilesPage({
       )}
       countPending={profilesQuery.isPending || (profiles.length > 0 && totalsQuery.isPending)}
     >
-      {visible.map((p) => {
+      {profiles.map((p) => {
         const id = p.id ?? "";
         const groupLabel = p.upstream_group ? (groupNames.get(p.upstream_group) ?? p.upstream_group) : "—";
         return (

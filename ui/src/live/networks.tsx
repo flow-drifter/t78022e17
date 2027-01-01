@@ -43,7 +43,6 @@ import {
   Identity,
   InlineEdit,
   LinkRow,
-  ListSearch,
   Note,
   Panels,
   Section,
@@ -55,8 +54,6 @@ import {
 import {
   cleanLiveFilters,
   fmt,
-  lowerLabel,
-  pages,
   type Go,
   type LinkProps,
   type LiveFilters,
@@ -92,7 +89,6 @@ import {
   natStateLabel,
   networkProtectionSummary,
   networkRowNeedsAttention,
-  networkSearchTokens,
   NONE_PROFILE,
   NONE_PROFILE_LABEL,
   primaryBindingOf,
@@ -235,15 +231,11 @@ function NetworksTableRow({
 export function LiveNetworksPage({
   selectedId,
   rowLink,
-  search,
-  onSearchChange,
   filters,
   onRouteChange,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  search: string;
-  onSearchChange: (next: string) => void;
   filters?: LiveFilters;
   onRouteChange: (patch: { search?: string; filters?: LiveFilters }) => void;
 }>) {
@@ -339,7 +331,6 @@ export function LiveNetworksPage({
     ];
   }, [profiles, bindings]);
 
-  const needle = search.trim().toLowerCase();
   const bindingsUnavailable = (bindingsQuery.isPending || Boolean(bindingsQuery.error)) && bindingsQuery.data === undefined;
 
   const visible = useMemo(() => {
@@ -354,8 +345,7 @@ export function LiveNetworksPage({
           row.primary?.profile === profileFilter || row.additional.some((b) => b.profile === profileFilter);
         if (!matchesProfile) return false;
       }
-      if (!needle) return true;
-      return networkSearchTokens(row, profiles, protection).some((t) => t.toLowerCase().includes(needle));
+      return true;
     });
     return filtered.toSorted((a, b) =>
       compareUnifiedNetworkRows(a, b, sort, {
@@ -373,7 +363,6 @@ export function LiveNetworksPage({
     stateFilter,
     edgeFilter,
     profileFilter,
-    needle,
     profiles,
     sort,
     bindingsUnavailable,
@@ -389,11 +378,6 @@ export function LiveNetworksPage({
       className="networks"
       tools={
         <>
-          <ListSearch
-            label={"Search " + lowerLabel(pages.networks)}
-            value={search}
-            onChange={(e) => onSearchChange(e.target.value)}
-          />
           <fieldset className="segments" aria-label="Filter networks by state">
             {[
               { value: "", label: "All" },

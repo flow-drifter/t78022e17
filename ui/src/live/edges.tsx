@@ -107,7 +107,6 @@ import {
   InheritedField,
   InlineEdit,
   LinkRow,
-  ListSearch,
   Note,
   Panels,
   Section,
@@ -122,8 +121,6 @@ import {
   CREATE_ID,
   diagEdgeRouteId,
   fmt,
-  lowerLabel,
-  pages,
   type Go,
   type LinkProps,
   type SelectTab,
@@ -290,15 +287,9 @@ export function isPrimaryGatewayDevice(device: UnifiDeviceView, edges: readonly 
   return edge.gateway_id ? edge.gateway_id === device.id : Boolean(device.is_gateway);
 }
 
-function adoptionWords(adoption: UnifiDeviceView["adoption"]): string {
+export function adoptionWords(adoption: UnifiDeviceView["adoption"]): string {
   if (adoption === "adopted") return "adopted";
   return adoption === "pending" ? "pending adoption" : "adoption unverified";
-}
-
-function devicesEmptyText(shown: number, total: number, readsComplete: boolean): string | undefined {
-  if (shown > 0) return undefined;
-  if (total > 0) return "No matching gateways or UniFi devices.";
-  return readsComplete ? "No gateways or UniFi devices registered." : undefined;
 }
 
 /** A UniFi picture as large as the lowest row allows. A drawing stays small, in the same place. */
@@ -317,14 +308,10 @@ function DevicePicture({
 export function LiveUnifiPage({
   selectedId,
   rowLink,
-  search,
-  onSearchChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  search: string;
-  onSearchChange: (next: string) => void;
   go: Go;
 }>) {
   const edgesQuery = useEdges();
@@ -348,90 +335,26 @@ export function LiveUnifiPage({
     () => allDevices.filter((d) => !isPrimaryGatewayDevice(d, edges)),
     [allDevices, edges],
   );
-  const edgeNames = useMemo(
-    () => new Map(edges.map((e) => [e.id ?? "", e.name || e.id || ""])),
-    [edges],
-  );
 
-  const needle = search.trim().toLowerCase();
-  const visibleEdges = useMemo(
-    () =>
-      edges.filter((e) => {
-        if (!needle) return true;
-        const g = guardDisplay(e.status?.guard).label;
-        const conn = connectionWords(e.status?.online, e.status?.last_seen).word;
-        const gw = e.id ? findGatewayDevice(allDevices, e.id, e.gateway_id) : undefined;
-        return [
-          e.name,
-          e.id,
-          e.gateway_id,
-          g,
-          conn,
-          e.status?.edge_version,
-          gw?.name,
-          gw?.mac,
-          gw?.model,
-          gw?.type,
-          ...(gw?.ips ?? []),
-        ]
-          .filter((v): v is string => typeof v === "string")
-          .some((v) => v.toLowerCase().includes(needle));
-      }),
-    [edges, allDevices, needle],
-  );
-  const visibleDevices = useMemo(
-    () =>
-      nonGatewayDevices.filter((d) => {
-        if (!needle) return true;
-        const label = d.name || d.model || d.mac || d.id || "";
-        return [
-          d.name,
-          d.id,
-          d.model,
-          d.type,
-          d.adoption,
-          adoptionWords(d.adoption),
-          deviceKind({ name: label, model: d.model, is_gateway: Boolean(d.is_gateway) }),
-          d.mac,
-          d.edge,
-          edgeNames.get(d.edge),
-          ...(d.ips ?? []),
-        ]
-          .filter((v): v is string => typeof v === "string")
-          .some((v) => v.toLowerCase().includes(needle));
-      }),
-    [nonGatewayDevices, edgeNames, needle],
-  );
-
-  const gatewayNoun = visibleEdges.length === 1 ? "gateway" : "gateways";
-  const deviceNoun = visibleDevices.length === 1 ? "device" : "devices";
-  const deviceSummary = visibleDevices.length > 0 ? ` and ${fmt(visibleDevices.length)} UniFi ${deviceNoun}` : "";
+  const gatewayNoun = edges.length === 1 ? "gateway" : "gateways";
+  const deviceNoun = nonGatewayDevices.length === 1 ? "device" : "devices";
+  const deviceSummary = nonGatewayDevices.length > 0 ? ` and ${fmt(nonGatewayDevices.length)} UniFi ${deviceNoun}` : "";
   const listLoading =
-    edgesQuery.isPending || (devicesQuery.isPending && visibleEdges.length === 0 && visibleDevices.length === 0);
+    edgesQuery.isPending || (devicesQuery.isPending && edges.length === 0 && nonGatewayDevices.length === 0);
   // Without a complete read of both, an empty list proves nothing.
   const readsComplete =
     !edgesQuery.isPending && !devicesQuery.isPending && !edgesQuery.error && !devicesQuery.error;
-  const emptyText = devicesEmptyText(
-    visibleEdges.length + visibleDevices.length,
-    edges.length + nonGatewayDevices.length,
-    readsComplete,
-  );
+  const emptyText =
+    readsComplete && edges.length + nonGatewayDevices.length === 0 ? "No gateways or UniFi devices registered." : undefined;
 
   return (
     <ListPage
       label="UniFi Devices"
       className="unifi"
-      tools={
-        <>
-          <ListSearch
-            label={"Search " + lowerLabel(pages.unifi)}
-            value={search}
-            onChange={(e) => onSearchChange(e.target.value)}
-          />
-          <a className="action secondary" {...go.link("unifi", CREATE_ID)}>
-            <Plus size={15} /> New gateway
-          </a>
-        </>
+      actions={
+        <a className="action secondary" {...go.link("unifi", CREATE_ID)}>
+          <Plus size={15} /> New gateway
+        </a>
       }
       notes={
         <>
@@ -471,9 +394,9 @@ export function LiveUnifiPage({
       loading="Loading UniFi devices…"
       countPending={edgesQuery.isPending || devicesQuery.isPending}
       empty={emptyText}
-      count={`Showing ${fmt(visibleEdges.length)} ${gatewayNoun}${deviceSummary}`}
+      count={`Showing ${fmt(edges.length)} ${gatewayNoun}${deviceSummary}`}
     >
-      {visibleEdges.map((e) => {
+      {edges.map((e) => {
         const id = e.id ?? "";
         const conn = connectionWords(e.status?.online, e.status?.last_seen);
         const guard = guardDisplay(e.status?.guard);
@@ -504,7 +427,7 @@ export function LiveUnifiPage({
           </ListRow>
         );
       })}
-      {!edgesQuery.isPending && visibleDevices.map((d) => {
+      {!edgesQuery.isPending && nonGatewayDevices.map((d) => {
         const devKey = unifiDeviceKey(d);
         const rowId = unifiDeviceRowId(d);
         const label = escapeControl(d.name || d.model || d.mac || devKey);

@@ -49,7 +49,6 @@ import {
   HeaderLink,
   Identity,
   InlineEdit,
-  ListSearch,
   Note,
   Panels,
   QuickActions,
@@ -58,7 +57,7 @@ import {
   UnavailableAction,
   type FactRow,
 } from "../../console/primitives";
-import { fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { RecentQueriesLoading } from "./chart-loading";
@@ -72,7 +71,7 @@ import { lookupDnsRuleIds } from "./finder-index";
 import {
   asRecord,
   asString,
-  liveListCount,
+  liveCountText,
   lookupStateLabel,
   lookupStateTone,
   omitKey,
@@ -1409,23 +1408,13 @@ function renderProviderActivityCell(
   return parts.length > 0 ? parts.join(" · ") : "Idle";
 }
 
-function matchesLookupProviderSearch(p: LookupProviderDef, moduleName: string | null | undefined, needle: string): boolean {
-  if (!needle) return true;
-  const fields = [p.name, p.id, p.module, moduleName, p.category, ...lookupDnsRuleIds(p)];
-  return fields.filter((v): v is string => typeof v === "string").some((v) => v.toLowerCase().includes(needle));
-}
-
 export function LiveLookupsPage({
   selectedId,
   rowLink,
-  search,
-  onSearchChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  search: string;
-  onSearchChange: (next: string) => void;
   go: Go;
 }>) {
   const providersQuery = useEntities("lookup-providers");
@@ -1444,25 +1433,16 @@ export function LiveLookupsPage({
     () => new Map((statusesQuery.data ?? []).map((s) => [s.provider, s])),
     [statusesQuery.data],
   );
-  const needle = search.trim().toLowerCase();
-  const visible = providers.filter((p) => matchesLookupProviderSearch(p, moduleOf(modulesQuery.data, p.module)?.name, needle));
 
   return (
     <>
       <ListPage
         label="Lookup providers"
         className="lookups"
-        tools={
-          <>
-            <ListSearch
-              label={"Search " + lowerLabel(pages.lookups)}
-              value={search}
-              onChange={(e) => onSearchChange(e.target.value)}
-            />
-            <a className="action secondary" {...create.link}>
-              <Plus size={14} /> New lookup provider
-            </a>
-          </>
+        actions={
+          <a className="action secondary" {...create.link}>
+            <Plus size={14} /> New lookup provider
+          </a>
         }
         notes={
           <>
@@ -1483,10 +1463,10 @@ export function LiveLookupsPage({
         ]}
         query={providersQuery}
         loading="Loading lookup providers…"
-        empty={visible.length === 0 && (providers.length > 0 ? "No matching lookup providers." : "No lookup providers configured.")}
-        count={liveListCount(visible.length, providers.length, "provider", "providers")}
+        empty={providers.length === 0 && "No lookup providers configured."}
+        count={liveCountText(providers.length, "provider", "providers")}
       >
-        {visible.map((p) => {
+        {providers.map((p) => {
           const id = p.id ?? "";
           const presetId = asString(asRecord(p.preset).id);
           const summary = statusByProvider.get(id);

@@ -8,9 +8,9 @@ const home = makeTestProfile("home", "Home DNS");
 const work = makeTestProfile("work", "Work DNS");
 const guest = makeTestProfile("guest", "Guest");
 
-function openProfiles(path: string) {
+function openProfiles(path: string, items = [home, work, guest]) {
   mockApi([
-    { path: "/profiles", body: { items: [home, work, guest], next_cursor: null } },
+    { path: "/profiles", body: { items, next_cursor: null } },
     { path: "/profiles/home/resolved", body: makeTestResolved(home) },
     { path: "/profiles/work/resolved", body: makeTestResolved(work) },
     { path: "/upstream-groups", body: { items: [{ id: "cf", name: "Cloudflare" }], next_cursor: null } },
@@ -24,14 +24,13 @@ const closeButton = () => screen.getByRole("button", { name: "Close details" });
 const row = (name: string) => within(screen.getByRole("table", { name: "Profiles" })).getByRole("link", { name });
 
 describe("live inspector keyboard navigation and list history", () => {
-  it("returns to one filtered list after switching rows, with a preceding page and working Forward", async () => {
-    openProfiles("/overview");
+  it("returns to the same list after switching rows, with a preceding page and working Forward", async () => {
+    openProfiles("/overview?window=1h", [home, work]);
     const nav = await screen.findByRole("navigation", { name: "Main navigation" });
     fireEvent.click(within(nav).getByRole("link", { name: "Profiles" }));
     await screen.findByRole("link", { name: "Home DNS" });
-    fireEvent.change(screen.getByLabelText("Search profiles"), { target: { value: "DNS" } });
     const opener = row("Home DNS");
-    expect(opener).toHaveAttribute("href", "/profiles/home?q=DNS");
+    expect(opener).toHaveAttribute("href", "/profiles/home?window=1h");
     for (const modifier of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { altKey: true }, { button: 1 }]) {
       let handled = false;
       document.addEventListener("click", (event) => {
@@ -40,7 +39,7 @@ describe("live inspector keyboard navigation and list history", () => {
       }, { once: true });
       fireEvent.click(opener, modifier);
       expect(handled).toBe(false);
-      expect(currentPath()).toBe("/profiles?q=DNS");
+      expect(currentPath()).toBe("/profiles?window=1h");
     }
     opener.focus();
     // Native Enter activation dispatches a click with zero detail.
@@ -53,51 +52,50 @@ describe("live inspector keyboard navigation and list history", () => {
       expect(fireEvent.keyDown(closeButton(), { key: "ArrowDown", ...ime })).toBe(true);
       expect(fireEvent.keyDown(closeButton(), { key: "Escape", ...ime })).toBe(true);
     }
-    expect(currentPath()).toBe("/profiles/home?q=DNS");
+    expect(currentPath()).toBe("/profiles/home?window=1h");
     fireEvent.keyDown(closeButton(), { key: "ArrowDown" });
-    expect(currentPath()).toBe("/profiles/work?q=DNS");
+    expect(currentPath()).toBe("/profiles/work?window=1h");
     expect(closeButton()).toHaveFocus();
     fireEvent.keyDown(closeButton(), { key: "ArrowDown" });
-    expect(currentPath()).toBe("/profiles/work?q=DNS");
+    expect(currentPath()).toBe("/profiles/work?window=1h");
     fireEvent.keyDown(closeButton(), { key: "Escape" });
     await waitFor(() => expect(row("Work DNS")).toHaveFocus());
-    expect(currentPath()).toBe("/profiles?q=DNS");
+    expect(currentPath()).toBe("/profiles?window=1h");
     history.back();
-    await waitFor(() => expect(currentPath()).toBe("/overview"));
+    await waitFor(() => expect(currentPath()).toBe("/overview?window=1h"));
     history.forward();
-    await waitFor(() => expect(currentPath()).toBe("/profiles?q=DNS"));
+    await waitFor(() => expect(currentPath()).toBe("/profiles?window=1h"));
     expect(screen.queryByRole("complementary", { name: "Details" })).toBeNull();
     history.forward();
-    await waitFor(() => expect(currentPath()).toBe("/profiles/home?q=DNS"));
+    await waitFor(() => expect(currentPath()).toBe("/profiles/home?window=1h"));
     history.forward();
-    await waitFor(() => expect(currentPath()).toBe("/profiles/work?q=DNS"));
+    await waitFor(() => expect(currentPath()).toBe("/profiles/work?window=1h"));
     fireEvent.click(closeButton());
-    await waitFor(() => expect(currentPath()).toBe("/profiles?q=DNS"));
+    await waitFor(() => expect(currentPath()).toBe("/profiles?window=1h"));
   });
 
-  it("uses the refreshed order, stops when the selected row disappears, and keeps the changed filter", async () => {
+  it("uses the refreshed order, and stops when the selected row disappears", async () => {
     const { qc } = openProfiles("/profiles");
     fireEvent.click(await screen.findByRole("link", { name: "Home DNS" }));
     qc.setQueryData(qk.config("profiles"), [work, home]);
     await waitFor(() => expect(screen.queryByRole("link", { name: "Guest" })).toBeNull());
     fireEvent.keyDown(closeButton(), { key: "ArrowUp" });
     expect(currentPath()).toBe("/profiles/work");
-    const search = screen.getByLabelText("Search profiles");
-    fireEvent.change(search, { target: { value: "Home" } });
-    expect(screen.queryByRole("link", { name: "Work DNS" })).toBeNull();
+    qc.setQueryData(qk.config("profiles"), [home]);
+    await waitFor(() => expect(screen.queryByRole("link", { name: "Work DNS" })).toBeNull());
     fireEvent.keyDown(closeButton(), { key: "ArrowDown" });
-    expect(currentPath()).toBe("/profiles/work?q=Home");
+    expect(currentPath()).toBe("/profiles/work");
     fireEvent.keyDown(closeButton(), { key: "Escape" });
-    expect(currentPath()).toBe("/profiles?q=Home");
-    expect(search).toHaveFocus();
+    await waitFor(() => expect(currentPath()).toBe("/profiles"));
+    await waitFor(() => expect(screen.getByRole("link", { name: "New profile" })).toHaveFocus());
   });
 
   it("replaces a directly entered inspector without traversing out of the console", async () => {
     const go = vi.spyOn(history, "go");
-    openProfiles("/profiles/home/settings?q=DNS");
+    openProfiles("/profiles/home/settings?window=1h");
     await screen.findByRole("link", { name: "Home DNS" });
     fireEvent.click(closeButton());
-    expect(currentPath()).toBe("/profiles?q=DNS");
+    expect(currentPath()).toBe("/profiles?window=1h");
     expect(go).not.toHaveBeenCalled();
     expect(row("Home DNS")).toHaveFocus();
   });

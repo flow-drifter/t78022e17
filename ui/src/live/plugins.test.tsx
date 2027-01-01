@@ -84,9 +84,7 @@ describe("the page Plugins", () => {
     const waiting = screen.getByRole("row", { name: /office_lists/ });
     expect(waiting).toHaveTextContent('WaitingThe plugin "office_lists" was removed.');
     expect(waiting).toHaveTextContent("None");
-    fireEvent.change(screen.getByLabelText("Search plugins"), { target: { value: "threats" } });
-    await waitFor(() => expect(screen.queryByRole("row", { name: /office_lists/ })).toBeNull());
-    expect(screen.getByText("Showing 1 of 2 plugins")).toBeInTheDocument();
+    expect(screen.getByText("Showing 2 plugins")).toBeInTheDocument();
   });
 
   it("shows a plugin's providers as links, the way to its log, and its file", async () => {
@@ -190,17 +188,6 @@ describe("a plugin's name", () => {
     expect((await screen.findByText("Installed file")).closest("section")).toHaveTextContent("Moduleexample_list");
     fireEvent.click(screen.getByRole("button", { name: "Remove plugin" }));
     expect(await screen.findByRole("dialog", { name: "Remove Example list?" })).toBeInTheDocument();
-  });
-
-  it("is found in the list, and so is the id", async () => {
-    setUp({ items: [plugin({ name: "Threats of today" }), plugin({ module: "office_lists" })] });
-    renderLive("/plugins");
-    await screen.findByRole("row", { name: /Threats of today/ });
-    for (const term of ["of today", "example_li"]) {
-      fireEvent.change(screen.getByLabelText("Search plugins"), { target: { value: term } });
-      await waitFor(() => expect(screen.queryByRole("row", { name: /office_lists/ })).toBeNull());
-      expect(screen.getByRole("row", { name: /Threats of today/ })).toBeInTheDocument();
-    }
   });
 
   it("can change with an upload, whose summary says for which module it is", async () => {
@@ -757,8 +744,9 @@ describe("a plugin with many providers", () => {
     renderLive("/plugins");
     expect(await screen.findByRole("row", { name: /example_list/ })).toHaveTextContent("Partner list 1, Partner list 2 +98 more");
     // One that isn't shown finds the plugin too.
-    fireEvent.change(screen.getByLabelText("Search plugins"), { target: { value: "list 77" } });
-    expect(await screen.findByRole("row", { name: /example_list/ })).toBeInTheDocument();
+    fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
+    fireEvent.change(await screen.findByLabelText("Search everywhere"), { target: { value: "list 77" } });
+    expect(await screen.findByRole("link", { name: /example_list.*Partner list 77/ })).toHaveAttribute("href", "/plugins/example_list");
   });
 
   it("has each of them in the removal on demand", async () => {

@@ -203,6 +203,10 @@ export function liveListCount(
   return `Showing ${fmt(shown)} of ${fmt(total)} ${plural}${suffix}`;
 }
 
+/** The count of a list that shows all it has. */
+export const liveCountText = (total: number, singular: string, plural: string) =>
+  liveListCount(total, total, singular, plural);
+
 /** Runs async draft previews with cancellation and latest-wins sequencing. */
 export function useLatestAsync() {
   const seqRef = useRef(0);

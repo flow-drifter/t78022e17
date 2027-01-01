@@ -6,7 +6,8 @@ import { qk } from "@/api/queries/keys";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
-import { buildFinderResults, LIVE_INDEXED_SETTINGS } from "./finder-index";
+import { buildFinderResults, LIVE_INDEXED_SETTINGS, type FinderData } from "./finder-index";
+import { chooseComboboxOption } from "./provider-test-helpers";
 
 const T0 = "2026-12-19T05:00:00Z";
 
@@ -687,20 +688,17 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
       expect(changeLimitInput).toHaveFocus();
     });
     expect(changeLimitInput.value).toBe("61");
-    // Typing in the list search box while a setting field URL is active must NOT steal focus back to the field.
+    // Filtering the list while a setting field URL is active must NOT move the focus back to the field.
     const inspectorAside = document.querySelector<HTMLElement>("aside.inspector");
     if (inspectorAside) {
       inspectorAside.getBoundingClientRect = () =>
         ({ left: 800, right: 1200, top: 0, bottom: 900, width: 400, height: 900, x: 800, y: 0, toJSON: () => ({}) });
     }
-    const feedSearch = screen.getByLabelText("Search feeds");
-    feedSearch.focus();
-    expect(feedSearch).toHaveFocus();
-    fireEvent.change(feedSearch, { target: { value: "hagezi" } });
+    await chooseComboboxOption("Filter feeds", "Provider");
     await act(async () => {
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     });
-    expect(feedSearch).toHaveFocus();
+    expect(window.location.search).toBe("?show=provider");
     expect(changeLimitInput).not.toHaveFocus();
     unmount();
 
@@ -1135,4 +1133,90 @@ it("finds a plugin and its lookup providers by the plugin's name and by its modu
     const found = buildFinderResults(term, { plugins, lookups, lookupModules }).filter((r) => r.id !== undefined && !r.setting);
     expect(found.map((r) => [r.page, r.id, r.name]), term).toEqual([["lookups", "asked", "Asked"], ["plugins", "faulty_lookup", "Office reputation"]]);
   }
+});
+
+describe("what the search finds besides a record's name and ID", () => {
+  const edge = { id: "e1", name: "Home gateway", status: { edge: "e1", online: false, last_seen: T0, edge_version: "1.0.5", conditions: [], guard: { state: "not_installed" } } };
+  const data = {
+    edges: [edge],
+    unifiDevices: [{ id: "ap", edge: "e1", name: "Hall", model: "Ceiling AP", adoption: "pending", connected: true }],
+    profiles: [{ id: "kids", name: "Kids", upstream_group: "g1", colour: "olive" }],
+    networks: [{ id: "lan", edge: "e1", generation: "g", name: "Office", vlan: 30, purpose: "guest", bindings: [] }],
+    networkBindings: [
+      { id: "b1", edge: "e1", object: "lan", profile: "kids", additional: false, state: "active", name_at_bind: "Office" },
+      { id: "b2", edge: "gone", object: "attic", profile: "kids", additional: false, state: "object_missing", name_at_bind: "Attic" },
+    ],
+    networkPolicies: [],
+    feeds: [{ id: "f1", name: "Ads", provider: "p1" }],
+    providers: [{ id: "p1", name: "Partner", module: "github_repo" }],
+    downloadModules: [{ id: "github_repo", name: "Repository" }],
+    upstreams: [{ id: "u1", name: "Fast", ip: "192.0.2.53", operator: "example-op", protocol: "dot" }],
+    groups: [{ id: "g1", name: "Resolvers", strategy: "fastest", proxy: "exit" }],
+    secrets: [{ name: "token", display_name: "Token", source: "vault", edges: [] }],
+    queues: [{ id: "q1", name: "Notices", queue_url: "https://sqs.example.test/1/notices" }],
+    plugins: [{ module: "lists", name: "Lists", version: "4.5.6", providers: [{ id: "p2", name: "Nightly" }] }],
+  } as unknown as FinderData;
+
+  it.each([
+    ["offline", "unifi", "Home gateway", "Gateway"],
+    ["not installed", "unifi", "Home gateway", "Gateway"],
+    ["1.0.5", "unifi", "Home gateway", "Gateway"],
+    ["pending adoption", "unifi", "Hall", "Ceiling AP"],
+    ["resolvers", "profiles", "Kids", "Profile · Resolvers"],
+    ["olive", "profiles", "Kids", "Profile · Olive"],
+    ["vlan 30", "networks", "Office", "Network · Home gateway"],
+    ["guest", "networks", "Office", "Network · Home gateway"],
+    ["partner", "feeds", "Ads", "Feeds · Partner"],
+    ["repository", "providers", "Partner", "Feed providers · Repository"],
+    ["github_repo", "providers", "Partner", "Feed providers · github_repo"],
+    ["192.0.2.53", "upstreams", "Fast", "Upstream · 192.0.2.53"],
+    ["example-op", "upstreams", "Fast", "Upstream · example-op"],
+    ["fastest", "groups", "Resolvers", "Upstream group · fastest"],
+    ["vault", "secrets", "Token", "Secret · vault"],
+    ["sqs.example", "queues", "Notices", "SQS queue · https://sqs.example.test/1/notices"],
+    ["4.5.6", "plugins", "Lists", "Plugin · 4.5.6"],
+    ["nightly", "plugins", "Lists", "Plugin · Nightly"],
+  ])("%s: %s", (term, page, name, detail) => {
+    const found = buildFinderResults(term, data).filter((r) => r.page === page && r.id && !r.field);
+    expect(found).toEqual([expect.objectContaining({ name, detail })]);
+  });
+
+  it("finds the networks of a profile, with one that is left of a removed gateway", () => {
+    const found = buildFinderResults("kids", data).filter((r) => r.page === "networks" && r.id);
+    expect(found.map((r) => [r.name, r.id])).toEqual([["Office", "e1:lan"], ["Attic", "gone:attic"]]);
+  });
+
+  it("puts the records with a matching name first", () => {
+    const feeds = [{ id: "a", name: "Ads", provider: "p1" }, { id: "b", name: "Partner picks" }];
+    const found = buildFinderResults("partner", { ...data, feeds }).filter((r) => r.page === "feeds" && r.id);
+    expect(found.map((r) => r.name)).toEqual(["Partner picks", "Ads"]);
+  });
+});
+
+it("shows every match of one page in the search, and goes back", async () => {
+  const items = Array.from({ length: 8 }, (_, i) => ({ id: `f${i}`, name: `Partner list ${i}` }));
+  mockApi([
+    { path: "/feeds", body: { items, next_cursor: null } },
+    { path: "/upstreams", body: { items: [{ id: "u", name: "Partner DNS" }], next_cursor: null } },
+  ]);
+  renderLive("/overview");
+  await screen.findByRole("heading", { name: "Overview", level: 1 });
+  const input = await openFinder("partner");
+  const popup = within(screen.getByRole("dialog", { name: "Search Picket" }));
+  const lists = () => popup.queryAllByRole("link", { name: /^Partner list/ });
+  const more = await popup.findByRole("button", { name: /Show all 8 matches in Feeds/ });
+  expect(lists()).toHaveLength(5);
+  fireEvent.click(more);
+  expect(lists()).toHaveLength(8);
+  expect(popup.queryByRole("link", { name: /Partner DNS/ })).toBeNull();
+  expect(input).toHaveFocus();
+  // Typing goes on among the feeds.
+  fireEvent.change(input, { target: { value: "list 7" } });
+  expect(popup.getAllByRole("link")).toHaveLength(1);
+  fireEvent.change(input, { target: { value: "none of them" } });
+  expect(popup.getByText("No matching records.")).toBeInTheDocument();
+  fireEvent.change(input, { target: { value: "partner" } });
+  fireEvent.click(popup.getByRole("button", { name: "Back to search" }));
+  expect(lists()).toHaveLength(5);
+  expect(popup.getByRole("link", { name: /Partner DNS/ })).toBeInTheDocument();
 });

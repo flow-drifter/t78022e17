@@ -14,14 +14,13 @@ import {
   Choice,
   Identity,
   InlineEdit,
-  ListSearch,
   Note,
   Panels,
   Section,
   editMark,
   type Dependency,
 } from "../../console/primitives";
-import { CREATE_ID, countLabel, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { CREATE_ID, countLabel, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { InspectorShell } from "./inspector-shell";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";
@@ -94,53 +93,30 @@ function formatZoneProfileCount(
 export function LiveForwardZonesPage({
   selectedId,
   rowLink,
-  search,
-  onSearchChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  search: string;
-  onSearchChange: (next: string) => void;
   go: Go;
 }>) {
   const zonesQuery = useEntities("forward-zones");
   const groupsQuery = useEntities("upstream-groups");
   const profilesQuery = useEntities("profiles");
 
-  const allZones = useMemo(() => zonesQuery.data ?? [], [zonesQuery.data]);
+  const zones = zonesQuery.data ?? [];
   const groupNameById = useMemo(
     () => new Map((groupsQuery.data ?? []).map((g) => [g.id ?? "", g.name || g.id || ""])),
     [groupsQuery.data],
   );
-  const needle = search.trim().toLowerCase();
-
-  const visible = useMemo(() => {
-    if (!needle) return allZones;
-    return allZones.filter((z) => {
-      const groupName = z.group ? (groupNameById.get(z.group) ?? "") : "";
-      return [z.zone, z.id, z.group, groupName]
-        .filter((v): v is string => typeof v === "string")
-        .some((v) => v.toLowerCase().includes(needle));
-    });
-  }, [allZones, groupNameById, needle]);
 
   return (
     <ListPage
       label="Forward zones"
-      tools={
-        <>
-          <ListSearch
-            label={"Search " + lowerLabel(pages.zones)}
-            placeholder="Filter forward zones by domain, ID, or group"
-            value={search}
-            onChange={(e) => onSearchChange(e.target.value)}
-          />
-          <a className="action secondary" {...go.link("zones", CREATE_ID)}>
-            <Plus size={15} />
-            New forward zone
-          </a>
-        </>
+      actions={
+        <a className="action secondary" {...go.link("zones", CREATE_ID)}>
+          <Plus size={15} />
+          New forward zone
+        </a>
       }
       notes={<PageReadNote query={zonesQuery} severity="critical" title="Could not load forward zones" />}
       columns={[
@@ -151,10 +127,10 @@ export function LiveForwardZonesPage({
       ]}
       query={zonesQuery}
       loading="Loading forward zones…"
-      empty={visible.length === 0 && (needle ? "No forward zones match this filter." : "No forward zones configured.")}
-      count={liveCountText(visible.length, allZones.length, "forward zone", "forward zones")}
+      empty={zones.length === 0 && "No forward zones configured."}
+      count={liveCountText(zones.length, "forward zone", "forward zones")}
     >
-      {visible.map((z) => {
+      {zones.map((z) => {
         const id = z.id ?? "";
         const groupId = z.group ?? "";
         const groupLabel = groupId ? escapeControl(groupNameById.get(groupId) ?? groupId) : "—";

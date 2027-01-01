@@ -1161,7 +1161,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
     ]);
 
     renderLive("/unifi-devices");
-    expect(await screen.findByLabelText("Search UniFi devices")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "UniFi Devices", level: 1 })).toBeInTheDocument();
     expect(document.querySelectorAll("tbody .time-trigger")).toHaveLength(0);
 
     fireEvent.click(screen.getByRole("link", { name: "Bundles" }));

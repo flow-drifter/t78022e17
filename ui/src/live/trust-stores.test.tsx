@@ -578,13 +578,14 @@ describe("trust store lookup by certificate subject", () => {
     expect(capped).toHaveLength(6);
     expect(capped[5]).toEqual({
       page: "stores",
-      name: "Show matches in Trust stores",
-      search: "Shared Mesh Authority",
-      detail: "Filter",
+      name: "Show all 6 matches in Trust stores",
+      all: true,
+      detail: "More",
     });
+    expect(buildFinderResults("Shared Mesh Authority", { stores: manyStores }, "stores").map((r) => r.id)).toEqual(manyStores.map((s) => s.id));
   });
 
-  it("filters the trust stores list and opens matches from Finder by certificate subject", async () => {
+  it("opens matches from Finder by certificate subject", async () => {
     const stores: TrustStoreDef[] = [
       {
         id: "corp-roots",
@@ -623,21 +624,10 @@ describe("trust store lookup by certificate subject", () => {
     ]);
 
     renderLive("/trust-stores");
-    const search = await screen.findByPlaceholderText("Filter trust stores by name, ID, or certificate subject");
-    const table = screen.getByRole("table", { name: "Trust stores" });
+    const table = await screen.findByRole("table", { name: "Trust stores" });
 
     expect(await within(table).findByRole("link", { name: "Corporate Roots" })).toBeInTheDocument();
     expect(within(table).getByRole("link", { name: "Lab Roots" })).toBeInTheDocument();
-
-    // Filter by second certificate's subject.
-    fireEvent.change(search, { target: { value: "partner bridge" } });
-    expect(within(table).getByRole("link", { name: "Corporate Roots" })).toBeInTheDocument();
-    expect(within(table).queryByRole("link", { name: "Lab Roots" })).not.toBeInTheDocument();
-
-    // Filter by store ID still matches.
-    fireEvent.change(search, { target: { value: "lab-ca" } });
-    expect(within(table).getByRole("link", { name: "Lab Roots" })).toBeInTheDocument();
-    expect(within(table).queryByRole("link", { name: "Corporate Roots" })).not.toBeInTheDocument();
 
     // Finder lookup by certificate subject navigates directly to the store inspector.
     fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });

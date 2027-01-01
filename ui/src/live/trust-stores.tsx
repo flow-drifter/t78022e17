@@ -1,4 +1,4 @@
-import { useMemo, useState, type ChangeEvent } from "react";
+import { useState, type ChangeEvent } from "react";
 import { Plus, ShieldCheck, Upload } from "lucide-react";
 import { StaleEntity, errorMessage } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
@@ -13,7 +13,6 @@ import {
   FactList,
   Identity,
   InlineEdit,
-  ListSearch,
   Note,
   Panels,
   Section,
@@ -54,16 +53,6 @@ export interface CertHealthBadge {
 
 export function appendPemText(current: string, imported: string): string {
   return current.trim() ? `${current.trimEnd()}\n${imported}` : imported;
-}
-
-function trustStoreMatchesSearch(store: TrustStoreDef, needle: string): boolean {
-  if (!needle) return true;
-  if (store.name.toLowerCase().includes(needle) || store.id.toLowerCase().includes(needle)) {
-    return true;
-  }
-  return (store.certificates ?? []).some(
-    (c) => typeof c.subject === "string" && c.subject.toLowerCase().includes(needle),
-  );
 }
 
 function alertMatchesCert(alert: Alert, cert: CertificateSummary): boolean {
@@ -152,52 +141,33 @@ function alertsForTrustStore(alerts: readonly Alert[], storeId: string): Alert[]
 export function LiveTrustStoresPage({
   selectedId,
   rowLink,
-  search,
-  onSearchChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  search: string;
-  onSearchChange: (next: string) => void;
   go: Go;
 }>) {
   const storesQuery = useEntities("trust-stores");
   const openAlertsQuery = useOpenAlerts();
   const [nowMs] = useState(() => Date.now());
-  const total = storesQuery.data?.length ?? 0;
-  const needle = search.trim().toLowerCase();
-
-  const stores = useMemo(() => {
-    const items = storesQuery.data ?? [];
-    if (!needle) return items;
-    return items.filter((s) => trustStoreMatchesSearch(s, needle));
-  }, [storesQuery.data, needle]);
+  const stores = storesQuery.data ?? [];
   const openAlerts = openAlertsQuery.data ?? [];
 
   return (
     <ListPage
       label="Trust stores"
-      tools={
-        <>
-          <ListSearch
-            label="Filter trust stores"
-            placeholder="Filter trust stores by name, ID, or certificate subject"
-            value={search}
-            onChange={(e) => onSearchChange(e.target.value)}
-          />
-          <a className="action secondary" {...go.link("stores", CREATE_ID)}>
-            <Plus size={15} />
-            New trust store
-          </a>
-        </>
+      actions={
+        <a className="action secondary" {...go.link("stores", CREATE_ID)}>
+          <Plus size={15} />
+          New trust store
+        </a>
       }
       notes={<PageReadNote query={storesQuery} severity="critical" title="Could not load trust stores" />}
       columns={["Trust store", "Mozilla roots", "Certificates"]}
       query={storesQuery}
       loading="Loading trust stores…"
-      empty={stores.length === 0 && (needle ? "No trust stores match this filter." : "No custom trust stores configured.")}
-      count={liveCountText(stores.length, total, "trust store", "trust stores")}
+      empty={stores.length === 0 && "No custom trust stores configured."}
+      count={liveCountText(stores.length, "trust store", "trust stores")}
     >
       {stores.map((s) => {
         const matchingAlerts = alertsForTrustStore(openAlerts, s.id);
