@@ -1575,6 +1575,7 @@ function renderSelfTestFlushControl(params: {
   return (
     <Action
       label={flushing ? "Flushing…" : flushLabel}
+      hint="Forget this provider’s stored verdicts on Core and every gateway, so that names are looked up again."
       title={`Flush cached verdicts for ${escapeControl(providerLabel)}?`}
       submit="Flush cached verdicts"
       apply={onFlush}

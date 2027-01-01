@@ -895,6 +895,7 @@ export function EdgeDnsFlushControls({
           <Action
             icon={<RefreshCw size={14} />}
             label="Flush cache"
+            hint="Forget this gateway’s stored DNS answers, so that it asks the upstream servers again."
             title="Flush the DNS answer cache?"
             submit="Flush cache"
             apply={submitFlush}

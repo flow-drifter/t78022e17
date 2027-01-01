@@ -11,6 +11,7 @@ import { CreatePanel } from "../src/live/create-panel";
 import { Field } from "../src/live/field";
 import {
   Action,
+  ActionHint,
   FactList,
   HeaderLink,
   Identity,
@@ -432,9 +433,11 @@ function ReplacePlugin({ name, children }: Readonly<{ name: string; children: (c
   const [open, setOpen] = useState(false);
   return (
     <>
-      <button type="button" className="action secondary" onClick={() => setOpen(true)}>
-        <RefreshCw /> Replace
-      </button>
+      <ActionHint hint="Upload another version of this plugin in place of this one.">
+        <button type="button" className="action secondary" onClick={() => setOpen(true)}>
+          <RefreshCw /> Replace
+        </button>
+      </ActionHint>
       <CreatePanel open={open} title={`Replace ${name}`} onClose={() => setOpen(false)}>
         {children}
       </CreatePanel>
@@ -604,6 +607,7 @@ function RunBuiltIn({ plugin, lookBack, off }: Readonly<{ plugin: PluginView; lo
     <Action
       icon={<Undo2 />}
       label="Run the built-in version"
+      hint="Use Picket’s own version for its providers while this plugin is off."
       title="Run the built-in version?"
       submit="Run"
       submitDisabled={!look || look.refused.length > 0}
@@ -627,6 +631,7 @@ function PowerSwitch({ plugin, name, lookBack, power }: Readonly<{ plugin: Plugi
       <Action
         icon={<Power />}
         label="Switch on"
+        hint="Run this plugin again for its providers."
         title={`Switch ${name} on?`}
         submit="Switch on"
         submitDisabled={!on.look || refused !== undefined}
@@ -654,6 +659,7 @@ function PowerSwitch({ plugin, name, lookBack, power }: Readonly<{ plugin: Plugi
     <Action
       icon={<Power />}
       label="Switch off"
+      hint="Stop this plugin until it is switched on again. Its file stays."
       title={`Switch ${name} off?`}
       submit="Switch off"
       submitDisabled={inPlace && !back.look}

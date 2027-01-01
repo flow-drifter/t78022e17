@@ -62,6 +62,7 @@ import { sourceRows as fileRows } from "@/lib/feed-source-lines";
 import { escapeControl } from "@/lib/text";
 import {
   Action,
+  ActionHint,
   Choice,
   FactList,
   Identity,
@@ -1185,9 +1186,11 @@ function PendingCheckProviderControl({
     );
   }
   return (
-    <button type="button" className="action secondary" disabled={pending} onClick={onCheck}>
-      <RefreshCw size={14} /> {pending ? "Checking…" : "Check provider now"}
-    </button>
+    <ActionHint hint="Check this feed’s provider for new files and updates now.">
+      <button type="button" className="action secondary" disabled={pending} onClick={onCheck}>
+        <RefreshCw size={14} /> {pending ? "Checking…" : "Check provider now"}
+      </button>
+    </ActionHint>
   );
 }
 
@@ -1276,6 +1279,7 @@ function FeedPendingActions({
         ) : (
           <Action
             label="Accept update"
+            hint="Put the held update into use in place of the current entries."
             title="Accept held update?"
             submit="Accept update"
             icon={<Check size={15} />}
@@ -1305,6 +1309,7 @@ function FeedPendingActions({
         ) : (
           <Action
             label="Discard update"
+            hint="Keep the current entries and drop the held update. Later checks go on."
             title="Discard pending update?"
             submit="Discard"
             onOpenChange={(open) => {

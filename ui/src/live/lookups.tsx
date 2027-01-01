@@ -45,6 +45,7 @@ import { label, SELF_TEST_RESULT } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
   Action,
+  ActionHint,
   FactList,
   HeaderLink,
   Identity,
@@ -282,6 +283,7 @@ function LookupInstanceCard({
         {isEdge && inst.online && (
           <Action
             label={submitting ? "Clearing…" : "Clear gateway cache"}
+            hint="Forget this provider’s stored verdicts on this gateway only."
             title={`Clear gateway cache on ${displayName}?`}
             submit="Clear gateway cache"
             apply={() => onEdgeFlush(inst.where)}
@@ -1719,9 +1721,11 @@ export function LiveLookupInspector({
             <LookupAlertBanner status={status} go={go} />
             <QuickActions>
               {asString(asRecord(status.self_test).name) ? (
-                <button type="button" className="action secondary" disabled={testMutation.isPending} onClick={() => void handleTestNow()}>
-                  <FlaskConical size={14} /> {testMutation.isPending ? "Testing…" : "Test now"}
-                </button>
+                <ActionHint hint="Ask this provider for the self-test domain now and compare its verdict with the expected one.">
+                  <button type="button" className="action secondary" disabled={testMutation.isPending} onClick={() => void handleTestNow()}>
+                    <FlaskConical size={14} /> {testMutation.isPending ? "Testing…" : "Test now"}
+                  </button>
+                </ActionHint>
               ) : (
                 <UnavailableAction reason={isPlugin ? NO_PLUGIN_SELF_TEST : NO_SELF_TEST}>
                   <FlaskConical size={14} /> Test now
@@ -1729,6 +1733,7 @@ export function LiveLookupInspector({
               )}
               <Action
                 label={flushMutation.isPending ? "Clearing…" : "Clear cache"}
+                hint="Forget this provider’s stored verdicts on Core and every gateway, so that names are looked up again."
                 title={`Clear all cached verdicts for ${escapeControl(provider.name || providerId)}?`}
                 submit="Clear all caches"
                 icon={<Eraser size={14} />}

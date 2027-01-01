@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { describe, expect, it } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
 import { toggleChoices, typeChoice } from "@/test/choices";
+import { expectHint } from "@/test/hints";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { LiveApp } from "./app";
 import { emptyLookupIntent, validateLookupDraft } from "./lookup-editor";
@@ -741,6 +742,8 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     expect(phishLink).toHaveTextContent(/Block · .*Blocked$/);
 
     // Live self-test
+    await expectHint("Test now", /^Ask this provider for the self-test domain now/);
+    await expectHint("Clear cache", /^Forget this provider’s stored verdicts on Core and every gateway/);
     fireEvent.click(screen.getByRole("button", { name: /Test now/i }));
     expect(await screen.findByText("Self-test finished: passed")).toBeInTheDocument();
 
