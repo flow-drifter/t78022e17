@@ -66,7 +66,7 @@ elevated access only where needed (unselected jobs skip before allocating a runn
 - The `decision` job in `dependency-changes.yml` uses `issues: write` and `pull-requests: write`
   to report findings with the built-in GitHub token. It has no checkout and runs no project code.
 - Other jobs with `issues: write` include `dependency-health.yml` `report`
-  (`issues: write` only), `rustsec-advisories.yml` `advisories`
+  (`issues: write` only) and `roots` (`contents: read`, `issues: write`), `rustsec-advisories.yml` `advisories`
   (`contents: read`, `issues: write`), `fuzz.yml` `report` (`contents: read`, `actions: read`,
   `issues: write`), `packages.yml` `report` (`issues: write` only), `activation-gates.yml`
   `report` (`issues: write` only), `live-parity.yml` `report` (`issues: write` only), and
@@ -371,6 +371,11 @@ The separate `dependency-health.yml` workflow checks the whole inventory on a sc
   group run per ecosystem must have succeeded within eight days. This allows a day for
   scheduling delays. A targeted update cannot clear a group failure. Each run checks
   Node, Rust, Playwright and CI installer pins for consistency.
+- **Root certificates:** both runs compare the roots that Picket trusts (`webpki-roots` in `Cargo.lock` less
+  `DISTRUSTED` in `crates/picket-api/src/roots.rs`) with Mozilla's public list at the CCADB, by public key. A root
+  that has a distrust-after date there, or that Mozilla no longer trusts for websites, goes into an issue of its own
+  with the entry to add. The daily run keeps that issue current and closes it when nothing is left. Notes belong in its
+  comments. Data that can't be read or has changed its form fails the run.
 - **Weekly** runs two jobs in parallel. One repeats the inventory and unused checks.
   A separate runner performs authenticated lookups without installing or executing
   project packages. It checks direct versions, all locked npm versions for deprecations

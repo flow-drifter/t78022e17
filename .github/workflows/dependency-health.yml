@@ -84,12 +84,31 @@ jobs:
           MODE: ${{ (inputs.mode == 'weekly' || github.event.schedule == '37 5 * * 2') && 'weekly' || 'daily' }}
         run: python3 tools/dependency-health/check.py "$MODE" >> "$GITHUB_STEP_SUMMARY"
 
+  # It has an issue of its own, which names the roots and closes when nothing is left of them. A failed run goes
+  # to the tracker of `report`.
+  roots:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Compare Picket's roots with Mozilla's
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.schedule == '17 4 * * *' && github.run_attempt == '1' }}
+        run: python3 tools/dependency-health/roots.py >> "$GITHUB_STEP_SUMMARY"
+
   # A retry may reuse old scan outputs after a newer run updated the tracker.
   report:
-    needs: [check, upstream]
+    needs: [check, upstream, roots]
     if: >-
       github.event_name == 'schedule' && github.run_attempt == '1' && !cancelled() &&
-      (failure() || needs.upstream.outputs.count != '0' ||
+      (failure() || needs.roots.result != 'success' || needs.upstream.outputs.count != '0' ||
        (github.event.schedule == '37 5 * * 2' && needs.check.outputs.count != '0'))
     runs-on: ubuntu-slim
     timeout-minutes: 5
@@ -102,6 +121,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RESULT: ${{ needs.upstream.result }}
+          ROOTS_RESULT: ${{ needs.roots.result }}
           COUNT: ${{ needs.upstream.outputs.count }}
           INVENTORY_RESULT: ${{ needs.check.result }}
           INVENTORY_COUNT: ${{ needs.check.outputs.count }}
@@ -113,7 +133,7 @@ jobs:
             INVENTORY_RESULT=success
             INVENTORY_COUNT=0
           fi
-          if [[ "$RESULT" = success && "$INVENTORY_RESULT" = success &&
+          if [[ "$RESULT" = success && "$ROOTS_RESULT" = success && "$INVENTORY_RESULT" = success &&
                 "$COUNT" =~ ^[0-9]+$ && "$INVENTORY_COUNT" =~ ^[0-9]+$ ]]; then
             complete=true
             body="Review the $((10#$COUNT + 10#$INVENTORY_COUNT)) candidates in the [latest report]($RUN_URL). Confirm applicability and track agreed changes separately."
