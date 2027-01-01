@@ -16,6 +16,7 @@ import { withValueAt } from "../src/features/lists/value";
 import { CopyValue } from "./copy";
 import { dohUrl, dotName, encryptedDns } from "../src/features/network/edge-dns";
 import type { ProfileDef } from "../src/api/types";
+import { Field } from "../src/live/field";
 import { SettingsGroup, Choice, editMark, SettingInput, InheritedField, Toggle } from "./shared";
 import { MembershipChoices } from "./actions";
 import { feedCategories } from "./safety";
@@ -148,14 +149,13 @@ export function ProfilePolicy({
                 <>
                   <p>Enter an IPv4 address, an IPv6 address or both.</p>
                   {(["ipv4", "ipv6"] as const).map((ip) => (
-                    <label key={ip} className="field">
-                      {ip === "ipv4" ? "IPv4 address" : "IPv6 address"}
+                    <Field key={ip} label={ip === "ipv4" ? "IPv4 address" : "IPv6 address"} optional>
                       <input
                         value={v.block_response[ip] ?? ""}
                         {...editMark(changed("block_response." + ip))}
                         onChange={(e) => edit("block_response." + ip, e.target.value.trim() || null)}
                       />
-                    </label>
+                    </Field>
                   ))}
                 </>
               )}

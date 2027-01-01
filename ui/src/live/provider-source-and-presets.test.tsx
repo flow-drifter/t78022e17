@@ -161,7 +161,7 @@ describe("HTTP auth schemes, MISP filters, gateway-only proxies, and required fi
 
     // Switch Authorization to Basic + Rotated Key and custom header from Raw to Bearer, preserving Accept.
     await chooseComboboxOption("Authorization scheme", "Basic");
-    await chooseComboboxOption("Credential secret", "Rotated Key");
+    await chooseComboboxOption("Credential secret (optional)", "Rotated Key");
     await chooseComboboxOption("Header 2 scheme", "Bearer");
     expect(document.body.innerHTML).not.toContain("${secret:");
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
@@ -183,7 +183,7 @@ describe("HTTP auth schemes, MISP filters, gateway-only proxies, and required fi
     fireEvent.pointerDown(bearerOpt);
     fireEvent.mouseUp(bearerOpt);
     fireEvent.click(bearerOpt);
-    fireEvent.click(within(dialog).getByRole("combobox", { name: "Credential secret" }));
+    fireEvent.click(within(dialog).getByRole("combobox", { name: "Credential secret (optional)" }));
     const keyOpt = await screen.findByRole("option", { name: "Primary Key" });
     fireEvent.pointerDown(keyOpt);
     fireEvent.mouseUp(keyOpt);
@@ -635,8 +635,8 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
     });
     renderLive("/feed-providers/hagezi/settings");
     expect(await screen.findByRole("group", { name: "Project path · Preset" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Reset Folder (optional) to preset" }));
-    expect(screen.getByLabelText("Folder (optional)")).toHaveValue("dns-blocklists");
+    fireEvent.click(screen.getByRole("button", { name: "Reset Folder to preset" }));
+    expect(screen.getByLabelText("Folder")).toHaveValue("dns-blocklists");
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Provider saved")).toBeInTheDocument();
     expect(mock.stored().config).toEqual({ base_url: "https://gitlab.example" });

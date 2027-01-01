@@ -158,11 +158,11 @@ try {
     assert.equal(await field("Username").count(), 0);
     await field("Client certificate (PEM)").waitFor();
     await choose("Protocol", "SOCKS5");
-    assert.equal(await field("TLS server name").count(), 0);
+    assert.equal(await field("TLS server name (optional)").count(), 0);
     await choose("Password", "No authentication");
     await save();
     await choose("Protocol", "HTTPS");
-    assert.equal(await field("TLS server name").inputValue(), "");
+    assert.equal(await field("TLS server name (optional)").inputValue(), "");
     await btn("Cancel");
     await page.getByRole("tab", { name: "Overview", exact: true }).click();
     assert.equal(await panel.getByText("Last test · Demo", { exact: true }).count(), 0);
@@ -774,7 +774,7 @@ try {
   await fill("Verdict path", "$.risk_score");
   await btn("Create lookup provider");
   assert.match(await at(".inline-footer [role=alert]").innerText(), /Block if/);
-  await fill("Block if", ">= 7");
+  await fill("Block if (optional)", ">= 7");
   await multi("Only check names in", "Study bundle");
   await multi("Query types", "MX");
   assert.match(await scopeField("Query types").innerText(), /MX/);
@@ -851,7 +851,7 @@ try {
   await choose("Add condition", "Authority SOA");
   await choose("Authority SOA", "Absent");
   await expandSettings("Self-test");
-  await fill("Self-test name", "test.example");
+  await fill("Self-test name (optional)", "test.example");
   await choose("Expected verdict", "clean");
   assert.equal(await field("Schedule (UTC)").innerText(), "Every hour");
   await choose("Schedule (UTC)", "Weekly");
@@ -902,8 +902,8 @@ try {
   await choose("Block response", "Custom address");
   await btn("Create profile");
   assert.match(await panel.locator("[role=alert]").innerText(), /IPv4 address/);
-  await fill("IPv4 address", "192.0.2.1");
-  await fill("IPv6 address", "2001:db8::1");
+  await fill("IPv4 address (optional)", "192.0.2.1");
+  await fill("IPv6 address (optional)", "2001:db8::1");
   await fill("Blocked reply lifetime (seconds)", "90");
   await expandSettings("DNS answers");
   await fill("Minimum (seconds)", "301");
@@ -925,7 +925,7 @@ try {
   assert.deepEqual(await panel.locator(".provider-order span").allTextContents(), ["1. Quad9", "2. Local reputation"]);
   await expandSettings("Blocked queries");
   assert.equal(await field("Temporary allows").getAttribute("aria-checked"), "true");
-  assert.equal(await field("IPv6 address").inputValue(), "2001:db8::1");
+  assert.equal(await field("IPv6 address (optional)").inputValue(), "2001:db8::1");
   await expandSettings("DNS answers");
   assert.equal(await field("Minimum (seconds)").inputValue(), "301");
   assert.equal(await field("Maximum (seconds)").inputValue(), "450");
@@ -936,7 +936,7 @@ try {
   assert.equal(await field("Name").inputValue(), "Office policy copy");
   assert.equal(await field("DNS name").inputValue(), "office-policy-copy");
   await expandSettings("Blocked queries");
-  assert.equal(await field("IPv4 address").inputValue(), "192.0.2.1");
+  assert.equal(await field("IPv4 address (optional)").inputValue(), "192.0.2.1");
   await btn("Reset Block response to default");
   await btn("Reset Temporary allows to default");
   await save("Create profile");
@@ -1237,7 +1237,7 @@ try {
   await btn("1 override");
   assert.equal(await panel.getByRole("button", { name: /Duplicate|Delete/ }).count(), 0);
   assert.equal(await field("Suricata version").inputValue(), "7.0.3");
-  assert.equal(await field("Mirror base URL").count(), 0);
+  assert.equal(await field("Mirror base URL (optional)").count(), 0);
   await btn("Reset Suricata version to default");
   await btn("0 overrides");
   assert.equal(await field("Suricata version").inputValue(), "8.0.7");
@@ -1693,7 +1693,7 @@ try {
   await close();
   await nav("Trust stores");
   await create("trust store", "Lab CA");
-  await fill(certificates, HOME_CA_PEM);
+  await fill("Additional CA certificates (PEM) (optional)", HOME_CA_PEM);
   await save("Create trust store");
   assert.equal(await bundle.count(), 2);
   await close();

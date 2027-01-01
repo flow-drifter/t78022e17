@@ -438,7 +438,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     fireEvent.change(within(parentDialog).getByLabelText("Verdict JSONPath"), {
       target: { value: "$.risk_score" },
     });
-    fireEvent.change(within(parentDialog).getByLabelText("Block condition"), {
+    fireEvent.change(within(parentDialog).getByLabelText("Block condition (optional)"), {
       target: { value: ">= 7.0" },
     });
     fireEvent.click(within(parentDialog).getByRole("button", { name: /Add header/i }));
@@ -448,7 +448,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     // 1. Nested secret creation: client validation, server failure, retry, and late dismissal.
     await chooseOption("Insert secret header", "+ Create secret", parentDialog);
     const secretDialog = await screen.findByRole("dialog", { name: "New secret" });
-    fireEvent.change(within(secretDialog).getByLabelText("Display name"), { target: { value: "Intel Token" } });
+    fireEvent.change(within(secretDialog).getByLabelText("Display name (optional)"), { target: { value: "Intel Token" } });
     fireEvent.click(within(secretDialog).getByRole("button", { name: "Create secret" }));
     expect(await within(secretDialog).findByText("Enter a secret value.")).toBeInTheDocument();
     expect(api.calls.filter((c) => c.method === "PUT" && c.path.startsWith("/secrets/"))).toHaveLength(0);
@@ -470,7 +470,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     // Dismiss a pending nested secret creation; late resolution must not append another header.
     await chooseOption("Insert secret header", "+ Create secret", parentDialog);
     const lateSecretDialog = await screen.findByRole("dialog", { name: "New secret" });
-    fireEvent.change(within(lateSecretDialog).getByLabelText("Display name"), { target: { value: "Late Token" } });
+    fireEvent.change(within(lateSecretDialog).getByLabelText("Display name (optional)"), { target: { value: "Late Token" } });
     fireEvent.change(within(lateSecretDialog).getByLabelText("Secret value"), { target: { value: "late-val" } });
     fireEvent.click(within(lateSecretDialog).getByRole("button", { name: "Create secret" }));
     await waitFor(() => expect(api.calls.filter((c) => c.method === "PUT" && c.path.startsWith("/secrets/"))).toHaveLength(3));
@@ -634,7 +634,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     const nameInput = within(dirtyChild).getByLabelText<HTMLInputElement>("Name");
     nameInput.focus();
     fireEvent.change(nameInput, { target: { value: "Draft CA" } });
-    fireEvent.change(within(dirtyChild).getByLabelText("Additional CA certificates (PEM)"), {
+    fireEvent.change(within(dirtyChild).getByLabelText("Additional CA certificates (PEM) (optional)"), {
       target: { value: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----" },
     });
 
@@ -801,7 +801,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     const secretTrigger = within(parentDialog).getByRole("combobox", { name: "Insert secret header" });
     await chooseOption("Insert secret header", "+ Create secret", parentDialog);
     const secretDialog = await screen.findByRole("dialog", { name: "New secret" });
-    fireEvent.change(within(secretDialog).getByLabelText("Display name"), { target: { value: "API Key" } });
+    fireEvent.change(within(secretDialog).getByLabelText("Display name (optional)"), { target: { value: "API Key" } });
     fireEvent.change(within(secretDialog).getByLabelText("Secret value"), { target: { value: "s3cr3t" } });
     fireEvent.click(within(secretDialog).getByRole("button", { name: "Create secret" }));
     expect(await within(secretDialog).findByText(/secret save failed/i)).toBeInTheDocument();
@@ -810,7 +810,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     const secretPrompt1 = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
     fireEvent.click(within(secretPrompt1).getByRole("button", { name: "Keep editing" }));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
-    expect(within(secretDialog).getByLabelText<HTMLInputElement>("Display name").value).toBe("API Key");
+    expect(within(secretDialog).getByLabelText<HTMLInputElement>("Display name (optional)").value).toBe("API Key");
 
     fireEvent.click(within(secretDialog).getByRole("button", { name: "Close" }));
     const secretPrompt2 = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
@@ -1047,12 +1047,12 @@ describe("nested dependency creation isolates child forms from parent forms", ()
       target: { value: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n" },
     });
     expect(within(proxyDialog).queryByText(/Paste the PEM client certificate/i)).not.toBeInTheDocument();
-    fireEvent.change(within(proxyDialog).getByLabelText("TLS server name"), { target: { value: "bad host" } });
+    fireEvent.change(within(proxyDialog).getByLabelText("TLS server name (optional)"), { target: { value: "bad host" } });
 
     // Stacked nested secret creation inside Create proxy preserves outer proxy draft.
     await chooseOption("Client private key", "+ Create secret", proxyDialog);
     const secretDialog = await screen.findByRole("dialog", { name: "New secret" });
-    fireEvent.change(within(secretDialog).getByLabelText("Display name"), { target: { value: "Relay Key" } });
+    fireEvent.change(within(secretDialog).getByLabelText("Display name (optional)"), { target: { value: "Relay Key" } });
     fireEvent.change(within(secretDialog).getByLabelText("Secret value"), { target: { value: "pem-key" } });
     fireEvent.click(within(secretDialog).getByRole("button", { name: "Create secret" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "New secret" })).not.toBeInTheDocument());
@@ -1077,7 +1077,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     ).toBeInTheDocument();
 
     // Fixing TLS server name clears its field error, and retry succeeds with Core's warning shown.
-    fireEvent.change(within(proxyDialog).getByLabelText("TLS server name"), { target: { value: "relay.corp.example" } });
+    fireEvent.change(within(proxyDialog).getByLabelText("TLS server name (optional)"), { target: { value: "relay.corp.example" } });
     expect(within(proxyDialog).queryByText("TLS server name must be a valid DNS hostname.")).not.toBeInTheDocument();
     fireEvent.click(within(proxyDialog).getByRole("button", { name: "Create proxy" }));
 
@@ -1578,7 +1578,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     const badFile = new File([INVALID_KEY_PEM], "private.key", { type: "application/x-pem-file" });
     fireEvent.change(within(invalidChild).getByLabelText(/Import PEM/i), { target: { files: [badFile] } });
     await waitFor(() =>
-      expect(within(invalidChild).getByLabelText<HTMLTextAreaElement>("Additional CA certificates (PEM)").value).toContain(
+      expect(within(invalidChild).getByLabelText<HTMLTextAreaElement>("Additional CA certificates (PEM) (optional)").value).toContain(
         "BEGIN PRIVATE KEY",
       ),
     );
@@ -1601,13 +1601,13 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     const file2 = new File([VALID_PEM_2], "root2.crt", { type: "application/x-pem-file" });
     fireEvent.change(within(warnChild).getByLabelText(/Import PEM/i), { target: { files: [file1] } });
     await waitFor(() =>
-      expect(within(warnChild).getByLabelText<HTMLTextAreaElement>("Additional CA certificates (PEM)").value).toContain(
+      expect(within(warnChild).getByLabelText<HTMLTextAreaElement>("Additional CA certificates (PEM) (optional)").value).toContain(
         VALID_PEM_1.trim(),
       ),
     );
     fireEvent.change(within(warnChild).getByLabelText(/Import PEM/i), { target: { files: [file2] } });
     await waitFor(() =>
-      expect(within(warnChild).getByLabelText<HTMLTextAreaElement>("Additional CA certificates (PEM)").value).toContain(
+      expect(within(warnChild).getByLabelText<HTMLTextAreaElement>("Additional CA certificates (PEM) (optional)").value).toContain(
         VALID_PEM_2.trim(),
       ),
     );

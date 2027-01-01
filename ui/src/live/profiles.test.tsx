@@ -179,13 +179,13 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     expect(await screen.findByText(/needs an IPv4 address, an IPv6 address, or both/i)).toBeInTheDocument();
     expect(putCalls).toHaveLength(0);
 
-    fireEvent.change(screen.getByLabelText("Custom block IPv4 address"), { target: { value: "999.0.0.1" } });
+    fireEvent.change(screen.getByLabelText("Custom block IPv4 address (optional)"), { target: { value: "999.0.0.1" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText(/Not an IPv4 address/i)).toBeInTheDocument();
     expect(putCalls).toHaveLength(0);
 
-    fireEvent.change(screen.getByLabelText("Custom block IPv4 address"), { target: { value: "192.0.2.53" } });
-    fireEvent.change(screen.getByLabelText("Custom block IPv6 address"), { target: { value: "2001:db8::53" } });
+    fireEvent.change(screen.getByLabelText("Custom block IPv4 address (optional)"), { target: { value: "192.0.2.53" } });
+    fireEvent.change(screen.getByLabelText("Custom block IPv6 address (optional)"), { target: { value: "2001:db8::53" } });
     fireEvent.change(screen.getByLabelText("Blocked reply lifetime (seconds)"), { target: { value: "45" } });
 
     // TTL clamp: validate min > max rejected and clears when fixing ttl.min.

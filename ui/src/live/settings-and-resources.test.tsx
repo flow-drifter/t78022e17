@@ -779,7 +779,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
 
     // Switch to Settings tab and rename display_name without touching value.
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
-    const labelInput = await screen.findByLabelText("Display name");
+    const labelInput = await screen.findByLabelText("Display name (optional)");
     fireEvent.change(labelInput, { target: { value: "Renamed Local Token" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Display name updated")).toBeInTheDocument();
@@ -941,7 +941,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     await chooseOption("Password secret", "+ Create secret");
 
     const dialog = await screen.findByRole("dialog", { name: "New secret" });
-    fireEvent.change(within(dialog).getByLabelText("Display name"), { target: { value: "Proxy Pass" } });
+    fireEvent.change(within(dialog).getByLabelText("Display name (optional)"), { target: { value: "Proxy Pass" } });
     fireEvent.change(within(dialog).getByLabelText("Secret value"), { target: { value: "s3cr3t!" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Create secret" }));
 

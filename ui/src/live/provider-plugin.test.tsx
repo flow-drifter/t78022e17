@@ -97,17 +97,17 @@ describe("the settings of a plugin's provider", () => {
     expect(await screen.findByLabelText("List URL")).toHaveValue("https://lists.example/a");
     expect(screen.getByText("Settings that this plugin doesn't describe")).toBeInTheDocument();
     expect(screen.getByText('{"deep":[1]}')).toBeInTheDocument();
-    expect(screen.getByText("List URL (required)")).toBeInTheDocument();
+    expect(screen.getByText("List URL")).toBeInTheDocument();
     expect(screen.getByLabelText("List URL")).toHaveAttribute("aria-required", "true");
-    expect(screen.getByRole("button", { name: "Help for List URL (required)" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Help for List URL" })).toBeInTheDocument();
 
     type("List URL", "https://lists.example/b");
-    type("Tags", "malware\nphishing\n");
+    type("Tags (optional)", "malware\nphishing\n");
     type("Longest age", "7");
-    type("Filter", '{"minimum": 50}');
+    type("Filter (optional)", '{"minimum": 50}');
     fireEvent.click(screen.getByRole("switch", { name: "Include expired" }));
     await chooseComboboxOption("Region", "asia");
-    await chooseComboboxOption("Access key", "List key");
+    await chooseComboboxOption("Access key (optional)", "List key");
     fireEvent.click(screen.getByRole("button", { name: "Add to Parameters" }));
     type("Parameters 1 name", "limit");
     type("Parameters 1 value", "100");
@@ -148,11 +148,11 @@ describe("the settings of a plugin's provider", () => {
     setUp({ url: "https://lists.example/a" });
     renderLive("/feed-providers/threats/settings");
     await screen.findByLabelText("List URL");
-    type("Tags", "one");
+    type("Tags (optional)", "one");
     expect(screen.getByRole("button", { name: "Apply Changes" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("switch", { name: "Include expired" }));
     fireEvent.click(screen.getByRole("switch", { name: "Include expired" }));
-    type("Tags", "");
+    type("Tags (optional)", "");
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("button", { name: "Apply Changes" })).toBeNull());
   });
@@ -163,8 +163,8 @@ describe("the settings of a plugin's provider", () => {
     await screen.findByLabelText("Tags");
     press("Tags", "\nc");
     expect(screen.getByLabelText("Tags")).toHaveValue("a\nc");
-    press("Note", " two");
-    expect(screen.getByLabelText("Note")).toHaveValue("one two");
+    press("Note (optional)", " two");
+    expect(screen.getByLabelText("Note (optional)")).toHaveValue("one two");
     // The browser gives no value for "1.".
     type("Score", "1.");
     type("Score", "1.0");
@@ -180,10 +180,10 @@ describe("the settings of a plugin's provider", () => {
     const { sent } = setUp({ url: "https://lists.example/a", note: "one" }, undefined, TYPED);
     renderLive("/feed-providers/threats/settings");
     await screen.findByLabelText("Tags");
-    press("Note", " two");
-    type("Note", "one ");
+    press("Note (optional)", " two");
+    type("Note (optional)", "one ");
     expect(screen.getByRole("button", { name: "Apply Changes" })).toBeInTheDocument();
-    type("Note", "one");
+    type("Note (optional)", "one");
     await waitFor(() => expect(screen.queryByRole("button", { name: "Apply Changes" })).toBeNull());
     press("Tags", "\n");
     type("Score", "1.0");
@@ -195,9 +195,9 @@ describe("the settings of a plugin's provider", () => {
   it("names a stored secret and never shows the reference", async () => {
     const { sent } = setUp({ url: "https://lists.example/a", key: "${secret:list-key}" });
     renderLive("/feed-providers/threats/settings");
-    await waitFor(() => expect(screen.getByRole("combobox", { name: "Access key" })).toHaveTextContent("List key"));
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Access key (optional)" })).toHaveTextContent("List key"));
     expect(document.body.innerHTML).not.toContain("${secret:");
-    await chooseComboboxOption("Access key", "None");
+    await chooseComboboxOption("Access key (optional)", "None");
     save();
     await waitFor(() => expect(sent("PUT")[0]?.config).toEqual({ url: "https://lists.example/a", key: null }));
   });
@@ -206,12 +206,12 @@ describe("the settings of a plugin's provider", () => {
     const { sent } = setUp({ url: "https://lists.example/a" });
     renderLive("/feed-providers/threats/settings");
     await screen.findByLabelText("List URL");
-    type("Filter", '{"minimum"');
+    type("Filter (optional)", '{"minimum"');
     expect(screen.queryByRole("alert")).toBeNull();
     save();
-    await waitFor(() => expect(screen.getByLabelText("Filter", { selector: "textarea" })).toHaveAccessibleDescription("Filter: this isn't valid JSON."));
+    await waitFor(() => expect(screen.getByLabelText("Filter (optional)", { selector: "textarea" })).toHaveAccessibleDescription("Filter: this isn't valid JSON."));
     // The browser itself refuses a number out of its range.
-    type("Filter", "");
+    type("Filter (optional)", "");
     type("Longest age", "0");
     save();
     expect(screen.getByLabelText("Longest age")).toBeInvalid();
@@ -223,12 +223,12 @@ describe("the settings of a plugin's provider", () => {
     const { sent } = setUp({ url: "https://lists.example/a" }, undefined, [{ path: "/download-modules", body: () => modules }]);
     const { qc } = renderLive("/feed-providers/threats/settings");
     await screen.findByLabelText("List URL");
-    type("Tags", "dropped");
-    type("Filter", '{"wrong"');
+    type("Tags (optional)", "dropped");
+    type("Filter (optional)", '{"wrong"');
     type("List URL", "https://lists.example/b");
     modules = [{ ...MODULES[1], config_schema: { ...SCHEMA, properties: { url: SCHEMA.properties.url } } }];
     await qc.invalidateQueries({ queryKey: ["modules", "download"] });
-    await waitFor(() => expect(screen.queryByLabelText("Tags")).toBeNull());
+    await waitFor(() => expect(screen.queryByLabelText("Tags (optional)")).toBeNull());
     save();
     await waitFor(() => expect(sent("PUT")[0]?.config).toEqual({ url: "https://lists.example/b" }));
   });
@@ -240,11 +240,11 @@ describe("the settings of a plugin's provider", () => {
     );
     renderLive("/feed-providers/threats/settings");
     await screen.findByLabelText("List URL");
-    type("Filter", '{"minimum": 50}');
+    type("Filter (optional)", '{"minimum": 50}');
     save();
-    await waitFor(() => expect(screen.getByLabelText("Filter", { selector: "textarea" })).toHaveAccessibleDescription("this list has no scores"));
+    await waitFor(() => expect(screen.getByLabelText("Filter (optional)", { selector: "textarea" })).toHaveAccessibleDescription("this list has no scores"));
     field = "config";
-    type("Filter", '{"minimum": 51}');
+    type("Filter (optional)", '{"minimum": 51}');
     save();
     expect(await screen.findByText("The plugin refuses these settings")).toBeInTheDocument();
   });
@@ -372,7 +372,7 @@ describe("adding a provider with a plugin", () => {
     fireEvent.change(within(panel).getByLabelText("Name"), { target: { value: "New" } });
     press("List URL", "https://lists.example/new");
     press("Tags", "\nc");
-    press("Note", " two words");
+    press("Note (optional)", " two words");
     type("Score", "1.0");
     fireEvent.click(within(panel).getByRole("button", { name: "Create provider" }));
     await waitFor(() => expect(sent("POST")[0]?.config).toEqual({ url: "https://lists.example/new", tags: ["a", "c"], note: "two words" }));
@@ -474,10 +474,10 @@ describe("adding a provider with a plugin", () => {
     modules = [MODULES[0], inPlace({ mirror: { type: "string" } }, ["mirror"])];
     await qc.invalidateQueries({ queryKey: ["modules", "download"] });
     await waitFor(() => expect(version()).toHaveValue("9.0.0"));
-    fireEvent.change(within(panel).getByLabelText("Mirror"), { target: { value: "dropped" } });
+    fireEvent.change(within(panel).getByLabelText("Mirror (optional)"), { target: { value: "dropped" } });
     modules = [MODULES[0], inPlace({}, [])];
     await qc.invalidateQueries({ queryKey: ["modules", "download"] });
-    await waitFor(() => expect(within(panel).queryByLabelText("Mirror")).toBeNull());
+    await waitFor(() => expect(within(panel).queryByLabelText("Mirror (optional)")).toBeNull());
     fireEvent.change(within(panel).getByLabelText("Name"), { target: { value: "New" } });
     fireEvent.click(within(panel).getByRole("button", { name: "Create provider" }));
     await waitFor(() => expect(sent("POST")[0]?.config).toEqual({}));

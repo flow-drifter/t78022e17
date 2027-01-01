@@ -451,7 +451,7 @@ describe("trust store save warnings and validation separation", () => {
 
     // 1. Client-side invalid PEM on creation shows a validation error and never creates the store.
     fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Branch CA" } });
-    fireEvent.change(screen.getByLabelText("Additional CA certificates (PEM)"), {
+    fireEvent.change(screen.getByLabelText("Additional CA certificates (PEM) (optional)"), {
       target: { value: "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Create trust store" }));
@@ -461,7 +461,7 @@ describe("trust store save warnings and validation separation", () => {
     expect(stores).toHaveLength(0);
 
     // 2. Create a trust store with an expiring certificate warning.
-    fireEvent.change(screen.getByLabelText("Additional CA certificates (PEM)"), { target: { value: SAMPLE_CERT_PEM } });
+    fireEvent.change(screen.getByLabelText("Additional CA certificates (PEM) (optional)"), { target: { value: SAMPLE_CERT_PEM } });
     fireEvent.click(screen.getByRole("button", { name: "Create trust store" }));
 
     const createTitle = await screen.findByText('Trust store "Branch CA" saved with a warning');
@@ -477,7 +477,7 @@ describe("trust store save warnings and validation separation", () => {
     expect(screen.queryByText(/saved with a warning/)).not.toBeInTheDocument();
 
     // 2. Replace PEM with an expired certificate -> Core warning shown on replacement.
-    fireEvent.change(screen.getByLabelText("Additional CA certificates (PEM)"), { target: { value: SAMPLE_CERT_PEM_2 } });
+    fireEvent.change(screen.getByLabelText("Additional CA certificates (PEM) (optional)"), { target: { value: SAMPLE_CERT_PEM_2 } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
 
     const saveTitle = await screen.findByText('Trust store "Branch CA" saved with a warning');
@@ -487,7 +487,7 @@ describe("trust store save warnings and validation separation", () => {
     expect(screen.queryByText("Changes not saved")).not.toBeInTheDocument();
 
     // 3. A save Core refuses changes nothing: its error shows, and the stored store's warning stays.
-    fireEvent.change(screen.getByLabelText("Additional CA certificates (PEM)"), { target: { value: SAMPLE_CERT_PEM } });
+    fireEvent.change(screen.getByLabelText("Additional CA certificates (PEM) (optional)"), { target: { value: SAMPLE_CERT_PEM } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
 
     expect(await screen.findByText("Changes not saved")).toBeInTheDocument();
@@ -498,7 +498,7 @@ describe("trust store save warnings and validation separation", () => {
     const file = new File([SAMPLE_CERT_PEM_2], "replacement.pem", { type: "application/x-pem-file" });
     fireEvent.change(screen.getByLabelText(/Import PEM/i), { target: { files: [file] } });
     await waitFor(() =>
-      expect(screen.getByLabelText<HTMLTextAreaElement>("Additional CA certificates (PEM)").value).toContain(
+      expect(screen.getByLabelText<HTMLTextAreaElement>("Additional CA certificates (PEM) (optional)").value).toContain(
         SAMPLE_CERT_PEM_2.trim(),
       ),
     );

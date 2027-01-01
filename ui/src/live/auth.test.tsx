@@ -2253,7 +2253,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     const urlInput = await screen.findByLabelText<HTMLInputElement>("Download URL");
     fireEvent.change(urlInput, { target: { value: "https://lists.example/draft.txt" } });
     await pickCombobox("Authorization scheme", "Bearer");
-    await pickCombobox("Credential secret", "+ Create secret");
+    await pickCombobox("Credential secret (optional)", "+ Create secret");
     const secretDialog = await screen.findByRole("dialog", { name: "New secret" });
     fireEvent.change(within(secretDialog).getByLabelText("Secret key"), { target: { value: "ephemeral-key" } });
     fireEvent.change(within(secretDialog).getByLabelText("Secret value"), {
@@ -2268,7 +2268,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     expect(screen.getByLabelText<HTMLInputElement>("Download URL").value).toBe("https://lists.example/draft.txt");
 
     // Reopening Create secret starts completely blank.
-    await pickCombobox("Credential secret", "+ Create secret");
+    await pickCombobox("Credential secret (optional)", "+ Create secret");
     const reopenedSecret = await screen.findByRole("dialog", { name: "New secret" });
     expect(within(reopenedSecret).getByLabelText<HTMLInputElement>("Secret key").value).toBe("");
     expect(within(reopenedSecret).getByLabelText<HTMLInputElement>("Secret value").value).toBe("");

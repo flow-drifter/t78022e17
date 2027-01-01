@@ -358,7 +358,7 @@ describe("Controller impact warnings, gateway delivery details, and trust store 
 
     // Switch to Settings tab: label-only rename shows NO controller impact warning even when usage reads failed.
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
-    const labelInput = await screen.findByLabelText<HTMLInputElement>("Display name");
+    const labelInput = await screen.findByLabelText<HTMLInputElement>("Display name (optional)");
     fireEvent.change(labelInput, { target: { value: "UniFi Renamed" } });
     expect(screen.queryByText(/controller/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/the key of another service/i)).not.toBeInTheDocument();

@@ -41,7 +41,7 @@ import {
   Toggle,
   withUniqueKeys,
 } from "./shared";
-import { SearchChoice } from "./primitives";
+import { SearchChoice, optionalName } from "./primitives";
 import { FieldError } from "./setting-focus";
 import { catalogPages, fieldName, isPluginLookup, isPluginSource, LIFETIME_HINT, moduleValue, newKind, ruleId, specs, yes, type Area, type Field, type Entry, type Values } from "./catalog";
 import type { DetailProps } from "./inventory";
@@ -484,7 +484,7 @@ function buildCatalogFields(params: {
 }) {
   const { page, draft, own, membersCount, hasItem } = params;
   const definitions = specs[page].fields
-    .map((f) => (hasItem && f.type === "secret" ? { ...f, optional: true, hint: "Leave blank to keep the current version." } : f));
+    .map((f) => (hasItem && f.type === "secret" ? { ...f, optional: true, empty: "Current version", hint: "Leave blank to keep the current version." } : f));
   const fields = definitions
     .filter((f) => !f.when || f.when(draft))
     .map((f): Field => {
@@ -671,12 +671,21 @@ function ReferenceFieldControl({
   );
 }
 
+/** Whether a field is a box that may stay empty. One with a default shows that. */
+function marksOptional(f: Field, draft: Values, baseline: Values) {
+  // A store without Mozilla's roots needs a certificate.
+  if (f.key === "certificates" && draft.roots !== "Yes") return false;
+  const box = !f.ref && !f.options && !["plugin", "patterns", "bundles", "toggle"].includes(f.type ?? "");
+  return box && !!f.optional && !f.empty && !baseline[f.key];
+}
+
 function TextFieldControl({
   f,
   fieldId,
   showLabel,
   value,
   edited,
+  optional,
   problem = "",
   change,
 }: Readonly<{
@@ -685,20 +694,22 @@ function TextFieldControl({
   showLabel: boolean;
   value: string;
   edited: boolean;
+  optional: boolean;
   problem?: string;
   change: (v: string) => void;
 }>) {
   const inputType = f.type === "secret" ? "password" : (f.type ?? "text");
   const autoComplete = f.type === "secret" ? "new-password" : "off";
+  const name = optionalName(f.label, optional);
   return (
     <div key={f.key} className={f.key === "configuration" ? "field preset-wide" : "field"}>
-      {showLabel && <SettingLabel label={f.label} help={f.help} htmlFor={fieldId + f.key} />}
+      {showLabel && <SettingLabel label={f.label} help={f.help} htmlFor={fieldId + f.key} optional={optional} />}
       {f.type === "textarea" ? (
         <textarea
           id={fieldId + f.key}
           {...editMark(edited)}
           value={value}
-          aria-label={f.label}
+          aria-label={name}
           placeholder={f.placeholder}
           spellCheck={false}
           onChange={(e) => change(e.target.value)}
@@ -706,7 +717,7 @@ function TextFieldControl({
       ) : (
         <SettingInput
           id={fieldId + f.key}
-          aria-label={f.label}
+          aria-label={name}
           aria-description={f.hint}
           {...editMark(edited)}
           type={inputType}
@@ -1327,7 +1338,7 @@ export function CatalogEditor({
         />
       );
     }
-    return <TextFieldControl key={field.key} f={field} fieldId={fieldId} showLabel={showLabel} value={value} edited={edited} change={change}
+    return <TextFieldControl key={field.key} f={field} fieldId={fieldId} showLabel={showLabel} value={value} edited={edited} optional={marksOptional(field, draft, baseline)} change={change}
       problem={f === NEXTDNS_CONFIGURATION ? configurationProblem(value) : undefined} />;
   }
   function renderField(f: Field) {
@@ -1346,6 +1357,7 @@ export function CatalogEditor({
         label={f.label}
         help={f.help}
         source={source}
+        optional={marksOptional(f, draft, baseline)}
         baseline={formatInheritedBaseline(f, baseline[f.key], data)}
         inline={f.type === "toggle"}
         reset={Object.hasOwn(own, f.key) ? () => update(f.key) : undefined}

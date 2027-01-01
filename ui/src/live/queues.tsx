@@ -609,7 +609,7 @@ export function QueueForm({
       />
       <Field
         label="Proxy"
-        help="Optional Core-reachable proxy for SQS API traffic (no direct fallback). Gateway-only proxies cannot be used."
+        help="Core-reachable proxy for SQS API traffic (no direct fallback). Gateway-only proxies cannot be used."
         error={fieldErrors.proxy ?? proxyIssue}
       >
         <Choice

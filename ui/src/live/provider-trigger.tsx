@@ -4,7 +4,7 @@ import type { FeedProviderDef, SqsQueueDef } from "@/api/types";
 import { nextRuns } from "@/lib/cron";
 import { CHECK_TRIGGER } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { Choice, Note, type Dependency } from "../../console/primitives";
+import { Choice, Note, optionalName, type Dependency } from "../../console/primitives";
 import { CRON_NEVER_RUNS, Schedule } from "../../console/schedule";
 import { parseCoreDuration } from "@/lib/duration";
 import { Field } from "./field";
@@ -451,7 +451,7 @@ export function ProviderTriggerEditor({
               </button>
             </div>
             <span className="under">
-              Optional JSONPath checks on SQS or SNS message bodies. Leave empty to trigger on every message.
+              JSONPath checks on SQS or SNS message bodies. Without one, every message triggers a check. A comparison can be left out: then the path only has to select something.
             </span>
             {matchErr && (
               <output className="red" role="alert">
@@ -473,9 +473,9 @@ export function ProviderTriggerEditor({
                       onChange={(e) => updateMatchRow(idx, { path: e.target.value })}
                     />
                     <input
-                      aria-label={`Condition ${idx + 1} comparison`}
+                      aria-label={optionalName(`Condition ${idx + 1} comparison`)}
                       value={row.is}
-                      placeholder='== "malware" (optional)'
+                      placeholder='== "malware"'
                       autoComplete="off"
                       spellCheck={false}
                       onChange={(e) => updateMatchRow(idx, { is: e.target.value })}

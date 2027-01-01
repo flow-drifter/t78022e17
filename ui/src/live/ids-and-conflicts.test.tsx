@@ -519,7 +519,7 @@ describe("concurrent feed and feed provider settings conflict protection (#1303)
     expect(await screen.findByLabelText("Download URL")).toHaveValue("https://lists.example/a.txt");
 
     // 1. Disjoint edits: Writer A switches Authorization secret to tok-b while Writer B renames provider.
-    await chooseOption("Credential secret", "tok-b");
+    await chooseOption("Credential secret (optional)", "tok-b");
     expect(document.body.innerHTML).not.toContain("${secret:");
     server.writeElsewhere((cur) => ({ ...cur, name: "Renamed Elsewhere" }));
 
@@ -535,7 +535,7 @@ describe("concurrent feed and feed provider settings conflict protection (#1303)
     });
 
     // 2. Competing edits on Authorization secret + race into repeated conflict.
-    await chooseOption("Credential secret", "tok-a");
+    await chooseOption("Credential secret (optional)", "tok-a");
     server.writeElsewhere((cur) => ({
       ...cur,
       config: {

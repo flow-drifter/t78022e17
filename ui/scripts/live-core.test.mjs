@@ -1040,8 +1040,8 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
     await openPanel.getByText(value, { exact: true }).first().waitFor();
   }
   for (const [label, value] of [
-    ["Custom block IPv4 address", "192.0.2.60"],
-    ["Custom block IPv6 address", "2001:db8::60"],
+    ["Custom block IPv4 address (optional)", "192.0.2.60"],
+    ["Custom block IPv6 address (optional)", "2001:db8::60"],
     ["Blocked reply lifetime (seconds)", "45"],
     ["Minimum answer TTL (seconds)", "60"],
     ["Maximum answer TTL (seconds)", "900"],
@@ -1675,7 +1675,7 @@ test("New provider restores only the parent after same-account session expiry wi
   await name.fill("Recovered source");
   await url.fill(download);
   await pickChoice(page, "Authorization scheme", "Bearer");
-  await pickChoice(page, "Credential secret", "+ Create secret");
+  await pickChoice(page, "Credential secret (optional)", "+ Create secret");
   await child.getByLabel("Secret key", { exact: true }).fill("interrupted");
   await child.getByLabel("Secret value", { exact: true }).fill("unsaved-provider-secret");
   await page.waitForFunction(() => !document.querySelector(".live-status"));
@@ -1690,7 +1690,7 @@ test("New provider restores only the parent after same-account session expiry wi
   assert.equal(await name.inputValue(), "Recovered source");
   assert.equal(await url.inputValue(), download);
   assert.match(await parent.getByRole("combobox", { name: "Authorization scheme" }).innerText(), /Bearer/);
-  await pickChoice(page, "Credential secret", "+ Create secret");
+  await pickChoice(page, "Credential secret (optional)", "+ Create secret");
   assert.equal(await child.getByLabel("Secret key", { exact: true }).inputValue(), "");
   assert.ok((await child.getByLabel("Secret value", { exact: true }).inputValue()) === "");
   assert.deepEqual(writes, []);
@@ -1698,7 +1698,7 @@ test("New provider restores only the parent after same-account session expiry wi
   await child.getByLabel("Secret key", { exact: true }).fill("provider-auth");
   await child.getByLabel("Secret value", { exact: true }).fill("new-provider-value");
   await child.getByRole("button", { name: "Create secret" }).click();
-  await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Credential secret");
+  await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Credential secret (optional)");
   assert.deepEqual(writes, ["PUT /api/ui/v1/secrets/provider-auth"]);
   assert.equal(await name.inputValue(), "Recovered source");
   assert.equal(await url.inputValue(), download);
@@ -1716,7 +1716,7 @@ test("New provider restores only the parent after same-account session expiry wi
   await page.getByRole("button", { name: "Close details" }).click();
   await opener.click();
   await name.fill("Cancelled source");
-  await pickChoice(page, "Credential secret", "+ Create secret");
+  await pickChoice(page, "Credential secret (optional)", "+ Create secret");
   await child.getByLabel("Secret key", { exact: true }).fill("independent");
   await child.getByLabel("Secret value", { exact: true }).fill("independent-value");
   await child.getByRole("button", { name: "Create secret" }).click();

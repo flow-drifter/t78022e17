@@ -11,7 +11,7 @@ import { LITERAL_HEADERS, schemedSecretOf } from "@/lib/secret-refs";
 import { ARCHIVE_FORMATS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { PluginSettings, WaitingInPlace, WaitingSettings } from "../../console/plugin-form";
-import { Choice, FactList, HeaderLink, InheritedField, MultiChoice, Note, Toggle, type Dependency, Section } from "../../console/primitives";
+import { Choice, FactList, HeaderLink, InheritedField, MultiChoice, Note, SettingLabel, Toggle, optionalName, type Dependency, Section } from "../../console/primitives";
 import type { LinkProps } from "../../console/routes";
 import { CredentialSelect, pluginSecretPicker } from "./credential-select";
 import { FIELD_HELP } from "./field-help";
@@ -424,9 +424,9 @@ function MispFiltersSection({
 
   return (
     <>
-      {wrapMaybeInherited("types", "MISP attribute types", inheritance, draft, onResetKey, typesControls, "fieldset")}
-      {wrapMaybeInherited("to_ids_only", "IDS-flagged attributes only", inheritance, draft, onResetKey, toIdsControl, "bare")}
-      {wrapMaybeInherited("published_only", "Published events only", inheritance, draft, onResetKey, publishedControl, "bare")}
+      {wrapMaybeInherited("types", "MISP attribute types", fieldInheritanceInfo("types", inheritance, draft), onResetKey, typesControls, "fieldset")}
+      {wrapMaybeInherited("to_ids_only", "IDS-flagged attributes only", fieldInheritanceInfo("to_ids_only", inheritance, draft), onResetKey, toIdsControl, "bare")}
+      {wrapMaybeInherited("published_only", "Published events only", fieldInheritanceInfo("published_only", inheritance, draft), onResetKey, publishedControl, "bare")}
     </>
   );
 }
@@ -529,6 +529,8 @@ function ProviderHeadersSection({
   });
   const headers = draft.headers?.rows ?? savedHeaders;
   const auth = headers.find((h) => h.authorization);
+  // A copy starts with an empty one where Core keeps the original's hidden, and needs a credential there.
+  const optional = !auth || effectiveBaseHeaders[auth.id] !== "";
 
   // A pending headers reset stays in the draft: the rows are merged onto the baseline, so
   // overrides the reset removed stay removed instead of coming back from the stored headers.
@@ -571,9 +573,9 @@ function ProviderHeadersSection({
           </button>
         </div>
       )}
-      <Field label="Authorization header secret (optional)" help="The secret sent in the Authorization header, for a source that asks for a sign-in. The scheme, such as Bearer, goes before it.">
+      <Field label="Authorization header secret" optional={optional} help="The secret sent in the Authorization header, for a source that asks for a sign-in. The scheme, such as Bearer, goes before it.">
         <CredentialSelect
-          label="Credential secret"
+          label={optionalName("Credential secret", optional)}
           schemeLabel="Authorization scheme"
           raw={auth?.value ?? ""}
           rememberedScheme={auth?.scheme ?? draft.pendingAuthScheme ?? ""}
@@ -673,13 +675,12 @@ function ProviderRouteSection({
 function wrapMaybeInherited(
   key: string,
   label: string,
-  inheritance: SourceInheritance | undefined,
-  draft: SourceDraft,
+  info: FieldInheritanceInfo,
   onResetKey: (key: string) => void,
   content: ReactNode,
   wrapper: "label" | "div" | "fieldset" | "bare" = "label",
+  optional = false,
 ) {
-  const info = fieldInheritanceInfo(key, inheritance, draft);
   if (info.wrap) {
     return (
       <InheritedField
@@ -706,13 +707,15 @@ function wrapMaybeInherited(
   if (wrapper === "label") {
     return (
       <label className="field">
-        <span>{label}</span>
+        <span>
+          <SettingLabel label={label} optional={optional} />
+        </span>
         {content}
       </label>
     );
   }
   return (
-    <Field label={label}>
+    <Field label={label} optional={optional}>
       {content}
     </Field>
   );
@@ -838,13 +841,17 @@ export function ProviderSource({
     };
   }
 
-  function renderTextField(key: SourceField, label: string, placeholder: string, fallback = "") {
+  /** Not beside a preset's value, and not a credential that Core keeps hidden: a copy starts with it empty and needs one. */
+  const mayStayEmpty = (key: SourceField) => !fieldInheritanceInfo(key, inheritance, draft).wrap && saved[key] !== "";
+
+  function renderTextField(key: SourceField, label: string, placeholder: string, fallback = "", optional = false) {
     const control = field(key, fallback);
     const err = fieldErrors[`config.${key}`];
+    const marked = optional && mayStayEmpty(key);
     const inputEl = (
       <>
         <input
-          aria-label={label}
+          aria-label={optionalName(label, marked)}
           value={control.value}
           placeholder={placeholder}
           onChange={(e) => control.onChange(e.target.value)}
@@ -853,8 +860,10 @@ export function ProviderSource({
         <FieldError message={err} />
       </>
     );
-    return wrapMaybeInherited(key, label, inheritance, draft, resetConfigKey, inputEl, "label");
+    return wrapMaybeInherited(key, label, fieldInheritanceInfo(key, inheritance, draft), resetConfigKey, inputEl, "label", marked);
   }
+
+  const renderOptionalField = (key: SourceField, label: string, placeholder: string) => renderTextField(key, label, placeholder, "", true);
 
   function route(key: "proxy" | "trust_store", value: string) {
     const next = { ...draft, [key]: value };
@@ -864,15 +873,15 @@ export function ProviderSource({
 
   function renderTokenField(label: string, hint?: string) {
     const token = field("token");
+    const marked = mayStayEmpty("token");
     return wrapMaybeInherited(
       "token",
       label,
-      inheritance,
-      draft,
+      fieldInheritanceInfo("token", inheritance, draft),
       resetConfigKey,
       <>
         <CredentialSelect
-          label="Credential secret"
+          label={optionalName("Credential secret", marked)}
           raw={token.value}
           rememberedScheme=""
           optional
@@ -884,6 +893,7 @@ export function ProviderSource({
         {hint && <p className="hint">{hint}</p>}
       </>,
       "div",
+      marked,
     );
   }
 
@@ -900,8 +910,8 @@ export function ProviderSource({
         <>
           {renderTextField("owner", "Repository owner", "org-name")}
           {renderTextField("repo", "Repository name", "lists")}
-          {renderTextField("branch", "Branch (optional)", "main")}
-          {renderTokenField("GitHub token secret (optional)")}
+          {renderOptionalField("branch", "Branch", "main")}
+          {renderTokenField("GitHub token secret")}
         </>
       )}
       {module === "gitlab" && (
@@ -909,10 +919,10 @@ export function ProviderSource({
           {draft.config?.base_url !== undefined && field("token").value && <DestinationWarning />}
           {renderTextField("base_url", "GitLab server", GITLAB_SERVER, GITLAB_SERVER)}
           {renderTextField("project", "Project path", "group/project")}
-          {renderTextField("branch", "Branch (optional)", "main")}
-          {renderTextField("folder", "Folder (optional)", "lists")}
+          {renderOptionalField("branch", "Branch", "main")}
+          {renderOptionalField("folder", "Folder", "lists")}
           {renderTokenField(
-            "GitLab token secret (optional)",
+            "GitLab token secret",
             "A token needs the scopes read_api and read_repository. Without one, gitlab.com allows only a few requests an hour.",
           )}
         </>
@@ -920,12 +930,12 @@ export function ProviderSource({
       {module === "emerging_threats" && (
         <>
           {renderTextField("suricata_version", "Suricata version", "8.0.7", "8.0.7")}
-          {renderTextField("base_url", "Mirror base URL (optional)", "https://rules.emergingthreats.net")}
+          {renderOptionalField("base_url", "Mirror base URL", "https://mirror.example.org")}
         </>
       )}
       {module === "alphamountain_threat_1000" && (
         <>
-          {renderTextField("url", "CSV URL (optional)", "https://files.alphamountain.ai/...")}
+          {renderOptionalField("url", "CSV URL", "https://files.example.org/threats.csv")}
           {renderTextField("min_risk_score", "Minimum risk score (0–10)", "7", "7")}
         </>
       )}
@@ -940,8 +950,7 @@ export function ProviderSource({
             wrapMaybeInherited(
               "archive",
               "Archive format",
-              inheritance,
-              draft,
+              fieldInheritanceInfo("archive", inheritance, draft),
               resetConfigKey,
               <Choice label="Archive format" options={ARCHIVE_FORMATS} {...archive} />,
               "div",

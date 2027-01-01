@@ -66,6 +66,7 @@ export type Field = {
     | "Self-test"
     | "Verdict cache";
   empty?: string;
+  /** May stay empty. A box then has the mark, unless `empty` says what is used instead. */
   optional?: boolean;
   hint?: string;
   help?: string;
@@ -179,8 +180,8 @@ export const specs: Record<Area, Spec> = {
       { key: "repo", label: "Repository", hint: "owner/repository", when: (v) => v.source === "GitHub" },
       { key: "server", label: "GitLab server", type: "url", optional: true, placeholder: "https://gitlab.com", when: (v) => v.source === "GitLab" },
       { key: "project", label: "Project path", hint: "group/project", when: (v) => v.source === "GitLab" },
-      { key: "branch", label: "Branch", optional: true, placeholder: "Use repository default", when: repository },
-      { key: "folder", label: "Folder", optional: true, placeholder: "Whole repository", when: (v) => v.source === "GitLab" },
+      { key: "branch", label: "Branch", optional: true, placeholder: "main", when: repository },
+      { key: "folder", label: "Folder", optional: true, placeholder: "lists", when: (v) => v.source === "GitLab" },
       {
         key: "suricataVersion",
         label: "Suricata version",
@@ -192,7 +193,7 @@ export const specs: Record<Area, Spec> = {
         label: "Mirror base URL",
         type: "url",
         optional: true,
-        placeholder: "https://rules.emergingthreats.net",
+        placeholder: "https://mirror.example.org",
         when: (v) => v.source === "Emerging Threats Open",
       },
       {
@@ -206,7 +207,7 @@ export const specs: Record<Area, Spec> = {
         label: "CSV URL",
         type: "url",
         optional: true,
-        placeholder: "Use alphaMountain default",
+        placeholder: "https://files.example.org/threats.csv",
         when: (v) => v.source === "alphaMountain",
       },
       {
@@ -281,7 +282,7 @@ export const specs: Record<Area, Spec> = {
       },
       { key: "method", label: "HTTP method", options: ["GET", "POST"], when: http },
       { key: "path", label: "Verdict path", help: "Select the value in the JSON reply that Picket will compare with your Block if and Clean if conditions.", hint: "JSONPath, e.g. $.risk_score", when: http },
-      { key: "block", label: "Block if", hint: "For example, >= 7", optional: true, when: http },
+      { key: "block", label: "Block if", hint: "For example, >= 7. Set this, Clean if or both.", optional: true, when: http },
       { key: "clean", label: "Clean if", hint: "For example, < 4", optional: true, when: http },
       ...authFields((v) => http(v) || isPluginLookup(v), http),
       {

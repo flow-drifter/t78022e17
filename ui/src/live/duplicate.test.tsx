@@ -364,6 +364,25 @@ describe("duplicating a feed provider", () => {
     expect(api.posts).toEqual([{ ...preset, id: api.posts[0]?.id, name: "Lists copy" }]);
   });
 
+  it("marks no credential as optional that the copy needs", async () => {
+    open("/feed-providers/lists/duplicate", "feed-providers", routes({ ...stored, config: { ...stored.config, token: "<redacted>" } }));
+    const form = within(await panel("Duplicate feed provider"));
+    expect(await form.findByRole("combobox", { name: "Credential secret" })).toBeInTheDocument();
+    expect(form.getByText("GitHub token secret")).not.toHaveTextContent("(optional)");
+    expect(form.getByRole("textbox", { name: "Branch (optional)" })).toBeInTheDocument();
+  });
+
+  it("marks no credential of a plugin as optional that the copy needs", async () => {
+    const properties = { key: { type: "string", format: "password", title: "Access key" }, note: { type: "string", title: "Note" } };
+    open("/feed-providers/lists/duplicate", "feed-providers", [
+      { method: "GET", path: "/download-modules", body: [{ id: "example_list", lists_files: true, formats: ["plain"], plugin: true, waiting: null, config_schema: { type: "object", properties } }] },
+      ...routes({ ...stored, module: "example_list", config: { key: "<redacted>" } }),
+    ]);
+    const form = within(await panel("Duplicate feed provider"));
+    expect(await form.findByRole("combobox", { name: "Access key" })).toBeInTheDocument();
+    expect(form.getByRole("textbox", { name: "Note (optional)" })).toBeInTheDocument();
+  });
+
   it("asks again for what Core keeps hidden, and refuses a name that is taken", async () => {
     const intent = { ...stored, module: "http", config: { url: "https://lists.example/a.txt", headers: { Authorization: "<redacted>" } } };
     const api = open("/feed-providers/lists/duplicate", "feed-providers", routes(intent));

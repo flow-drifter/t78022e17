@@ -395,7 +395,7 @@ function LookupAttachmentScopeDetails({
   return (
     <details className="field">
       <summary>
-        Per-profile scope{scopeCount > 0 ? ` (${scopeCount} selected)` : " (optional)"}
+        Per-profile scope{scopeCount > 0 ? ` (${scopeCount} selected)` : ""}
       </summary>
       <ResourceReadNote label="bundles" status={bundlesStatus} />
       {renderScopeList("Include only bundles", attachment.include_bundles, (include_bundles) =>
@@ -1094,7 +1094,7 @@ export function ProfileDnsPolicySections({
           {values.block_response.type === "custom_ip" && (
             <div className="field">
               <small>Enter an IPv4 address, an IPv6 address, or both.</small>
-              <Field label="Custom block IPv4 address" error={fieldErrors["block_response.ipv4"]}>
+              <Field label="Custom block IPv4 address" optional error={fieldErrors["block_response.ipv4"]}>
                 <SettingInput
                   aria-label="Custom block IPv4 address"
                   placeholder="192.0.2.1"
@@ -1102,7 +1102,7 @@ export function ProfileDnsPolicySections({
                   onChange={(e) => onEdit("block_response.ipv4", e.target.value.trim() || null)}
                 />
               </Field>
-              <Field label="Custom block IPv6 address" error={fieldErrors["block_response.ipv6"]}>
+              <Field label="Custom block IPv6 address" optional error={fieldErrors["block_response.ipv6"]}>
                 <SettingInput
                   aria-label="Custom block IPv6 address"
                   placeholder="2001:db8::1"

@@ -19,7 +19,7 @@ const REVEAL_CONTROLS = "input:not([type=hidden]),textarea,select,button:not(.se
 // Use the editor's accessible names for both native controls and composite fields.
 export function revealSetting(root: Element, field: string, fallback?: string): boolean {
   const name = CSS.escape(field);
-  const group = root.querySelector<HTMLElement>(`[aria-label="${name}"], fieldset[aria-label^="${name} · "]`);
+  const group = root.querySelector<HTMLElement>(`[aria-label="${name}"], [aria-label="${name} (optional)"], fieldset[aria-label^="${name} · "]`);
   const label = [...root.querySelectorAll("label")].find((l) => l.firstChild?.textContent?.trim() === field);
   const control = group?.matches(REVEAL_CONTROLS)
     ? group

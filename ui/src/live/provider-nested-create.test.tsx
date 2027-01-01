@@ -111,9 +111,9 @@ describe("nested SQS queue, secret, header secret, proxy, and trust store creati
     });
 
     // 1. Nested Authorization secret creation + focus return.
-    const authTrigger = await selectIn(parentDialog, "Credential secret", "+ Create secret");
+    const authTrigger = await selectIn(parentDialog, "Credential secret (optional)", "+ Create secret");
     const authSecretDialog = await screen.findByRole("dialog", { name: "New secret" });
-    fireEvent.change(within(authSecretDialog).getByLabelText("Display name"), { target: { value: "Feed Auth" } });
+    fireEvent.change(within(authSecretDialog).getByLabelText("Display name (optional)"), { target: { value: "Feed Auth" } });
     fireEvent.change(within(authSecretDialog).getByLabelText("Secret value"), { target: { value: "tok-1" } });
     fireEvent.click(within(authSecretDialog).getByRole("button", { name: "Create secret" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "New secret" })).toBeNull());
@@ -124,7 +124,7 @@ describe("nested SQS queue, secret, header secret, proxy, and trust store creati
     fireEvent.change(within(parentDialog).getByLabelText("Header 2 name"), { target: { value: "X-Api-Key" } });
     await selectIn(parentDialog, "Header 2 secret", "+ Create secret");
     const hdrSecretDialog = await screen.findByRole("dialog", { name: "New secret" });
-    fireEvent.change(within(hdrSecretDialog).getByLabelText("Display name"), { target: { value: "Header Key" } });
+    fireEvent.change(within(hdrSecretDialog).getByLabelText("Display name (optional)"), { target: { value: "Header Key" } });
     fireEvent.change(within(hdrSecretDialog).getByLabelText("Secret value"), { target: { value: "hdr-1" } });
     fireEvent.click(within(hdrSecretDialog).getByRole("button", { name: "Create secret" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "New secret" })).toBeNull());
@@ -133,7 +133,7 @@ describe("nested SQS queue, secret, header secret, proxy, and trust store creati
     await selectIn(parentDialog, "Trust store", "+ Create trust store");
     const storeDialog = await screen.findByRole("dialog", { name: "New trust store" });
     fireEvent.change(within(storeDialog).getByLabelText("Name"), { target: { value: "Private CA" } });
-    fireEvent.change(within(storeDialog).getByLabelText("Additional CA certificates (PEM)"), {
+    fireEvent.change(within(storeDialog).getByLabelText("Additional CA certificates (PEM) (optional)"), {
       target: { value: VALID_TEST_PEM },
     });
     fireEvent.click(within(storeDialog).getByRole("button", { name: "Create trust store" }));
@@ -152,7 +152,7 @@ describe("nested SQS queue, secret, header secret, proxy, and trust store creati
     // Nested secret inside nested SQS queue dialog.
     await selectIn(queueDialog, "Secret access key", "+ Create secret");
     const sqsSecretDialog = await screen.findByRole("dialog", { name: "New secret" });
-    fireEvent.change(within(sqsSecretDialog).getByLabelText("Display name"), { target: { value: "SQS Key" } });
+    fireEvent.change(within(sqsSecretDialog).getByLabelText("Display name (optional)"), { target: { value: "SQS Key" } });
     fireEvent.change(within(sqsSecretDialog).getByLabelText("Secret value"), { target: { value: "sqs-secret-val" } });
     fireEvent.click(within(sqsSecretDialog).getByRole("button", { name: "Create secret" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "New secret" })).toBeNull());
