@@ -26,8 +26,8 @@ export const QUEUE_WAIT = {
   },
   waiting_for_plugin: { label: "Waiting for a plugin" },
   waiting_for_route: {
-    label: "No route to a provider",
-    help: "Core has no network route to the lookup provider, or to the proxy it is reached through. The names keep their attempts, and are asked as soon as there is a route.",
+    label: "No route to a server",
+    help: "Core has no network route to the lookup provider or to the cross-check's upstream, or to the proxy it is reached through. The names keep their attempts, and are asked as soon as there is a route.",
   },
   clock_unsynchronised: { label: "Clock not synchronised" },
   scheduled: { label: "Scheduled" },

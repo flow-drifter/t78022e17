@@ -50,7 +50,7 @@ pub enum WaitingReason {
     UpstreamUnreachable,
     /// The module of a lookup provider is a plugin that is missing, or pauses after a crash.
     WaitingForPlugin,
-    /// Core has no route to a lookup provider, or to the proxy it is reached through.
+    /// Core has no route to a lookup provider or an upstream of the cross-check, or to the proxy it is reached through.
     WaitingForRoute,
     ClockUnsynchronised,
     Scheduled,

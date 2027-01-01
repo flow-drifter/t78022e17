@@ -6797,6 +6797,47 @@ async fn due_now(s: &Setup, table: &'static str) {
         .unwrap();
 }
 
+/// What the Queues page says of `queue`: how many items are ready and delayed, why it waits and since when the
+/// oldest has been ready.
+async fn queue_counts(
+    s: &Setup,
+    queue: &str,
+) -> (
+    u64,
+    u64,
+    Option<picket_core::queues::WaitingReason>,
+    Option<Timestamp>,
+) {
+    use picket_core::queues::{registry, report::QueueReport};
+    let queue = registry::ALL.iter().find(|q| q.id() == queue).unwrap();
+    let counts = queue.counts(&s.c.state).await.unwrap();
+    (counts.ready, counts.delayed, counts.waiting, counts.oldest_ready)
+}
+
+/// A cross-check that waits for a route is delayed for that, due or not. The others stay ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_queues_page_says_which_crosschecks_wait_for_a_route() {
+    let (s, f) = crosscheck_setup_at(true, None).await;
+    queue_both_checks(&s, &f, &["blocked.unsigned.test"]).await;
+    due_now(&s, "crosscheck_queue").await;
+    let ready_since = Some("2000-01-01T00:00:00Z".parse().unwrap());
+    assert_eq!(queue_counts(&s, "crosscheck").await, (2, 0, None, ready_since));
+    let route = Some(picket_core::queues::WaitingReason::WaitingForRoute);
+    for next_at in ["1999-01-01T00:00:00.000000Z", "2100-01-01T00:00:00.000000Z"] {
+        let set = move |c: &mut rusqlite::Connection| {
+            let sql =
+                "UPDATE crosscheck_queue SET waiting_route = 1, next_at = ?1 WHERE \"check\" = 'negative'";
+            Ok::<_, anyhow::Error>(c.execute(sql, [next_at])?)
+        };
+        assert_eq!(s.c.state.db.write(set).await.unwrap(), 1);
+        assert_eq!(
+            queue_counts(&s, "crosscheck").await,
+            (1, 1, route, ready_since),
+            "{next_at}"
+        );
+    }
+}
+
 /// api.md §7, core.md §8: every change to the queues `GET dnssec/queue` shows sends a coalesced
 /// `dnssec_queued` event, so the UI's queue view needn't poll while its socket is open: besides
 /// checks queued, a validation retried after a failed request, a record joining a queued
@@ -6944,9 +6985,9 @@ async fn stamps_and_drops_send_dnssec_queued() {
 }
 
 /// K5 (api.md §7, core.md §8 "items that need a request wait"): while no member of the audit's
-/// group is reachable, each reschedule of a due item moves its `next_at` 30 s on, which `GET dnssec/queue`
-/// shows (and orders by), so each sends `dnssec_queued` (`waiting`); a turn with nothing due
-/// moves nothing and sends nothing.
+/// group is reachable, each reschedule of a due item moves its `next_at` on, first 30 s and then 5 min, which
+/// `GET dnssec/queue` shows (and orders by), so each sends `dnssec_queued` (`waiting`); a turn with nothing due
+/// moves nothing and sends nothing. The Queues page counts it as waiting for an upstream, due or not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_waiting_reschedule_moves_next_at_in_the_queue_view() {
     let s = Setup::new(None).await;
@@ -6983,9 +7024,17 @@ async fn a_waiting_reschedule_moves_next_at_in_the_queue_view() {
     // changes with it.
     due_now(&s, "dnssec_queue").await;
     let due = next_at().await;
+    let upstream = Some(picket_core::queues::WaitingReason::UpstreamUnreachable);
+    assert_eq!(queue_counts(&s, "dnssec").await, (0, 1, upstream, None));
     picket_core::dnssec::turn(&s.c.state).await.unwrap();
     let again = next_at().await;
     assert!(again > due && again != first, "{due} → {again} (first {first})");
+    let [first, again] = [first, again].map(|t| t.parse::<Timestamp>().unwrap());
+    assert!(
+        again - first >= jiff::SignedDuration::from_secs(270),
+        "{first} → {again}"
+    );
+    assert_eq!(queue_counts(&s, "dnssec").await, (0, 1, upstream, None));
     queued_until(&mut events, &mut sums, |m| n(m, "waiting") >= 2).await;
     assert_eq!(n(&sums, "waiting"), 2, "{sums:?}");
 }
