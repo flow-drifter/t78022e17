@@ -39,7 +39,7 @@ describe("Missing secrets, unavailable external sources, and direct creation (#1
       { name: "missing_ref", reference: "${secret:missing_ref}", source: "", writable: false, has_value: false, source_unavailable: false, edges: [] },
       { name: "ext_down", reference: "${secret:ext_down}", source: "", writable: false, has_value: false, source_unavailable: true, edges: [] },
     ];
-    const opts = buildSecretOptions(list, ["missing_ref"], "None");
+    const opts = buildSecretOptions(list, ["missing_ref"], "None", true);
     expect(opts).toEqual([
       { value: "", label: "None" },
       { value: "stored_key", label: "Stored Key" },

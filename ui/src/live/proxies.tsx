@@ -719,6 +719,7 @@ export function ProxyForm({
     secretsQuery.data,
     [draft.clientKeySecret, draft.usernameSecret, draft.passwordSecret],
     "Select secret",
+    secretsQuery.isSuccess,
   );
   const storeOptions = buildStoreOptions(storesQuery.data, draft.trustStore, "Mozilla roots (default)");
 

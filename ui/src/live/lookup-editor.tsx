@@ -55,7 +55,7 @@ import { BundleChoice } from "./profile-policy";
 import { asRecord, asString, generateRuleUuidHex, omitKey, parsePresetRef, type PresetRef } from "./helpers";
 import { NestedCreateDialog } from "./nested-create";
 import { OrderedRow, useOrderedRows, type KeepFocus } from "./ordered-row";
-import { isSelectableSecret, secretDisplayName } from "./references";
+import { buildStoreOptions, isSelectableSecret, secretDisplayName } from "./references";
 import type { WriteFeedback } from "./write-feedback";
 
 export type LookupPresetInfo = LookupModuleInfo["presets"][number];
@@ -1612,7 +1612,7 @@ function LookupRouteFields({
   proxiesState?: LookupChoiceQueryState;
   edges: EdgeView[];
   requireEdges: boolean;
-  trustStores: TrustStoreDef[];
+  trustStores: readonly TrustStoreDef[] | undefined;
   fieldErrors: Record<string, string>;
   onSetStored: (path: readonly string[], value: unknown) => void;
   onResetStored: (path: readonly string[]) => void;
@@ -1722,10 +1722,7 @@ function LookupRouteFields({
         <Choice
           label="Trust store"
           value={draft.trustStore ?? ""}
-          options={[
-            { value: "", label: "Public roots (Mozilla)" },
-            ...trustStores.map((ts) => ({ value: ts.id, label: escapeControl(ts.name || ts.id) })),
-          ]}
+          options={buildStoreOptions(trustStores, draft.trustStore ?? "", "Public roots (Mozilla)")}
           create={{ page: "stores", open: setNestedReq }}
           onChange={(v) => onTrustStoreChange(v || null)}
         />
@@ -1827,13 +1824,13 @@ function ScopeBundlePicker({
   source: string;
   /** What the provider inherits is not known yet, so neither is what a change would replace. */
   loading: boolean;
-  bundles: BundleDef[];
+  bundles: readonly BundleDef[] | undefined;
   error?: string;
   onChange: (next: string[]) => void;
   onReset?: () => void;
 }>) {
   const clearError = useContext(ClearErrorContext);
-  const byId = useMemo(() => new Map(bundles.map((b) => [b.id ?? "", b])), [bundles]);
+  const byId = useMemo(() => new Map((bundles ?? []).map((b) => [b.id ?? "", b])), [bundles]);
 
   return (
     <InheritedField
@@ -1850,10 +1847,10 @@ function ScopeBundlePicker({
       ) : (
         <BundleChoice
           label={title}
-          available={bundles.filter((b) => Boolean(b.id))}
+          available={(bundles ?? []).filter((b) => Boolean(b.id))}
           byId={byId}
           selected={selected}
-          confirmed
+          confirmed={bundles !== undefined}
           empty="No bundles yet."
           edited={edited}
           unavailable={(id) => {
@@ -2023,16 +2020,17 @@ function DnsLookupSection({
     () => buildGroupSelectOptions(groups, dnsGroupId, emptyGroupLabel, groupsError),
     [groups, dnsGroupId, emptyGroupLabel, groupsError],
   );
+  const presetsRead = !modulesState?.isPending && !modulesState?.isError;
   const presetOptions = useMemo(() => {
     const base = [
       { value: "", label: "Custom (no preset)" },
       ...dnsPresets.map((p) => ({ value: p.id, label: escapeControl(p.title) })),
     ];
     if (presetId && !dnsPresets.some((p) => p.id === presetId)) {
-      base.push({ value: presetId, label: `${escapeControl(presetId)} (unknown preset)` });
+      base.push({ value: presetId, label: escapeControl(presetId) + (presetsRead ? " (unknown preset)" : "") });
     }
     return base;
-  }, [dnsPresets, presetId]);
+  }, [dnsPresets, presetId, presetsRead]);
 
   return (
     <>
@@ -2234,6 +2232,7 @@ function LookupPolicySections({
   defaultsError,
   onRetryDefaults,
   bundles,
+  bundlesState,
   fieldErrors,
   onSetStored,
   onResetStored,
@@ -2245,7 +2244,8 @@ function LookupPolicySections({
   defaultsLoading: boolean;
   defaultsError: string;
   onRetryDefaults?: () => void;
-  bundles: BundleDef[];
+  bundles: readonly BundleDef[] | undefined;
+  bundlesState?: LookupChoiceQueryState;
   fieldErrors: Record<string, string>;
   onSetStored: (path: readonly string[], value: unknown) => void;
   onResetStored: (path: readonly string[]) => void;
@@ -2433,6 +2433,7 @@ function LookupPolicySections({
             <p>{defaultsError}</p>
           </Note>
         )}
+        <ChoiceLoadErrorNote title="Could not load bundles" state={bundlesState} />
         <ScopeBundlePicker
           title="Only check names in"
           help="Only names in these bundles are looked up. With none chosen, every name is, except those below."
@@ -2505,6 +2506,7 @@ export function LookupFormFields({
   edges = [],
   requireEdges = false,
   bundles,
+  bundlesState,
   secrets,
   trustStores,
   fieldErrors,
@@ -2539,9 +2541,10 @@ export function LookupFormFields({
   proxiesState?: LookupChoiceQueryState;
   edges?: EdgeView[];
   requireEdges?: boolean;
-  bundles: BundleDef[];
+  bundles: readonly BundleDef[] | undefined;
+  bundlesState?: LookupChoiceQueryState;
   secrets: SecretView[];
-  trustStores: TrustStoreDef[];
+  trustStores: readonly TrustStoreDef[] | undefined;
   fieldErrors: Record<string, string>;
   onModuleChange: (mod: string) => void;
   onPresetChange: (next: PresetRef | null, debounce?: boolean) => void;
@@ -2696,6 +2699,7 @@ export function LookupFormFields({
         defaultsError={defaultsError}
         onRetryDefaults={onRetryDefaults}
         bundles={bundles}
+        bundlesState={bundlesState}
         fieldErrors={fieldErrors}
         onSetStored={onSetStored}
         onResetStored={onResetStored}

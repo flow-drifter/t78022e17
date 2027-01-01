@@ -412,7 +412,7 @@ export function buildSecretOptions(
   secrets: readonly SecretView[] | undefined,
   referencedNames: readonly string[],
   emptyLabel: string,
-  confirmed = true,
+  confirmed: boolean,
 ): { value: string; label: string }[] {
   const all = secrets ?? [];
   const known = all.filter(isSelectableSecret);
