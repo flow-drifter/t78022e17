@@ -171,4 +171,16 @@ describe("a batch of rules appended to a manual list", () => {
     expect(explain("three.example").matches).toEqual([expect.objectContaining({ line: one[0]!.line + 2 })]);
     expect(runs()).toBe(before.runs + 2);
   });
+
+  it("warns of a block that Picket allows, each time, until the rule is off", () => {
+    const { request } = demo();
+    const append = (...lines: string[]) =>
+      request<{ changed: boolean; warnings: { code: string }[] }>("POST", "/feeds/manual-block/file/lines", { lines }).body;
+    const codes = (...lines: string[]) => append(...lines).warnings.map((w) => w.code);
+    expect(codes("||one.example^")).toEqual([]);
+    expect(codes("||ipv4only.arpa^")).toEqual(["picket_allows"]);
+    expect(append("||ipv4only.arpa^")).toMatchObject({ changed: false, warnings: [{ code: "picket_allows" }] });
+    expect(request("PUT", "/feeds/picket--allow/picket-rules/nat64-discovery", { on: false }).status).toBe(200);
+    expect(codes("||ipv4only.arpa^")).toEqual([]);
+  });
 });

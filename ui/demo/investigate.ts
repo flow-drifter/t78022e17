@@ -901,6 +901,26 @@ function explain(s: DemoState, inv: Investigate, b: DemoBundle, q: URLSearchPara
   };
 }
 
+/** Core's warnings of a save of a list: names it blocks and Picket allows (`allowed_anyway`, config/picket.rs). */
+function allowedAnyway(s: DemoState, inv: Investigate, feed: string): components["schemas"]["Issue"][] {
+  const listing = (id: string) => s.bundles.filter((b) => (b.def.feeds ?? []).some((x) => x.feed === id));
+  const allowed = s.feeds.find((f) => f.id === "picket--allow");
+  if (!allowed || listing(allowed.id ?? "").length === 0 || !listing(feed).some((b) => b.def.purpose === "block")) return [];
+  const own = inv.rules.filter((r) => r.feed === feed);
+  const covers = (r: Rule, name: string) => name === r.name || name.endsWith(`.${r.name}`);
+  return inv.rules
+    .filter((r) => r.feed === allowed.id)
+    .filter(({ name }) => own.some((r) => r.does === "block" && covers(r, name)) && !own.some((r) => r.does === "allow" && covers(r, name)))
+    .map(({ name }) => ({
+      severity: "warning",
+      entity: "feed",
+      id: feed,
+      field: "file",
+      code: "picket_allows",
+      message: `This list blocks ${name}, but Picket allows it, so the block has no effect where a profile uses both. To block it, switch its rule off in the list “${allowed.name}”.`,
+    }));
+}
+
 /**
  * `POST feeds/{id}/file/lines`: the list gains the lines as one new run, and every bundle holding
  * it is built again. The whole batch is checked first, so a refused one changes nothing.
@@ -934,7 +954,7 @@ function appendLines(s: DemoState, inv: Investigate, feed: string, body: unknown
       if ((b.def.feeds ?? []).some((x) => x.feed === feed)) startBuild(s, b, now);
     }
   }
-  return ok({ version: (s.manualRuns.get(feed)?.[0] ?? capturedStatus(s, feed)?.latest_run)?.version, changed: added > 0, warnings: [] });
+  return ok({ version: (s.manualRuns.get(feed)?.[0] ?? capturedStatus(s, feed)?.latest_run)?.version, changed: added > 0, warnings: allowedAnyway(s, inv, feed) });
 }
 
 /**

@@ -898,8 +898,8 @@ function ManualBlockSuggestionAction({
         const latest = checkManualBlockSuggestion(demo.read(), suggestion);
         if (!latest.eligible) throw new Error(latest.reason);
         if (latest.saved) throw new Error(`This rule is already in ${latest.target.name}.`);
-        demo.addRule(suggestion.feed, suggestion.line);
-        changed("Rule added to manual block feed");
+        const warnings = demo.addRule(suggestion.feed, suggestion.line);
+        changed(["Rule added to manual block feed", ...warnings].join(". "), warnings.length > 0);
       }}
     >
       <code className="rule">{escapeControl(suggestion.line)}</code>

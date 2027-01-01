@@ -377,7 +377,7 @@ describe("rewrite precedence in query Block action", () => {
     fireEvent.click(screen.getByRole("option", { name: "Manual block" }));
 
     fireEvent.click(screen.getByRole("button", { name: "Add block rule" }));
-    expect(changed).toHaveBeenCalledWith("Rule added to Manual block");
+    expect(changed).toHaveBeenCalledWith("Rule added to Manual block", false);
     expect(demo.read().rules.some((r) => r.feed === "manual-block" && r.text === "||search.example.com^")).toBe(true);
     // The new block rule in Common blocks now wins before Kids: video and social,
     // and destinations inside the Kids bundle remain excluded because the rewrite still wins there.
@@ -390,6 +390,20 @@ describe("rewrite precedence in query Block action", () => {
     cleanup();
     render(<QueryActions log={rewriteLog} ctx={makeCtx(demo, afterAdd, changed)} />);
     expect(screen.getByRole("button", { name: "Rule added" })).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("says that a block has no effect on a name that Picket allows", () => {
+    const demo = session();
+    const data = demo.read();
+    const log = { ...data.queries.find((q) => q.profile === "default")!, qname: "ipv4only.arpa", decision: "allow" as const };
+    const changed = vi.fn();
+    render(<QueryActions log={log} ctx={makeCtx(demo, data, changed)} />);
+    fireEvent.click(screen.getByRole("button", { name: "Block" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add block rule" }));
+    expect(changed).toHaveBeenCalledWith(
+      expect.stringMatching(/^Rule added to Manual block\. This list blocks ipv4only\.arpa, but Picket allows it/),
+      true,
+    );
   });
 
   it("explains when the existing rewrite needs editing if no manual destination precedes it", () => {

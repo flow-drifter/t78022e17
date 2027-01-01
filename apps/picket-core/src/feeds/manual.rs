@@ -1517,37 +1517,46 @@ pub(crate) fn still_current(
 /// file's publication is ([`still_current`]): a feed deleted or created again meanwhile, or
 /// edited so it no longer takes the write, is refused even then. Nothing is written. The answer
 /// carries the file's version and save time from that read (none while the write saw no file:
-/// [`file_info`]'s answer for a missing or unreadable one).
+/// [`file_info`]'s answer for a missing or unreadable one), and the file's warnings.
 async fn unchanged(
     state: &SharedState,
     feed: &str,
     base: Base,
     has_file: bool,
 ) -> Result<SaveResult, SaveError> {
-    let feed = feed.to_owned();
-    state
+    let f = feed.to_owned();
+    let file = state
         .db
         .read(move |c| {
             let tx = c.unchecked_transaction()?;
-            if let Err(e) = still_current(&tx, &feed, &base)? {
+            if let Err(e) = still_current(&tx, &f, &base)? {
                 return Ok(Err(e));
             }
             let file = if has_file {
-                super::store::manual_file(&tx, &feed)?
+                super::store::manual_file(&tx, &f)?
             } else {
                 None
             };
-            let (version, saved_at) = file
-                .map(|(_, version, at)| (version, Some(crate::util::ts(&at))))
-                .unwrap_or_default();
-            Ok::<_, anyhow::Error>(Ok(SaveResult {
-                version,
-                saved_at,
-                changed: false,
-                warnings: Vec::new(),
-            }))
+            Ok::<_, anyhow::Error>(Ok(file))
         })
-        .await?
+        .await??;
+    let Some((blob, version, at)) = file else {
+        return Ok(SaveResult {
+            version: String::new(),
+            saved_at: None,
+            changed: false,
+            warnings: Vec::new(),
+        });
+    };
+    let model = Arc::new(state.config.model().await.map_err(anyhow::Error::from)?);
+    let data_dir = state.data_dir.clone();
+    let text = move || crate::blobs::open_text(&data_dir, &blob).map(std::io::BufReader::new);
+    Ok(SaveResult {
+        version,
+        saved_at: Some(crate::util::ts(&at)),
+        changed: false,
+        warnings: allowed_anyway(state, feed, &model, text).await,
+    })
 }
 
 /// Refuses the staged text at `path` when a block bundle listing `feed` couldn't apply one of its
@@ -1577,26 +1586,23 @@ async fn refuse_exceptions(
     }
 }
 
-fn warnings_of(
-    c: &rusqlite::Connection,
-    model: &crate::config::Model,
-    feed: &str,
-    path: &std::path::Path,
-) -> anyhow::Result<Vec<crate::config::validate::Issue>> {
-    let text = || std::fs::File::open(path).map(std::io::BufReader::new);
-    crate::config::picket::allowed_anyway(c, model, feed, text)
+fn staged_text(path: &std::path::Path) -> std::io::Result<std::io::BufReader<std::fs::File>> {
+    std::fs::File::open(path).map(std::io::BufReader::new)
 }
 
 /// The warnings of a file that is fine to save ([`crate::config::picket::allowed_anyway`]); none if they can't
 /// be told.
-async fn allowed_anyway(
+async fn allowed_anyway<R: std::io::BufRead>(
     state: &SharedState,
     feed: &str,
     model: &Arc<crate::config::Model>,
-    path: std::path::PathBuf,
+    text: impl Fn() -> std::io::Result<R> + Send + 'static,
 ) -> Vec<crate::config::validate::Issue> {
     let (m, f) = (model.clone(), feed.to_string());
-    let found = state.db.read(move |c| warnings_of(c, &m, &f, &path)).await;
+    let found = state
+        .db
+        .read(move |c| crate::config::picket::allowed_anyway(c, &m, &f, text))
+        .await;
     found.unwrap_or_else(|e| {
         tracing::warn!(feed, error = %format!("{e:#}"), "can't tell whether the file blocks a name that Picket allows");
         Vec::new()
@@ -1620,7 +1626,8 @@ pub(crate) async fn store_and_check(
         return unchanged(state, feed, base, true).await;
     }
     let (model, revision) = refuse_exceptions(state, feed, file.path().to_path_buf()).await?;
-    let warnings = allowed_anyway(state, feed, &model, file.path().to_path_buf()).await;
+    let path = file.path().to_path_buf();
+    let warnings = allowed_anyway(state, feed, &model, move || staged_text(&path)).await;
     let mut file = file.compressed().await.map_err(anyhow::Error::from)?;
     let b3 = file.blake3().to_string();
     let size = file.size();

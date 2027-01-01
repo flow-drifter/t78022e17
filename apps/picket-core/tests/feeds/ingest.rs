@@ -1887,6 +1887,48 @@ async fn appends_to_hosts_and_adblock_manual_feeds() {
     .await;
 }
 
+/// A list that blocks a name that Picket allows says so at each save, also when nothing changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_without_a_change_still_warns_of_a_name_that_picket_allows() {
+    let c = core_with(None, None).await;
+    let text = "||ipv4only.arpa^\n";
+    let base = get_json(&c, "/feeds/manual-block/file").await["version"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let first: Value = put_file(&c, "manual-block", text, Some(&base))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first["changed"], true, "{first}");
+    assert_eq!(first["warnings"][0]["code"], "picket_allows", "{first}");
+
+    let version = first["version"].as_str();
+    let saved = put_file(&c, "manual-block", text, version).await;
+    let appended = ui(&c, Method::POST, "/feeds/manual-block/file/lines")
+        .json(&json!({"lines": ["||ipv4only.arpa^"]}))
+        .send()
+        .await
+        .unwrap();
+    let import = format!(
+        "/feeds/manual-block/import?mode=replace&base_version={}",
+        version.unwrap()
+    );
+    let imported = ui(&c, Method::POST, &import)
+        .header("content-type", "text/plain")
+        .body(text)
+        .send()
+        .await
+        .unwrap();
+    for same in [saved, appended, imported] {
+        let same: Value = same.json().await.unwrap();
+        assert_eq!(same["changed"], false, "{same}");
+        assert_eq!(same["version"], first["version"], "{same}");
+        assert_eq!(same["warnings"], first["warnings"], "{same}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn append_lines_avoids_duplicating_existing_permanent_rules() {
     let c = core_with(None, None).await;

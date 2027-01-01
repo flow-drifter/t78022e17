@@ -1144,9 +1144,9 @@ function App() {
   }, [page, id, tab, route.field, route.overrides, signedOut, searchRun]);
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(""), 3000);
+    const t = setTimeout(() => setToast(""), toastWarning ? 10_000 : 3000);
     return () => clearTimeout(t);
-  }, [toast]);
+  }, [toast, toastWarning]);
   useEffect(() => {
     if (signedOut) return;
     function key(e: KeyboardEvent) {
