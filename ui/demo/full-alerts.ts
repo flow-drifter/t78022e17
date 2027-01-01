@@ -163,6 +163,13 @@ export function alertExamples(now: number): Record<string, AlertExample> {
     built_in_module: plain("github", "warning", "Picket's own version of github runs instead of the plugin", {
       module: "github", version: "1.0.3", file: "github-1.0.3", runs: "built_in", reason: `Picket ${RELEASE} is newer than the plugin "github" 1.0.3`,
     }),
+    feed_provider_on_backup: ofProvider(`Feed provider ${provider.name} reads its lists from the backup source`, {
+      last_error: "GitLab project example/lists not found: it doesn't exist, was moved or is private (git ls-refs answered HTTP 401)",
+      steps: [
+        "There is nothing to do. Picket reads the same lists from the preset's other source.",
+        "It tries the first source every six hours, and goes back to it once it works.",
+      ],
+    }),
     feed_provider_other_account: ofProvider(`Feed provider ${provider.name}: its source belongs to somebody else now`, {
       last_error: "GitHub repository example/lists belongs to account 1002 now, not to 1001: nothing is read from it",
       steps: [

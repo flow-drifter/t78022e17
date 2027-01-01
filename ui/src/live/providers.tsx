@@ -1291,6 +1291,24 @@ function PartialListingNotice({ status }: Readonly<{ status: ProviderStatus | un
   );
 }
 
+/** While the checks read the preset's backup: where, since when, and why not the first source. */
+function BackupSourceNotice({ backup }: Readonly<{ backup: ProviderStatus["backup"] }>) {
+  if (!backup) return null;
+  return (
+    <Note severity="warning" title="Lists come from the backup source">
+      <p>
+        Picket reads the same lists from {escapeControl(backup.location)} since {timestamp(backup.since)}. It goes back to
+        the first source once that works. There is nothing to do.
+      </p>
+      {backup.first_error && (
+        <p className="under">
+          First source{backup.first_tried && <>, tried {relativeTime(backup.first_tried)}</>}: {escapeControl(backup.first_error)}
+        </p>
+      )}
+    </Note>
+  );
+}
+
 function ProviderSqsSection({
   sqs,
   queues,
@@ -1465,6 +1483,7 @@ function ProviderOverviewTab({
       )}
 
       <PartialListingNotice status={status} />
+      <BackupSourceNotice backup={status?.backup} />
 
       {status?.paused_until && (
         <Note severity="warning" title="Provider paused">

@@ -230,6 +230,34 @@ describe("provider background checks, unread/incomplete status, SQS details, and
     });
   });
 
+  it("says that the lists come from the backup source, and why", async () => {
+    const provider = makeProvider();
+    const status = makeProviderStatus({
+      provider: "gh",
+      name: "Threat Lists",
+      backup: {
+        module: "github",
+        location: "https://github.com/example/lists/",
+        since: "2026-12-19T10:00:00Z",
+        first_error: "GitLab project example/lists not found",
+        first_tried: "2026-12-19T14:00:00Z",
+      },
+    });
+    mockApi([
+      { path: "/feed-providers", body: { items: [provider] } },
+      { path: "/feed-provider-status", body: { items: [status] } },
+      { path: "/feed-providers/gh/status", body: status },
+      { path: "/feed-providers/gh/checks", body: { items: [], next_cursor: null } },
+      { path: "/feeds", body: { items: [] } },
+      { path: "/bundles", body: { items: [] } },
+    ]);
+    renderLive("/feed-providers/gh/overview");
+    const panel = await waitFor(inspectorPanel);
+    expect(await within(panel).findByText("Lists come from the backup source")).toBeVisible();
+    expect(panel).toHaveTextContent("https://github.com/example/lists/");
+    expect(panel).toHaveTextContent("GitLab project example/lists not found");
+  });
+
   it("distinguishes failed status reads, recovery, partial listings, single-file providers, and SQS status details", async () => {
     const provider = makeProvider({
       id: "sqs-prov",
