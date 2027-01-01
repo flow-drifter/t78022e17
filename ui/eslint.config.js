@@ -121,7 +121,7 @@ export default tseslint.config(
   },
   {
     // Browser globals for the callbacks these Playwright tests pass to page.evaluate.
-    files: ["scripts/demo.test.mjs", "scripts/layout.test.mjs", "scripts/live-core.test.mjs"],
+    files: ["scripts/demo*.mjs", "scripts/layout*.mjs", "scripts/live-core.test.mjs"],
     languageOptions: { globals: { ...globals.nodeBuiltin, ...globals.browser } },
   },
   {
