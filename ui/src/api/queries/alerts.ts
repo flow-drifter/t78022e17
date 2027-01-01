@@ -134,12 +134,30 @@ export function useAllAlerts(enabled = true) {
   });
 }
 
+/**
+ * The resolved alerts of a filter (bounded), for a search to count in. They are read again each minute and after a change
+ * made here, but not at each `alert` event as the lists are: that would be a request for every 500 alerts, up to once a second.
+ */
+export function useResolvedAlerts(filter: Omit<AlertFilter, "state">, enabled: boolean) {
+  return useQuery({
+    enabled,
+    queryKey: ["resolved-alerts", filter] as const,
+    queryFn: ({ signal }) =>
+      fetchAllPagesWithMeta<Alert>((cursor) =>
+        unwrap(client.GET("/api/ui/v1/alerts", { params: { query: { ...filter, state: "resolved", cursor, limit: 500 } }, signal })),
+      ),
+    staleTime: 60_000,
+    refetchInterval: 60_000,
+  });
+}
+
 export function useAlertMutation<V>(fn: (v: V) => Promise<unknown>) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: fn,
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["alerts"] });
+      void qc.invalidateQueries({ queryKey: ["resolved-alerts"] });
       void qc.invalidateQueries({ queryKey: qk.attention });
       void qc.invalidateQueries({ queryKey: ["allow-grants"] });
     },
