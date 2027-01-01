@@ -6255,6 +6255,98 @@ export type LogDetail = {
 };
 
 /**
+ * `GET logs/export`: the file.
+ */
+export type LogExport = {
+    exported_at: string;
+    /**
+     * The filters, as asked for.
+     */
+    filter: LogFilters;
+    /**
+     * Every record the filters match, newest first.
+     */
+    items: Array<LogRecord>;
+    totals: LogTotals;
+    /**
+     * Always false: a file that can't hold every record isn't finished.
+     */
+    truncated: boolean;
+};
+
+/**
+ * The filters of `GET logs`, `GET logs/totals` and `GET logs/export`.
+ */
+export type LogFilters = {
+    /**
+     * The deciding bundle.
+     */
+    bundle?: string | null;
+    /**
+     * Comma-separated decisions: allow, block, rewrite, refused or servfail.
+     */
+    decision?: string | null;
+    /**
+     * Comma-separated controller's IDs of clients or UniFi devices, at most 32 (400 when no
+     * edge's controller lists one of them now): the records that name the MAC of any of them.
+     * `source_addr` finds the rest by their address.
+     */
+    device?: string | null;
+    /**
+     * An edge id (all or absent: every edge).
+     */
+    edge?: string | null;
+    /**
+     * Exclude the controller's ID of a client or UniFi device (for example a gateway's own
+     * requests when viewing client traffic served by that gateway); not with `device`.
+     */
+    exclude_device?: string | null;
+    /**
+     * Oldest event time (RFC 3339); default the retention window's start.
+     */
+    from?: string | null;
+    /**
+     * Comma-separated lookup provider ids, at most 32: the records decided by or checked against
+     * any of them (inline or background trace).
+     */
+    lookup_provider?: string | null;
+    /**
+     * How qname matches: exact, suffix (default: the name and every name below it) or
+     * substring.
+     */
+    match?: 'exact' | 'suffix' | 'substring';
+    /**
+     * Comma-separated controller's IDs of UniFi networks, at most 32: the records of queries that
+     * arrived from any of them, as recorded. Without `edge`, on every gateway that uses the ID. One
+     * that no controller lists (any more) isn't refused.
+     */
+    network?: string | null;
+    /**
+     * Comma-separated profile ids, at most 32: the records of any of them.
+     */
+    profile?: string | null;
+    /**
+     * A query name. An international one can be given as it is written; for a substring, whole
+     * labels of it.
+     */
+    qname?: string | null;
+    /**
+     * The client's address.
+     */
+    source_addr?: string | null;
+    /**
+     * End of the range, exclusive (RFC 3339); default now. After `from` (else 400); 422
+     * `range_not_retained` when at or before the retention window's start.
+     */
+    to?: string | null;
+    /**
+     * The records a trial of this bundle counted (a would-block of it; with `profile=`, those
+     * profiles' trials): the queries behind a trial's figures.
+     */
+    would_block?: string | null;
+};
+
+/**
  * A page of records.
  */
 export type LogPage = {
@@ -19033,6 +19125,102 @@ export type SearchLogsResponses = {
 
 export type SearchLogsResponse = SearchLogsResponses[keyof SearchLogsResponses];
 
+export type ExportLogsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * The deciding bundle.
+         */
+        bundle?: string;
+        /**
+         * Comma-separated decisions: allow, block, rewrite, refused or servfail.
+         */
+        decision?: string;
+        /**
+         * Comma-separated controller's IDs of clients or UniFi devices, at most 32 (400 when no
+         * edge's controller lists one of them now): the records that name the MAC of any of them.
+         * `source_addr` finds the rest by their address.
+         */
+        device?: string;
+        /**
+         * An edge id (all or absent: every edge).
+         */
+        edge?: string;
+        /**
+         * Exclude the controller's ID of a client or UniFi device (for example a gateway's own
+         * requests when viewing client traffic served by that gateway); not with `device`.
+         */
+        exclude_device?: string;
+        /**
+         * Oldest event time (RFC 3339); default the retention window's start.
+         */
+        from?: string;
+        /**
+         * Comma-separated lookup provider ids, at most 32: the records decided by or checked against
+         * any of them (inline or background trace).
+         */
+        lookup_provider?: string;
+        /**
+         * How qname matches: exact, suffix (default: the name and every name below it) or
+         * substring.
+         */
+        match?: 'exact' | 'suffix' | 'substring';
+        /**
+         * Comma-separated controller's IDs of UniFi networks, at most 32: the records of queries that
+         * arrived from any of them, as recorded. Without `edge`, on every gateway that uses the ID. One
+         * that no controller lists (any more) isn't refused.
+         */
+        network?: string;
+        /**
+         * Comma-separated profile ids, at most 32: the records of any of them.
+         */
+        profile?: string;
+        /**
+         * A query name. An international one can be given as it is written; for a substring, whole
+         * labels of it.
+         */
+        qname?: string;
+        /**
+         * The client's address.
+         */
+        source_addr?: string;
+        /**
+         * End of the range, exclusive (RFC 3339); default now. After `from` (else 400); 422
+         * `range_not_retained` when at or before the retention window's start.
+         */
+        to?: string;
+        /**
+         * The records a trial of this bundle counted (a would-block of it; with `profile=`, those
+         * profiles' trials): the queries behind a trial's figures.
+         */
+        would_block?: string;
+    };
+    url: '/api/ui/v1/logs/export';
+};
+
+export type ExportLogsErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type ExportLogsError = ExportLogsErrors[keyof ExportLogsErrors];
+
+export type ExportLogsResponses = {
+    /**
+     * Success
+     */
+    200: LogExport;
+};
+
+export type ExportLogsResponse = ExportLogsResponses[keyof ExportLogsResponses];
+
 export type GetLogTotalsData = {
     body?: never;
     path?: never;
@@ -24150,6 +24338,8 @@ export interface components {
     LogDecision: LogDecision;
     LogDeliveryEvent: LogDeliveryEvent;
     LogDetail: LogDetail;
+    LogExport: LogExport;
+    LogFilters: LogFilters;
     LogPage: LogPage;
     LogRecord: LogRecord;
     LogTotals: LogTotals;
@@ -24636,6 +24826,7 @@ export interface operations {
   getJobs: { method: "GET"; data: GetJobsData; response: GetJobsResponse };
   rotateLanca: { method: "POST"; data: RotateLancaData; response: RotateLancaResponse };
   searchLogs: { method: "GET"; data: SearchLogsData; response: SearchLogsResponse };
+  exportLogs: { method: "GET"; data: ExportLogsData; response: ExportLogsResponse };
   getLogTotals: { method: "GET"; data: GetLogTotalsData; response: GetLogTotalsResponse };
   getLogRecord: { method: "GET"; data: GetLogRecordData; response: GetLogRecordResponse };
   listLookupModules: { method: "GET"; data: ListLookupModulesData; response: ListLookupModulesResponse };

@@ -12273,6 +12273,159 @@
         ],
         "type": "object"
       },
+      "LogExport": {
+        "description": "`GET logs/export`: the file.",
+        "properties": {
+          "exported_at": {
+            "type": "string"
+          },
+          "filter": {
+            "$ref": "#/components/schemas/LogFilters",
+            "description": "The filters, as asked for."
+          },
+          "items": {
+            "description": "Every record the filters match, newest first.",
+            "items": {
+              "$ref": "#/components/schemas/LogRecord"
+            },
+            "type": "array"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/LogTotals"
+          },
+          "truncated": {
+            "description": "Always false: a file that can't hold every record isn't finished.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "exported_at",
+          "filter",
+          "totals",
+          "truncated",
+          "items"
+        ],
+        "type": "object"
+      },
+      "LogFilters": {
+        "description": "The filters of `GET logs`, `GET logs/totals` and `GET logs/export`.",
+        "properties": {
+          "bundle": {
+            "description": "The deciding bundle.",
+            "maxLength": 128,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decision": {
+            "description": "Comma-separated decisions: allow, block, rewrite, refused or servfail.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device": {
+            "description": "Comma-separated controller's IDs of clients or UniFi devices, at most 32 (400 when no\nedge's controller lists one of them now): the records that name the MAC of any of them.\n`source_addr` finds the rest by their address.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "edge": {
+            "description": "An edge id (all or absent: every edge).",
+            "maxLength": 256,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exclude_device": {
+            "description": "Exclude the controller's ID of a client or UniFi device (for example a gateway's own\nrequests when viewing client traffic served by that gateway); not with `device`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from": {
+            "description": "Oldest event time (RFC 3339); default the retention window's start.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lookup_provider": {
+            "description": "Comma-separated lookup provider ids, at most 32: the records decided by or checked against\nany of them (inline or background trace).",
+            "maxLength": 4127,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "match": {
+            "description": "How qname matches: exact, suffix (default: the name and every name below it) or\nsubstring.",
+            "enum": [
+              "exact",
+              "suffix",
+              "substring"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "network": {
+            "description": "Comma-separated controller's IDs of UniFi networks, at most 32: the records of queries that\narrived from any of them, as recorded. Without `edge`, on every gateway that uses the ID. One\nthat no controller lists (any more) isn't refused.",
+            "maxLength": 4127,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "profile": {
+            "description": "Comma-separated profile ids, at most 32: the records of any of them.",
+            "maxLength": 4127,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "qname": {
+            "description": "A query name. An international one can be given as it is written; for a substring, whole\nlabels of it.",
+            "maxLength": 253,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_addr": {
+            "description": "The client's address.",
+            "maxLength": 64,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "description": "End of the range, exclusive (RFC 3339); default now. After `from` (else 400); 422\n`range_not_retained` when at or before the retention window's start.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "would_block": {
+            "description": "The records a trial of this bundle counted (a would-block of it; with `profile=`, those\nprofiles' trials): the queries behind a trial's figures.",
+            "maxLength": 128,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "LogPage": {
         "description": "A page of records.",
         "properties": {
@@ -38378,6 +38531,183 @@
           }
         },
         "summary": "Search the query log, newest partition first (cursor pagination)",
+        "tags": [
+          "logs"
+        ]
+      }
+    },
+    "/api/ui/v1/logs/export": {
+      "get": {
+        "operationId": "exportLogs",
+        "parameters": [
+          {
+            "description": "The deciding bundle.",
+            "in": "query",
+            "name": "bundle",
+            "required": false,
+            "schema": {
+              "maxLength": 128,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated decisions: allow, block, rewrite, refused or servfail.",
+            "in": "query",
+            "name": "decision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated controller's IDs of clients or UniFi devices, at most 32 (400 when no\nedge's controller lists one of them now): the records that name the MAC of any of them.\n`source_addr` finds the rest by their address.",
+            "in": "query",
+            "name": "device",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "An edge id (all or absent: every edge).",
+            "in": "query",
+            "name": "edge",
+            "required": false,
+            "schema": {
+              "maxLength": 256,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exclude the controller's ID of a client or UniFi device (for example a gateway's own\nrequests when viewing client traffic served by that gateway); not with `device`.",
+            "in": "query",
+            "name": "exclude_device",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Oldest event time (RFC 3339); default the retention window's start.",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated lookup provider ids, at most 32: the records decided by or checked against\nany of them (inline or background trace).",
+            "in": "query",
+            "name": "lookup_provider",
+            "required": false,
+            "schema": {
+              "maxLength": 4127,
+              "type": "string"
+            }
+          },
+          {
+            "description": "How qname matches: exact, suffix (default: the name and every name below it) or\nsubstring.",
+            "in": "query",
+            "name": "match",
+            "required": false,
+            "schema": {
+              "enum": [
+                "exact",
+                "suffix",
+                "substring"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated controller's IDs of UniFi networks, at most 32: the records of queries that\narrived from any of them, as recorded. Without `edge`, on every gateway that uses the ID. One\nthat no controller lists (any more) isn't refused.",
+            "in": "query",
+            "name": "network",
+            "required": false,
+            "schema": {
+              "maxLength": 4127,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated profile ids, at most 32: the records of any of them.",
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
+              "maxLength": 4127,
+              "type": "string"
+            }
+          },
+          {
+            "description": "A query name. An international one can be given as it is written; for a substring, whole\nlabels of it.",
+            "in": "query",
+            "name": "qname",
+            "required": false,
+            "schema": {
+              "maxLength": 253,
+              "type": "string"
+            }
+          },
+          {
+            "description": "The client's address.",
+            "in": "query",
+            "name": "source_addr",
+            "required": false,
+            "schema": {
+              "maxLength": 64,
+              "type": "string"
+            }
+          },
+          {
+            "description": "End of the range, exclusive (RFC 3339); default now. After `from` (else 400); 422\n`range_not_retained` when at or before the retention window's start.",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The records a trial of this bundle counted (a would-block of it; with `profile=`, those\nprofiles' trials): the queries behind a trial's figures.",
+            "in": "query",
+            "name": "would_block",
+            "required": false,
+            "schema": {
+              "maxLength": 128,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogExport"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Every record the filters match, newest first, as one JSON file, streamed while it is read. It fails when records of the range expire meanwhile, so a complete file holds all of them; 503 busy while two others run",
         "tags": [
           "logs"
         ]

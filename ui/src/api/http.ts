@@ -385,14 +385,27 @@ async function readBlob(r: Response, { signal, onProgress }: DownloadOptions): P
 
 export function saveBlob(blob: Blob, name: string) {
   const url = URL.createObjectURL(blob);
+  saveLink(url, name);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * Hands the download to the browser, which writes the file to disk as it arrives and shows its progress. For a
+ * file too large for `download`, which gathers it in the page. The page doesn't learn how it ends, so check
+ * before this that Core would answer.
+ */
+export function saveUrl(path: string, query: RequestOptions["query"], name: string) {
+  saveLink(buildUrl(path, query), name);
+}
+
+function saveLink(href: string, name: string) {
   const a = document.createElement("a");
-  a.href = url;
+  a.href = href;
   // Only the file name part, so a name with slashes can't point anywhere else.
   a.download = name.split(/[\\/]/).pop() || "download";
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export { ApiError } from "./errors";

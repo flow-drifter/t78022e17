@@ -278,7 +278,7 @@ with no direct live caller identified, including the thumbnail gap.
 | #1004 `alerts` | `listAlerts`, `getAlertCounts`, `deleteAlert`, `getAlert`, `getAlertEvidence`, + `exportAlertEvidence`, `getAlertEvidenceCopy`, `reopenAlert`, `resolveAlert` | `resolveAlerts`, `deleteAlerts` |
 | #1004 `alert-kinds` | `listAlertKinds` | — |
 | #1004 `diagnostics` | `getCoreDiagnostics`, `exportCoreDiagnostics`, `getEdgeDiagnostics`, `exportEdgeDiagnostics`, `listDiagnosticSources` | — |
-| #1004 `logs` | `searchLogs`, `getLogTotals`, `getLogRecord` | — |
+| #1004 `logs` | `searchLogs`, `getLogTotals`, `getLogRecord`, + `exportLogs` | — |
 | #1004 `query-summary` | — | `getQuerySummary` |
 | #1005 `attention` | `getAttention` | — |
 | #1005 `config-changes` | — | `listConfigChanges` |

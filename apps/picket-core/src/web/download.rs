@@ -84,6 +84,11 @@ impl BodyWriter {
         tokio::runtime::Handle::current().block_on(self.send(chunk, idle))
     }
 
+    /// Waits until the client goes away.
+    pub async fn gone(&self) {
+        self.tx.closed().await;
+    }
+
     /// The body is complete.
     pub fn finish(self) {
         // Stored while `tx` still holds the channel open: the body reads it once the channel closes.

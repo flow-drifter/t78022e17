@@ -102,6 +102,7 @@ describe("the filters", () => {
       const items = await pagesOf(get, `/logs?limit=500&${filter}`);
       const { body } = await get<Totals>(`/logs/totals?most=true&${filter}`);
       expect(body.total, filter).toBe(items.length);
+      expect((await get<Schemas["LogExport"]>(`/logs/export?${filter}`)).body.items, filter).toEqual(items);
       expect(items.length, filter).toBeGreaterThan(0);
       expect(items.length, filter).toBeLessThan(all.total);
       expect(new Set(items.map((r) => r.id)).size).toBe(items.length);

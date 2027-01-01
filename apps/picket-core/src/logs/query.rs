@@ -239,6 +239,29 @@ pub struct LogPage {
     pub next_cursor: Option<String>,
 }
 
+/// `GET logs/export`: the file.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct LogExport {
+    pub exported_at: String,
+    /// The filters, as asked for.
+    #[serde(serialize_with = "set_filters")]
+    pub filter: LogFilters,
+    pub totals: LogTotals,
+    /// Always false: a file that can't hold every record isn't finished.
+    pub truncated: bool,
+    /// Every record the filters match, newest first.
+    pub items: Vec<LogRecord>,
+}
+
+/// `filters` without those left out.
+fn set_filters<S: serde::Serializer>(filters: &LogFilters, out: S) -> Result<S::Ok, S::Error> {
+    let mut all = serde_json::to_value(filters).map_err(serde::ser::Error::custom)?;
+    if let Some(all) = all.as_object_mut() {
+        all.retain(|_, v| !v.is_null());
+    }
+    all.serialize(out)
+}
+
 /// A decision value accepted by query-log filters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -310,8 +333,8 @@ const MAX_VALUES: usize = 32;
 /// The longest comma-separated list of ids.
 const MAX_IDS: usize = MAX_VALUES * (MAX_ID + 1) - 1;
 
-/// The filters of `GET logs` and `GET logs/totals`.
-#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+/// The filters of `GET logs`, `GET logs/totals` and `GET logs/export`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct LogFilters {
     /// Oldest event time (RFC 3339); default the retention window's start.
     #[schemars(extend("format" = "date-time"))]
@@ -1041,6 +1064,17 @@ pub(crate) fn partitions_between(store: &LogStore, from: Timestamp, to: Timestam
         .collect();
     v.reverse();
     Ok(v)
+}
+
+/// The hours the log holds of the range of `q`, newest first.
+pub fn hours(
+    store: &LogStore,
+    q: &LogFilters,
+    retention: std::time::Duration,
+    now: Timestamp,
+) -> Result<Vec<Timestamp>> {
+    let f = Filters::of(q, retention, now)?;
+    partitions_between(store, f.from, f.to)
 }
 
 /// `GET logs`: the records matching `q`, newest first, a page at a time.

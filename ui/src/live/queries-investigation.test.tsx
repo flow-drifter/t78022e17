@@ -42,8 +42,9 @@ function baseRoutes(extra: Route[] = []): Route[] {
   });
 }
 
+/** An export's request for its totals, which alone names a decision, answers once `held` is settled. */
 function setupHeldExport(logId: string, qname: string) {
-  const saveSpy = vi.spyOn(http, "saveBlob").mockImplementation(() => undefined);
+  const saveSpy = vi.spyOn(http, "saveUrl").mockImplementation(() => undefined);
   const held = deferred<unknown>();
   const exportSignals: AbortSignal[] = [];
 
@@ -52,15 +53,13 @@ function setupHeldExport(logId: string, qname: string) {
       {
         method: "GET",
         path: "/logs",
-        body: (c: Call) => {
-          if (c.query.get("limit") === "500") return held.promise;
-          return { items: [makeLog({ id: logId, qname, decision: "allow" })], next_cursor: null };
-        },
+        body: { items: [makeLog({ id: logId, qname, decision: "allow" })], next_cursor: null },
       },
       {
         method: "GET",
         path: "/logs/totals",
-        body: (c: Call) => makeTotals(c.query.get("from") ?? "", c.query.get("to") ?? ""),
+        body: (c: Call) =>
+          c.query.has("decision") ? held.promise : makeTotals(c.query.get("from") ?? "", c.query.get("to") ?? ""),
       },
     ]),
   );
@@ -68,7 +67,7 @@ function setupHeldExport(logId: string, qname: string) {
   vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
     const url = input instanceof Request ? input.url : String(input);
     const signal = input instanceof Request ? input.signal : init?.signal;
-    if (url.includes("/logs?") && url.includes("limit=500") && signal) {
+    if (url.includes("/logs/totals?") && url.includes("decision=") && signal) {
       exportSignals.push(signal);
     }
     return baseFetch(input, init);
@@ -1437,11 +1436,11 @@ describe("Queries Follow when a list or totals read stalls (#1521)", () => {
   });
 });
 
-describe("Queries export cancellation, partial reporting, and click-time stability (#1244)", () => {
-  it("aborts in-flight export on unmount and prevents late saveBlob even if a response wins the race", async () => {
+describe("Queries export cancellation (#1244)", () => {
+  it("aborts in-flight export on unmount and starts no download even if a response wins the race", async () => {
     const { saveSpy, held, exportSignals } = setupHeldExport("q-e1", "exp.example");
 
-    const view = renderLive("/queries?window=1h&from=2026-11-24T01:00:00Z&to=2026-11-24T02:00:00Z");
+    const view = renderLive("/queries?window=1h&from=2026-11-24T01:00:00Z&to=2026-11-24T02:00:00Z&decision=allow");
     expect(await screen.findByText("exp.example")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /Export matching queries/i }));
@@ -1450,9 +1449,9 @@ describe("Queries export cancellation, partial reporting, and click-time stabili
     view.unmount();
     expect(exportSignals[0]?.aborted).toBe(true);
 
-    // Even if the underlying promise resolves after unmount, saveBlob must never run.
+    // Even if the underlying promise resolves after unmount, no download may start.
     await act(async () => {
-      held.resolve({ items: [makeLog({ id: "q-late", qname: "late.example", decision: "allow" })], next_cursor: null });
+      held.resolve(makeTotals("2026-11-24T01:00:00Z", "2026-11-24T02:00:00Z"));
       await Promise.resolve();
     });
     expect(saveSpy).not.toHaveBeenCalled();
@@ -1461,7 +1460,7 @@ describe("Queries export cancellation, partial reporting, and click-time stabili
   it("stops export on session expiry without saving or leaving a stale error", async () => {
     const { saveSpy, held, exportSignals } = setupHeldExport("q-s1", "sess.example");
 
-    renderLive("/queries?window=1h&from=2026-11-24T01:00:00Z&to=2026-11-24T02:00:00Z");
+    renderLive("/queries?window=1h&from=2026-11-24T01:00:00Z&to=2026-11-24T02:00:00Z&decision=allow");
     expect(await screen.findByText("sess.example")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /Export matching queries/i }));
@@ -1487,141 +1486,11 @@ describe("Queries export cancellation, partial reporting, and click-time stabili
     expect(exportBtn).toBeEnabled();
     expect(screen.queryByText(/Could not export queries/i)).not.toBeInTheDocument();
   });
-
-  it("distinguishes an exact 10th page from over-cap truncation, keeps click-time bounds across Follow ticks, and handles concurrent errors + retry", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    vi.setSystemTime(Date.parse("2026-11-24T02:00:00Z"));
-
-    const savedPayloads: { truncated: boolean; next_cursor?: string; items: unknown[] }[] = [];
-    vi.spyOn(http, "saveBlob").mockImplementation((blob) => {
-      void blob.text().then((txt) => {
-        const parsed: unknown = JSON.parse(txt);
-        if (
-          parsed &&
-          typeof parsed === "object" &&
-          "truncated" in parsed &&
-          typeof parsed.truncated === "boolean" &&
-          "items" in parsed &&
-          Array.isArray(parsed.items)
-        ) {
-          const nextCursor =
-            "next_cursor" in parsed && typeof parsed.next_cursor === "string" ? parsed.next_cursor : undefined;
-          savedPayloads.push({ truncated: parsed.truncated, next_cursor: nextCursor, items: parsed.items });
-        }
-      });
-    });
-
-    let exportMode: "exact10" | "over10" | "concurrent-fail" | "follow-snapshot" = "exact10";
-    const page1Held = deferred<unknown>();
-    const exportBounds: { from: string | null; to: string | null; cursor: string | null }[] = [];
-
-    mockApi(
-      baseRoutes([
-        {
-          method: "GET",
-          path: "/logs",
-          body: (c: Call) => {
-            if (c.query.get("limit") !== "500") {
-              return { items: [makeLog({ id: "q-v", qname: "visible.example", decision: "allow" })], next_cursor: null };
-            }
-            const cursor = c.query.get("cursor");
-            exportBounds.push({ from: c.query.get("from"), to: c.query.get("to"), cursor });
-            if (exportMode === "concurrent-fail") {
-              return reply(503, { error: { code: "unavailable", message: "export logs failed" } });
-            }
-            if (exportMode === "follow-snapshot") {
-              if (!cursor) return page1Held.promise;
-              return {
-                items: [makeLog({ id: "q-f2", qname: "snap2.example", decision: "allow" })],
-                next_cursor: null,
-              };
-            }
-            const page = cursor ? Number(cursor.replace("p", "")) : 1;
-            const isLast = page === 10;
-            return {
-              items: [
-                makeLog({ id: `q-${page}-a`, qname: `p${page}a.example`, decision: "allow" }),
-                makeLog({ id: `q-${page}-b`, qname: `p${page}b.example`, decision: "block" }),
-              ],
-              next_cursor: isLast ? (exportMode === "over10" ? "p11" : null) : `p${page + 1}`,
-            };
-          },
-        },
-        {
-          method: "GET",
-          path: "/logs/totals",
-          body: (c: Call) => {
-            if (exportMode === "concurrent-fail") {
-              return reply(503, { error: { code: "unavailable", message: "export totals failed" } });
-            }
-            return makeTotals(c.query.get("from") ?? "", c.query.get("to") ?? "");
-          },
-        },
-      ]),
-    );
-
-    renderLive("/queries?window=1h&from=2026-11-24T01:00:00Z&to=2026-11-24T02:00:00Z");
-    expect(await screen.findByText("visible.example")).toBeInTheDocument();
-
-    // 1. Exact 10 pages ending with next_cursor === null -> truncated: false, no next_cursor, and NO partial notice.
-    fireEvent.click(screen.getByRole("button", { name: /Export matching queries/i }));
-    await waitFor(() => expect(savedPayloads).toHaveLength(1));
-    expect(savedPayloads[0]?.truncated).toBe(false);
-    expect(savedPayloads[0]?.next_cursor).toBeUndefined();
-    expect(savedPayloads[0]?.items).toHaveLength(20);
-    expect(screen.queryByText("Partial query export")).not.toBeInTheDocument();
-
-    // 2. Over 10 pages (page 10 still has next_cursor "p11") -> truncated: true + next_cursor + UI partial notice with exact count and cursor.
-    exportMode = "over10";
-    fireEvent.click(screen.getByRole("button", { name: /Export matching queries/i }));
-    await waitFor(() => expect(savedPayloads).toHaveLength(2));
-    expect(savedPayloads[1]?.truncated).toBe(true);
-    expect(savedPayloads[1]?.next_cursor).toBe("p11");
-    expect(savedPayloads[1]?.items).toHaveLength(20);
-    expect(await screen.findByText("Partial query export")).toBeInTheDocument();
-    expect(screen.getByText(/Exported 20 queries\. More matching queries remain/i)).toBeInTheDocument();
-    expect(screen.getByText("p11")).toBeInTheDocument();
-
-    // 3. Concurrent totals + first-page failure surfaces error, then retry succeeds and clears it.
-    exportMode = "concurrent-fail";
-    fireEvent.click(screen.getByRole("button", { name: /Export matching queries/i }));
-    expect(await screen.findByText(/export (logs|totals) failed/i)).toBeInTheDocument();
-    exportMode = "exact10";
-    fireEvent.click(screen.getByRole("button", { name: /Export matching queries/i }));
-    await waitFor(() => expect(savedPayloads).toHaveLength(3));
-    expect(screen.queryByText(/export (logs|totals) failed/i)).not.toBeInTheDocument();
-
-    // 4. Click-time bounds stay stable across Follow ticks during a multi-page export.
-    exportBounds.length = 0;
-    exportMode = "follow-snapshot";
-    fireEvent.click(screen.getByRole("switch", { name: "Follow" }));
-    fireEvent.click(screen.getByRole("button", { name: /Export matching queries/i }));
-    await waitFor(() => expect(exportBounds).toHaveLength(1));
-    const clickFrom = exportBounds[0]?.from;
-    const clickTo = exportBounds[0]?.to;
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(3_000);
-    });
-    expect(shownFilters().get("to")).toBe("2026-11-24T02:00:03Z");
-
-    await act(async () => {
-      page1Held.resolve({
-        items: [makeLog({ id: "q-f1", qname: "snap1.example", decision: "allow" })],
-        next_cursor: "p2",
-      });
-      await Promise.resolve();
-    });
-    await waitFor(() => expect(savedPayloads).toHaveLength(4));
-    expect(exportBounds).toHaveLength(2);
-    expect(exportBounds[1]?.from).toBe(clickFrom);
-    expect(exportBounds[1]?.to).toBe(clickTo);
-  });
 });
 
 describe("Queries gateway-disambiguated devices, single-choice fields, and trial-only filter (#1245)", () => {
   it("preserves gateway identity for colliding device IDs, takes several devices and one trial, and limits Trials to active trials", async () => {
-    const saveSpy = vi.spyOn(http, "saveBlob").mockImplementation(() => undefined);
+    const saveSpy = vi.spyOn(http, "saveUrl").mockImplementation(() => undefined);
     const api = mockApi(
       baseRoutes([
         {
@@ -1699,15 +1568,11 @@ describe("Queries gateway-disambiguated devices, single-choice fields, and trial
     );
     fireEvent.click(screen.getByRole("button", { name: /Export matching queries/i }));
     await waitFor(() => expect(saveSpy).toHaveBeenCalledTimes(1));
-    expect(
-      api.calls.some(
-        (c) =>
-          c.path === "/logs" &&
-          c.query.get("limit") === "500" &&
-          c.query.get("edge") === "e-office" &&
-          c.query.get("device") === "dev-shared",
-      ),
-    ).toBe(true);
+    expect(saveSpy).toHaveBeenCalledWith(
+      "/logs/export",
+      expect.objectContaining({ edge: "e-office", device: "dev-shared" }),
+      "picket-queries.json",
+    );
     expect(
       api.calls.some(
         (c) =>
