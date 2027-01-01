@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use common::Core;
 use common::feeds::{check_provider, checks, create_feed, ui, wait_until};
-use picket_core::alerts::{Alert, AlertState, delayed};
+use picket_core::alerts::{Alert, AlertState, RaiseSpec, Severity, delayed};
 use picket_core::clock::{ManualTime, far_away_schedule};
 use picket_provider_sdk::testkit::{Reply, Seen, TestServer};
 use reqwest::{Method, StatusCode};
@@ -38,16 +38,16 @@ async fn core_at(srv: &TestServer, time: &ManualTime, kind: &str, delay: Option<
 /// [`core_at`] with these settings.
 async fn core_set(srv: &TestServer, time: &ManualTime, mut patch: serde_json::Value) -> Core {
     patch["web"] = json!({"tls": "off", "session_idle": "12h"});
-    common::start_core_with(
-        Some(patch),
-        picket_core::run::StartOptions {
-            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
-            feed_http: picket_download::testkit::http_options(srv),
-            time: Some(time.clone()),
-            ..Default::default()
-        },
-    )
-    .await
+    common::start_core_with(Some(patch), options(srv, time)).await
+}
+
+fn options(srv: &TestServer, time: &ManualTime) -> picket_core::run::StartOptions {
+    picket_core::run::StartOptions {
+        release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+        feed_http: picket_download::testkit::http_options(srv),
+        time: Some(time.clone()),
+        ..Default::default()
+    }
 }
 
 async fn alert(c: &Core, key: &str) -> Option<Alert> {
@@ -479,6 +479,81 @@ async fn a_new_provider_over_the_limit_alerts_at_once_without_a_feed() {
         alert(&c, "feed_provider_down:late").await.unwrap().state,
         AlertState::Resolved
     );
+}
+
+/// Core stopped right after a feed or a provider was deleted or switched off: the next one ends their alerts
+/// with its first look at the configuration, and no others.
+#[tokio::test(flavor = "multi_thread")]
+async fn alerts_left_open_by_a_stop_after_an_edit_end() {
+    let srv = TestServer::start(&[HOST], move |_: &Seen| Reply::ok("a.example\n")).await;
+    let time = ManualTime::new();
+    let c = core_set(&srv, &time, json!({})).await;
+    for (id, enabled) in [("on", true), ("off", false)] {
+        let r = ui(&c, Method::POST, "/feed-providers")
+            .json(
+                &json!({"id": id, "name": id, "module": "http", "enabled": enabled,
+                "config": {"url": format!("https://{HOST}/{id}.txt")},
+                "files": [{"match": "response", "feed": {"format": "plain"}}]}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
+    }
+    wait_until("the feeds", || async {
+        ["on", "off"]
+            .iter()
+            .all(|p| !c.state.feeds.provider_feeds(p).is_empty())
+            && checks(&c, "on").await >= 1
+    })
+    .await;
+    let feed = |p: &str| c.state.feeds.provider_feeds(p).pop().unwrap().id;
+    let (on, off) = (feed("on"), feed("off"));
+    // Its end settles alerts too.
+    let free = || async { !c.state.feeds.is_checking("on") && !c.state.feeds.is_busy(&on) };
+    wait_until("the first check to end", free).await;
+    let ends = [
+        ("feed_down:gone".to_owned(), "feed deleted"),
+        ("feed_held:gone".to_owned(), "feed deleted"),
+        ("feed_provider_on_backup:gone".to_owned(), "feed provider deleted"),
+        (
+            "feed_provider_other_account:gone:backup".to_owned(),
+            "feed provider deleted",
+        ),
+        (format!("feed_stale:{off}"), "feed provider disabled"),
+        ("feed_files_failing:off".to_owned(), "feed provider disabled"),
+    ];
+    let stays = [
+        format!("feed_held:{off}"),
+        format!("feed_held:{on}"),
+        format!("feed_stale:{on}"),
+        "feed_files_failing:on".to_owned(),
+    ];
+    for key in ends.iter().map(|(key, _)| key).chain(&stays) {
+        let kind = key.split_once(':').unwrap().0;
+        let spec = RaiseSpec::new(kind, Severity::Warning, key, "left open", json!({}));
+        c.state.alerts.raise(spec).await.unwrap();
+    }
+    c.stop.cancel();
+    let dir = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c.dir.path(), dir.path());
+    let init = c.init.clone();
+    drop(c);
+    let c = common::start_core_in(dir, init, options(&srv, &time)).await;
+    for (key, why) in ends {
+        let a = alert(&c, &key).await.unwrap();
+        assert_eq!(a.state, AlertState::Resolved, "{key}");
+        let (_, history, _) = c.state.alerts.get(a.id).await.unwrap();
+        assert!(
+            history
+                .iter()
+                .any(|h| h.detail.as_ref().is_some_and(|d| d["by"] == why)),
+            "{key}: {why}"
+        );
+    }
+    for key in stays {
+        assert_eq!(alert(&c, &key).await.unwrap().state, AlertState::Open, "{key}");
+    }
 }
 
 /// A list's `! Expires:` spaces a cron feed's downloads, but a raised limit doesn't wait for it.
