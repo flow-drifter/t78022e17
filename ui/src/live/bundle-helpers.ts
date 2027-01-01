@@ -1,6 +1,6 @@
 import type { BundlePurpose, Tier } from "@/api/schema";
 import type { BundleDef, BundleDetail, BundleFeed, DryRun } from "@/api/types";
-import { picketOff } from "@/features/bundles/picket";
+import { picketOff, sameIgnore } from "@/features/bundles/picket";
 import { answersWithRecords, outcomeName } from "@/features/check/preview";
 import { formatBytes, formatSeconds } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
@@ -30,6 +30,7 @@ export function bundleChangedFields(base: BundleDef, mine: BundleDef, supportsMe
   if ((mine.name ?? "").trim() !== (base.name ?? "").trim()) changed.push("name");
   if (supportsMemoryCap && (mine.hot_max_mib ?? null) !== (base.hot_max_mib ?? null)) changed.push("hot_max_mib");
   if (mine.pattern_budget_mib !== base.pattern_budget_mib) changed.push("pattern_budget_mib");
+  if (!sameIgnore(mine.ignore, base.ignore)) changed.push("ignore");
   if (!sameBundleFeeds(mine.feeds ?? [], base.feeds ?? [])) changed.push("feeds");
   return changed;
 }
@@ -52,6 +53,7 @@ export function mergeBundleEdits(
   if (supportsMemoryCap && (mine.hot_max_mib ?? null) !== (base.hot_max_mib ?? null)) {
     next.hot_max_mib = mine.hot_max_mib;
   }
+  if (!sameIgnore(mine.ignore, base.ignore)) next.ignore = mine.ignore;
   if (!sameBundleFeeds(mine.feeds ?? [], base.feeds ?? [])) {
     next.feeds = mine.feeds;
     // Not one of Picket's that came or went meanwhile: Core keeps the one on, and doesn't know the other.

@@ -653,6 +653,10 @@ impl SourceRead {
             return Ok(self.si >= self.specs.len());
         };
         let run = runs.get(&m.feed).copied().unwrap_or(0);
+        let ignored = match m.downloaded {
+            true => crate::compiler::ignore::at(&self.entries, &spec.ignores, runs)?,
+            false => Arc::default(),
+        };
         let read = self.entries.open(c).feed_keys(
             (&m.feed, run),
             picket_rules::RuleType::Browser,
@@ -666,6 +670,7 @@ impl SourceRead {
         let mut page: Vec<(i64, String)> = read
             .entries
             .into_iter()
+            .filter(|e| !ignored.has_browser(&e.key))
             .map(|e| (e.line_no.unwrap_or(0), e.key))
             .collect();
         let n = page.len();
@@ -1221,7 +1226,7 @@ impl crate::scheduler::HeavyJob for ListJob {
 /// doesn't analyse patterns, which only keeps rules).
 fn prevents_pruning(c: &Connection, entries: &Entries, s: &Spec) -> Result<bool> {
     let crate::entries::Snapshot { runs, pin: _pin, .. } = spec::snapshot(entries, s);
-    let view = crate::compiler::source::View::new(entries, s, &runs);
+    let view = crate::compiler::source::View::new(entries, s, &runs)?;
     let mut bad = 0u64;
     let src = view.entries().open(c);
     let mut carried = false;

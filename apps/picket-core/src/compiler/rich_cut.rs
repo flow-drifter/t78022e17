@@ -676,6 +676,7 @@ mod tests {
                 tier: Tier::Auto,
                 downloaded: true,
             }],
+            ignores: Vec::new(),
             max_shard_keys: 1000,
             hot_max_mib: None,
             pattern_budget: 1 << 20,
@@ -690,7 +691,7 @@ mod tests {
         };
 
         // Run 7 replaces the rule, after half of the search.
-        let view = View::new(&entries, &spec, &five);
+        let view = View::new(&entries, &spec, &five).unwrap();
         let asked = view.content().unwrap();
         let of_five = Some(vec!["example.old".to_string()]);
         let found = answers.or_search(&view, || {
@@ -704,7 +705,7 @@ mod tests {
         assert_eq!(kept(&asked), of_five, "for those who wait");
 
         // The new run is looked at anew.
-        let view = View::new(&entries, &spec, &seven);
+        let view = View::new(&entries, &spec, &seven).unwrap();
         let of_seven = Some(vec!["example.new".to_string()]);
         assert_eq!(answers.or_search(&view, || read(&view, &c)).unwrap(), of_seven);
         let again = answers.or_search(&view, || -> entries::Result<_> { panic!("it is known") });
@@ -715,7 +716,7 @@ mod tests {
             purpose: BundlePurpose::LookupScope,
             ..spec.clone()
         };
-        let view = View::new(&entries, &other, &seven);
+        let view = View::new(&entries, &other, &seven).unwrap();
         let asked = view.content().unwrap();
         let failed = answers.or_search(&view, || {
             assert_eq!(read(&view, &c)?, of_seven);
@@ -729,7 +730,7 @@ mod tests {
 
         // A store that is gone for good reads as empty. Nobody finds that later: its number is never used again.
         let nine = at(9);
-        let view = View::new(&entries, &spec, &nine);
+        let view = View::new(&entries, &spec, &nine).unwrap();
         let asked = view.content().unwrap();
         let dir = reg.live("f").unwrap().dir;
         let found = answers.or_search(&view, || {

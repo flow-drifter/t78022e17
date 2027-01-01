@@ -1218,43 +1218,43 @@ fn oracle_names(prefix: &str, range: std::ops::Range<usize>) -> String {
 const ORACLE_HEADS: &[(&str, &str)] = &[
     (
         "block 1",
-        "d64ec27acc240a4e6c39546372098dc5bccaa74089ca9e6669897f5cd22ba3d1",
+        "9c1f242ad2844d9313973892b1cb846cc1014e1b09ca2eed9058924f6d1a5ab8",
     ),
     (
         "allow 1",
-        "96746ce4ddbd356a012f7a83c16ef015ad463942c0aa5da66d45db2b986f0a78",
+        "bd395f5c491c491f9769fdd1039fd180667f790ba5dd6488e1698be88fa112aa",
     ),
     (
         "block 2",
-        "eb942140e25e7921add5124c77099d430db42d4933b042a3d50aead1122763ed",
+        "68f2fb0b468d967a04f66054a8b11216641aebd2c1202c7e95f988e9e91f3e1b",
     ),
     (
         "block 3",
-        "9f8d7b7adc72edaec37e41d2547fc26024e60ec57bc00a565de3ee9fa705eb5c",
+        "3bf672fdf776ee8bb030260e09d4922e9b72281cb1c2bb30e7a135913907d2e0",
     ),
     (
         "block 4",
-        "5bd62ae29c8b11ff3406096505c87aa193079f604a8a98bd53fb5ef9b911ef9a",
+        "74b7d7d7598f67886694da3f5984097c629822ccffdb23eccc413c5866dabcf9",
     ),
     (
         "block 5",
-        "9627792489cbafb7b2aab69e9853320de7d1e5f7ed2c4e1af7f6f83d7ec7a945",
+        "f68269ef2753394e779f7a292c95691d0fbf6ccc62f434d355f329e8f4757a20",
     ),
     (
         "block 6",
-        "d93aea67676dba3268fb1ba421eda9a4c0c8726170c2432a95d7ec5edde4b3fc",
+        "e601be833590461c9fa1760998d2654ccaa1ac5d92a3b5085747ab0d4b419a9c",
     ),
     (
         "block 7",
-        "e5f5faf1aca9f77f3a25879fb9d60a2f35ab06a62af1abda81a57ddd1486f1ce",
+        "ec5971b4d43ba1e09fe1ab41f74b0a41119c07e5a271e58de9d61f2b52f45e56",
     ),
     (
         "block 8",
-        "44c81e43eff77bffbe50d879e00b1f902e2bcadfb6dc683d9db2c4d3d9cc4f81",
+        "beb27a804ccadc0116153f6012768ea9bd56d84bf6715da97d88bf4d64ecd36f",
     ),
     (
         "allow 8",
-        "1850d697285a42c13f060816c173fbbc063c68f6df5d393c7ebc5360bc8b15d6",
+        "f486a6ba847f1fc2611c8e2839a2bc9bea66b8cef04d000ee4b5c957f69da188",
     ),
 ];
 
@@ -1436,7 +1436,7 @@ async fn heads_are_those_the_table_store_gave() {
 /// as its raw text (#609): only the raw text of `h2.example` and `h3.example` changed.
 /// The second again when `manual-allow` got a pre-loaded rule (#2516): each id is one higher.
 /// Both when Picket's own lists came (#3049): each run's number is two higher, and nothing else changed.
-const ORACLE_ENTRIES: (usize, &str, &str) = (1830, "cfe9426a88b2e3e5", "c9aee2cd8954c08a");
+const ORACLE_ENTRIES: (usize, &str, &str) = (1830, "2a28ece6349c4d87", "b27826341d6392de");
 
 /// One line of [`oracle_entries`] after the feed and the id: what a stored entry is, its line,
 /// its runs, and whether its source dropped it.
@@ -2594,7 +2594,7 @@ async fn below_ordered_skips_ip_only_members_and_preserves_member_priority_at_ca
             .state
             .db
             .read(move |db| {
-                let view = picket_core::compiler::source::View::new(&entries, &spec, &runs);
+                let view = picket_core::compiler::source::View::new(&entries, &spec, &runs)?;
                 let mut ord = view.open_ordered()?;
                 let mut bad_a = 0u64;
                 let mut bad_b = 0u64;
@@ -2813,7 +2813,7 @@ async fn full_fold_ip_runs(
         .db
         .read(move |db| {
             let snap = spec::snapshot(&entries, &spec);
-            let view = View::new(&entries, &spec, &snap.runs);
+            let view = View::new(&entries, &spec, &snap.runs)?;
             Ok::<_, anyhow::Error>(rows_in_order(&view, db)?)
         })
         .await

@@ -732,7 +732,7 @@ async fn names_looked_up_match_as_the_rules_in_memory_do() {
                 spec.members.iter_mut().for_each(|m| m.downloaded = true);
                 let matcher = Matcher::load(&entries, db, &spec)?;
                 let snap = snapshot(&entries, &spec);
-                let view = View::new(&entries, &spec, &snap.runs);
+                let view = View::new(&entries, &spec, &snap.runs)?;
                 let past = picket_core::compiler::compile::LeftOutRules::of(&view, db, None)?;
                 let mut held = HeldNames::new();
                 for r in &rows_in_order(&view, db)? {

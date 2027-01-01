@@ -57,6 +57,7 @@ import {
   SettingsGroup,
   State,
 } from "../../console/primitives";
+import { IgnoreBundleField } from "../../console/ignore-setting";
 import { bundlePurpose, fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
@@ -64,7 +65,7 @@ import { nameIn } from "./entity-name";
 import { CopyPanel, copyName, copyNameProblem, DuplicateSection, useCopySeed } from "./duplicate";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { Loading, loadingFacts, loadingPanels } from "./loading";
-import { picketOff } from "@/features/bundles/picket";
+import { ignoringBundles, picketOff, sameIgnore } from "@/features/bundles/picket";
 import { BroadReviewNote, useBroadReview } from "./broad-review";
 import {
   classifyBundleCheck,
@@ -80,7 +81,7 @@ import {
   sameBundleFeeds,
   type BundleTier,
 } from "./bundle-helpers";
-import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
+import { bundleAcceptsFeed, feedFormatLabel } from "./download-url";
 import { Field } from "./field";
 import { formatConflictMessage, isIntentChangedError } from "./intent-conflict";
 import { ListFilters } from "./filter-menu";
@@ -101,6 +102,7 @@ const PURPOSE_OPTIONS: { value: BundlePurpose; label: string }[] = [
   { value: "reference", label: BUNDLE_PURPOSE.reference?.label ?? "Reference" },
   { value: "lookup_scope", label: BUNDLE_PURPOSE.lookup_scope?.label ?? "Lookup scope" },
   { value: "ids", label: BUNDLE_PURPOSE.ids?.label ?? "IDS" },
+  { value: "ignore", label: BUNDLE_PURPOSE.ignore?.label ?? "Ignore" },
 ];
 
 type MemberRuleType = "dns" | "ip" | "browser";
@@ -264,7 +266,7 @@ function memberRuleTypesSummary(
   const parts: string[] = [feedFormatLabel(feed.format)];
   if (purpose === "ids") {
     parts.push(feed.modes?.suricata?.mode === "drop" ? "Suricata (dropped)" : "Suricata");
-  } else {
+  } else if (purpose !== "ignore") {
     const active: string[] = effectiveMemberRuleTypes(feed, member, purpose, formats).map((rt) => RULE_TYPE_LABELS[rt]);
     if (feed.format === "suricata" && feed.modes?.suricata?.mode !== "drop") active.push("Suricata");
     parts.push(active.join(", ") || "No effective rules");
@@ -331,7 +333,7 @@ function CreateBundlePanel({ go }: Readonly<{ go: Go }>) {
       <Field label="Name">
         <input value={name} maxLength={128} onChange={(e) => setName(e.target.value)} placeholder="My block bundle" />
       </Field>
-      <Field label="Purpose" help="What the bundle is for. Block and allow bundles decide names in profiles. Reference bundles warn when a list blocks what should work. Lookup scope bundles say which names a lookup provider is asked about. IDS bundles make a rules file for a firewall.">
+      <Field label="Purpose" help="What the bundle is for. Block and allow bundles decide names in profiles. Reference bundles warn when a list blocks what should work. Lookup scope bundles say which names a lookup provider is asked about. IDS bundles make a rules file for a firewall. Ignore bundles hold what block bundles leave out of the feeds of providers.">
         <Choice
           label="Purpose"
           value={purpose}
@@ -344,16 +346,7 @@ function CreateBundlePanel({ go }: Readonly<{ go: Go }>) {
 }
 
 function asBundlePurposeFilter(value: string | undefined): "" | BundlePurpose {
-  if (
-    value === "block" ||
-    value === "allow" ||
-    value === "reference" ||
-    value === "lookup_scope" ||
-    value === "ids"
-  ) {
-    return value;
-  }
-  return "";
+  return PURPOSE_OPTIONS.find((o) => o.value === value)?.value ?? "";
 }
 
 export function LiveBundlesPage({
@@ -418,9 +411,10 @@ export function LiveBundlesPage({
     >
       {visible.map((b) => {
         const id = b.id ?? "";
-        const st = statuses.get(id);
+        // An ignore bundle is never built.
+        const st = b.purpose === "ignore" ? undefined : statuses.get(id);
         const badge = bundleBuildBadge(st);
-        const unread = statusesQuery.isPending ? <Loading layout="text">Loading bundle status…</Loading> : "—";
+        const unread = statusesQuery.isPending && b.purpose !== "ignore" ? <Loading layout="text">Loading bundle status…</Loading> : "—";
         return (
           <ListRow
             key={id}
@@ -436,7 +430,7 @@ export function LiveBundlesPage({
           >
             <td className="col-secondary">{BUNDLE_PURPOSE[b.purpose ?? "block"]?.label ?? escapeControl(b.purpose ?? "block")}</td>
             <td>
-              {!st && statusesQuery.isPending ? unread : <State tone={badge.tone}>{badge.label}</State>}
+              {st ? <State tone={badge.tone}>{badge.label}</State> : unread}
             </td>
             <td className="col-secondary">
               {st ? fmt(compiledTotalSum(st.compiled_totals)) : unread}
@@ -717,6 +711,8 @@ interface BundleSettingsDraft {
   name?: string;
   hotMaxMib?: string;
   patternBudget?: string;
+  /** Null follows Picket's default. */
+  ignore?: NonNullable<BundleDef["ignore"]> | null;
   feeds?: BundleFeed[];
   rememberedMembers: Record<string, BundleFeed>;
 }
@@ -796,7 +792,7 @@ function BundleMemberRow({
   const sources = useEntities("feed-providers").data;
   const availableTypes = availableFeedRuleTypes(feed, purpose, formats);
   const effectiveTypes = effectiveMemberRuleTypes(feed, member, purpose, formats);
-  const emptyEffective = purpose !== "ids" && effectiveTypes.length === 0;
+  const emptyEffective = purpose !== "ids" && purpose !== "ignore" && effectiveTypes.length === 0;
   const meta = purpose === "ids" ? memberRuleTypesSummary(feed, member, purpose, formats) : feedFormatLabel(feed.format);
 
   return (
@@ -877,6 +873,11 @@ function SwitchedOffRow({ name, onSwitchOn }: Readonly<{ name: string; onSwitchO
   );
 }
 
+/** The ignore setting as the form shows it. */
+function draftIgnore(draft: BundleSettingsDraft | null, base: BundleDef) {
+  return draft?.ignore === undefined ? base.ignore : draft.ignore;
+}
+
 /** What the button that saves says, where it isn't the usual. */
 function submitLabel(isCopy: boolean, needsReview: boolean): string | undefined {
   if (isCopy) return "Create bundle";
@@ -884,12 +885,13 @@ function submitLabel(isCopy: boolean, needsReview: boolean): string | undefined 
 }
 
 /** What a bundle sets. All else is its own state, such as its revision or the trial it came from. */
-function bundleSettings({ description, purpose, feeds, hot_max_mib, max_shard_keys, pattern_budget_mib }: BundleDef): BundleDef {
-  return { description, purpose, feeds, hot_max_mib, max_shard_keys, pattern_budget_mib };
+function bundleSettings({ description, purpose, feeds, hot_max_mib, ignore, max_shard_keys, pattern_budget_mib }: BundleDef): BundleDef {
+  return { description, purpose, feeds, hot_max_mib, ignore, max_shard_keys, pattern_budget_mib };
 }
 
 function BundleSettingsPanel({
   bundle,
+  bundles,
   feeds,
   formats,
   feedsError,
@@ -901,13 +903,14 @@ function BundleSettingsPanel({
   go,
 }: Readonly<{
   bundle: BundleDef & { id: string };
+  bundles: readonly BundleDef[];
   feeds: readonly FeedDef[];
   formats?: readonly FormatInfo[];
   feedsError: unknown;
   feedsPending: boolean;
   onRetryFeeds: () => void;
   /** The bundle is a copy that isn't saved yet. */
-  copy?: { bundles: readonly BundleDef[]; cancel: () => void };
+  copy?: { cancel: () => void };
   duplicateProblem?: string;
   onDuplicate?: () => void;
   go: Go;
@@ -928,6 +931,7 @@ function BundleSettingsPanel({
   const name = draft?.name ?? base.name ?? "";
   const patternBudget = draft?.patternBudget ?? String(base.pattern_budget_mib ?? "");
   const hotMaxMib = draft?.hotMaxMib ?? (base.hot_max_mib == null ? "" : String(base.hot_max_mib));
+  const ignore = draftIgnore(draft, base);
   const currentFeeds = draft?.feeds ?? savedFeeds;
 
   const externallyChanged = Boolean(
@@ -938,10 +942,11 @@ function BundleSettingsPanel({
     (name.trim() !== (base.name ?? "").trim() ||
       patternBudget !== String(base.pattern_budget_mib ?? "") ||
       hotMaxMib !== (base.hot_max_mib == null ? "" : String(base.hot_max_mib)) ||
+      !sameIgnore(ignore, base.ignore) ||
       !sameBundleFeeds(currentFeeds, savedFeeds));
 
   const compatibleFeeds = feeds.filter(
-    (f): f is CompatibleFeed => Boolean(f.id && bundleAcceptsFormat(bundle.purpose, f.format ?? "adblock")),
+    (f): f is CompatibleFeed => Boolean(f.id && bundleAcceptsFeed(bundle.purpose, f)),
   );
   const members = new Map(currentFeeds.map((member) => [member.feed, member]));
   const selected = compatibleFeeds.flatMap((feed) => {
@@ -1044,6 +1049,7 @@ function BundleSettingsPanel({
       name: name.trim(),
       ...(parsedBudget !== undefined ? { pattern_budget_mib: parsedBudget } : {}),
       ...(supportsMemoryCap ? { hot_max_mib: safeCap } : {}),
+      ...(ignore === undefined ? {} : { ignore }),
       feeds: currentFeeds,
       picket_off: picketOff(base, currentFeeds),
     };
@@ -1058,7 +1064,7 @@ function BundleSettingsPanel({
     return { saveBase, body, reviewed, review: broad.reviewOf(reviewed) };
   }
 
-  async function createCopy(bundles: readonly BundleDef[]) {
+  async function createCopy() {
     const body = { ...bundleSettings(buildDraftBody()), id: bundle.id, name: name.trim() };
     const nameProblem = copyNameProblem("bundle", name, bundles);
     if (nameProblem) throw new Error(nameProblem);
@@ -1074,7 +1080,7 @@ function BundleSettingsPanel({
   async function saveWithBase(reviewedConflict: BundleConflictState | null) {
     setSaveError("");
     validateDraft();
-    if (copy) return createCopy(copy.bundles);
+    if (copy) return createCopy();
     const { saveBase: effectiveBase, body, reviewed, review } = composeSave(reviewedConflict);
     try {
       await saveBundle.mutateAsync({
@@ -1236,7 +1242,15 @@ function BundleSettingsPanel({
               </small>
             </label>
           )}
-          {bundle.purpose !== "ids" && (
+          {supportsMemoryCap && (
+            <IgnoreBundleField
+              value={ignore}
+              bundles={bundles}
+              edited={!copy && !sameIgnore(ignore, base.ignore)}
+              onChange={(next) => patchDraft((d) => ({ ...d, ignore: next }))}
+            />
+          )}
+          {bundle.purpose !== "ids" && bundle.purpose !== "ignore" && (
             <SettingsGroup title="Pattern budget" icon={Gauge}>
               <div className="field">
                 <SettingInput
@@ -1409,6 +1423,65 @@ function PatternNotice({
   );
 }
 
+function MemberFeedsSection({
+  bundle,
+  feeds,
+  formats,
+  go,
+}: Readonly<{ bundle: BundleDef; feeds: readonly FeedDef[]; formats?: readonly FormatInfo[]; go: Go }>) {
+  const members = (bundle.feeds ?? []).filter((m): m is typeof m & { feed: string } => Boolean(m.feed));
+  const { items, pager } = useListPage(members, "feeds");
+  return (
+    <Section title="Member feeds">
+      {members.length === 0 && <p className="muted">No feeds assigned.</p>}
+      {items.map((member) => {
+        const feed = feeds.find((f) => f.id === member.feed);
+        return (
+          <LinkRow
+            key={member.feed}
+            go={go}
+            page="feeds"
+            id={member.feed}
+            label={escapeControl(feed?.name || member.feed)}
+            meta={memberRuleTypesSummary(feed, member, bundle.purpose, formats)}
+          />
+        );
+      })}
+      {pager}
+    </Section>
+  );
+}
+
+/** An ignore bundle is never built, so it has no status, versions or checks. */
+function IgnoreBundleOverview({
+  bundle,
+  bundles,
+  feeds,
+  go,
+}: Readonly<{ bundle: BundleDef & { id: string }; bundles: readonly BundleDef[]; feeds: readonly FeedDef[]; go: Go }>) {
+  const users = ignoringBundles(bundle.id, bundles).filter((b): b is BundleDef & { id: string } => Boolean(b.id));
+  const { items, pager } = useListPage(users, "bundles");
+  return (
+    <>
+      <Identity icon={<Layers size={22} />} title={escapeControl(bundle.name || bundle.id)}>
+        {bundlePurpose(bundle.purpose)} bundle
+      </Identity>
+      <Section title="Bundle details">
+        <FactList rows={[{ label: "ID", value: escapeControl(bundle.id) }]} />
+      </Section>
+      <MemberFeedsSection bundle={bundle} feeds={feeds} go={go} />
+      <Section title="Block bundles that use it">
+        {users.length === 0 && <p className="muted">No block bundle uses it.</p>}
+        {items.map((b) => (
+          <LinkRow key={b.id} go={go} page="bundles" id={b.id} label={escapeControl(b.name || b.id)} meta="Block bundle" />
+        ))}
+        {pager}
+      </Section>
+      <BundleAlerts bundleId={bundle.id} go={go} />
+    </>
+  );
+}
+
 function BundleOverviewTab({
   bundle,
   detail,
@@ -1442,17 +1515,10 @@ function BundleOverviewTab({
   const dryRunInfo = detail?.dry_run ? formatDryRunSummary(detail.dry_run) : null;
   const behindFeeds = effectiveStatus?.behind_feeds ?? [];
   const earlierParserFeeds = effectiveStatus?.earlier_parser_feeds ?? [];
-  const memberFeeds = (bundle.feeds ?? [])
-    .filter((m): m is typeof m & { feed: string } => Boolean(m.feed))
-    .map((m) => ({
-      member: m,
-      feed: feeds.find((f) => f.id === m.feed),
-    }));
   const trialingProfiles = profiles.filter((p): p is ProfileDef & { id: string } =>
     Boolean(p.id && (p.trial_bundles ?? []).includes(bundle.id)),
   );
   const refSummary = isReference ? (refFindingsQuery.data ?? []).find((r) => r.bundle === bundle.id) : undefined;
-  const memberPage = useListPage(memberFeeds, "feeds");
   const checkedPage = useListPage(refSummary?.checked_feeds ?? [], "feeds");
   const showLastBuildError = Boolean(effectiveStatus?.error) && build.progress?.state !== "failed";
   const showSuricataLink = bundle.purpose === "ids" || Boolean(effectiveStatus?.rules_file);
@@ -1595,23 +1661,7 @@ function BundleOverviewTab({
         />
       )}
 
-      <Section title="Member feeds">
-        {memberFeeds.length === 0 ? (
-          <p className="muted">No feeds assigned.</p>
-        ) : (
-          memberPage.items.map(({ member, feed }) => (
-            <LinkRow
-              key={member.feed}
-              go={go}
-              page="feeds"
-              id={member.feed}
-              label={escapeControl(feed?.name || member.feed)}
-              meta={memberRuleTypesSummary(feed, member, bundle.purpose, formats)}
-            />
-          ))
-        )}
-        {memberPage.pager}
-      </Section>
+      <MemberFeedsSection bundle={bundle} feeds={feeds} formats={formats} go={go} />
 
       {refSummary && (
         <Section title="Feeds checked against this reference">
@@ -1691,7 +1741,8 @@ export function LiveBundleInspector({
             feedsError={feedsQuery.error}
             feedsPending={feedsQuery.isPending}
             onRetryFeeds={() => void feedsQuery.refetch()}
-            copy={{ bundles, cancel: close }}
+            bundles={bundles}
+            copy={{ cancel: close }}
             go={go}
           />
         )}
@@ -1724,10 +1775,13 @@ export function LiveBundleInspector({
       );
     }
 
+    const ignores = bundle.purpose === "ignore";
     const items: PanelItem[] = [
       {
         label: "Overview",
-        content: (
+        content: ignores ? (
+          <IgnoreBundleOverview bundle={bundle} bundles={bundles} feeds={feedsQuery.data ?? []} go={go} />
+        ) : (
           <BundleOverviewTab
             bundle={bundle}
             detail={detail}
@@ -1742,19 +1796,19 @@ export function LiveBundleInspector({
           />
         ),
       },
-      ...(bundle.purpose === "ids"
+      ...(bundle.purpose === "ids" || ignores
         ? []
         : [{ label: "Safety" as const, content: <BundleSafetyTab bundleId={bundle.id} detail={detail} error={detailQuery.error} onRetry={() => void detailQuery.refetch()} go={go} /> }]),
-      {
-        label: "History",
-        content: <BundleVersionsPanel bundleId={bundle.id} purpose={bundle.purpose} status={detail ?? status} />,
-      },
+      ...(ignores
+        ? []
+        : [{ label: "History" as const, content: <BundleVersionsPanel bundleId={bundle.id} purpose={bundle.purpose} status={detail ?? status} /> }]),
       {
         label: "Settings",
         content: (
           <BundleSettingsPanel
             key={bundle.id}
             bundle={bundle}
+            bundles={bundles}
             feeds={feedsQuery.data ?? []}
             formats={formatsQuery.data}
             feedsError={feedsQuery.error}

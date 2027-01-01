@@ -10,6 +10,7 @@ import { outcomeName } from "../src/features/check/preview";
 import { ActionHint, PanelAction, QuickActions, UnavailableAction } from "./actions";
 import { Choice, DeviceLabel, FactList, ProfileList, Section, ProfileLabel, decisionTone, withUniqueKeys } from "./shared";
 import type { DetailProps } from "./inventory";
+import { IgnoreRule } from "./ignore-rule";
 import { RuleComment } from "./rule-comment";
 import { lookupId, names, MAX_ALLOW_HOURS, type Log } from "./model";
 
@@ -459,7 +460,7 @@ function applyPermanentRule(params: {
   if (hasRule(latest, feedId, line)) {
     throw new Error(`This rule is already in ${current.feed.name}.`);
   }
-const warnings = demo.addRule(feedId, withComment(line, comment));
+  const warnings = demo.addRule(feedId, withComment(line, comment));
   changed([`Rule added to ${current.feed.name}`, ...warnings].join(". "), warnings.length > 0);
 }
 
@@ -563,11 +564,14 @@ export function QueryActions({ log, ctx }: Readonly<{ log: Log; ctx: DetailProps
   const profile = data.profiles.find((p) => p.id === log.profile);
   const name = log.qname.replace(/\.$/, "");
   const action = queryRuleAction(log.decision);
+  const listed = log.decision === "block" ? data.listed[log.qname] : undefined;
+  const decided = listed?.bundle === (log.reason as { bundle?: string } | null)?.bundle ? listed : undefined;
   return (
     <>
       <QuickActions>
         {log.decision === "block" && <TemporaryAllow log={log} ctx={ctx} />}
         {action && <PermanentRule ctx={ctx} action={action} name={name} log={log} />}
+        {decided && <IgnoreRule ctx={ctx} feed={decided.feed} rule={decided.rule} bundle={decided.bundle} name={name} />}
         {profile && (
           <CheckLists checking={checking} toggle={() => setChecking(!checking)} />
         )}

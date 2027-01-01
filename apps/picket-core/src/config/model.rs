@@ -1295,6 +1295,9 @@ pub enum BundlePurpose {
     /// A Suricata rules file for a firewall's IDS (`/lists/<bundle>.rules`); compiles nothing,
     /// so it never blocks or allows. Core only.
     Ids,
+    /// Names, addresses and ranges whose block rules the block bundles that use it leave out of their feeds from a
+    /// provider. It never allows or blocks. Core only.
+    Ignore,
 }
 
 impl BundlePurpose {
@@ -1305,6 +1308,7 @@ impl BundlePurpose {
             Self::LookupScope => "lookup_scope",
             Self::Reference => "reference",
             Self::Ids => "ids",
+            Self::Ignore => "ignore",
         }
     }
 }
@@ -1350,6 +1354,14 @@ pub struct BundleFeed {
     pub tier: Option<Tier>,
 }
 
+/// The ignore bundle that a block bundle names itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IgnoreChoice {
+    /// The bundle's id; null = none: every rule counts.
+    pub bundle: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct BundleDef {
@@ -1380,6 +1392,11 @@ pub struct BundleDef {
     /// Pattern matching budget including cache reserve, in MiB. Independent of gateway memory limits.
     #[schemars(range(min = 1, max = 1024))]
     pub pattern_budget_mib: u32,
+    /// Block bundles only: the bundle of purpose `ignore` whose entries this one leaves out of its feeds from a
+    /// provider. Left out or null = Picket's default, the bundle `ignore-common`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-picket" = {"applies_when": {"purpose": ["block"]}}))]
+    pub ignore: Option<IgnoreChoice>,
     /// System bundles can be edited but not deleted (read-only).
     pub system: bool,
     /// The profile whose feed trial created this bundle, otherwise null (read-only). Stop and
@@ -1411,11 +1428,29 @@ impl Default for BundleDef {
             max_shard_keys: 1_000_000,
             hot_max_mib: None,
             pattern_budget_mib: 224,
+            ignore: None,
             system: false,
             trial_profile: None,
             trial_start_revision: None,
             revision: None,
         }
+    }
+}
+
+impl Model {
+    /// The ignore bundle of block bundle `def`. `None`: it has none.
+    pub fn ignore_bundle(&self, def: &BundleDef) -> Option<&BundleDef> {
+        if def.purpose != BundlePurpose::Block {
+            return None;
+        }
+        let id = match &def.ignore {
+            Some(choice) => choice.bundle.as_deref()?,
+            None => super::system::DEFAULT_IGNORE_BUNDLE,
+        };
+        // An admin's own bundle can have the default's id.
+        self.bundles
+            .get(id)
+            .filter(|b| b.purpose == BundlePurpose::Ignore)
     }
 }
 

@@ -25,13 +25,14 @@ import {
 } from "lucide-react";
 import { encryptedDns, dotName } from "../src/features/network/edge-dns";
 import { feedCategories, usesReference } from "./safety";
-import { acceptsFeed, formatNames, formatOptions, exampleRule, importedSource, parseList, downloadList } from "./feed-files";
+import { acceptsMember, formatNames, formatOptions, exampleRule, importedSource, parseList, downloadList } from "./feed-files";
 import { slugFromName } from "../src/lib/ids";
-import type { BundleFeed, Category, FeedFormat, BundlePurpose } from "../src/api/schema";
+import type { BundleDef, BundleFeed, Category, FeedFormat, BundlePurpose } from "../src/api/schema";
 import { useContext, useEffect, useId, useState, type ComponentProps, type ReactNode } from "react";
 import { Combobox } from "@base-ui/react/combobox";
 import { Dialog } from "@base-ui/react/dialog";
-import { picketOff } from "../src/features/bundles/picket";
+import { picketOff, sameIgnore } from "../src/features/bundles/picket";
+import { IgnoreBundleField } from "./ignore-setting";
 import { COLOURS, NEW_PROFILE_BUNDLES, nextColour, trialChoices, valuesOf, type ProfileColour } from "../src/features/profiles/model";
 import { PROFILE_COLOUR, QUERY_LOG } from "../src/lib/terms";
 import {
@@ -770,6 +771,7 @@ export function NewBundle({ ctx, cancel }: Readonly<{ ctx: DetailProps; cancel: 
     purpose: copy?.purpose ?? "block",
     feeds: copy?.feeds,
     hot_max_mib: copy?.hot_max_mib,
+    ignore: copy?.ignore,
   };
   return <Membership ctx={ctx} cancelNew={cancel} record={{ page: "bundles", item }} />;
 }
@@ -1122,6 +1124,9 @@ function BundleMembersSection({
   cap,
   initialCap,
   setCap,
+  ignore,
+  savedIgnore,
+  setIgnore,
   current,
   setSource,
   sourceFeed,
@@ -1141,6 +1146,9 @@ function BundleMembersSection({
   cap: string;
   initialCap: string;
   setCap: (v: string) => void;
+  ignore: BundleDef["ignore"];
+  savedIgnore: BundleDef["ignore"];
+  setIgnore: (v: BundleDef["ignore"]) => void;
   current?: BundleFeed;
   setSource: (v: string) => void;
   sourceFeed?: Feed;
@@ -1156,7 +1164,7 @@ function BundleMembersSection({
           title="Source feeds"
           edited={bundlesChanged}
           options={data.feeds
-            .filter((f) => acceptsFeed(purpose, f.format))
+            .filter((f) => acceptsMember(purpose, f))
             .map((o) => ({
               id: o.id,
               name: o.name,
@@ -1173,9 +1181,17 @@ function BundleMembersSection({
         {purpose === "reference" && (
           <p>These lists flag potential mistakes in block feeds. They never allow a domain on their own.</p>
         )}
+        {purpose === "ignore" && (
+          <p>Block bundles leave rules for what these lists name out of the feeds that come from a provider.</p>
+        )}
         {purpose === "ids" && <p>Each feed’s rule handling determines which Suricata signatures are published.</p>}
       </Section>
-      {purpose !== "ids" && (edgeBundle || current) && (
+      {purpose === "block" && (
+        <div className="section">
+          <IgnoreBundleField value={ignore} bundles={data.bundles} edited={!cancelNew && !sameIgnore(ignore, savedIgnore)} onChange={setIgnore} />
+        </div>
+      )}
+      {purpose !== "ids" && purpose !== "ignore" && (edgeBundle || current) && (
         <SettingsGroup title="Advanced" icon={icons.settings}>
           {edgeBundle && (
             <div className="field">
@@ -1472,7 +1488,7 @@ function ProfileBundlesSection({
   );
 }
 
-type MembershipBundle = Pick<Bundle, "id" | "name" | "purpose" | "feeds" | "hot_max_mib" | "picket" | "picket_off">;
+type MembershipBundle = Pick<Bundle, "id" | "name" | "purpose" | "feeds" | "hot_max_mib" | "ignore" | "picket" | "picket_off">;
 
 function computeMembershipState(params: {
   profile?: Profile;
@@ -1648,6 +1664,7 @@ function MembershipIdentityCard({
               { value: "reference", label: "Reference" },
               { value: "lookup_scope", label: "Lookup scope" },
               { value: "ids", label: "IDS" },
+              { value: "ignore", label: "Ignore" },
             ]}
           />
         </div>
@@ -1676,6 +1693,7 @@ function Membership({
   const initialCap = String(bundle?.hot_max_mib ?? "");
   const capId = useId();
   const [cap, setCap] = useState(initialCap);
+  const [ignore, setIgnore] = useState(bundle?.ignore);
   const [source, setSource] = useState("");
   const [options, setOptions] = useState<Record<string, BundleFeed>>({});
   const [zones, setZones] = useState(profile?.forward_zones ?? []);
@@ -1724,7 +1742,8 @@ function Membership({
     rulesDirty: rules.dirty, overridesCount: rules.v.$overrides.length,
     cancelNew, hasCopyFrom: !!ctx.copyFrom, overridesOnly: ctx.overridesOnly,
   });
-  const { dnsName, renaming, identityChanged, bundlesChanged, routingChanged, dirty, showOverrides, filtered, overrideCount } = state;
+  const { dnsName, renaming, identityChanged, bundlesChanged, routingChanged, showOverrides, filtered, overrideCount } = state;
+  const dirty = state.dirty || !sameIgnore(ignore, bundle?.ignore);
   function saveProfile() {
     if (trials.some((t) => !eligible.includes(t))) {
       throw new Error("A trial bundle is in use by a before-answer lookup. Change the trial or provider scope first.");
@@ -1754,7 +1773,7 @@ function Membership({
   }
   function saveBundle() {
     const limit = cap ? Number(cap) : null;
-    const extra = { hot_max_mib: limit, feeds: members, picket_off: picketOff(bundle ?? {}, members) };
+    const extra = { hot_max_mib: limit, ...(purpose === "block" ? { ignore } : {}), feeds: members, picket_off: picketOff(bundle ?? {}, members) };
     if (members.some((m) => m.rule_types?.length === 0)) throw new Error("Choose at least one rule type for each source feed.");
     if (cancelNew) {
       demo.createBundle({ id, name: name.trim(), purpose, ...extra });
@@ -1788,6 +1807,7 @@ function Membership({
           setUpstream(originalUpstream);
           setZones(profile?.forward_zones ?? []);
           setCap(initialCap);
+          setIgnore(bundle?.ignore);
           setOptions({});
           setBefore(savedBefore);
           setAfter(savedAfter);
@@ -1860,6 +1880,9 @@ function Membership({
           cap={cap}
           initialCap={initialCap}
           setCap={setCap}
+          ignore={ignore}
+          savedIgnore={bundle?.ignore}
+          setIgnore={setIgnore}
           current={current}
           setSource={setSource}
           sourceFeed={sourceFeed}

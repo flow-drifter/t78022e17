@@ -454,13 +454,14 @@ pub fn edge_bundles(model: &Model) -> BTreeSet<String> {
             bundles.extend(lp.settings.scope.exclude_bundles.iter().cloned());
         }
     }
-    bundles.retain(|b| {
-        model
-            .bundles
-            .get(b)
-            .is_some_and(|d| d.purpose != crate::config::model::BundlePurpose::Reference)
-    });
+    bundles.retain(|b| model.bundles.get(b).is_some_and(|d| !core_only(d.purpose)));
     bundles
+}
+
+/// True for a bundle that no edge gets. An edge refuses a config with a purpose it doesn't know.
+fn core_only(purpose: crate::config::model::BundlePurpose) -> bool {
+    use crate::config::model::BundlePurpose;
+    matches!(purpose, BundlePurpose::Reference | BundlePurpose::Ignore)
 }
 
 /// Block bundles attached as trials on any profile. Delivered to edges only when built and
@@ -715,12 +716,12 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
             }
         }
     }
-    // Bundle heads: allow, block and scope bundles only; warn bundles never reach an edge.
+    // Bundle heads: allow, block and scope bundles only; warn and ignore bundles never reach an edge.
     let mut missing_heads = Vec::new();
     let mut heads = BTreeMap::new();
     for b in &bundles {
         let Some(def) = model.bundles.get(b) else { continue };
-        if def.purpose == crate::config::model::BundlePurpose::Reference {
+        if core_only(def.purpose) {
             continue;
         }
         match state.bundle_heads.get(b) {
@@ -1626,6 +1627,35 @@ mod tests {
         );
         s.lookup_modules = Some(vec!["fixture".into(), "http_json".into(), "dns".into()]);
         assert!(render(&m, "e-01", &s).is_ok());
+    }
+
+    /// An edge of an earlier release refuses a config with a purpose it doesn't know. An ignore bundle changes
+    /// nothing of a config, even if something names it that a save would refuse.
+    #[test]
+    fn no_edge_hears_of_an_ignore_bundle() {
+        let id = system::DEFAULT_IGNORE_BUNDLE;
+        let (mut m, mut s) = (model(), state());
+        let before = render(&m, "e-01", &s).unwrap();
+        let ignores = BundleDef {
+            id: id.into(),
+            name: id.into(),
+            purpose: BundlePurpose::Ignore,
+            ..Default::default()
+        };
+        m.bundles.insert(id.into(), ignores);
+        m.bundles.get_mut("block-common").unwrap().ignore = Some(IgnoreChoice {
+            bundle: Some(id.into()),
+        });
+        s.bundle_heads.insert(id.into(), "ab".repeat(32));
+        let now = render(&m, "e-01", &s).unwrap();
+        assert_eq!(now.config_bytes, before.config_bytes);
+        assert_eq!(now.manifest, before.manifest);
+        let p = m.profiles.get_mut("adults").unwrap();
+        p.trial_bundles = vec![id.into()];
+        p.edge.block.push(id.into());
+        let now = render(&m, "e-01", &s).unwrap();
+        assert!(!now.manifest.bundles.contains_key(id));
+        assert!(!now.missing_heads.iter().any(|b| b == id));
     }
 
     /// #11: a `dns` provider whose servers name a shared upstream group goes to the edge with the

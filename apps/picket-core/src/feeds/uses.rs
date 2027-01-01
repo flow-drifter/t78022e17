@@ -31,6 +31,8 @@ pub struct FeedUses {
     /// Lookup providers that leave out a bundle that holds the feed: a name it matches is not
     /// looked up there, also where it is in a bundle of `sent_to`.
     pub kept_from: Vec<ProviderUse>,
+    /// Block bundles that leave out of their feeds from a provider what the feed lists.
+    pub ignored_in: Vec<String>,
     /// The other bundles that hold the feed: reference data, rules files, and those no profile uses
     /// or that take none of its rules.
     pub other_bundles: Vec<String>,
@@ -120,7 +122,12 @@ pub fn of(m: &Model, def: &FeedDef, open: &TypeCounts) -> FeedUses {
         });
         uses.filter(|u| !u.bundles.is_empty()).collect()
     };
+    let ignores = m.bundles.values().filter(|b| {
+        let ignored = m.ignore_bundle(b).into_iter().flat_map(|i| &i.feeds);
+        ignored.map(|f| &f.feed).any(|f| *f == def.id)
+    });
     let mut out = FeedUses {
+        ignored_in: ignores.map(|b| b.id.clone()).collect(),
         blocks: by_profile(&acting, |p| &p.edge.block),
         trials: by_profile(&compiled, |p| &p.trial_bundles),
         allows: by_profile(&acting, |p| &p.edge.allow),

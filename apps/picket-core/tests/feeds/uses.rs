@@ -83,11 +83,12 @@ async fn a_feeds_uses_are_listed_by_effect() {
                 {"provider": "only", "profiles": ["adults", "kids"], "bundles": ["scope"]},
                 {"provider": "open", "profiles": ["kids"], "bundles": ["scope"]}],
             "kept_from": [{"provider": "only", "profiles": ["kids"], "bundles": ["skips"]}],
+            "ignored_in": [],
             "other_bundles": ["addresses", "browsers", "no-names", "unused"],
         })
     );
 
-    let none = json!({"blocks": [], "trials": [], "allows": [], "sent_to": [], "kept_from": [], "other_bundles": []});
+    let none = json!({"blocks": [], "trials": [], "allows": [], "sent_to": [], "kept_from": [], "ignored_in": [], "other_bundles": []});
     assert_eq!(get(&c, "/feeds/idle/uses").await.1, none);
     // A hosts list has no address rules, which is all this bundle takes of it.
     let mut held = none;

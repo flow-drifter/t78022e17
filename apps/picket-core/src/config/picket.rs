@@ -507,8 +507,11 @@ pub fn settle(
             tracing::warn!(feed = %l.feed, list = %l.name, "a feed of your own has the id of one of Picket's lists, so this install goes without that list; delete the feed or make it again with another id");
         }
     }
-    for (id, ..) in system::SYSTEM_BUNDLES {
-        let Some(b) = m.bundles.get(*id) else { continue };
+    for (id, purpose, _) in system::SYSTEM_BUNDLES {
+        // One of another purpose is the admin's, from before the id was Picket's.
+        let Some(b) = m.bundles.get(*id).filter(|b| b.purpose == *purpose) else {
+            continue;
+        };
         let next = with_entries(&m, b);
         if next != *b {
             store::write_bundle(tx, &next)?;
@@ -944,6 +947,58 @@ mod tests {
             .unwrap();
         let taken = json!({"id": "picket--block", "name": "Again"});
         assert!(i.save(EntityKind::Feed, Op::Create(taken)).is_err());
+    }
+
+    /// A bundle or a feed of the admin's that has an id of the ignores already stays what it is, and what the
+    /// feed blocks isn't ignored.
+    #[test]
+    fn what_has_the_ids_of_the_ignores_stays_the_admin_s() {
+        let (bundle, feed) = (system::DEFAULT_IGNORE_BUNDLE, system::IGNORE_FEED);
+        let before = "DELETE FROM bundle_feeds WHERE bundle_id = 'ignore-common';
+             DELETE FROM bundles WHERE id = 'ignore-common';";
+        let mut i = install();
+        i.c.execute_batch(before).unwrap();
+        i.file(feed, Some("||mine.example^\n"));
+        i.start();
+        i.start();
+        assert_eq!(i.bundle(bundle), (vec![], vec![], vec![feed.to_string()]));
+        assert_eq!(i.file(feed, None), "||mine.example^\n");
+
+        let mut i = install();
+        i.c.execute_batch(before).unwrap();
+        let tx = i.c.transaction().unwrap();
+        let own = BundleDef {
+            id: bundle.into(),
+            name: "Mine".into(),
+            ..BundleDef::default()
+        };
+        store::write_bundle(&tx, &own).unwrap();
+        tx.commit().unwrap();
+        i.start();
+        let m = i.model();
+        assert_eq!(m.bundles[bundle], own);
+        assert_eq!(m.ignore_bundle(&m.bundles["block-common"]), None);
+        let edit = json!({"id": bundle, "name": "Still mine"});
+        i.save(EntityKind::Bundle, Op::Update(bundle.into(), edit))
+            .unwrap();
+        i.save(EntityKind::Bundle, Op::Delete(bundle.into())).unwrap();
+        // The next start makes Picket's. The feed was there before it, so the admin switches it on.
+        i.start();
+        assert_eq!(i.bundle(bundle), (vec![], vec![], vec![feed.to_string()]));
+
+        // A provider's list with the feed's id is no ignore list, and can still be deleted.
+        let mut i = install();
+        i.c.execute_batch(before).unwrap();
+        i.c.execute_batch(
+            "DELETE FROM manual_files WHERE feed_id = 'manual-ignore';
+             UPDATE feeds SET provider_id = 'lists', file = 'bad.txt' WHERE id = 'manual-ignore';",
+        )
+        .unwrap();
+        i.start();
+        assert_eq!(i.bundle(bundle), (vec![], vec![], vec![feed.to_string()]));
+        assert!(!i.model().feeds[feed].system);
+        let file = "SELECT count(*) FROM manual_files WHERE feed_id = 'manual-ignore'";
+        assert_eq!(i.c.query_row(file, [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     }
 
     /// A rule of the list that allows, new to this install, against the admin's blocks.

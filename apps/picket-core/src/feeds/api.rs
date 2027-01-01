@@ -3166,7 +3166,6 @@ fn validate_apply_removals(
     remove: &[String],
     issues: &mut Vec<crate::config::validate::Issue>,
 ) -> Vec<String> {
-    use crate::config::model::EntityKind;
     let mut remove_ids = Vec::new();
     let mut remove_set = std::collections::BTreeSet::new();
     for (i, fid) in remove.iter().enumerate() {
@@ -3186,7 +3185,7 @@ fn validate_apply_removals(
                 "wrong_provider",
                 format!("feed {fid:?} does not belong to provider {pid:?}"),
             )),
-            Some(f) if f.system || crate::config::system::is_system(EntityKind::Feed, fid) => {
+            Some(f) if f.system => {
                 issues.push(provider_apply_issue(
                     pid,
                     &format!("remove[{i}]"),

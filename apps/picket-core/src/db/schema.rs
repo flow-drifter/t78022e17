@@ -288,6 +288,7 @@ pub struct Schema {
 /// Version 122: what Picket gives by default is kept apart from the admin's own (`config::picket`): its lists
 /// (`feeds.picket`), its entries of bundles (`bundle_feeds.picket`) and what is switched off of them
 /// (`picket_off`). A profile's upstream group is set in its intent or inherited.
+/// A block bundle may name its ignore bundle (`bundles.ignore_set`, `ignore_bundle`).
 /// Also a provider whose checks read its preset's backup (`feed_provider_state.backup_since`, `first_error`,
 /// `first_tried_at`).
 pub const CORE: Schema = Schema {
@@ -316,15 +317,22 @@ pub const CORE: Schema = Schema {
         Step {
             version: 121,
             sql: include_str!("upgrades/core-121.sql"),
-            tables: &[Table {
-                name: "feed_provider_state",
-                set: &[
-                    ("backup_since", "NULL"),
-                    ("first_error", "NULL"),
-                    ("first_tried_at", "NULL"),
-                ],
-                dropped: &[],
-            }],
+            tables: &[
+                Table {
+                    name: "feed_provider_state",
+                    set: &[
+                        ("backup_since", "NULL"),
+                        ("first_error", "NULL"),
+                        ("first_tried_at", "NULL"),
+                    ],
+                    dropped: &[],
+                },
+                Table {
+                    name: "bundles",
+                    set: &[("ignore_bundle", "NULL")],
+                    dropped: &[],
+                },
+            ],
             dropped: &[],
             data: super::upgrades::core_121::defaults_stay_as_they_are,
         },
@@ -991,6 +999,8 @@ CREATE TABLE manual_files (
 -- incarnation: drawn when the row is created and kept while it is edited, so a build tells a
 -- bundle deleted and created again with its id from the one it read (#168). trial_profile: the
 -- profile whose feed trial created the bundle. Keep its initial revision until the trial ends.
+-- ignore_set: a block bundle names its ignore bundle itself (ignore_bundle, NULL for none), and doesn't follow
+-- Picket's default.
 CREATE TABLE bundles (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -1002,7 +1012,9 @@ CREATE TABLE bundles (
     description TEXT NOT NULL DEFAULT '',
     incarnation INTEGER NOT NULL DEFAULT (random()),
     trial_profile TEXT,
-    trial_start_revision BLOB
+    trial_start_revision BLOB,
+    ignore_set INTEGER NOT NULL DEFAULT 0,
+    ignore_bundle TEXT
 ) STRICT;
 
 -- position keeps the bundle definition's feed order. picket: the entry is one of Picket's defaults, which a

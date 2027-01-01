@@ -178,6 +178,7 @@ describe("duplicating a bundle", () => {
       description: "For the children",
       feeds: [{ feed: "manual", tier: "hot" }, { feed: "ads", rule_types: ["dns"] }],
       hot_max_mib: 64,
+      ignore: { bundle: null },
       max_shard_keys: 5000,
       pattern_budget_mib: 100,
     };

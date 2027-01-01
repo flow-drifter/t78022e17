@@ -331,7 +331,7 @@ pub async fn recheck(cx: &BuildCx, bundle: &str) -> anyhow::Result<()> {
             cx.db
                 .read(move |c| {
                     let snapshot = super::spec::snapshot(&entries, &spec);
-                    let view = View::new(&entries, &spec, &snapshot.runs);
+                    let view = View::new(&entries, &spec, &snapshot.runs)?;
                     let local = view.local_exceptions(c, &mut 0)?.map(|(l, _)| l);
                     check(&view, c, &compiler, local.as_ref())
                 })

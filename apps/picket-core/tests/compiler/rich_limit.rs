@@ -521,7 +521,7 @@ async fn combinations_with_exclusions_are_cut_as_the_reference_does() {
         .db
         .read(move |db| {
             let snapshot = spec::snapshot(&entries, &spec);
-            let view = View::new(&entries, &spec, &snapshot.runs);
+            let view = View::new(&entries, &spec, &snapshot.runs)?;
             let cut = view.local_exceptions(db, &mut 0)?.unwrap().0.rich_cut;
             Ok::<_, anyhow::Error>((cut, rows_in_order(&view, db)?))
         })

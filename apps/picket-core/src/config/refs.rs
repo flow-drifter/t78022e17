@@ -238,6 +238,9 @@ pub fn edges(m: &Model) -> Vec<Edge> {
         for bf in &b.feeds {
             push(K::Bundle, id, "feeds", "member", K::Feed, &bf.feed);
         }
+        if let Some(ignore) = m.ignore_bundle(b) {
+            push(K::Bundle, id, "ignore", "ignore", K::Bundle, &ignore.id);
+        }
     }
     for (id, p) in &m.lookup_providers {
         for b in &p.settings.scope.include_bundles {

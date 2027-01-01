@@ -1326,6 +1326,11 @@ export type BundleDef = {
     hot_max_mib?: number | null;
     id?: string;
     /**
+     * Block bundles only: the bundle of purpose `ignore` whose entries this one leaves out of its feeds from a
+     * provider. Left out or null = Picket's default, the bundle `ignore-common`.
+     */
+    ignore?: IgnoreChoice | null;
+    /**
      * Keys per shard; 0 = one shard.
      */
     max_shard_keys?: number;
@@ -1551,7 +1556,7 @@ export type BundleParts = {
     transition?: Array<string>;
 };
 
-export type BundlePurpose = 'block' | 'allow' | 'lookup_scope' | 'reference' | 'ids';
+export type BundlePurpose = 'block' | 'allow' | 'lookup_scope' | 'reference' | 'ids' | 'ignore';
 
 export type BundleSafetyFindings = {
     alerts: Array<Alert>;
@@ -4733,6 +4738,10 @@ export type FeedUses = {
      */
     blocks: Array<ProfileUse>;
     /**
+     * Block bundles that leave out of their feeds from a provider what the feed lists.
+     */
+    ignored_in: Array<string>;
+    /**
      * Lookup providers that leave out a bundle that holds the feed: a name it matches is not
      * looked up there, also where it is in a bundle of `sent_to`.
      */
@@ -5313,6 +5322,57 @@ export type IdentityInfo = {
      */
     ui_embedded: boolean;
     version: string;
+};
+
+/**
+ * The ignore bundle that a block bundle names itself.
+ */
+export type IgnoreChoice = {
+    /**
+     * The bundle's id; null = none: every rule counts.
+     */
+    bundle?: string | null;
+};
+
+export type IgnorePreview = {
+    /**
+     * What blocks the name all the same.
+     */
+    blocked_by?: StillBlocked | null;
+    /**
+     * The block bundles that it applies to.
+     */
+    bundles: number;
+    /**
+     * The line to save.
+     */
+    entry?: string | null;
+    /**
+     * The entry is there already.
+     */
+    exists: boolean;
+    feeds: number;
+    /**
+     * There are more rules than were counted.
+     */
+    more: boolean;
+    reason?: NotIgnored | null;
+    /**
+     * The rules that it takes in them, and the feeds that have them.
+     */
+    rules: number;
+    /**
+     * The manual feed to save it in.
+     */
+    save_to?: string | null;
+    /**
+     * A rule it takes blocks the names below too.
+     */
+    subdomains: boolean;
+    /**
+     * The name, address or range that the rule is written for; null when it can't be ignored.
+     */
+    target?: string | null;
 };
 
 /**
@@ -7640,6 +7700,11 @@ export type Next = {
      */
     ways: Array<string>;
 };
+
+/**
+ * Why a rule can't be ignored.
+ */
+export type NotIgnored = 'manual_rule' | 'pattern' | 'not_a_block' | 'no_ignore_bundle' | 'no_manual_feed';
 
 /**
  * A part the running object names that isn't loaded.
@@ -11605,6 +11670,16 @@ export type StepKind = 'special_name' | 'forward_zone' | 'allow_bundle' | 'block
 export type StepReason = 'missing' | 'too_many_patterns' | 'unreadable' | 'out_of_scope' | 'scope_unknown' | 'query_type';
 
 export type StepResult = 'decides' | 'passes' | 'exception' | 'would_block' | 'asked' | 'skipped' | 'unknown';
+
+/**
+ * A rule that still blocks the name.
+ */
+export type StillBlocked = {
+    bundle: string;
+    feed: string;
+    line?: number | null;
+    rule: string;
+};
 
 /**
  * What one store holds now (A-1 `GET coverage`).
@@ -18615,6 +18690,64 @@ export type GetIdentityResponses = {
 
 export type GetIdentityResponse = GetIdentityResponses[keyof GetIdentityResponses];
 
+export type PreviewIgnoreData = {
+    body?: never;
+    path?: never;
+    query: {
+        /**
+         * The block bundle it decided in. Without one, every block bundle that has the feed counts.
+         */
+        bundle?: string;
+        /**
+         * The feed that has the rule.
+         */
+        feed: string;
+        /**
+         * The name that was asked for, or the address. Without one, what the rule is written for.
+         */
+        name?: string;
+        /**
+         * The profile that blocked it: `blocked_by` looks at all its block bundles.
+         */
+        profile?: string;
+        /**
+         * What was asked for, for `blocked_by`: a record type (default A).
+         */
+        qtype?: string;
+        /**
+         * The rule as the feed writes it.
+         */
+        rule: string;
+        /**
+         * Who asked: an address.
+         */
+        source_addr?: string;
+    };
+    url: '/api/ui/v1/ignore-preview';
+};
+
+export type PreviewIgnoreErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type PreviewIgnoreError = PreviewIgnoreErrors[keyof PreviewIgnoreErrors];
+
+export type PreviewIgnoreResponses = {
+    /**
+     * Success
+     */
+    200: IgnorePreview;
+};
+
+export type PreviewIgnoreResponse = PreviewIgnoreResponses[keyof PreviewIgnoreResponses];
+
 export type DownloadBackupData = {
     body?: never;
     path?: never;
@@ -23928,6 +24061,8 @@ export interface components {
     Hop: Hop;
     Identity: Identity;
     IdentityInfo: IdentityInfo;
+    IgnoreChoice: IgnoreChoice;
+    IgnorePreview: IgnorePreview;
     ImpactBody: ImpactBody;
     ImpactOp: ImpactOp;
     Imported: Imported;
@@ -24034,6 +24169,7 @@ export interface components {
     NetworkStatus: NetworkStatus;
     NetworkView: NetworkView;
     Next: Next;
+    NotIgnored: NotIgnored;
     NotLoadedPart: NotLoadedPart;
     ObjectRole: ObjectRole;
     Observed: Observed;
@@ -24241,6 +24377,7 @@ export interface components {
     StepKind: StepKind;
     StepReason: StepReason;
     StepResult: StepResult;
+    StillBlocked: StillBlocked;
     StoreCoverage: StoreCoverage;
     Summary: Summary;
     Summary2: Summary2;
@@ -24449,6 +24586,7 @@ export interface operations {
   getForwardZones: { method: "GET"; data: GetForwardZonesData; response: GetForwardZonesResponse };
   putForwardZones: { method: "PUT"; data: PutForwardZonesData; response: PutForwardZonesResponse };
   getIdentity: { method: "GET"; data: GetIdentityData; response: GetIdentityResponse };
+  previewIgnore: { method: "GET"; data: PreviewIgnoreData; response: PreviewIgnoreResponse };
   downloadBackup: { method: "GET"; data: DownloadBackupData; response: DownloadBackupResponse };
   getRecovery: { method: "GET"; data: GetRecoveryData; response: GetRecoveryResponse };
   getJobs: { method: "GET"; data: GetJobsData; response: GetJobsResponse };

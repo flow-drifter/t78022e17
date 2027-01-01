@@ -263,7 +263,7 @@ pub(super) fn lifted(
         members: vec![m.clone()],
         ..spec.clone()
     };
-    let (before, after) = (View::new(entries, &alone, old), View::new(entries, &alone, new));
+    let (before, after) = (View::new(entries, &alone, old)?, View::new(entries, &alone, new)?);
     let (was, now) = (exceptions_of(c, &before)?, exceptions_of(c, &after)?);
     let mut old_rules = before.open_ordered()?;
     named(&after, &mut |rows| {
@@ -305,7 +305,7 @@ fn review(
 }
 
 /// The broad blocks bundle `id` would gain by `body`, its proposed definition: those of the
-/// members it adds or takes more rule types from. `None`: none, or not a block bundle. What
+/// members it adds or takes more rule types from, and those that it no longer ignores. `None`: none, or not a block bundle. What
 /// a save of `body` with `opts` is refused for refuses this too.
 pub async fn review_bundle(
     state: &AppState,
@@ -327,9 +327,13 @@ pub async fn review_bundle(
         members: Vec::new(),
         ..new.clone()
     });
+    // Other ignores can bring rules back of every feed from a provider.
+    let ignores_changed = new.ignores != old.ignores;
     new.members.retain(|m| {
-        !old.member(&m.feed)
-            .is_some_and(|o| m.types.iter().all(|t| o.takes(*t)))
+        ignores_changed && m.downloaded
+            || !old
+                .member(&m.feed)
+                .is_some_and(|o| m.types.iter().all(|t| o.takes(*t)))
     });
     if new.members.is_empty() {
         return Ok(None);
@@ -339,12 +343,12 @@ pub async fn review_bundle(
     let found = state
         .db
         .read(move |c| {
-            let snapshot = spec::snapshot(&entries, &new);
-            let view = View::new(&entries, &new, &snapshot.runs);
+            let snapshot = entries.snapshot(new.feeds().chain(old.ignores.iter().map(String::as_str)));
+            let view = View::new(&entries, &new, &snapshot.runs)?;
             let mut room = Room::new();
             let rows = candidates(c, &view, &mut room)?;
             let after = in_force(exceptions_of(c, &view)?.as_ref(), rows);
-            let before = View::new(&entries, &old, &snapshot.runs);
+            let before = View::new(&entries, &old, &snapshot.runs)?;
             let gained = gained(c, &before, exceptions_of(c, &before)?.as_ref(), &after)?;
             review(&gained, room.full, |r| Ok(view.raw_of(c, r)?.unwrap_or_default()))
         })
@@ -383,6 +387,7 @@ pub(crate) async fn review_feed(
             tier: Tier::Hot,
             downloaded: false,
         }],
+        ignores: Vec::new(),
         max_shard_keys: 0,
         hot_max_mib: None,
         pattern_budget: 0,
@@ -448,12 +453,12 @@ fn review_rules(
     mut room: Room,
 ) -> Result<Option<BroadReview>> {
     let snapshot = spec::snapshot(entries, spec);
-    let view = View::new(entries, spec, &snapshot.runs);
+    let view = View::new(entries, spec, &snapshot.runs)?;
     let mut dns = spec.clone();
     for m in &mut dns.members {
         m.types.retain(|t| *t == RuleType::Dns);
     }
-    let exceptions = View::new(entries, &dns, &snapshot.runs).exceptions(c, MAX_LOCAL_EXCEPTIONS, &mut 0)?;
+    let exceptions = View::new(entries, &dns, &snapshot.runs)?.exceptions(c, MAX_LOCAL_EXCEPTIONS, &mut 0)?;
     let applied = exceptions.as_ref().ok().map(|e| local_of(feed, e));
     // An aggregating rule type keeps the rules the file no longer has, unless the file
     // replaces everything.

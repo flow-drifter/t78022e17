@@ -37,6 +37,7 @@ function elsewhereReason(action: Action, kind: string) {
   if (action === "block" && kind === "allow") {
     return "every line allows there: a block line lets the name through";
   }
+  if (kind === "ignore") return "blocks of the name by providers' feeds are ignored where this bundle is used";
   return "the line changes what this bundle covers (a lookup's scope, or its findings), not what is blocked";
 }
 

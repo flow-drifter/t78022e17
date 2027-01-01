@@ -169,15 +169,19 @@ impl Names {
     /// The rules at `key` (a reversed name) itself.
     fn read(&mut self, key: &str) -> Result<Named> {
         let mut out: Named = None;
-        let (left_out, entries, spec, runs) = (&self.left_out, &self.entries, &self.spec, &self.runs);
+        let left_out = &self.left_out;
+        let view = match left_out.cuts() {
+            true => Some(View::new(&self.entries, &self.spec, &self.runs)?),
+            false => None,
+        };
         self.reader.at_key(key, false, &mut |feed, e| {
             if e.rule_type != RuleType::Dns || !matches!(e.kind, Kind::Name | Kind::HostMapping) {
                 return ControlFlow::Continue(());
             }
             let flags = Flags(e.flags).and(Flags::ALL_LEVELS);
-            if left_out.cuts()
-                && let Some(row) = View::new(entries, spec, runs).row_of(e, &mut 0)
-                && !left_out.left_out(spec.purpose, &[row]).is_empty()
+            if let Some(view) = &view
+                && let Some(row) = view.row_of(e, &mut 0)
+                && !left_out.left_out(view.spec.purpose, &[row]).is_empty()
             {
                 return ControlFlow::Continue(());
             }
@@ -240,7 +244,7 @@ impl Names {
         let others = match &count.others {
             Some(o) => o,
             None => {
-                let view = View::new(&self.entries, &self.spec, &self.runs);
+                let view = View::new(&self.entries, &self.spec, &self.runs)?;
                 let src = self.entries.open(c);
                 let (mut others, mut read) = (HashSet::new(), 0usize);
                 for feed in view.feeds() {

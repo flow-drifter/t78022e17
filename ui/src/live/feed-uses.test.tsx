@@ -7,7 +7,7 @@ import { openFeedText } from "@/test/feed-files";
 import { LiveApp } from "./app";
 
 const FEED: FeedDef = { id: "own", name: "Own rules", format: "adblock", category: "mixed", enabled: true };
-const NONE: FeedUses = { blocks: [], trials: [], allows: [], sent_to: [], kept_from: [], other_bundles: [] };
+const NONE: FeedUses = { blocks: [], trials: [], allows: [], sent_to: [], kept_from: [], ignored_in: [], other_bundles: [] };
 const named = (...ids: string[]) => ids.map((id) => ({ id, name: id.charAt(0).toUpperCase() + id.slice(1) }));
 
 function open(uses: FeedUses | (() => unknown), path = "/feeds/own", feed: Partial<FeedDef> = {}) {
@@ -55,6 +55,14 @@ describe("what uses a feed (#1771)", () => {
     expect(links.queryByText(/The feed is off/)).not.toBeInTheDocument();
     fireEvent.click(links.getByRole("button", { name: "Previous page" }));
     expect(links.getByRole("link", { name: /Work.*Blocks/ })).toBeInTheDocument();
+  });
+
+  it("names the block bundles that ignore what the feed lists", async () => {
+    open({ ...NONE, ignored_in: ["base"], other_bundles: ["spare"] });
+    const links = within(await section());
+    expect(await links.findByRole("link", { name: /Base.*Ignores provider rules for what this feed lists.*Bundle/ }))
+      .toHaveAttribute("href", "/bundles/base");
+    expect(links.queryByText(/No profile or lookup provider uses this feed/)).not.toBeInTheDocument();
   });
 
   it("keeps distinct effects on shared destinations and names the affected profiles", async () => {

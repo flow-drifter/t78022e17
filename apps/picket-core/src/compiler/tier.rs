@@ -1002,7 +1002,7 @@ impl<'a> Placer<'a> {
         runs: &'a super::spec::Runs,
         before: &'a str,
     ) -> Result<Placer<'a>> {
-        let view = super::source::View::new(entries, spec, runs);
+        let view = super::source::View::new(entries, spec, runs)?;
         let local = view.local_exceptions(c, &mut 0)?.map(|(l, _)| l);
         let left_out = super::compile::LeftOutRules::of(&view, c, local.as_ref())?;
         Ok(Placer {

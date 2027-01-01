@@ -8,6 +8,7 @@ mod check_name;
 mod entity_cap;
 mod exceptions;
 mod first_split;
+mod ignores;
 mod incremental_exceptions;
 mod ip_rules;
 mod lifecycle;

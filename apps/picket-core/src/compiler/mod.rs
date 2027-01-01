@@ -7,6 +7,7 @@
 //! | this one | the runtime: build requests, one build per bundle at a time, start-time re-derivation, triggers (feed runs, definition changes, timers), failures, retirement |
 //! | [`spec`] | what a build compiles: members, definition hash, snapshot runs |
 //! | [`source`] | reading rules from the entry source at a snapshot, in bundle order |
+//! | [`ignore`] | the rules of feeds from a provider that a block bundle leaves out |
 //! | [`keyset`] | the head's compiled keys and a build's work on them, behind the key-set traits |
 //! | [`compile`] | rules → key values, patterns, IP runs; bundle-wide rewrite orders and entities |
 //! | [`build`] | the build job: collect, expand, key pass |
@@ -69,6 +70,8 @@ mod chains;
 pub mod commit;
 pub mod compile;
 pub mod guard;
+pub mod ignore;
+mod ignore_api;
 pub mod ipfold;
 pub mod keyset;
 pub mod major;
@@ -974,6 +977,7 @@ pub async fn derive_pending(cx: &BuildCx, reason: &str) -> anyhow::Result<usize>
                         r.definition_hash != s.def_hash
                             || r.status != "ok"
                             || !spec::feeds_up_to_date(&r.feed_runs, &changed)
+                            || r.state.ignores != s.ignores
                             // The re-rank its last build asked for hasn't run.
                             || r.state.tier.as_ref().is_some_and(|t| !t.hold_for(s))
                     }

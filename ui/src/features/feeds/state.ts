@@ -67,7 +67,7 @@ export function hasHeldOrRejected(st: FeedStatus | undefined): boolean {
 }
 
 /** The bundles a feed is a member of. */
-export function bundlesOf(id: string, bundles: BundleDef[] | undefined): BundleDef[] {
+export function bundlesOf(id: string, bundles: readonly BundleDef[] | undefined): BundleDef[] {
   return (bundles ?? []).filter((b) => (b.feeds ?? []).some((f) => f.feed === id));
 }
 

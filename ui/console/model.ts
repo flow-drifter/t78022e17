@@ -71,6 +71,7 @@ import type {
   EdgeDiagPage,
   EvidenceView,
   Explanation,
+  IgnorePreview,
   FeedDef,
   FeedFormat,
   FeedProviderDef,
@@ -1827,7 +1828,7 @@ export function session(dataSet: DataSet = "basic") {
       const bundles = state.bundles.map((source) => {
         const { def: b } = source;
         // Stand in for Core's behind_feeds using the simulator's accepted runs.
-        const behind = Object.entries(feedRuns(state, source)).some(([feed, run]) => run !== (source.runs[feed] ?? 0));
+        const behind = b.purpose !== "ignore" && Object.entries(feedRuns(state, source)).some(([feed, run]) => run !== (source.runs[feed] ?? 0));
         const id = required(b.id, "bundle ID");
         const build = required(builds.find((x) => x.bundle === id), "bundle status");
         const path = downloads && downloads + "/lists/" + encodeURIComponent(id);
@@ -2171,7 +2172,7 @@ export function session(dataSet: DataSet = "basic") {
       refreshChecks();
       return id;
     },
-    editBundle(id: string, name: string, changes?: Pick<DemoBundle["def"], "feeds" | "hot_max_mib" | "picket_off">) {
+    editBundle(id: string, name: string, changes?: Pick<DemoBundle["def"], "feeds" | "hot_max_mib" | "ignore" | "picket_off">) {
       checkName("bundles", name, id);
       const def = required(state.bundles.find((b) => b.def.id === id), "bundle").def;
       api("/bundles/" + id, "PUT", { ...def, ...changes, name });
@@ -2235,6 +2236,12 @@ export function session(dataSet: DataSet = "basic") {
         if (b.def.feeds?.some((m) => m.feed === feed)) startBuild(state, b, at);
       }
       return entries.length;
+    },
+    previewIgnore({ feed, rule, bundle, name }: { feed: string; rule: string; bundle?: string; name?: string }) {
+      const params = new URLSearchParams({ feed, rule });
+      if (bundle) params.set("bundle", bundle);
+      if (name) params.set("name", name);
+      return api("/ignore-preview", "GET", undefined, params) as IgnorePreview;
     },
     /** Returns the warnings of the save. */
     addRule(feed: string, text: string): string[] {

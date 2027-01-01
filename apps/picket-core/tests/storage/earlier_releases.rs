@@ -193,6 +193,20 @@ async fn defaults_stay_as_they_were(c: &Core, r: &Release) {
     assert_eq!(alerts["items"], serde_json::json!([]));
 }
 
+/// An update ignores nothing: the list is there, used by each block bundle, and empty.
+async fn nothing_is_ignored(c: &Core, r: &Release) {
+    let (_, bundle) = get(c, "/bundles/ignore-common").await;
+    assert_eq!(bundle["purpose"], "ignore", "{}: {bundle}", r.version);
+    assert_eq!(bundle["feeds"], serde_json::json!([{"feed": "manual-ignore"}]));
+    let (_, entries) = get(c, "/feeds/manual-ignore/entries").await;
+    assert_eq!(entries["items"], serde_json::json!([]), "{entries}");
+    let (_, uses) = get(c, "/feeds/manual-ignore/uses").await;
+    let model = c.state.config.model().await.unwrap();
+    let blocks = model.bundles.values().filter(|b| b.purpose.as_str() == "block");
+    let blocks: Vec<&String> = blocks.map(|b| &b.id).collect();
+    assert_eq!(uses["ignored_in"], serde_json::json!(blocks), "{}", r.version);
+}
+
 /// The tests' requests go without TLS, which needs a setting. Written as the release would have it: nothing
 /// of this one may open the file yet.
 fn plain_http(dir: &Path) {
@@ -252,6 +266,7 @@ async fn data_of_every_supported_release_is_upgraded() {
         );
         compare(&c, &r, &[]).await;
         defaults_stay_as_they_were(&c, &r).await;
+        nothing_is_ignored(&c, &r).await;
         {
             // Core runs without foreign keys, so nothing else says that a step left a row without its parent.
             let db = rusqlite::Connection::open(c.dir.path().join("core.db")).unwrap();

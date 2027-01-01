@@ -7,6 +7,7 @@ bundle allow-common manual-allow
 bundle allow-common picket--allow
 bundle block-common manual-block
 bundle block-common picket--block
+bundle ignore-common manual-ignore
 bundle lookup-exclude lookup-exclude
 bundle lookup-exclude picket--lookup-exclude
 bundle warn-common manual-warn

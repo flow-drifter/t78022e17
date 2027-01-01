@@ -58,6 +58,7 @@ function feedRelations(uses: FeedUses, profileName: (id: string) => string, bund
   profiles("Allows", uses.allows);
   providers("May receive matches for ", uses.sent_to);
   providers("Excluded for ", uses.kept_from);
+  for (const id of uses.ignored_in) relation("bundles", id).effects.push("Ignores provider rules for what this feed lists");
   const effective = rows.size > 0;
   for (const id of bundles) relation("bundles", id);
   for (const id of uses.other_bundles) relation("bundles", id);

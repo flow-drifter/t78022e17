@@ -371,6 +371,9 @@ impl BundleNow {
 pub struct StoredDefinition {
     pub purpose: String,
     pub members: Vec<StoredMember>,
+    /// The feeds of its ignore bundle. Versions of releases before 1.0.6 have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignores: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,6 +381,9 @@ pub struct StoredMember {
     pub feed: String,
     pub types: Vec<String>,
     pub tier: String,
+    /// It comes from a provider, so that its rules can be ignored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub imported: bool,
 }
 
 /// The `definition_json` the compiler stores with each version.
@@ -391,8 +397,10 @@ pub fn definition_json(spec: &Spec) -> String {
                 feed: m.feed.clone(),
                 types: m.types.iter().map(|t| t.as_str().to_string()).collect(),
                 tier: m.tier.as_str().to_string(),
+                imported: m.downloaded,
             })
             .collect(),
+        ignores: spec.ignores.clone(),
     };
     serde_json::to_string(&d).unwrap_or_else(|_| "{}".into())
 }
@@ -403,6 +411,7 @@ fn action_of(s: &str) -> BundlePurpose {
         "lookup_scope" => BundlePurpose::LookupScope,
         "reference" => BundlePurpose::Reference,
         "ids" => BundlePurpose::Ids,
+        "ignore" => BundlePurpose::Ignore,
         _ => BundlePurpose::Block,
     }
 }
@@ -437,13 +446,14 @@ fn version_spec(bundle: &str, def_json: &str, def_hash: &str) -> Option<Spec> {
             position: u32::try_from(i).unwrap_or(u32::MAX),
             types: m.types.iter().filter_map(|t| RuleType::parse(t)).collect(),
             tier: tier_of(&m.tier),
-            downloaded: false,
+            downloaded: m.imported,
         })
         .collect();
     Some(Spec {
         id: bundle.to_string(),
         purpose: action_of(&d.purpose),
         members,
+        ignores: d.ignores,
         max_shard_keys: 0,
         hot_max_mib: None,
         pattern_budget: picket_bundle::patterns::DEFAULT_BUDGET,
@@ -454,8 +464,15 @@ fn version_spec(bundle: &str, def_json: &str, def_hash: &str) -> Option<Spec> {
 /// Why a member feed of `v` can no longer be read at the version's run, if one can't. Its
 /// `feed_runs` row may still be there: a rebuild of the feed's store ends what older runs held.
 fn unreadable(entries: &Entries, v: &VersionInfo) -> Option<Unavailable> {
-    let (feed, run) = View::new(entries, &v.spec, &v.runs)
-        .feeds()
+    let compiled = v
+        .spec
+        .members
+        .iter()
+        .filter(|m| !v.spec.compiled_types(m).is_empty());
+    let (feed, run) = compiled
+        .map(|m| &m.feed)
+        .chain(&v.spec.ignores)
+        .map(|f| (f.as_str(), v.runs.get(f).copied().unwrap_or(0)))
         .find(|m| !entries.readable(*m))?;
     Some(Unavailable {
         bundle: v.bundle.clone(),
@@ -1080,7 +1097,7 @@ impl ReplayCaches {
         {
             return Ok(l);
         }
-        let l = View::new(&self.entries, &v.spec, &v.runs)
+        let l = View::new(&self.entries, &v.spec, &v.runs)?
             .local_exceptions(c, &mut 0)?
             .map(|(l, _)| Arc::new(l));
         if let Ok(mut m) = self.locals.lock() {
@@ -1105,7 +1122,7 @@ impl ReplayCaches {
             return Ok(l);
         }
         let (spec, runs) = one_feed(feed, run, types);
-        let l = View::new(&self.entries, &spec, &runs)
+        let l = View::new(&self.entries, &spec, &runs)?
             .local_exceptions(c, &mut 0)?
             .map(|(l, _)| l)
             .unwrap_or_default();
@@ -1126,7 +1143,7 @@ impl ReplayCaches {
         }
         let local = self.local(c, v)?;
         let cut = local.as_ref().and_then(|l| l.rich_cut.as_ref());
-        let view = View::new(&self.entries, &v.spec, &v.runs);
+        let view = View::new(&self.entries, &v.spec, &v.runs)?;
         let Some(o) = RewriteOrders::of(c, &self.entries, &view, v, cut)?.map(Arc::new) else {
             return Ok(None);
         };
@@ -1142,7 +1159,7 @@ impl ReplayCaches {
     fn past_limits(&self, c: &Connection, v: &VersionInfo, rows: &[Row]) -> Result<HashSet<usize>> {
         let cut = self.limits_of((v.bundle.clone(), v.head_id.clone()), || {
             let local = self.local(c, v)?;
-            LeftOutRules::of(&View::new(&self.entries, &v.spec, &v.runs), c, local.as_deref())
+            LeftOutRules::of(&View::new(&self.entries, &v.spec, &v.runs)?, c, local.as_deref())
         })?;
         Ok(cut.left_out(v.spec.purpose, rows))
     }
@@ -1245,7 +1262,7 @@ impl ReplayCaches {
         }
         let purpose = spec::rules_action(spec.purpose);
         let mut admission = picket_rules::admission::Admission::new(spec.pattern_budget);
-        let view = View::new(&self.entries, spec, runs);
+        let view = View::new(&self.entries, spec, runs)?;
         let isolates = spec.isolates_feeds();
         // Read as the build reads them: the cache holds no patterns of a feed with very many. No version was
         // built with more.
@@ -1312,7 +1329,7 @@ impl ReplayCaches {
         Ok(cut)
     }
 
-    /// True when a build of `bundle` leaves out `rule` of `feed`: a pattern as [`Self::admission_cut`] says, or
+    /// True when a build of `bundle` leaves out `rule` of `feed`: one that is ignored, a pattern as [`Self::admission_cut`] says, or
     /// a rule with conditions as [`Self::past_limits`] does. False for one the feed no longer lists.
     pub fn leaves_out(
         &self,
@@ -1322,7 +1339,10 @@ impl ReplayCaches {
         rule: &Identity,
     ) -> Result<bool> {
         let (spec, runs) = (&bundle.spec, &bundle.now.runs);
-        let view = View::new(&self.entries, spec, runs);
+        let view = View::new(&self.entries, spec, runs)?;
+        if rule.rule().is_some_and(|r| view.ignores(feed, &r)) {
+            return Ok(true);
+        }
         // With the `$badfilter` rules on it.
         let rows = view.stored_at(c, &rule.key, Some(feed), &mut 0)?;
         let Some(at) = rows.iter().position(|r| Identity::from_row(r) == *rule) else {
@@ -1414,7 +1434,7 @@ impl ReplayCaches {
     /// one of them, at their members' positions; and whether a feed's patterns are past the cap
     /// (left out).
     fn patterns_matching(&self, c: &Connection, v: &VersionInfo, text: &str) -> Result<(Vec<Row>, bool)> {
-        let view = View::new(&self.entries, &v.spec, &v.runs);
+        let view = View::new(&self.entries, &v.spec, &v.runs)?;
         let mut hit: Vec<Row> = Vec::new();
         let mut badfilters: Vec<Row> = Vec::new();
         let mut over_cap = false;
@@ -1451,7 +1471,7 @@ impl ReplayCaches {
         work: &mut usize,
     ) -> Result<Option<Vec<Row>>> {
         let (spec, runs) = one_feed(feed, run, types);
-        let view = View::new(&self.entries, &spec, &runs);
+        let view = View::new(&self.entries, &spec, &runs)?;
         let mut bytes = 0usize;
         // Adds a row, and says whether there is room for it.
         let mut push = |out: &mut Vec<Row>, r: Row| {
@@ -1467,7 +1487,7 @@ impl ReplayCaches {
         for key in keys.chain(covering) {
             let rows = match (&key, value) {
                 (Some(key), _) => view.key_rules(c, key, &mut bad)?,
-                (None, Value::Ip(ip)) => ip_rules_covering(c, &self.entries, &spec, &runs, *ip, &mut bad)?,
+                (None, Value::Ip(ip)) => ip_rules_covering(c, &view, *ip, &mut bad)?,
                 (None, Value::Name(_)) => Vec::new(),
             };
             *work = work.saturating_add(1).saturating_add(rows.len());
@@ -1615,13 +1635,15 @@ impl ReplayCaches {
                 position: 0,
                 ..m.clone()
             }],
+            // A pattern is never ignored.
+            ignores: Vec::new(),
             max_shard_keys: 0,
             hot_max_mib: None,
             pattern_budget: spec.pattern_budget,
             def_hash: String::new(),
         };
         let runs = Runs::from([(m.feed.clone(), run)]);
-        let view = View::new(&self.entries, &one, &runs);
+        let view = View::new(&self.entries, &one, &runs)?;
         let mut bad = 0u64;
         let (rows, over_cap) = match view.patterns_and_exceptions(c, MAX_PATTERNS_PER_RUN, &mut bad)? {
             Ok(rows) => (rows, false),
@@ -1719,6 +1741,7 @@ fn one_feed(feed: &str, run: i64, types: &[RuleType]) -> (Spec, Runs) {
         id: String::new(),
         purpose: BundlePurpose::Block,
         members: vec![member],
+        ignores: Vec::new(),
         max_shard_keys: 0,
         hot_max_mib: None,
         pattern_budget: picket_bundle::patterns::DEFAULT_BUDGET,
@@ -2127,14 +2150,14 @@ impl<'a> Gathered<'a> {
         text: &str,
         bad: &mut u64,
     ) -> Result<()> {
-        let view = View::new(&caches.entries, &v.spec, &v.runs);
+        let view = View::new(&caches.entries, &v.spec, &v.runs)?;
         let (mut own, over_cap) = caches.patterns_matching(c, v, text)?;
         self.partial |= over_cap;
         for key in value_keys(value) {
             own.extend(view.key_rules(c, &key, bad)?);
         }
         if let Value::Ip(ip) = value {
-            own.extend(ip_rules_covering(c, &caches.entries, &v.spec, &v.runs, *ip, bad)?);
+            own.extend(ip_rules_covering(c, &view, *ip, bad)?);
         }
         for r in own {
             if is_local_exception(&r.rule) || (r.rule.is_badfilter() && r.rule.is_exception()) {
@@ -2161,7 +2184,7 @@ impl<'a> Gathered<'a> {
         bad: &mut u64,
     ) -> Result<()> {
         let rows = |v: &VersionInfo, bad: &mut u64| {
-            View::new(&caches.entries, &v.spec, &v.runs).key_rules(c, key, bad)
+            View::new(&caches.entries, &v.spec, &v.runs)?.key_rules(c, key, bad)
         };
         let (hot, cold) = at.key_versions(key);
         let mut heads = hot.iter().chain(&cold).map(|v| v.head_id.as_str());
@@ -2220,7 +2243,8 @@ fn gather<'a>(
     if let Value::Ip(ip) = value
         && let Some(v) = at.ip_version(*ip)
     {
-        let rows = ip_rules_covering(c, &caches.entries, &v.spec, &v.runs, *ip, &mut bad)?;
+        let view = View::new(&caches.entries, &v.spec, &v.runs)?;
+        let rows = ip_rules_covering(c, &view, *ip, &mut bad)?;
         g.add(c, caches, rows, v)?;
     }
     let text = value_text(value);
@@ -2305,13 +2329,11 @@ fn value_text(value: &Value) -> String {
     }
 }
 
-/// The IP rules of `spec`'s member feeds at `runs` whose range covers `ip`, plus the
+/// The IP rules of `view`'s feeds whose range covers `ip`, plus the
 /// `$badfilter` rules targeting one.
 pub(crate) fn ip_rules_covering(
     c: &Connection,
-    entries: &Entries,
-    spec: &Spec,
-    runs: &Runs,
+    view: &View<'_>,
     ip: IpAddr,
     bad: &mut u64,
 ) -> Result<Vec<Row>> {
@@ -2321,17 +2343,10 @@ pub(crate) fn ip_rules_covering(
         IpAddr::V6(a) => (128, u128::from(a)),
     };
     let ip_bytes = value.to_be_bytes();
-    let src = entries.open(c);
+    let src = view.entries().open(c);
     // The member feeds whose `ip` rules the bundle compiles, each at its run.
-    let members: Vec<&Member> = spec
-        .members
-        .iter()
-        .filter(|m| spec.compiled_types(m).contains(&RuleType::Ip))
-        .collect();
-    let feeds: Vec<(&str, i64)> = members
-        .iter()
-        .map(|m| (m.feed.as_str(), runs.get(&m.feed).copied().unwrap_or(0)))
-        .collect();
+    let compiled = view.feeds().zip(view.ip_mask());
+    let feeds: Vec<(&str, i64)> = compiled.filter(|(_, takes)| *takes).map(|(f, _)| f).collect();
     let mut out = Vec::new();
     let mut last = None;
     for plen in 0..=bits {
@@ -2350,32 +2365,10 @@ pub(crate) fn ip_rules_covering(
         if last.replace(net) == Some(net) {
             continue;
         }
-        src.ip_at(&feeds, &net.to_be_bytes(), false, &mut |i, e| {
-            let Some(m) = members.get(i) else {
-                return ControlFlow::Continue(());
-            };
-            if e.ip.is_some_and(|(_, last)| last < ip_bytes) {
-                return ControlFlow::Continue(());
+        src.ip_at(&feeds, &net.to_be_bytes(), false, &mut |_, e| {
+            if e.ip.is_none_or(|(_, last)| last >= ip_bytes) {
+                out.extend(view.row_of(e, bad));
             }
-            let Some(rule) = e.rule() else {
-                *bad += 1;
-                return ControlFlow::Continue(());
-            };
-            out.push(Row {
-                order: OrderKey {
-                    position: m.position,
-                    line_no: e.line_no.unwrap_or(0),
-                    rule_type: rule.rule_type.as_str(),
-                    kind: rule.kind.as_str(),
-                    key: e.key,
-                    flags: e.flags,
-                    value_json: e.value_json,
-                },
-                feed: e.feed,
-                rule,
-                first_seen_at: e.first_seen_at,
-                entry_id: e.id,
-            });
             ControlFlow::Continue(())
         })?;
     }
@@ -2842,6 +2835,7 @@ mod tests {
                 tier: Tier::Cold,
                 downloaded: true,
             }],
+            ignores: Vec::new(),
             max_shard_keys: 0,
             hot_max_mib: None,
             pattern_budget: picket_bundle::patterns::DEFAULT_BUDGET,
@@ -2902,6 +2896,7 @@ mod tests {
                     tier: Tier::Hot,
                     downloaded: false,
                 }],
+                ignores: Vec::new(),
                 max_shard_keys: 0,
                 hot_max_mib: None,
                 pattern_budget: picket_bundle::patterns::DEFAULT_BUDGET,

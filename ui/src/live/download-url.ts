@@ -1,5 +1,6 @@
 // Pure download URL validation and format/purpose helpers for the live console.
-import type { IdentityInfo } from "@/api/types";
+import type { FeedDef, IdentityInfo } from "@/api/types";
+import { isOwnList } from "@/features/feeds/state";
 import { FEED_FORMAT } from "@/lib/terms";
 
 const SAFE_EXTENSION_PATH = /^\/browser-extension\/([A-Za-z0-9._+-]+)$/;
@@ -78,13 +79,20 @@ export function unavailableDownloadsMessage(purpose: string): string {
 }
 
 /**
- * Mirrors Core's bundle-purpose vs feed-format compatibility rules.
+ * Whether a bundle takes the files of a provider in a format, by Core's rules. An ignore bundle takes none.
  */
 export function bundleAcceptsFormat(purpose: string | null | undefined, format: string | null | undefined): boolean {
   const p = purpose ?? "block";
+  if (p === "ignore") return false;
   if (p === "ids") return format === "suricata";
   if (format === "misp-warninglist") return p === "reference";
   return Boolean(format);
+}
+
+/** Whether a bundle takes a feed, by Core's rules: an ignore bundle only the admin's own, the others by format. */
+export function bundleAcceptsFeed(purpose: string | null | undefined, feed: FeedDef): boolean {
+  const format = feed.format ?? "adblock";
+  return purpose === "ignore" ? isOwnList(feed) && format !== "misp-warninglist" : bundleAcceptsFormat(purpose, format);
 }
 
 /**

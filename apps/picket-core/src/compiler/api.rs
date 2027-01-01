@@ -1136,7 +1136,7 @@ impl ExplainTarget {
         now: jiff::Timestamp,
     ) -> anyhow::Result<ExplainTarget> {
         let of_members = |runs: &spec::Runs| -> spec::Runs {
-            let member = |feed: &str| spec.members.iter().any(|m| m.feed == feed);
+            let member = |feed: &str| spec.feeds().any(|f| f == feed);
             let runs = runs.iter().filter(|(feed, _)| member(feed));
             runs.map(|(feed, run)| (feed.clone(), *run)).collect()
         };
@@ -1147,6 +1147,7 @@ impl ExplainTarget {
             let (eff, _) = super::tier::effective_in(c, &spec, now)?;
             let fresh = build_row.as_ref().is_some_and(|r| {
                 r.definition_hash == eff.def_hash
+                    && r.state.ignores == eff.ignores
                     && spec::feeds_up_to_date(&r.feed_runs, &of_members(&snapshot.changed_runs))
                     // A build that ended after the snapshot can hold newer content than it.
                     && r.feed_runs.iter().all(|(feed, run)| snapshot.runs.get(feed) >= Some(run))
@@ -1196,8 +1197,19 @@ impl<'a> ExplainRules<'a> {
         target: &'a ExplainTarget,
         values: &[Value],
     ) -> anyhow::Result<ExplainRules<'a>> {
+        ExplainRules::without(c, entries, target, values, None)
+    }
+
+    /// [`Self::read`], if the bundle ignored `ignored` too.
+    pub(crate) fn without(
+        c: &'a rusqlite::Connection,
+        entries: &'a Entries,
+        target: &'a ExplainTarget,
+        values: &[Value],
+        ignored: Option<super::ignore::Target>,
+    ) -> anyhow::Result<ExplainRules<'a>> {
         let ExplainTarget { spec, runs, .. } = target;
-        let view = View::new(entries, spec, runs);
+        let view = View::new(entries, spec, runs)?.without(ignored);
         let mut bad = 0u64;
         let mut rows: Vec<Row> = Vec::new();
         // Keys at each suffix of a name, whole wire labels, or of an address's text labels, beside
@@ -1213,9 +1225,7 @@ impl<'a> ExplainRules<'a> {
         };
         for value in values {
             if let Value::Ip(ip) = value {
-                rows.extend(crate::logs::replay::ip_rules_covering(
-                    c, entries, spec, runs, *ip, &mut bad,
-                )?);
+                rows.extend(crate::logs::replay::ip_rules_covering(c, &view, *ip, &mut bad)?);
                 once(&mut rows);
             }
         }
@@ -1572,7 +1582,7 @@ async fn explain(
 
 /// The bundle routes beside the generic CRUD, with their operations (`web::openapi`).
 pub fn routes() -> Routes {
-    Routes::new()
+    super::ignore_api::route(Routes::new())
         .route(
             Op::get("/bundle-status", "listBundleStatus", "Every bundle's build status", "bundles")
                 .ok_with(openapi::list::<super::BundleStatus>),

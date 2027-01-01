@@ -7,7 +7,8 @@
 //!
 //! **Definition hash:** the BLAKE3 of the canonical JSON of what changes compiled output: the
 //! purpose, the members (feed, rule types, tier), `max_shard_keys`, `hot_max_mib`, the bundle file
-//! format and [`COMPILER_VERSION`]. A changed hash makes the next build recompute every key
+//! format and [`COMPILER_VERSION`]. The feeds of its ignore bundle aren't in it: a build compares what they held
+//! at the last build with what they hold, whichever they are ([`super::ignore`]). A changed hash makes the next build recompute every key
 //! (bundles.md §2 "After a definition change"); a changed format rebuilds every shard (§4).
 //!
 //! **Snapshot:** a build reads each member feed as it stood at that feed's newest run that
@@ -52,8 +53,8 @@ pub struct Member {
     /// The rule types the bundle takes from it.
     pub types: Vec<RuleType>,
     pub tier: Tier,
-    /// A downloaded (not manual) feed: its allows raise `broad_allow`, and it counts for allow
-    /// overrides.
+    /// A downloaded (not manual) feed: its allows raise `broad_allow`, it counts for allow
+    /// overrides, and its rules can be ignored ([`super::ignore`]).
     pub downloaded: bool,
 }
 
@@ -69,6 +70,8 @@ pub struct Spec {
     pub id: String,
     pub purpose: BundlePurpose,
     pub members: Vec<Member>,
+    /// The feeds of its ignore bundle ([`super::ignore`]).
+    pub ignores: Vec<String>,
     pub max_shard_keys: u64,
     pub hot_max_mib: Option<u32>,
     pub pattern_budget: usize,
@@ -107,6 +110,10 @@ impl Spec {
             id: def.id.clone(),
             purpose: def.purpose,
             members,
+            ignores: model
+                .ignore_bundle(def)
+                .map(|b| b.feeds.iter().map(|f| f.feed.clone()).collect())
+                .unwrap_or_default(),
             max_shard_keys: def.max_shard_keys,
             pattern_budget: (def.pattern_budget_mib as usize) << 20,
             hot_max_mib: if def.purpose == BundlePurpose::Block {
@@ -164,6 +171,12 @@ impl Spec {
         s
     }
 
+    /// Every feed that a build reads: the members, and those of the ignore bundle.
+    pub fn feeds(&self) -> impl Iterator<Item = &str> {
+        let members = self.members.iter().map(|m| m.feed.as_str());
+        members.chain(self.ignores.iter().map(String::as_str))
+    }
+
     /// The member for a feed id.
     pub fn member(&self, feed: &str) -> Option<&Member> {
         self.members.iter().find(|m| m.feed == feed)
@@ -171,21 +184,26 @@ impl Spec {
 
     /// The rule types this bundle's edge (or core-only) compiled form takes: `scope` bundles count
     /// only `dns` rules (bundles.md §1), browser rules never reach a compiled bundle, and an `ids`
-    /// bundle compiles none (it only serves its rules file).
+    /// bundle compiles none (it only serves its rules file), nor does an `ignore` bundle.
     pub fn compiled_types(&self, m: &Member) -> Vec<RuleType> {
         m.types
             .iter()
             .copied()
-            .filter(|t| *t != RuleType::Browser && self.purpose != BundlePurpose::Ids)
+            .filter(|t| {
+                *t != RuleType::Browser && !matches!(self.purpose, BundlePurpose::Ids | BundlePurpose::Ignore)
+            })
             .filter(|t| self.purpose != BundlePurpose::LookupScope || *t == RuleType::Dns)
             .collect()
     }
 
-    /// True when the bundle has an edge bundle: not a warn or IDS bundle. One without `dns` and `ip`
+    /// True when the bundle has an edge bundle: not a warn, IDS or ignore bundle. One without `dns` and `ip`
     /// rules has an empty one, so that an edge can tell it from one that isn't built yet: a lookup scope
     /// that names the latter is held back (#2496).
     pub fn has_edge_bundle(&self) -> bool {
-        !matches!(self.purpose, BundlePurpose::Reference | BundlePurpose::Ids)
+        !matches!(
+            self.purpose,
+            BundlePurpose::Reference | BundlePurpose::Ids | BundlePurpose::Ignore
+        )
     }
 
     /// True when the bundle compiles keys at all (warn bundles do, for warning checks, but
@@ -246,7 +264,7 @@ pub fn rules_action(a: BundlePurpose) -> picket_rules::BundlePurpose {
     match a {
         BundlePurpose::Allow => picket_rules::BundlePurpose::Allow,
         BundlePurpose::LookupScope => picket_rules::BundlePurpose::LookupScope,
-        BundlePurpose::Block | BundlePurpose::Reference | BundlePurpose::Ids => {
+        BundlePurpose::Block | BundlePurpose::Reference | BundlePurpose::Ids | BundlePurpose::Ignore => {
             picket_rules::BundlePurpose::Block
         }
     }
@@ -263,10 +281,10 @@ pub fn rule_type(t: crate::config::model::RuleType) -> RuleType {
 /// Feed id → the run a build reads it at.
 pub type Runs = BTreeMap<String, i64>;
 
-/// The run to read each member feed at now ([`Entries::snapshot`]), with the pin that keeps
+/// The run to read each of the spec's feeds at now ([`Entries::snapshot`]), with the pin that keeps
 /// those runs readable: hold it for as long as the runs are read.
 pub fn snapshot(entries: &Entries, spec: &Spec) -> Snapshot {
-    entries.snapshot(spec.members.iter().map(|m| m.feed.as_str()))
+    entries.snapshot(spec.feeds())
 }
 
 /// Member feeds in `changed` that have newer entry changes than `built` (or are absent from

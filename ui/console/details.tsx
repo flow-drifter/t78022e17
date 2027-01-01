@@ -13,6 +13,7 @@ import { PicketRuleList } from "../src/features/feeds/picket-rules";
 import { enforceTrial, stopTrial } from "../src/features/profiles/model";
 import { hasDraft } from "./drafts";
 import { acceptsFeed } from "./feed-files";
+import { ignoringBundles } from "../src/features/bundles/picket";
 import { encryptedDns } from "../src/features/network/edge-dns";
 import { PluginDetails } from "./plugin-details";
 import { Action, PanelAction, ActionHint, Manage, HeldActions, heldFacts, QuickActions } from "./actions";
@@ -678,6 +679,33 @@ function BundleBuildSummary({ b, feeds }: Readonly<{ b: Bundle; feeds: readonly 
   return <p>This bundle has no DNS memory allocation on an edge.</p>;
 }
 
+/** An ignore bundle is never built. It shows what it holds and who uses it. */
+function IgnoreBundleOverview({ b, ctx }: Readonly<{ b: Bundle; ctx: DetailProps }>) {
+  const { go, data } = ctx;
+  const users = ignoringBundles(b.id, data.bundles);
+  return (
+    <>
+      <Identity icon={<div className="emblem"><icons.bundles /></div>} title={purpose(b.purpose) + " bundle"}>{null}</Identity>
+      <Section title="Member feeds">
+        <RelatedList noun="feeds">
+          {bundleFeeds(b, data.feeds).map((f) => <FeedLink key={f.id} feed={f} go={go} />)}
+        </RelatedList>
+        {!b.feeds?.length && <p>No feeds assigned.</p>}
+      </Section>
+      <Section title="Block bundles that use it">
+        <RelatedList noun="bundles">
+          {users.map((user) => (
+            <LinkRow key={user.id} go={go} page="bundles" id={user.id} label={user.name} icon={<icons.bundles />} />
+          ))}
+        </RelatedList>
+        {!users.length && <p>No block bundle uses it.</p>}
+      </Section>
+    </>
+  );
+}
+
+const bundleFeeds = (b: Bundle, feeds: readonly Feed[]) => feeds.filter((f) => b.feeds?.some((m) => m.feed === f.id));
+
 function BundleUsageSection({ b, sources, used, ctx }: Readonly<{ b: Bundle; sources: Feed[]; used: Profile[]; ctx: DetailProps }>) {
   const { go, data } = ctx;
   if (b.purpose === "reference") {
@@ -729,7 +757,7 @@ export function BundleDetails({ b, ctx }: Readonly<{ b: Bundle; ctx: DetailProps
         items={[
           {
             label: "Overview",
-            content: <>
+            content: b.purpose === "ignore" ? <IgnoreBundleOverview b={b} ctx={ctx} /> : <>
               <Identity
                 icon={<div className="emblem"><icons.bundles /></div>}
                 title={b.trial_profile ? "Trial bundle" : purpose(b.purpose) + " bundle"}

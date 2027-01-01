@@ -117,7 +117,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     let runs_json = super::spec::runs_json(&ctx.runs);
     let runs = ctx.runs.clone();
     let def_hash = ctx.spec.def_hash.clone();
-    let built_hash = def_hash.clone();
+    let built_as = (def_hash.clone(), ctx.spec.ignores.clone());
     // Replay reads each member feed as this version took it (core.md §6 step 1).
     let def_json = crate::logs::replay::definition_json(&ctx.spec);
     let mode = ctx.mode;
@@ -439,7 +439,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                 ],
             )?;
             // Alerts.
-            let view = super::source::View::new(&entries, &spec, &runs);
+            let view = super::source::View::new(&entries, &spec, &runs)?;
             super::guard::apply(
                 tx,
                 &view,
@@ -633,8 +633,8 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     // A definition saved while the build ran, other than the one it built (#168): one more
     // build takes it. Read after the commit, so a save the config watch compared with the
     // previous version (and found nothing to do) is seen here, and a later one there.
-    if let Some(current) = current_hash(cx, bundle).await
-        && current != built_hash
+    if let Some(current) = current_definition(cx, bundle).await
+        && current != built_as
     {
         cx.compiler.request(
             cx,
@@ -650,11 +650,11 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     Ok(())
 }
 
-/// The definition hash a build of `bundle` would take now (the split it would apply, as
+/// The definition hash and the ignore feeds a build of `bundle` would take now (the split it would apply, as
 /// [`super::derive_pending`] compares it); `None` when it can't be read or the bundle is gone.
 /// Read only: a split the dry run released is recorded by the build that applies it
 /// ([`super::tier::effective_spec`]), not here.
-pub(super) async fn current_hash(cx: &BuildCx, bundle: &str) -> Option<String> {
+pub(super) async fn current_definition(cx: &BuildCx, bundle: &str) -> Option<(String, Vec<String>)> {
     let model = cx.config.model().await.ok()?;
     let spec = super::spec::Spec::of(model.bundles.get(bundle)?, &model);
     let now = cx.clock.now();
@@ -663,5 +663,5 @@ pub(super) async fn current_hash(cx: &BuildCx, bundle: &str) -> Option<String> {
         .read(move |c| super::tier::effective_in(c, &spec, now))
         .await
         .ok()?;
-    Some(spec.def_hash)
+    Some((spec.def_hash, spec.ignores))
 }
