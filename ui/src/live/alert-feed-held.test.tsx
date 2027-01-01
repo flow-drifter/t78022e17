@@ -175,7 +175,7 @@ describe("Held feed alert review (#1204)", () => {
 
     expect(await screen.findByText("#53")).toBeInTheDocument();
     expect(screen.getAllByText(/DNS changed by 150/i).length).toBeGreaterThan(0);
-    expect(screen.getByText(/\+150 \/ -0/)).toBeInTheDocument();
+    expect(screen.getByText(/\+150 \/ −0/)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Adblock list.*Feed/i })).toHaveAttribute("href", "/feeds/adblock");
 
     const actions = within(screen.getByRole("heading", { name: "Quick actions" }).parentElement!);
@@ -292,7 +292,7 @@ describe("Held feed alert review (#1204)", () => {
     expect(await screen.findByText("Update superseded")).toBeInTheDocument();
     expect(screen.getByText(/run #60 is currently held/i)).toBeInTheDocument();
     // Recorded change counts remain visible for historical inspection, without live actions.
-    expect(screen.getByText(/\+150 \/ -0/)).toBeInTheDocument();
+    expect(screen.getByText(/\+150 \/ −0/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Accept update" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Discard update" })).not.toBeInTheDocument();
   });
@@ -388,7 +388,7 @@ describe("Held feed alert review (#1204)", () => {
 
     expect(await screen.findByText("No longer pending")).toBeInTheDocument();
     expect(screen.getByText(/Run #53 is no longer pending/i)).toBeInTheDocument();
-    expect(screen.getByText(/\+150 \/ -0/)).toBeInTheDocument();
+    expect(screen.getByText(/\+150 \/ −0/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Accept update" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Discard update" })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Adblock list.*Feed/i })).toHaveAttribute("href", "/feeds/adblock");

@@ -1275,14 +1275,14 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     // 6. Expired short-term history: runs empty + 404 detail handled gracefully while daily summaries stay visible newest-first.
     statusMode = "expired_history";
     const expiredRender = renderLive("/feeds/adblock-feed/history");
-    expect(await screen.findByText(/No short-term run details are available/i)).toBeInTheDocument();
-    expect(await screen.findByText("2026-12-19")).toBeInTheDocument();
-    expect(screen.getByText("2026-12-18")).toBeInTheDocument();
+    expect(await screen.findByText(/No details of updates are kept/)).toBeInTheDocument();
+    expect(await screen.findByText("19 Dec 2026")).toBeInTheDocument();
+    expect(screen.getByText("18 Dec 2026")).toBeInTheDocument();
     const historyPanel = screen.getByRole("tabpanel");
     const dayHeadings = within(historyPanel)
-      .getAllByText(/^2026-12-1[89]$/)
+      .getAllByText(/^1[89] Dec 2026$/)
       .map((el) => el.textContent);
-    expect(dayHeadings).toEqual(["2026-12-19", "2026-12-18"]);
+    expect(dayHeadings).toEqual(["19 Dec 2026", "18 Dec 2026"]);
     expiredRender.unmount();
 
     // Also verify 404 on a specific run detail after jumping from a stale pending run shows expired notice + summaries.
@@ -1293,7 +1293,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     fireEvent.click(jumpBtn);
     expect(await screen.findByText("Run #54 details expired")).toBeInTheDocument();
     expect(screen.getByText(/Short-term run details are no longer kept/i)).toBeInTheDocument();
-    expect(await screen.findByText("2026-12-19")).toBeInTheDocument();
+    expect(await screen.findByText("19 Dec 2026")).toBeInTheDocument();
     staleDetailRender.unmount();
   });
 
@@ -2528,7 +2528,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
   });
 });
 
-describe("daily change summary range (#1473)", () => {
+describe("record changes range (#1473)", () => {
   afterEach(() => {
     vi.useRealTimers();
   });
@@ -2544,13 +2544,24 @@ describe("daily change summary range (#1473)", () => {
   it("asks Core for exactly the named number of UTC days, ending today", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     vi.setSystemTime(new Date("2026-12-20T12:00:00Z"));
+    const summary = {
+      feed_id: "manual-block", active_total: 40, active_signatures: 0, applied_runs: 1, held_runs: 0, rejected_runs: 0, parse_errors: 0,
+      updated_at: "2026-12-20T08:00:00Z",
+    };
     const api = mockApi([
       {
         method: "GET",
         path: "/feeds/manual-block/status",
         body: baseFeedStatus({ feed: "manual-block", name: "Manual block", manual: true, provider: null, file: null }),
       },
-      { method: "GET", path: "/feeds/manual-block/summaries", body: [] },
+      {
+        method: "GET",
+        path: "/feeds/manual-block/summaries",
+        body: [
+          { ...summary, day: "2026-12-20", added: 7, removed: 2 },
+          { ...summary, day: "2026-12-14", added: 30, removed: 0 },
+        ],
+      },
     ]);
     const reads = () => api.calls.filter((c) => c.method === "GET" && c.path === "/feeds/manual-block/summaries");
     const lastFrom = () => reads().at(-1)?.query.get("from");
@@ -2561,12 +2572,20 @@ describe("daily change summary range (#1473)", () => {
       expect(lastFrom()).toBe("2026-11-21");
     });
 
-    await choose("Summary range", "7 days");
+    // The chart has every day, also those without an update.
+    const chart = await screen.findByRole("slider", { name: "Record changes in the last 30 days, 37 added, 2 removed" });
+    expect(chart).toHaveAttribute("aria-valuemax", "30");
+    fireEvent.keyDown(chart, { key: "End" });
+    expect(chart).toHaveAttribute("aria-valuetext", "20 Dec, Changes 9, Added 7, Removed 2, 40 active records");
+    fireEvent.keyDown(chart, { key: "ArrowLeft" });
+    expect(chart).toHaveAttribute("aria-valuetext", expect.stringMatching(/^19 Dec, Changes 0/));
+
+    await choose("Record changes range", "7 days");
     await waitFor(() => {
       expect(lastFrom()).toBe("2026-12-14");
     });
 
-    await choose("Summary range", "90 days");
+    await choose("Record changes range", "90 days");
     await waitFor(() => {
       expect(lastFrom()).toBe("2026-09-22");
     });

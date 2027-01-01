@@ -8,6 +8,14 @@ const utc = new Intl.DateTimeFormat("en-GB", {
   hour: "2-digit", minute: "2-digit", second: "2-digit",
 });
 
+const utcDate = new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", day: "2-digit", month: "short", year: "numeric" });
+
+/** One of Core's days (`2027-01-01`), in the form of all other dates. */
+export function dayText(day: string) {
+  const date = new Date(day);
+  return Number.isFinite(date.getTime()) ? utcDate.format(date) : day;
+}
+
 type Instant = string | number;
 export type TimeOptions = {
   inline?: boolean;

@@ -483,7 +483,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     expect(await screen.findByText(/Update rejected · Format mismatch/i)).toBeInTheDocument();
     expect(screen.getByText(/Regular expressions \(regex\)/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("tab", { name: "History" }));
-    expect(await screen.findByText("2026-12-18")).toBeInTheDocument();
+    expect(await screen.findByText("18 Dec 2026")).toBeInTheDocument();
 
     // Switch to Records tab: Allow permanently must use canonical permanent_allow_name (never reversed key).
     fireEvent.click(screen.getByRole("tab", { name: "Records" }));
