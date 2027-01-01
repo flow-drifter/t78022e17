@@ -100,7 +100,7 @@ import {
 } from "./network-model";
 import { profileChoice, ProfileNames } from "./profile-label";
 import { useLiveSession } from "./provider";
-import { PageReadNote, ReadErrorNote } from "./read-note";
+import { NamesReadNote, PageReadNote, ReadErrorNote } from "./read-note";
 import { EntityConflictBanner } from "./references";
 import { unifiClientRowId } from "./unifi-identity";
 import { mapWriteError } from "./write-feedback";
@@ -418,6 +418,8 @@ export function LiveNetworksPage({
             }
             prefix={policiesQuery.data !== undefined ? "Could not refresh network policies: " : undefined}
           />
+          <NamesReadNote query={profilesQuery} noun="profile" />
+          <NamesReadNote query={edgesQuery} noun="gateway" />
         </>
       }
       columns={list.columns}

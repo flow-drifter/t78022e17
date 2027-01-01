@@ -108,7 +108,7 @@ import { LivePermanentRule } from "./permanent-rule";
 import { profileChoice, ProfileLabel, ProfileName } from "./profile-label";
 import { useLiveSession } from "./provider";
 import { ClientsLeftOutNote } from "./clients-left-out";
-import { PageReadGap, ReadErrorNote, useLastRead } from "./read-note";
+import { NamesReadNote, PageReadGap, ReadErrorNote, useLastRead } from "./read-note";
 import { describeGrantState, grantLink, refusedQueryRow, TemporaryAllowCard, useGrantExpiryNow } from "./temporary-allow";
 import { PartialResultsNote, RangeErrorNote } from "./time-range";
 import { decodeClientKey } from "./unifi-identity";
@@ -346,6 +346,7 @@ function ClientsPageAlerts({
   tempAccessTruncated,
   clientsLeftOut,
   countsCut,
+  names,
 }: Readonly<{
   clientsError: unknown;
   clientsHasData: boolean;
@@ -369,6 +370,8 @@ function ClientsPageAlerts({
   tempAccessTruncated: boolean;
   clientsLeftOut: number;
   countsCut: boolean;
+  /** Why rows have IDs for names. */
+  names: ReactNode;
 }>) {
   return (
     <>
@@ -422,6 +425,7 @@ function ClientsPageAlerts({
         prefixStale="Showing last loaded temporary allow requests. "
         onRetry={onRetryGrants}
       />
+      {names}
       {tempAccessTruncated && (
         <div className="log-gap">
           <Note title="Temporary access list truncated">
@@ -607,6 +611,13 @@ export function LiveClientsPage({
           tempAccessTruncated={tempAccessTruncated}
           clientsLeftOut={(controllerStatus?.edges ?? []).reduce((n, e) => n + e.site.clients_left_out, 0)}
           countsCut={counts.cut}
+          names={
+            <>
+              <NamesReadNote query={profilesQuery} noun="profile" />
+              <NamesReadNote query={networksQuery} noun="network" />
+              <NamesReadNote query={edgesQuery} noun="gateway" />
+            </>
+          }
         />
       }
       columns={list.columns}

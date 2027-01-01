@@ -153,7 +153,7 @@ import { omitKey, protocolLabel } from "./helpers";
 import { cleanupOwnershipKind, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
 import { ClientsLeftOutNote } from "./clients-left-out";
-import { NoteRetry, PageReadNote, ReadErrorNote } from "./read-note";
+import { NamesReadNote, NoteRetry, PageReadNote, ReadErrorNote } from "./read-note";
 import { isSelectableSecret, LiveReferences, secretDisplayName } from "./references";
 import {
   decodeUnifiDeviceId,
@@ -529,6 +529,7 @@ export function LiveUnifiPage({
             }
             prefix={devicesQuery.data !== undefined ? "Could not refresh UniFi devices: " : ""}
           />
+          <NamesReadNote query={profilesQuery} noun="profile" />
         </>
       }
       columns={list.columns}
