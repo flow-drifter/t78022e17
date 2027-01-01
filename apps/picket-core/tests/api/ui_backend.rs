@@ -264,6 +264,59 @@ async fn query_coverage_starts_at_the_later_of_partition_and_retention() {
     assert_eq!(floor().await, ts(oldest));
 }
 
+/// The query log of a new Core began with its first hour of records. Once retention can have deleted some, all
+/// that is known is when the data was set up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_query_log_began_with_its_first_hour_until_retention_can_have_deleted_it() {
+    use jiff::SignedDuration;
+    let hour = SignedDuration::from_hours(1);
+    let setup_hour = jiff::Timestamp::from_second(1_800_000_000).unwrap();
+    let setup = setup_hour + SignedDuration::from_mins(23);
+    let time = picket_core::clock::ManualTime::starting_at(setup);
+    let c = common::start_core_at(Some(json!({"web":{"tls":"off"}})), &time).await;
+    c.state
+        .db
+        .write(move |d| Ok::<_, anyhow::Error>(d.execute("UPDATE dataset SET since = ?1", [ts(setup)])?))
+        .await
+        .unwrap();
+    let store = c.state.logs.writer().store();
+    let began = || async {
+        let (status, cov) = get(&c, "/coverage").await;
+        assert_eq!(status, StatusCode::OK, "{cov}");
+        cov["logs_began"].clone()
+    };
+    assert_eq!(began().await, ts(setup), "no record yet");
+    drop(store.open(&(setup_hour + hour * 2), true).unwrap());
+    assert_eq!(began().await, ts(setup_hour + hour * 2));
+    drop(store.open(&setup_hour, true).unwrap());
+    assert_eq!(began().await, ts(setup), "no record of that hour is older");
+
+    // The boundary: until the data is older than the retention time, nothing can be deleted.
+    store.delete(&setup_hour).unwrap();
+    time.step_wall(SignedDuration::try_from(c.state.settings().retention.short_term.as_duration()).unwrap());
+    assert_eq!(began().await, ts(setup_hour + hour * 2));
+    time.step_wall(SignedDuration::from_secs(1));
+    assert_eq!(began().await, ts(setup));
+
+    // A gateway delivered records from before the setup, as it does after a restore.
+    drop(store.open(&(setup_hour - hour * 2), true).unwrap());
+    assert_eq!(began().await, ts(setup_hour - hour * 2));
+}
+
+/// Where the query log can't be read, nobody knows since when it has records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coverage_fails_while_the_query_log_cannot_be_read() {
+    let c = common::start_core(Some(json!({"web":{"tls":"off"}}))).await;
+    let dir = c.state.logs.writer().store().dir().to_path_buf();
+    if dir.exists() {
+        std::fs::rename(&dir, dir.with_extension("moved")).unwrap();
+    }
+    // No folder, but not missing either.
+    std::fs::write(&dir, "").unwrap();
+    let (status, body) = get(&c, "/coverage").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+}
+
 /// A-1: alerts in a range are those whose first..last seen overlaps it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn alerts_in_a_range_overlap_it() {
