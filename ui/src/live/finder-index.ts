@@ -464,6 +464,7 @@ const PROVIDER_SETTINGS = settingsOf<FeedProviderDef>(
   ["Check schedule", "feed provider trigger dynamic cron how often jitter sqs queue backstop interval"],
   ["Minimum interval", "feed provider check schedule limit"],
   ["Files to add", "feed provider add feeds automatically patterns", addsFiles],
+  ["Files to leave out", "feed provider exclude ignore files patterns", addsFiles],
 );
 
 const encrypted = ({ protocol }: UpstreamDef) => protocol === "dot" || protocol === "doh";

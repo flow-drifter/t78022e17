@@ -419,33 +419,52 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     expect(within(globRow).getByText("Excluded")).toBeVisible();
     expect(within(globRow).getByText(/Left out by lists\/\*\.bak/)).toBeVisible();
 
-    // 2. Settings lists what is ignored; a pattern goes there.
+    const actions = () =>
+      within(screen.getByRole("group", { name: "Selected files" }))
+        .getAllByRole("button")
+        .map((b) => b.textContent);
+    // Only the file's own exclusion can be taken back here.
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select lists/ignored.txt" }));
+    expect(actions()).toEqual(["Clear", "Stop ignoring", "Add as feed"]);
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+
+    // 2. Settings lists the ignored files, each to be taken back there. Patterns are edited with the others, and need a *.
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Remove exclusion lists/*.bak" }));
+    const leaveOut = await screen.findByLabelText<HTMLTextAreaElement>("Files to leave out (optional)");
+    expect(leaveOut.value).toBe("lists/*.bak");
+    expect(screen.queryByRole("button", { name: "Remove exclusion lists/*.bak" })).toBeNull();
+    fireEvent.change(leaveOut, { target: { value: "lists/*.bak\nlists/open.txt" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect((await screen.findAllByText(/To leave out one file, select it under Files/)).length).toBeGreaterThan(0);
+    fireEvent.change(leaveOut, { target: { value: "lists/*.bak\n lists/old-*.txt \n" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(provider.exclude).toEqual(["lists/ignored.txt", "lists/*.bak", "lists/old-*.txt"]));
+    fireEvent.click(await screen.findByRole("button", { name: "Remove exclusion lists/ignored.txt" }));
     await waitFor(() => {
       const call = api.calls.find(
         (c) =>
           c.method === "POST" &&
           c.path === "/feed-providers/ex/files/apply" &&
-          JSON.stringify(c.body) === JSON.stringify({ unignore: ["lists/*.bak"], source_version: "1" }),
+          JSON.stringify(c.body) === JSON.stringify({ unignore: ["lists/ignored.txt"], source_version: "1" }),
       );
       expect(call).toBeDefined();
     });
 
     // 3. Only what fits the ticked files is offered: an active feed is never ignored.
     fireEvent.click(screen.getByRole("tab", { name: "Files" }));
-    const actions = () =>
-      within(screen.getByRole("group", { name: "Selected files" }))
-        .getAllByRole("button")
-        .map((b) => b.textContent);
+    const all = await screen.findByRole("checkbox", { name: "Select all files shown" });
+    fireEvent.click(all);
+    expect(screen.getAllByRole("checkbox", { checked: true })).toHaveLength(5);
+    fireEvent.click(all);
+    expect(screen.queryByRole("group", { name: "Selected files" })).toBeNull();
     fireEvent.click(await screen.findByRole("checkbox", { name: "Select lists/open.txt" }));
     expect(actions()).toEqual(["Clear", "Ignore", "Add as feed"]);
     fireEvent.click(screen.getByRole("checkbox", { name: "Select lists/active.txt" }));
     expect(actions()).toEqual(["Clear", "Add as feeds"]);
     fireEvent.click(screen.getByRole("button", { name: "Clear" }));
     expect(screen.queryByRole("group", { name: "Selected files" })).toBeNull();
-    fireEvent.click(screen.getByRole("checkbox", { name: "Select lists/ignored.txt" }));
-    expect(actions()).toEqual(["Clear", "Stop ignoring", "Add as feed"]);
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select lists/old.bak" }));
+    expect(actions()).toEqual(["Clear", "Add as feed"]);
     fireEvent.click(screen.getByRole("button", { name: "Clear" }));
 
     // A feed is removed after a warning that names its bundles. Adding one to a bundle needs the bundle.
@@ -476,7 +495,8 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     expect(await screen.findByText(/New feeds start with format: Adblock, category: security/)).toBeVisible();
     const patInput = screen.getByLabelText("Files to add (optional)");
-    const puts = () => api.calls.filter((c) => c.method === "PUT").map((c) => (c.body as FeedProviderDef).files);
+    const savedBefore = api.calls.filter((c) => c.method === "PUT").length;
+    const puts = () => api.calls.filter((c) => c.method === "PUT").slice(savedBefore).map((c) => (c.body as FeedProviderDef).files);
     fireEvent.change(patInput, { target: { value: "lists/one.txt" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect((await screen.findAllByText(/Use \* in every pattern/)).length).toBeGreaterThan(0);
