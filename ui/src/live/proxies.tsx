@@ -365,7 +365,7 @@ const DRAFT_TO_ERROR_KEYS: Record<keyof ProxyDraftState, readonly string[]> = {
     "authentication.username",
     "authentication.username_secret",
     "authentication.password_secret",
-    "authentication.client_certificate",
+    // Not the certificate's: back at mTLS, the form still has to say that a pasted one was discarded.
     "authentication.client_key_secret",
     "tls_server_name",
     "trust_store",
@@ -413,6 +413,10 @@ function visibleProxyErrorFields(draft: ProxyDraftState, isNew: boolean): Set<st
   }
   return fields;
 }
+
+/** Whether a certificate that the proxy needs was pasted with a private key, and discarded. */
+const discardedCertificate = (draft: ProxyDraftState, errors: Record<string, string>) =>
+  draft.protocol === "mtls_tunnel" && errors["authentication.client_certificate"] === PRIVATE_KEY_DISCARDED;
 
 function pushFieldError(target: Record<string, string>, key: string, message: string) {
   const prev = target[key];
@@ -782,6 +786,12 @@ export function ProxyForm({
 
   async function applySave(overwrite: boolean) {
     if (submittingRef.current || saveProxy.isPending) return;
+    // Said once more, so that nobody saves without the certificate that was pasted with the key.
+    if (discardedCertificate(draft, fieldErrors)) {
+      clearFieldErrorsForKeys(["authentication.client_certificate"]);
+      setSaveError(PRIVATE_KEY_DISCARDED);
+      return;
+    }
     setSaveError("");
     setFieldErrors({});
     setStaleEntity(null);

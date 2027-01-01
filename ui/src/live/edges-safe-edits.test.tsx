@@ -1159,6 +1159,32 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     expect(core.puts).toEqual([]);
   });
 
+  it("refuses to save once after a key was discarded, and then saves with the certificate that was there", async () => {
+    const core = controllerSettings(makeController({ trust_store: null, pin_sha256: PIN }));
+    const field = await certificateField();
+    field.paste("-----BEGIN PRIVATE KEY-----\nbm90IGEga2V5\n-----END PRIVATE KEY-----\n");
+    // The message is about the PEM side, and comes back with it.
+    fireEvent.click(field.side("CA"));
+    expect(field.section.queryByText(/holds a private key/)).not.toBeInTheDocument();
+    fireEvent.click(field.side("PEM"));
+    fireEvent.change(field.urlInput, { target: { value: "http://198.51.100.9" } });
+    field.save();
+    expect(await field.section.findByText(/holds a private key, so it was discarded/)).toBeInTheDocument();
+    field.save();
+    const wrongUrl = await field.section.findByText(/^Console URL must be https/);
+    // Refused for a key again, the form keeps what it said of another field.
+    field.paste("-----BEGIN PRIVATE KEY-----\nbm90IGEga2V5\n-----END PRIVATE KEY-----\n");
+    field.save();
+    expect(await field.section.findByText(/holds a private key, so it was discarded/)).toBeInTheDocument();
+    expect(wrongUrl).toBeInTheDocument();
+
+    fireEvent.change(field.urlInput, { target: { value: "https://198.51.100.9" } });
+    field.save();
+    await field.confirm("Change address");
+    await waitFor(() => expect(core.puts).toHaveLength(1));
+    expect(core.puts[0]).toMatchObject({ url: "https://198.51.100.9", pin_sha256: PIN });
+  });
+
   it("brings back what was entered on the other side, and saves only the chosen one", async () => {
     const core = controllerSettings(makeController({ trust_store: null, pin_sha256: PIN }));
     const field = await certificateField();
