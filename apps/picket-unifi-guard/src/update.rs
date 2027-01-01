@@ -425,7 +425,9 @@ pub fn wait(host: &dyn Host, paths: &Paths) -> Result<bool> {
     while systemctl(host, &["is-active", UPDATE_UNIT]).is_ok() {
         host.pause(Duration::from_secs(2));
     }
-    if paths.trial()?.is_some_and(|trial| trial.phase != Phase::Restart) {
+    // In these two a trial waits for the gateway's next restart or a self-test, and no judge is missing.
+    let waits = |trial: &Trial| matches!(trial.phase, Phase::Restart | Phase::Untested);
+    if paths.trial()?.is_some_and(|trial| !waits(&trial)) {
         bail!("the judge was cut off; systemd starts it again (`journalctl -u {UPDATE_UNIT}`)");
     }
     let outcome = paths.outcome()?.context("the update left no result")?;
