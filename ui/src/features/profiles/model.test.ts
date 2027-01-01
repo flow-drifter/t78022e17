@@ -41,7 +41,7 @@ describe("a profile's values", () => {
     expect(valuesOf({ traffic_alerts: { lookup_providers: [] } })).toMatchObject({ traffic_alerts: { lookup_providers: [] } });
   });
 
-  it("copies a profile as a new one: everything but what identifies it or active trials, with an id from its new name", () => {
+  it("copies a profile as a new one: everything but what identifies it or active trials", () => {
     expect(
       copyOf({
         id: "kids",
@@ -53,9 +53,6 @@ describe("a profile's values", () => {
         query_log: "blocked_and_problems",
       }),
     ).toEqual({
-      id: "kids-copy",
-      dns_name: "kids-copy",
-      name: "Kids copy",
       block: ["block-common"],
       query_log: "blocked_and_problems",
     });
