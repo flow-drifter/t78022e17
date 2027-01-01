@@ -2289,6 +2289,60 @@ pub struct Device {
     pub queries: i64,
     /// Of those, the blocked ones.
     pub blocked: i64,
+    /// Both over time, with `activity`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<DeviceActivity>,
+}
+
+/// A device's queries in each step of the list's `activity`, oldest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct DeviceActivity {
+    pub queries: Vec<i64>,
+    /// Of those, the blocked ones.
+    pub blocked: Vec<i64>,
+}
+
+/// The steps of each listed device's `activity`.
+#[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
+pub struct ActivitySteps {
+    /// When the first step starts (Unix seconds): at or before the range's start.
+    pub start: i64,
+    pub step_s: i64,
+    #[serde(skip)]
+    len: usize,
+}
+
+impl ActivitySteps {
+    /// At most about 24 steps over the range: of 5 or 15 minutes, or of whole hours.
+    pub fn over(from: Timestamp, to: Timestamp) -> Self {
+        const STEPS: [i64; 8] = [300, 900, 3600, 7200, 10_800, 21_600, 43_200, 86_400];
+        // `to` isn't in the range, but what came in the same second before it is.
+        let last = (to.as_microsecond() - 1).div_euclid(1_000_000);
+        let from = from.as_second();
+        let secs = last - from;
+        let step_s = STEPS
+            .into_iter()
+            .find(|s| secs <= s * 24)
+            .unwrap_or_else(|| 86_400 * (secs / (86_400 * 24) + 1));
+        let start = from.div_euclid(step_s) * step_s;
+        Self {
+            start,
+            step_s,
+            len: usize::try_from((last - start).max(0) / step_s + 1).unwrap_or(1),
+        }
+    }
+
+    /// Which step of its hour a record is in. Nothing for whole hours, as each hour is read by itself.
+    fn within_hour(&self) -> Option<String> {
+        (self.step_s < 3600).then(|| format!("CAST(substr(ts, 15, 2) AS INTEGER) * 60 / {}", self.step_s))
+    }
+
+    fn index(&self, hour: &Timestamp, within: i64) -> usize {
+        let at = hour.as_second() + within * self.step_s;
+        usize::try_from((at - self.start) / self.step_s)
+            .unwrap_or(0)
+            .min(self.len - 1)
+    }
 }
 
 /// The filters of `GET devices` (UI need A-28).
@@ -2308,6 +2362,8 @@ pub struct DeviceFilter {
     pub equipment: Option<Equipment>,
     pub from: Option<Timestamp>,
     pub to: Option<Timestamp>,
+    /// Also each device's queries over time.
+    pub activity: Option<ActivitySteps>,
 }
 
 /// The UniFi equipment (gateways, switches and access points) the edges' controllers list, which
@@ -2353,6 +2409,9 @@ pub struct DeviceList {
     pub inventory_complete: Option<bool>,
     /// The range read, when one was asked for.
     pub range: Option<crate::web::range::RangeUsed>,
+    /// With `activity`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<ActivitySteps>,
 }
 
 /// The condition of a device read's records and its arguments.
@@ -2432,6 +2491,8 @@ struct Sighting {
     last: String,
     queries: i64,
     blocked: i64,
+    /// Of [`DeviceFilter::activity`].
+    step: Option<usize>,
 }
 
 /// What the records read so far say of one device.
@@ -2446,12 +2507,27 @@ struct Seen {
     blocked: i64,
     /// Records by MAC on an edge whose inventory core hasn't read ([`Equipment::unread`]).
     unread: bool,
+    activity: Option<DeviceActivity>,
 }
 
 impl Seen {
+    fn over(steps: Option<ActivitySteps>) -> Self {
+        Self {
+            activity: steps.map(|s| DeviceActivity {
+                queries: vec![0; s.len],
+                blocked: vec![0; s.len],
+            }),
+            ..Self::default()
+        }
+    }
+
     fn add(&mut self, s: Sighting) {
         self.queries += s.queries;
         self.blocked += s.blocked;
+        if let (Some(a), Some(i)) = (self.activity.as_mut(), s.step) {
+            a.queries[i] += s.queries;
+            a.blocked[i] += s.blocked;
+        }
         if s.last > self.last {
             self.last.clone_from(&s.last);
             self.edge = Some(s.edge);
@@ -2484,6 +2560,7 @@ impl Seen {
             edge: self.edge,
             last_seen: (!self.last.is_empty()).then_some(self.last),
             queries: self.queries,
+            activity: self.activity,
             key,
             id: None,
         }
@@ -2540,6 +2617,11 @@ pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<DeviceScan> {
     // `(Some(edge), client_ip)` so overlapping private IPs across different gateways stay distinct.
     let mut seen: HashMap<(Option<String>, String), Seen> = HashMap::new();
     let mut hints = AddressMacs::default();
+    let within_hour = f.activity.and_then(|a| a.within_hour());
+    let (step, by_step) = match &within_hour {
+        Some(step) => (step.as_str(), ", 7"),
+        None => ("0", ""),
+    };
     for hour in hours {
         let Some(p) = store.open(&hour, false)? else {
             continue;
@@ -2551,8 +2633,8 @@ pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<DeviceScan> {
         };
         let mut st = p.conn.prepare(&format!(
             "SELECT coalesce(device, client_ip), client_ip, edge_id, max(ts), count(*),
-                    sum(decision = 'block') FROM events {clause}{extra}
-             GROUP BY coalesce(device, client_ip), client_ip, edge_id
+                    sum(decision = 'block'), {step} FROM events {clause}{extra}
+             GROUP BY coalesce(device, client_ip), client_ip, edge_id{by_step}
              ORDER BY max(ts) DESC, coalesce(device, client_ip), client_ip, edge_id"
         ))?;
         let rows = st.query_map(rusqlite::params_from_iter(&args), |r| {
@@ -2562,6 +2644,10 @@ pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<DeviceScan> {
                 last: r.get(3)?,
                 queries: r.get(4)?,
                 blocked: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                step: match f.activity {
+                    Some(a) => Some(a.index(&hour, r.get(6)?)),
+                    None => None,
+                },
             };
             Ok((r.get::<_, Option<String>>(0)?, sighting))
         })?;
@@ -2590,7 +2676,7 @@ pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<DeviceScan> {
                 complete = false;
                 continue;
             }
-            let entry = seen.entry(bucket).or_default();
+            let entry = seen.entry(bucket).or_insert_with(|| Seen::over(f.activity));
             entry.unread |= unread;
             entry.add(s);
         }
@@ -5039,6 +5125,84 @@ mod totals_tests {
             assert_eq!(dev.queries, 45, "{name}");
             assert_eq!(dev.last_seen, Some(crate::util::ts(&at(44))), "{name}");
         }
+    }
+
+    /// A device's queries over time add up to its counts, in steps within the hour and of whole hours, across
+    /// addresses, edges and hours, and with a range that starts and ends within a step.
+    #[test]
+    fn devices_count_their_queries_over_time() {
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let hour: Timestamp = "2027-01-01T10:00:00Z".parse().unwrap();
+        let min = |m: i64| hour + SignedDuration::from_mins(m);
+        let insert = |seq: i64, at: Timestamp, edge: &str, addr: &str, decision: &str| {
+            let p = store.open(&hour_start(&at), true).unwrap().unwrap();
+            p.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, client_ip, device, qname, decision)
+                     VALUES (?1, 'b1', ?2, ?3, ?4, '02:00:00:00:00:01', 'a.example', ?5)",
+                    params![edge, seq, crate::util::ts(&at), addr, decision],
+                )
+                .unwrap();
+        };
+        insert(1, min(1), "e1", "192.0.2.1", "allow"); // before every range below
+        insert(2, min(16), "e1", "192.0.2.1", "allow");
+        insert(3, min(29), "e1", "192.0.2.2", "block");
+        insert(4, min(59), "e2", "192.0.2.1", "block");
+        insert(5, min(60), "e1", "192.0.2.1", "allow");
+        insert(6, min(179), "e1", "192.0.2.1", "rewrite");
+        let read = |from: Timestamp, to: Timestamp| {
+            let steps = ActivitySteps::over(from, to);
+            let f = DeviceFilter {
+                from: Some(from),
+                to: Some(to),
+                activity: Some(steps),
+                ..DeviceFilter::default()
+            };
+            let mut items = devices(&store, &f).unwrap().items;
+            assert_eq!(items.len(), 1);
+            let dev = items.remove(0);
+            let a = dev.activity.unwrap();
+            assert_eq!(a.queries.iter().sum::<i64>(), dev.queries);
+            assert_eq!(a.blocked.iter().sum::<i64>(), dev.blocked);
+            assert_eq!(a.queries.len(), a.blocked.len());
+            let filled = |v: &[i64]| -> Vec<(i64, i64)> {
+                v.iter()
+                    .zip(0..)
+                    .filter(|(n, _)| **n > 0)
+                    .map(|(n, i)| ((steps.start - hour.as_second()) / 60 + i * steps.step_s / 60, *n))
+                    .collect()
+            };
+            (
+                steps.step_s,
+                a.queries.len(),
+                filled(&a.queries),
+                filled(&a.blocked),
+            )
+        };
+        // 15 minutes, from 10:07 to 13:07.
+        assert_eq!(
+            read(min(7), min(187)),
+            (
+                900,
+                13,
+                vec![(15, 2), (45, 1), (60, 1), (165, 1)],
+                vec![(15, 1), (45, 1)]
+            )
+        );
+        // Whole hours, over the day that ends at 13:30.
+        assert_eq!(
+            read(min(210 - 24 * 60), min(210)),
+            (3600, 25, vec![(0, 4), (60, 1), (120, 1)], vec![(0, 2)])
+        );
+        // A range that ends within a second of a new step.
+        let to = min(60) + SignedDuration::from_millis(500);
+        assert_eq!(read(min(55), to), (300, 2, vec![(55, 1), (60, 1)], vec![(55, 1)]));
+        // Three hours at once.
+        assert_eq!(
+            read(min(180 - 72 * 60), min(180)),
+            (10_800, 25, vec![(-60, 5), (120, 1)], vec![(-60, 2)])
+        );
     }
 
     /// Within one hour a device keeps its newest addresses, whatever their text order, and

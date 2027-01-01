@@ -141,6 +141,8 @@ export type LogTotals = S["LogTotals"];
 export type LookupView = S["LookupView"];
 export type TopItem = S["TopItem"];
 export type SeenDevice = S["Device"];
+/** The steps of each listed device's activity. */
+export type ActivitySteps = S["ActivitySteps"];
 export type KnownDevice = S["KnownDevice"];
 export type TrialResults = S["TrialResults"];
 export type EvidenceView = S["EvidenceView"];

@@ -28,6 +28,7 @@ import {
   useUnifiWrites,
 } from "@/api/queries/unifi";
 import type {
+  ActivitySteps,
   AllowGrant,
   BindingView,
   DeviceProtection,
@@ -41,6 +42,7 @@ import type {
   WriteView,
   LogTotals,
 } from "@/api/types";
+import { MiniChart, type ChartPoint } from "../../console/charts";
 import { metricsRangeParams } from "@/features/status/metrics";
 import { assignmentReason } from "@/features/unifi/reasons";
 import { filterEdgeDeviceWrites } from "@/features/unifi/writes";
@@ -109,7 +111,7 @@ import { profileChoice, ProfileLabel, ProfileName } from "./profile-label";
 import { useLiveSession } from "./provider";
 import { ClientsLeftOutNote } from "./clients-left-out";
 import { NamesReadNote, PageReadGap, ReadErrorNote, useLastRead } from "./read-note";
-import { describeGrantState, grantLink, refusedQueryRow, TemporaryAllowCard, useGrantExpiryNow } from "./temporary-allow";
+import { describeGrantState, formatAllowDurationLabel, grantLink, refusedQueryRow, TemporaryAllowCard, useGrantExpiryNow } from "./temporary-allow";
 import { PartialResultsNote, RangeErrorNote } from "./time-range";
 import { decodeClientKey } from "./unifi-identity";
 import {
@@ -169,12 +171,39 @@ function queriesText(row: CombinedClientRow): string {
   return row.seen ? `${fmt(row.seen.queries)} (${fmt(row.seen.blocked)} blocked)` : "—";
 }
 
+/** A client's queries, and a small chart of when they came. It has a scale of its own, so that a quiet client shows too. */
+function QueriesCell({ row, steps }: Readonly<{ row: CombinedClientRow; steps: ActivitySteps | null | undefined }>) {
+  const text = queriesText(row);
+  const activity = row.seen?.activity;
+  if (!row.seen || !steps || !activity) return text;
+  const { queries, blocked } = activity;
+  const most = fmt(Math.max(...queries));
+  const points = queries.map((total, i): ChartPoint => {
+    const stopped = blocked[i] ?? 0;
+    return {
+      time: (steps.start + i * steps.step_s) * 1000,
+      total,
+      parts: [["coral", stopped, "Blocked"], ["sub", total - stopped, "Not blocked"]],
+    };
+  });
+  return (
+    <>
+      <MiniChart
+        summary={`${text}, at most ${most} in ${formatAllowDurationLabel(steps.step_s)}. Each client’s chart has its own scale.`}
+        points={points}
+      />
+      {fmt(row.seen.queries)} <span>({fmt(row.seen.blocked)} blocked)</span>
+    </>
+  );
+}
+
 function ClientsTableRow({
   ctx,
   profiles,
   selected,
   networksPending,
   countsPending,
+  steps,
   allowsCell,
   rowLink,
 }: Readonly<{
@@ -183,6 +212,8 @@ function ClientsTableRow({
   selected: boolean;
   networksPending: boolean;
   countsPending: boolean;
+  /** Those of each device's activity. */
+  steps: ActivitySteps | null | undefined;
   allowsCell: ReactNode;
   rowLink: (id: string) => LinkProps;
 }>) {
@@ -208,8 +239,12 @@ function ClientsTableRow({
       <td className="col-secondary">
         <EffectiveProfiles effective={effective} groupProfiles={row.client.profiles} profiles={profiles} kind="client" />
       </td>
-      <td className="col-secondary">
-        {!row.seen && countsPending ? <Loading layout="text">Loading query count…</Loading> : queriesText(row)}
+      <td className="col-secondary wrap">
+        {!row.seen && countsPending ? (
+          <Loading layout="text">Loading query count…</Loading>
+        ) : (
+          <QueriesCell row={row} steps={steps} />
+        )}
       </td>
       <td className="col-secondary wrap">{allowsCell}</td>
     </ListRow>
@@ -459,7 +494,7 @@ function useDeviceCounts(range: TimeSpan) {
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
   // Core leaves out known UniFi equipment before it counts and pages (`clients_only`).
   const query = useSeenDevicesPages(
-    { ...rangeParams, per_edge: true, clients_only: true },
+    { ...rangeParams, per_edge: true, clients_only: true, activity: true },
     { limit: 1000, keepPrevious: Boolean(range.hours) },
   );
   const { hasNextPage, isFetching, isPlaceholderData, error: failed, fetchNextPage } = query;
@@ -473,6 +508,7 @@ function useDeviceCounts(range: TimeSpan) {
   return {
     seen: useMemo(() => (pages ?? []).flatMap((p) => p.items), [pages]),
     range: pages?.[0]?.range,
+    steps: pages?.[0]?.activity,
     pending: !failed && (pages === undefined || more),
     error,
     cut: pages?.some((p) => !p.complete) ?? false,
@@ -644,6 +680,7 @@ export function LiveClientsPage({
           selected={selectedId === ctx.row.rowId}
           networksPending={networksQuery.isPending}
           countsPending={counts.pending}
+          steps={counts.steps}
           allowsCell={formatClientRowAllows({
             allowsPending: allowsQuery.isPending,
             grantsPending: grantsQuery.isPending,

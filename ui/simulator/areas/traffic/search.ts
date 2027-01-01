@@ -171,6 +171,27 @@ function deviceOf(queries: readonly Query[]): Schemas["Device"] | undefined {
 }
 
 const MOST_DEVICES = 1000;
+const ACTIVITY_STEPS = [300, 900, 3600, 7200, 10_800, 21_600, 43_200, 86_400];
+
+/** The steps of each device's queries over the range, as Core chooses them, and the counts in them. */
+function activitySteps({ from, to }: Range) {
+  const [start, last] = [Math.floor(from / 1000), Math.floor((to - 1) / 1000)];
+  const step_s = ACTIVITY_STEPS.find((s) => last - start <= s * 24) ?? 86_400 * (Math.floor((last - start) / (86_400 * 24)) + 1);
+  const first = Math.floor(start / step_s) * step_s;
+  const count = Math.floor((last - first) / step_s) + 1;
+  const counted = (queries: readonly Query[]) => {
+    const counts = new Array<number>(count).fill(0);
+    for (const { at } of queries) {
+      const i = Math.min(count - 1, Math.floor((at / 1000 - first) / step_s));
+      counts[i] = (counts[i] ?? 0) + 1;
+    }
+    return counts;
+  };
+  return {
+    steps: { start: first, step_s },
+    of: (queries: readonly Query[]) => ({ queries: counted(queries), blocked: counted(queries.filter((q) => q.decision === "block")) }),
+  };
+}
 
 export function devices(core: Core, { query, now }: Call<"GET /devices">): Schemas["DeviceList"] {
   const range = logRange(core, query, now);
@@ -180,13 +201,18 @@ export function devices(core: Core, { query, now }: Call<"GET /devices">): Schem
   // A MAC is one device on every gateway. An address is one only on its own.
   const groups = grouped(queries, (q) => (q.device && query.per_edge !== "true" ? q.device.mac : `${q.edge} ${keyOf(q)}`));
   const text = query.q?.toLowerCase() ?? "";
+  if (query.activity === "true" && !query.from) throw new Refusal(400, "bad_request", "activity: only with from");
+  const activity = query.activity === "true" ? activitySteps(range) : undefined;
   const items = [...groups.values()]
     .filter((g) => !query.profile || g.some((q) => q.access.profile === query.profile))
-    .flatMap((g) => deviceOf(g) ?? [])
+    .flatMap((g) => {
+      const device = deviceOf(g);
+      return device ? { ...device, ...(activity && { activity: activity.of(g) }) } : [];
+    })
     .filter((d) => [d.key, ...d.addresses].some((a) => a.toLowerCase().includes(text)))
     .sort((a, b) => (b.last_seen ?? "").localeCompare(a.last_seen ?? "") || a.key.localeCompare(b.key));
   const page = pageOf(items, query, (d) => `${d.edge} ${d.key}`, MOST_DEVICES, MOST_DEVICES);
-  return { ...page, total: items.length, complete: true, inventory_complete: clients ? true : null, range: query.from ? rangeUsed(range) : null };
+  return { ...page, total: items.length, complete: true, inventory_complete: clients ? true : null, range: query.from ? rangeUsed(range) : null, ...(activity && { activity: activity.steps }) };
 }
 
 const TEXT_GAP = "\u001f";

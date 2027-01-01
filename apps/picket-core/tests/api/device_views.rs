@@ -422,6 +422,33 @@ async fn devices_per_edge_splits_roaming_mac_counts_by_gateway() {
     let ip_rows: Vec<&Value> = items.iter().filter(|d| d["key"] == "192.0.2.50").collect();
     assert_eq!(ip_rows.len(), 2, "{split}");
 
+    // Each row's queries over time are its own. Without a range there are no steps to count in.
+    assert!(
+        split["activity"].is_null() && e1_roam["activity"].is_null(),
+        "{split}"
+    );
+    let (st, refused) = get(&c, "/devices?per_edge=true&activity=true").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{refused}");
+    let from = ts(now - jiff::SignedDuration::from_mins(30));
+    let (st, over_time) = get(&c, &format!("/devices?per_edge=true&activity=true&from={from}")).await;
+    assert_eq!(st, StatusCode::OK, "{over_time}");
+    assert_eq!(over_time["activity"]["step_s"], 300, "{over_time}");
+    let counts = |edge: &str, what: &str| -> i64 {
+        let items = over_time["items"].as_array().unwrap();
+        let row = items
+            .iter()
+            .find(|d| d["key"] == ROAMING && d["edge"] == edge)
+            .unwrap();
+        row["activity"][what]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_i64)
+            .sum()
+    };
+    assert_eq!((counts(&e1.id, "queries"), counts(&e1.id, "blocked")), (2, 1));
+    assert_eq!((counts(&e2.id, "queries"), counts(&e2.id, "blocked")), (3, 0));
+
     // Profile filtering under per_edge=true only keeps the gateway where that profile was used.
     let (st, kids_only) = get(&c, "/devices?per_edge=true&profile=kids").await;
     assert_eq!(st, StatusCode::OK, "{kids_only}");

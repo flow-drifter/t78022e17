@@ -188,6 +188,17 @@ export type Activity = {
 };
 
 /**
+ * The steps of each listed device's `activity`.
+ */
+export type ActivitySteps = {
+    /**
+     * When the first step starts (Unix seconds): at or before the range's start.
+     */
+    start: number;
+    step_s: number;
+};
+
+/**
  * **Add as feed**: a file to add to the provider's `files`, with the settings of its feed.
  */
 export type AddFile = {
@@ -2470,6 +2481,10 @@ export type DestinationState = 'off' | 'active' | 'no_block' | 'partial' | 'unav
  */
 export type Device = {
     /**
+     * Both over time, with `activity`.
+     */
+    activity?: DeviceActivity | null;
+    /**
      * Addresses it was seen with (most recent first, at most 32).
      */
     addresses: Array<string>;
@@ -2511,6 +2526,17 @@ export type Device = {
      * Logged queries in the range (else the retention window).
      */
     queries: number;
+};
+
+/**
+ * A device's queries in each step of the list's `activity`, oldest first.
+ */
+export type DeviceActivity = {
+    /**
+     * Of those, the blocked ones.
+     */
+    blocked: Array<number>;
+    queries: Array<number>;
 };
 
 /**
@@ -2617,6 +2643,10 @@ export type DeviceCount = {
 };
 
 export type DeviceList = {
+    /**
+     * With `activity`.
+     */
+    activity?: ActivitySteps | null;
     /**
      * False when the scan stopped at its bound (5,000 devices): `total` is then at least.
      */
@@ -14758,6 +14788,10 @@ export type ListDevicesData = {
     path?: never;
     query?: {
         /**
+         * Also each device's queries over the range, in at most about 24 steps. Only with a range (else 400).
+         */
+        activity?: boolean;
+        /**
          * Client devices only: leave out the records of the gateways, switches and access points
          * the edges' UniFi controllers list, each on the edge whose controller lists it, before
          * counting, paging and combining across gateways. A device known only by its address is
@@ -24047,6 +24081,7 @@ export interface components {
     ActivationStatus: ActivationStatus;
     ActivationSteps: ActivationSteps;
     Activity: Activity;
+    ActivitySteps: ActivitySteps;
     AddFile: AddFile;
     AddUrl: AddUrl;
     AddedUrl: AddedUrl;
@@ -24164,6 +24199,7 @@ export interface components {
     DeliveryState: DeliveryState;
     DestinationState: DestinationState;
     Device: Device;
+    DeviceActivity: DeviceActivity;
     DeviceContext: DeviceContext;
     DeviceCount: DeviceCount;
     DeviceList: DeviceList;
