@@ -459,6 +459,12 @@ async fn a_waiting_provider_can_be_renamed_disabled_and_deleted_but_not_reconfig
     body["enabled"] = false.into();
     let (status, reply) = send(&c, Method::PUT, "/feed-providers/list", &body).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, plugins) = send(&c, Method::GET, "/plugins", &Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{plugins}");
+    assert_eq!(
+        plugins["items"][0]["providers"],
+        json!([{"id": "list", "name": "Another name", "enabled": false}])
+    );
     wait_until("the alert to end", || async {
         alerts(&c).await[0].0 == "resolved"
     })

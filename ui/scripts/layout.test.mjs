@@ -61,14 +61,14 @@ const LIVE_PLUGIN = {
   size: 7_340_032,
   uploaded_at: "2026-12-01T10:00:00Z",
   waiting: `the plugin "office_lists" can't run: its file is missing (version 0.9.2, office_lists-0.9.2)`,
-  providers: [{ id: "gh-lists", name: "GitHub lists" }],
+  providers: [{ id: "gh-lists", name: "GitHub lists", enabled: true }],
 };
 /** Many providers with names as long as Core takes them. */
 const BUSY_PLUGIN = {
   ...LIVE_PLUGIN,
   module: "partner_lists",
   waiting: null,
-  providers: Array.from({ length: 100 }, (_, i) => ({ id: `partner-${i}`, name: `Partner ${i + 1} ${"threat-list-".repeat(5)}` })),
+  providers: Array.from({ length: 100 }, (_, i) => ({ id: `partner-${i}`, name: `Partner ${i + 1} ${"threat-list-".repeat(5)}`, enabled: i > 0 })),
 };
 
 let liveServer;

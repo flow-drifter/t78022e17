@@ -8281,6 +8281,18 @@ export type PluginList = {
 };
 
 /**
+ * A provider that uses a plugin.
+ */
+export type PluginProvider = {
+    /**
+     * Only a feed provider can be disabled.
+     */
+    enabled: boolean;
+    id: string;
+    name: string;
+};
+
+/**
  * A plugin.
  */
 export type PluginView = {
@@ -8307,7 +8319,7 @@ export type PluginView = {
      * each check.
      */
     process?: ProcessView | null;
-    providers: Array<Named>;
+    providers: Array<PluginProvider>;
     /**
      * Its program was removed. It is listed while a provider names the module.
      */
@@ -24233,6 +24245,7 @@ export interface components {
     PlainAction: PlainAction;
     PluginFile: PluginFile;
     PluginList: PluginList;
+    PluginProvider: PluginProvider;
     PluginView: PluginView;
     Policy: Policy;
     PolicyBundle: PolicyBundle;

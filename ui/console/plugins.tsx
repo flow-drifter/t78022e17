@@ -97,7 +97,7 @@ const host = (name: string) => (name ? escapeControl(name) : "an unknown host");
 type Changed = PluginSummary["changed"][number];
 type Moved = PluginSummary["moved"][number];
 
-type Named = PluginView["providers"][number];
+type Named = PluginSummary["providers"][number];
 
 const provided = <T extends { id: string }>(all: readonly T[], id: string) => all.find((p) => p.id === id);
 
@@ -827,7 +827,7 @@ export function PluginPanels({
                 {providers.length === 0 && <p>No provider uses this plugin.</p>}
                 <RelatedList noun="providers">
                   {providers.map((p) => (
-                    <LinkRow key={p.id} go={go} page={lookup ? "lookups" : "providers"} id={p.id} label={escapeControl(p.name)} />
+                    <LinkRow key={p.id} go={go} page={lookup ? "lookups" : "providers"} id={p.id} label={escapeControl(p.name)} disabled={!p.enabled} />
                   ))}
                 </RelatedList>
               </Section>

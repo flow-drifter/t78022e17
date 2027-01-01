@@ -78,7 +78,7 @@ async fn upload_use_replace_and_remove() {
     );
     assert_eq!(
         plugin["providers"],
-        json!([{"id": "asked", "name": "The service"}])
+        json!([{"id": "asked", "name": "The service", "enabled": true}])
     );
 
     // The gateway doesn't run it.
@@ -183,7 +183,7 @@ async fn a_later_download_module_of_the_same_name() {
     );
     assert_eq!(
         plugin["providers"],
-        json!([{"id": "asked", "name": "The service"}])
+        json!([{"id": "asked", "name": "The service", "enabled": true}])
     );
     assert_eq!(c.test("asked").await["result"], "pass");
     let (status, _) = c.send(Method::GET, "/plugins/http/built-in", Value::Null).await;

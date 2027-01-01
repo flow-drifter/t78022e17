@@ -17725,6 +17725,27 @@
         ],
         "type": "object"
       },
+      "PluginProvider": {
+        "description": "A provider that uses a plugin.",
+        "properties": {
+          "enabled": {
+            "description": "Only a feed provider can be disabled.",
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "enabled"
+        ],
+        "type": "object"
+      },
       "PluginView": {
         "description": "A plugin.",
         "properties": {
@@ -17769,7 +17790,7 @@
           },
           "providers": {
             "items": {
-              "$ref": "#/components/schemas/Named"
+              "$ref": "#/components/schemas/PluginProvider"
             },
             "type": "array"
           },

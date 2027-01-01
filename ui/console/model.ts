@@ -1187,7 +1187,7 @@ export function session(dataSet: DataSet = "basic") {
     [
       ...catalog.providers.filter((p) => p.values.source === module || (!isPluginSource(p.values.source) && providerModuleFor(p.values.source) === module)),
       ...catalog.lookups.filter((p) => p.values.module === module),
-    ].map(({ id, name }) => ({ id, name })));
+    ].map(({ id, name, values }) => ({ id, name, enabled: values.enabled !== "No" })));
   seedPluginProviders();
   const { samples, hagezi, emergingThreats, misp, oisd } = buildProviderListings(api);
   function listing(provider: Entry) {
