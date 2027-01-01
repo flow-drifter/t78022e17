@@ -80,9 +80,10 @@ export function sortedList<Row>(
   rows: readonly Row[],
   columns: readonly [SortableColumn<Row>, ...SortableColumn<Row>[]],
   { filters, onRouteChange }: ListRoute,
-  usual: Sort = { column: columns[0].column, desc: false },
+  start?: Sort,
 ) {
   const [names] = columns;
+  const usual = start ?? { column: names.column, desc: false };
   const sort = readSort(filters?.sort, columns, usual);
   const by = columns.find(({ column }) => column === sort.column) ?? names;
   return {
