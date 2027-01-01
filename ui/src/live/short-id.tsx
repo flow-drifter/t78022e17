@@ -78,13 +78,14 @@ function networkMatches(
 }
 
 const GATEWAY_TABS = ["Overview", "Activity", "Performance", "Settings"] as const;
-const DEVICE_TABS = ["Overview", "Settings"] as const;
+const DEVICE_TABS = ["Overview", "Activity", "Settings"] as const;
+const NETWORK_TABS = ["Overview", "Settings"] as const;
 
 export function useShortId(page: Page, id: string | undefined): {
   matches: readonly Match[];
   pending: boolean;
   /** The tabs to show until it is found. */
-  tabs: typeof GATEWAY_TABS | typeof DEVICE_TABS;
+  tabs: typeof GATEWAY_TABS | typeof DEVICE_TABS | typeof NETWORK_TABS;
   /** The read that failed, when nothing was found without it. */
   failed: { error: unknown; retry: () => void } | undefined;
 } {
@@ -122,12 +123,13 @@ export function useShortId(page: Page, id: string | undefined): {
   // Once a page is open, a later read must not take it away.
   const [settled, setSettled] = useState<string>();
   if (!pending && id !== settled) setSettled(id);
+  // Most addresses on UniFi Devices are gateways. Once those are read and it is none, it is other equipment.
+  const equipmentTabs = gateways.isFetched ? DEVICE_TABS : GATEWAY_TABS;
   return {
     matches: pending ? [] : matches,
     // A client's page finds the client itself, and shows its own placeholder until then.
     pending: page !== "clients" && pending && id !== settled,
-    // Most addresses on UniFi Devices are gateways. Once those are read and it is none, it is other equipment.
-    tabs: page === "unifi" && !gateways.isFetched ? GATEWAY_TABS : DEVICE_TABS,
+    tabs: page === "unifi" ? equipmentTabs : NETWORK_TABS,
     // A client's page says itself what it could not read.
     failed: short && page !== "clients" && !pending && matches.length === 0 ? failureOf(reads) : undefined,
   };

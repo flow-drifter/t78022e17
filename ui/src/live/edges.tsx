@@ -162,6 +162,7 @@ import {
   unifiDeviceKey,
   unifiDeviceRowId,
 } from "./unifi-identity";
+import { ConnectedDevicesSection, connectedToFact, GatewayNetworksSection, UnifiDeviceActivity } from "./unifi-topology";
 import {
   GATEWAY_OWN_TRAFFIC_NOTE,
   GATEWAY_OWN_TRAFFIC_SCOPE,
@@ -3630,6 +3631,7 @@ function EdgeOverviewBody({
   controllersQuery,
   unifiStatusQuery,
   devicesPending,
+  devices,
   gatewayDevice,
   gatewayWrites,
   allEdgeWrites,
@@ -3637,6 +3639,7 @@ function EdgeOverviewBody({
   go,
 }: Readonly<{
   devicesPending: boolean;
+  devices: readonly UnifiDeviceView[] | undefined;
   edgeId: string;
   displayName: string;
   online: boolean;
@@ -3732,6 +3735,8 @@ function EdgeOverviewBody({
           <Loading>Loading connected clients…</Loading>
         </Section>
       )}
+      <GatewayNetworksSection edgeId={edgeId} go={go} />
+      {gatewayDevice && <ConnectedDevicesSection device={gatewayDevice} devices={devices} go={go} />}
       {gatewayDevice && <ConnectedClientsSection device={gatewayDevice} go={go} />}
       <EquipmentTemporaryAccessSection
         edgeId={edgeId}
@@ -4025,6 +4030,7 @@ function EdgeInspectorOverviewTab({
             devicesPending={
               !gatewayDevice && (edgesQuery.isPending || (devicesQuery.isPending && Boolean(edge?.gateway_id)))
             }
+            devices={devicesQuery.data}
             gatewayDevice={gatewayDevice}
             gatewayWrites={gatewayWrites}
             allEdgeWrites={allEdgeWrites}
@@ -4456,6 +4462,8 @@ function LiveUnifiDeviceInspector({
   deviceId,
   tab,
   setTab,
+  range,
+  onRangeChange,
   go,
   dismiss,
 }: Readonly<{
@@ -4463,6 +4471,8 @@ function LiveUnifiDeviceInspector({
   deviceId: string;
   tab: string;
   setTab: SelectTab;
+  range: TimeSpan;
+  onRangeChange: (next: TimeSpan) => void;
   go: Go;
   dismiss: () => void;
 }>) {
@@ -4502,7 +4512,7 @@ function LiveUnifiDeviceInspector({
   if (devicesQuery.isPending) {
     return (
       <InspectorShell title={title} dismiss={dismiss}>
-        <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Settings"], tab, "Loading UniFi device…")} />
+        <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Activity", "Settings"], tab, "Loading UniFi device…")} />
       </InspectorShell>
     );
   }
@@ -4569,6 +4579,7 @@ function LiveUnifiDeviceInspector({
             { label: "MAC", value: device.mac ? <CopyValue label="Copy MAC" value={device.mac} /> : "—" },
             { label: "Addresses", value: (device.ips ?? []).length > 0 ? (device.ips ?? []).join(", ") : "—" },
             { label: "Connection", value: device.connected ? "Online" : "Offline" },
+            ...connectedToFact(device, devicesQuery.data, edgesQuery.data, go),
             { label: "Adoption", value: <State tone={adoptionTone}>{adoptionLabel}</State> },
             { label: "Last seen", value: relativeTime(device.last_seen) },
           ]}
@@ -4586,6 +4597,7 @@ function LiveUnifiDeviceInspector({
         isGateway={isGateway}
         go={go}
       />
+      <ConnectedDevicesSection device={device} devices={devicesQuery.data} go={go} />
       <ConnectedClientsSection device={device} go={go} />
       <UnifiWriteHistorySection
         writes={deviceWrites}
@@ -4637,6 +4649,10 @@ function LiveUnifiDeviceInspector({
         setTab={setTab}
         items={[
           { label: "Overview", content: overview },
+          {
+            label: "Activity",
+            content: <UnifiDeviceActivity device={device} range={range} onRangeChange={onRangeChange} go={go} />,
+          },
           { label: "Settings", content: settings },
         ]}
       />
@@ -4670,6 +4686,8 @@ export function LiveUnifiInspector({
         deviceId={dev.id}
         tab={tab}
         setTab={setTab}
+        range={range}
+        onRangeChange={onRangeChange}
         go={go}
         dismiss={dismiss}
       />

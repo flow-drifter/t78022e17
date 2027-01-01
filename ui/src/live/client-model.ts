@@ -331,7 +331,7 @@ function formatWiredDetail(uplink: UnifiClientView["uplink"] | undefined): strin
   return portName || portNum;
 }
 
-function formatUplinkLabel(uplinkDevice: UnifiDeviceView | undefined, uplinkMac: string | null): string | null {
+export function formatUplinkLabel(uplinkDevice: UnifiDeviceView | undefined, uplinkMac: string | null): string | null {
   if (uplinkDevice) {
     return escapeControl(uplinkDevice.name || uplinkDevice.model || uplinkDevice.mac || uplinkMac || "");
   }
