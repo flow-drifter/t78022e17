@@ -2343,6 +2343,52 @@ async fn a_download_cannot_pass_a_waiting_approval() {
     assert_eq!(alert_state(&c, "feed_held:f").await.as_deref(), Some("resolved"));
 }
 
+/// An approval is for what the feed was used for when the download was judged. A second allow bundle
+/// that took it since is asked about first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_download_is_not_accepted_for_a_bundle_it_was_not_judged_for() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let mut def = feed_def("f", "exact");
+    def["update_gates"] =
+        json!({"max_change_ratio": 1.0, "min_change_allowance": 1000, "confirm_after": "1s"});
+    *body.lock().unwrap() = "once-ignored.example\nkept.example\n".into();
+    create_feed(&c, def).await;
+    first_run(&c, "f").await;
+    put_bundle(&c, "passes", "allow", &["f"]).await;
+    common::settled(&c).await;
+    misread(&c, "f").await;
+    outdate(&c, "f", 0).await;
+    let c = start_again(c, Some(&srv), None).await;
+    assert_eq!(replayed(&c, "f").await["status"], "held");
+    *body.lock().unwrap() = "once-ignored.example\nkept.example\nnew.example\n".into();
+    check_now(&c, "f").await;
+    let held = newest_run(&c, "f").await;
+    assert_eq!(held["gate"], "parser_scope", "{held}");
+
+    put_bundle(&c, "too", "allow", &["f"]).await;
+    let accept = async |run: &Value| {
+        let sent = ui(&c, Method::POST, &format!("/feeds/f/runs/{run}/accept"))
+            .json(&json!({"blob": held["blob"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sent.status(), StatusCode::OK);
+        wait_until("the accept", || async { !c.state.feeds.is_busy("f") }).await;
+    };
+    accept(&held["id"]).await;
+    let waiting = get_json(&c, "/feeds/f/status").await["pending_update"].clone();
+    assert_eq!(
+        (&waiting["gate"], &waiting["parse"]["replay"]["scope"]["bundles"]),
+        (&json!("parser_scope"), &json!(["passes", "too"])),
+        "{waiting}"
+    );
+    assert_ne!(waiting["run"], held["id"]);
+    assert_eq!(open(&c, "f").len(), 1);
+    accept(&waiting["run"]).await;
+    assert_eq!(open(&c, "f").len(), 3);
+}
+
 /// Manual feed `f` whose replay was rejected as its file was missing. The file is back since.
 async fn rejected_replay() -> Core {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
