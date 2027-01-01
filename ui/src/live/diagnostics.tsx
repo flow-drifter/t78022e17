@@ -26,6 +26,7 @@ import { escapeControl, escapeControlKeepLines } from "@/lib/text";
 import { isComposingKey } from "../../console/keyboard";
 import { Choice, ListSearch, Note, State, Toggle, alertTone, type ChoiceOption } from "../../console/primitives";
 import {
+  cleanLiveFilters,
   diagEdgeRouteId,
   diagSourceRouteId,
   fmt,
@@ -34,9 +35,9 @@ import {
   type Go,
   type LiveFilters,
 } from "../../console/routes";
-import { capitalise, toggle } from "../../console/table";
+import { capitalise, toggle, type FilterGroup, type FilterKind } from "../../console/table";
 import { nextTimeRowIndex, relativeTime, timestamp } from "../../console/time";
-import { FilterChips, FilterMenu } from "./filter-menu";
+import { FilterChips, FilterMenu, type FilterChip } from "./filter-menu";
 import { ListCount, Loading } from "./loading";
 import { NoteRetry, ReadErrorNote, useAlreadyShown } from "./read-note";
 
@@ -49,6 +50,8 @@ const LOG_TONE: Record<string, string> = {
   debug: "muted",
   trace: "muted",
 };
+
+const DEFAULT_PROCESS: EdgeProcess = "edge";
 
 const SEVERITY_LABELS: Record<Severity, string> = {
   error: "Error only",
@@ -228,44 +231,33 @@ function DiagnosticsToolbar({
   sourceRef,
   sources,
   downloadDisabled,
-  processName,
   windowKey,
-  severity,
   follow,
   term,
   queryTooLong,
   onSourceChange,
-  onProcessChange,
   onWindowChange,
-  onSeverityChange,
   onFollowChange,
   onTermChange,
   onTermSubmit,
   onExport,
-  components,
-  onComponentsChange,
-}: Readonly<{
+  ...filters
+}: Readonly<DiagnosticsFiltersProps & {
   sourceRef: DiagSourceRef;
   sources: DiagSource[];
   downloadDisabled: boolean;
-  processName: EdgeProcess;
   windowKey: DiagWindow;
-  severity: Severity | "all";
   follow: boolean;
   term: string;
   queryTooLong: boolean;
   onSourceChange: (next: string) => void;
-  onProcessChange: (next: EdgeProcess) => void;
   onWindowChange: (next: DiagWindow) => void;
-  onSeverityChange: (next: Severity | "all") => void;
   onFollowChange: (next: boolean) => void;
   onTermChange: (next: string) => void;
   onTermSubmit: () => void;
   onExport: () => void;
-  components: string[];
-  onComponentsChange: (next: string[]) => void;
 }>) {
-  const pluginLabel = usePluginLabel();
+  const { groups, selected, chips, onChange, clear } = useDiagnosticsFilters({ sourceRef, ...filters });
   const sourceValue = diagSourceRouteId(sourceRef);
   const searchPlaceholder =
     sourceRef.kind === "core" ? "Search messages or modules…" : "Search gateway messages…";
@@ -298,23 +290,6 @@ function DiagnosticsToolbar({
           options={sourceOptionsFor(sources, sourceRef)}
           onChange={onSourceChange}
         />
-        {sourceRef.kind === "edge" && (
-          <Choice
-            label="Gateway process"
-            value={processName}
-            options={PROCESSES.map((p) => ({ value: p, label: capitalise(p) }))}
-            onChange={(next) => onProcessChange(next as EdgeProcess)}
-          />
-        )}
-        <Choice
-          label="Minimum severity"
-          value={severity}
-          options={[
-            { value: "all", label: "All severities" },
-            ...SEVERITIES.map((s) => ({ value: s, label: SEVERITY_LABELS[s] })),
-          ]}
-          onChange={(next) => onSeverityChange(next as Severity | "all")}
-        />
         <ListSearch
           label="Search logs"
           value={term}
@@ -323,7 +298,7 @@ function DiagnosticsToolbar({
           onChange={(e) => onTermChange(e.target.value)}
           onKeyDown={handleSearchKeyDown}
         />
-        {sourceRef.kind === "core" && <ComponentFilter chosen={components} onChange={onComponentsChange} />}
+        <FilterMenu active={chips.length > 0} groups={groups} selected={selected} onChange={onChange} clear={clear} />
         <button
           type="button"
           className="tool"
@@ -335,19 +310,7 @@ function DiagnosticsToolbar({
           <Download size={16} />
         </button>
       </div>
-      {sourceRef.kind === "core" && components.length > 0 && (
-        <FilterChips
-          chips={components.map((id) => {
-            const label = componentLabel(id, pluginLabel);
-            return {
-              key: id,
-              label,
-              ariaLabel: "Clear filter " + label,
-              onClear: () => onComponentsChange(toggle(components, id)),
-            };
-          })}
-        />
-      )}
+      <FilterChips chips={chips} />
     </>
   );
 }
@@ -362,24 +325,57 @@ function usePluginLabel(): (module: string) => string {
   }, [plugins]);
 }
 
-/** Which parts of Core, and which plugins, wrote the lines. */
-function ComponentFilter({ chosen, onChange }: Readonly<{ chosen: string[]; onChange: (next: string[]) => void }>) {
+interface DiagnosticsFiltersProps {
+  sourceRef: DiagSourceRef;
+  severity: Severity | "all";
+  processName: EdgeProcess;
+  components: string[];
+  /** An empty value is the default one. */
+  onFiltersChange: (patch: LiveFilters) => void;
+}
+
+/** What the log is narrowed to. `process` is a gateway's, and `component` is Core's: its parts and plugins. */
+function useDiagnosticsFilters({ sourceRef, severity, processName, components, onFiltersChange }: Readonly<DiagnosticsFiltersProps>) {
   const plugins = usePlugins().data?.items ?? [];
   const pluginLabel = usePluginLabel();
-  const shownComponent = (id: string) => componentLabel(id, pluginLabel);
+  const option = (id: string, label: string) => ({ id, label, text: label });
+  const severityGroup: FilterGroup = {
+    kind: "severity",
+    mode: "single",
+    options: SEVERITIES.map((id) => option(id, SEVERITY_LABELS[id])),
+  };
+  const processGroup: FilterGroup = {
+    kind: "process",
+    mode: "single",
+    // Core reads the log of one process at a time.
+    initial: capitalise(DEFAULT_PROCESS),
+    options: PROCESSES.filter((id) => id !== DEFAULT_PROCESS).map((id) => option(id, capitalise(id))),
+  };
   // A chosen plugin can have been removed: its lines are still there.
-  const ids = new Set([...Object.keys(LOG_AREAS), ...plugins.map((p) => pluginComponent(p.module)), ...chosen]);
-  const options = [...ids].map((id) => ({ id, label: shownComponent(id), text: shownComponent(id) }));
-  return (
-    <FilterMenu
-      triggerLabel={chosen.length ? "Filter, " + chosen.map(shownComponent).join(", ") : undefined}
-      active={chosen.length > 0}
-      groups={[{ kind: "component", options }]}
-      selected={{ component: chosen }}
-      onChange={(_, id) => onChange(toggle(chosen, id))}
-      clear={() => onChange([])}
-    />
+  const ids = new Set([...Object.keys(LOG_AREAS), ...plugins.map((p) => pluginComponent(p.module)), ...components]);
+  const componentGroup: FilterGroup = {
+    kind: "component",
+    options: [...ids].map((id) => option(id, componentLabel(id, pluginLabel))),
+  };
+  const groups = [severityGroup, sourceRef.kind === "edge" ? processGroup : componentGroup];
+  const selected: Partial<Record<FilterKind, string[]>> = {
+    severity: severity === "all" ? [] : [severity],
+    process: processName === DEFAULT_PROCESS ? [] : [processName],
+    component: components,
+  };
+  const onChange = (kind: FilterKind, id: string) =>
+    onFiltersChange({ [kind]: kind === "component" && id ? toggle(components, id).join(",") : id });
+  const chips = groups.flatMap(({ kind, options }) =>
+    options
+      .filter(({ id }) => selected[kind]?.includes(id))
+      .map(({ id, text }): FilterChip => ({
+        key: `${kind}:${id}`,
+        label: `${capitalise(kind)}: ${text}`,
+        ariaLabel: `Clear ${kind} filter ${text}`,
+        onClear: () => onChange(kind, kind === "component" ? id : ""),
+      })),
   );
+  return { groups, selected, chips, onChange, clear: () => onFiltersChange({ severity: "", process: "", component: "" }) };
 }
 
 function sourceBadge(
@@ -962,7 +958,7 @@ function asDiagSeverity(value: string | undefined): Severity | "all" {
 }
 
 function asDiagProcess(value: string | undefined): EdgeProcess {
-  return PROCESSES.includes(value as EdgeProcess) ? (value as EdgeProcess) : "edge";
+  return PROCESSES.includes(value as EdgeProcess) ? (value as EdgeProcess) : DEFAULT_PROCESS;
 }
 
 interface ExportFeedbackState {
@@ -1351,11 +1347,8 @@ export function LiveDiagnosticsPage({
     streamStatus === "unavailable" ||
     diagSearch.queryTooLong;
 
-  function setFilterKey(key: "window" | "severity" | "process" | "component", value: string, defaultValue: string) {
-    const next: LiveFilters = { ...filters };
-    if (value === defaultValue) Reflect.deleteProperty(next, key);
-    else next[key] = value;
-    const nextFilters = Object.keys(next).length > 0 ? next : undefined;
+  function changeFilters(patch: LiveFilters) {
+    const nextFilters = cleanLiveFilters({ ...filters, ...patch });
     if (diagSearch.draftSearch !== search && !diagSearch.queryTooLong) {
       diagSearch.cancel();
       onRouteChange({ search: diagSearch.draftSearch, filters: nextFilters });
@@ -1397,18 +1390,16 @@ export function LiveDiagnosticsPage({
           const nextSearch = diagSearch.queryTooLong ? search : diagSearch.draftSearch;
           go("diagnostics", nextValue, nextSearch, undefined, undefined, nextFilters);
         }}
-        onProcessChange={(next) => setFilterKey("process", next, "edge")}
         onWindowChange={(win) => {
           setDisplayFrom(windowStartIso(Date.now(), win));
-          setFilterKey("window", win, "24h");
+          changeFilters({ window: win === "24h" ? "" : win });
         }}
-        onSeverityChange={(next) => setFilterKey("severity", next, "all")}
         onFollowChange={setFollow}
         onTermChange={diagSearch.onChange}
         onTermSubmit={diagSearch.onSubmit}
         onExport={handleExport}
         components={componentsIn(component)}
-        onComponentsChange={(next) => setFilterKey("component", next.join(","), "")}
+        onFiltersChange={changeFilters}
       />
 
       <SourceStatusStrip

@@ -31,13 +31,12 @@ export function FilterChips({ chips }: Readonly<{ chips: readonly FilterChip[] }
 /** The button that opens a list's filters. */
 export function FilterMenu({
   active,
-  triggerLabel,
   children,
   ...panel
-}: Readonly<{ active: boolean; triggerLabel?: string; /** Above the groups. */ children?: ReactNode }> &
+}: Readonly<{ active: boolean; /** Above the groups. */ children?: ReactNode }> &
   ComponentProps<typeof FilterPanel>) {
   return (
-    <Pop label="Filter" triggerLabel={triggerLabel} active={active} trigger={<Funnel size={16} />} buttonClass="tool">
+    <Pop label="Filter" active={active} trigger={<Funnel size={16} />} buttonClass="tool">
       {children}
       <FilterPanel {...panel} />
     </Pop>

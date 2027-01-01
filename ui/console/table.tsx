@@ -5,11 +5,17 @@ import { ListSearch, MultiCheck } from "./primitives";
 import { fmt } from "./routes";
 
 export const filterKinds = [
-  "state", "status", "access", "preset", "guard", "lookup", "trial", "connection", "device", "gateway", "network", "profile", "purpose", "category", "type", "area", "severity", "component", "feed", "bundle",
+  "state", "status", "access", "preset", "guard", "lookup", "trial", "connection", "device", "gateway", "network", "profile", "purpose", "category", "type", "area", "severity", "process", "component", "feed", "bundle",
 ] as const;
 export type FilterKind = (typeof filterKinds)[number];
 type FilterOption = { id: string; text: string; label: ReactNode; chip?: ReactNode };
-export type FilterGroup = { kind: FilterKind; options: FilterOption[]; mode?: "multi" | "single" };
+export type FilterGroup = {
+  kind: FilterKind;
+  options: FilterOption[];
+  mode?: "multi" | "single";
+  /** What counts while none is chosen, where that isn't all of them. */
+  initial?: string;
+};
 export type Selections = Partial<Record<FilterKind, string[]>>;
 export const capitalise = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const PLURALS: Partial<Record<FilterKind, string>> = {
@@ -58,6 +64,7 @@ function FilterChoices({
   kind,
   options,
   mode = "multi",
+  initial,
   searchable,
   value,
   onChange,
@@ -65,6 +72,7 @@ function FilterChoices({
   kind: FilterKind;
   options: FilterOption[];
   mode?: "multi" | "single";
+  initial?: string;
   searchable: boolean;
   value: string[];
   onChange: (id: string) => void;
@@ -80,7 +88,7 @@ function FilterChoices({
     <>
       {!term && (
         <button type="button" aria-pressed={!value.length} onClick={() => onChange("")}>
-          {marker} All {plural}
+          {marker} {initial ?? "All " + plural}
         </button>
       )}
       {results.map(({ id, label }) => (
