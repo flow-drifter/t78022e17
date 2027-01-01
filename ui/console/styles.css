@@ -4839,6 +4839,7 @@ input[type="number"]::-webkit-outer-spin-button {
 .log-lines small {display:block;color:var(--muted);font-family:var(--font-mono);white-space:normal}
 .log-gap {display:block;padding:0 var(--pad) 12px}
 .log-empty {padding:14px var(--pad);color:var(--muted)}
+.log-empty:has(> .text-link) {display:flex;flex-wrap:wrap;gap:4px 14px}
 .dnssec-results {
   --pad: 8px;
 }
@@ -5031,6 +5032,13 @@ input[type="number"]::-webkit-outer-spin-button {
   flex-wrap: wrap;
   gap: 8px;
   margin-top: 8px;
+}
+.bundle-explain .action {
+  max-width: 100%;
+  height: auto;
+  padding-block: 5px;
+  white-space: normal;
+  text-align: left;
 }
 .live-status {
   display: inline-flex;
@@ -5342,6 +5350,14 @@ input[type="number"]::-webkit-outer-spin-button {
   flex: none;
   color: var(--muted);
 }
+/* A narrow column shortens what was looked up before it shortens the domain. */
+.grid.queries a.row-link > small + small {
+  /* By so much that the domain keeps every pixel: one less already shortens it. */
+  flex: 0 99999 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .grid:is(.clients, .profiles) th button,
 .grid td .state,
 .grid.profiles th,
@@ -5388,6 +5404,9 @@ input[type="number"]::-webkit-outer-spin-button {
   .grid:is(.bundles, .feeds) th:first-child {
     width: 22%;
   }
+  .grid:is(.alerts, .queries) th:first-child {
+    width: 36%;
+  }
 }
 @container workspace (600px < width <= 960px) {
   /* Names identify the row, so they get the room that short columns don't need. */
@@ -5426,6 +5445,16 @@ input[type="number"]::-webkit-outer-spin-button {
 /* On a phone held sideways a list scrolls with its heading and filters, which leave it no height of its own.
    The records of a feed do the same with their tools. */
 @media (max-height: 480px) {
+  .workspace:has(> .grid-scroll) {
+    display: block;
+    overflow-y: auto;
+  }
+  .workspace > .grid-scroll {
+    overflow: visible;
+  }
+  .workspace:has(> .grid-scroll) > .filter-chips {
+    max-height: none;
+  }
   .record-tools,
   .feed-records .list-foot,
   .tab-body .feed-records .grid.records th {
@@ -5438,7 +5467,8 @@ input[type="number"]::-webkit-outer-spin-button {
 /* Fold marked secondary columns in live tables on phone-width workspaces so row links,
    status badges, and timestamps stay legible without clipping or horizontal scroll. */
 @container workspace (max-width: 600px) {
-  .grid .col-secondary {
+  .grid .col-secondary,
+  .grid.queries a.row-link > small + small {
     display: none;
   }
   .grid .col-status {

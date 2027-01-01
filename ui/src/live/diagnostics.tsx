@@ -35,12 +35,13 @@ import {
   type Go,
   type LiveFilters,
 } from "../../console/routes";
-import { capitalise, toggle, type FilterGroup, type FilterKind } from "../../console/table";
+import { capitalise, tablePane, toggle, type FilterGroup, type FilterKind } from "../../console/table";
 import { nextTimeRowIndex, relativeTime, timestamp } from "../../console/time";
 import { FilterChips, FilterMenu, type FilterChip } from "./filter-menu";
 import { followRead } from "./follow-read";
 import { ListCount, Loading } from "./loading";
 import { NoteRetry, ReadErrorNote, useAlreadyShown } from "./read-note";
+import { WaysOn, type WayOn } from "./ways-on";
 
 const SEARCH_DEBOUNCE_MS = 300;
 
@@ -622,6 +623,7 @@ function DiagnosticsLogTable({
   scrollRef,
   onRetry,
   onLoadMore,
+  waysOn,
   go,
 }: Readonly<{
   sourceRef: DiagSourceRef;
@@ -638,6 +640,8 @@ function DiagnosticsLogTable({
   scrollRef: RefObject<HTMLDivElement | null>;
   onRetry: () => void;
   onLoadMore: () => void;
+  /** Offered while there are no rows. */
+  waysOn: readonly (WayOn | false)[];
   go: Go;
 }>) {
   const [activeTimeRow, setActiveTimeRow] = useState(0);
@@ -686,7 +690,11 @@ function DiagnosticsLogTable({
           </thead>
           <DiagnosticsLogRows rows={rows} focusedTimeRow={focusedTimeRow} onSelectRow={setActiveTimeRow} />
         </table>
-        {!initialLoading && !firstReadFailed && rows.length === 0 && <p className="log-empty">{emptyMessage}</p>}
+        {!initialLoading && !firstReadFailed && rows.length === 0 && (
+          <p className="log-empty">
+            {emptyMessage} <WaysOn ways={waysOn} />
+          </p>
+        )}
         {initialLoading && <Loading layout="list">Loading diagnostic logs…</Loading>}
       </div>
 
@@ -818,6 +826,7 @@ function LiveDiagnosticsStream({
   follow,
   onDisplayFromChange,
   onStreamStateChange,
+  waysOn,
   go,
 }: Readonly<{
   sourceRef: DiagSourceRef;
@@ -827,6 +836,7 @@ function LiveDiagnosticsStream({
   follow: boolean;
   onDisplayFromChange: (from: string | undefined) => void;
   onStreamStateChange: (state: ScopedStreamState | null) => void;
+  waysOn: readonly (WayOn | false)[];
   go: Go;
 }>) {
   const qc = useQueryClient();
@@ -840,7 +850,8 @@ function LiveDiagnosticsStream({
   const scopeKey = useMemo(() => JSON.stringify(queryKey), [queryKey]);
 
   useEffect(() => {
-    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    const pane = tablePane(scrollRef.current);
+    if (pane) pane.scrollTop = 0;
     const pinned = pinnedFromRef.current;
     onDisplayFromChange(initPinnedFrom(pinned, scopeKey, filter.window));
     return () => {
@@ -873,7 +884,8 @@ function LiveDiagnosticsStream({
     const wasFollowing = prevFollowRef.current;
     prevFollowRef.current = follow;
     if (wasFollowing || !follow) return;
-    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    const pane = tablePane(scrollRef.current);
+    if (pane) pane.scrollTop = 0;
     // A read from before may take as long as it needs, and Follow would wait for it.
     void qc.cancelQueries({ queryKey, exact: true }).then(() => refreshPagedLists(qc, { queryKey, exact: true }));
   }, [follow, qc, queryKey]);
@@ -911,6 +923,7 @@ function LiveDiagnosticsStream({
         void list.refetch();
       }}
       onLoadMore={() => void list.fetchNextPage()}
+      waysOn={waysOn}
       go={go}
     />
   );
@@ -1281,7 +1294,12 @@ function useDebouncedDiagSearch(
     if (draftSearch !== search) onRouteChange({ search: draftSearch });
   }, [cancel, draftSearch, search, onRouteChange]);
 
-  return { draftSearch, queryTooLong, overLimitCount, cancel, onChange, onSubmit };
+  const clear = useCallback(() => {
+    cancel();
+    setDraftState(null);
+  }, [cancel]);
+
+  return { draftSearch, queryTooLong, overLimitCount, cancel, clear, onChange, onSubmit };
 }
 
 export function LiveDiagnosticsPage({
@@ -1370,6 +1388,25 @@ export function LiveDiagnosticsPage({
     void diagExport.run(exportScopeKeyFor(sourceValue, exportFilter), sourceRef, exportFrom, exportFilter, processName);
   }
 
+  function changeWindow(win: DiagWindow) {
+    setDisplayFrom(windowStartIso(Date.now(), win));
+    changeFilters({ window: win === "24h" ? "" : win });
+  }
+
+  const narrowed = severity !== "all" || processName !== DEFAULT_PROCESS || component !== "" || committedQuery !== undefined;
+  const waysOn = [
+    narrowed && {
+      label: "Clear filters",
+      go: () => {
+        diagSearch.clear();
+        onRouteChange(
+          { search: "", filters: cleanLiveFilters({ ...filters, severity: "", process: "", component: "" }) },
+          false,
+        );
+      },
+    },
+    windowKey !== "all" && { label: "Show all kept entries", go: () => changeWindow("all") },
+  ];
   const canStream = !sourceOffline && !sourceMissing && !awaitingSourceState && !diagSearch.queryTooLong;
 
   return (
@@ -1393,10 +1430,7 @@ export function LiveDiagnosticsPage({
           const nextSearch = diagSearch.queryTooLong ? search : diagSearch.draftSearch;
           go("diagnostics", nextValue, nextSearch, undefined, undefined, nextFilters);
         }}
-        onWindowChange={(win) => {
-          setDisplayFrom(windowStartIso(Date.now(), win));
-          changeFilters({ window: win === "24h" ? "" : win });
-        }}
+        onWindowChange={changeWindow}
         onFollowChange={setFollow}
         onTermChange={diagSearch.onChange}
         onTermSubmit={diagSearch.onSubmit}
@@ -1442,6 +1476,7 @@ export function LiveDiagnosticsPage({
           follow={follow}
           onDisplayFromChange={setDisplayFrom}
           onStreamStateChange={setStreamState}
+          waysOn={waysOn}
           go={go}
         />
       )}
