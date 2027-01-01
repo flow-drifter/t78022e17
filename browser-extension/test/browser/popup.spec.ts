@@ -41,7 +41,7 @@ test('the popup lists blocked sub-resources, allows them, and ends allows', asyn
   const popup = await ext.openPopup(tab);
   await popup.waitFor((n) => document.querySelectorAll('#blocks li').length === n, blocked);
   const listed = await rows(popup, '#blocks');
-  expect(listed).toContainEqual(['tracker.test', 'bundle trackers']);
+  expect(listed).toContainEqual(['tracker.test', 'bundle ID trackers']);
   if (ipt !== null) {
     expect(listed).toContainEqual([ipt.ip, 'firewall']);
   }
@@ -93,7 +93,7 @@ test('until Brave restarts, detection sees nothing and the popup says so; Firefo
   if (kind === 'firefox') {
     await eventually('the badge', async () => (await badge(ext, tab)) === '1');
     const popup = await ext.openPopup(tab);
-    expect(await rows(popup, '#blocks')).toEqual([['tracker.test', 'bundle trackers']]);
+    expect(await rows(popup, '#blocks')).toEqual([['tracker.test', 'bundle ID trackers']]);
     expect(await popup.visible('#blocks-hint')).toBe(false);
     return;
   }
@@ -110,5 +110,5 @@ test('until Brave restarts, detection sees nothing and the popup says so; Firefo
   tab = await load();
   await eventually('the badge after the restart', async () => (await badge(ext, tab)) === '1');
   popup = await ext.openPopup(tab);
-  expect(await rows(popup, '#blocks')).toEqual([['tracker.test', 'bundle trackers']]);
+  expect(await rows(popup, '#blocks')).toEqual([['tracker.test', 'bundle ID trackers']]);
 });

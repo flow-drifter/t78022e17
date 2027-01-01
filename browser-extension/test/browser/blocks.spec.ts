@@ -59,7 +59,7 @@ test.describe('block page', () => {
     const rows = await details(tab);
     expect(rows.slice(0, 2)).toEqual([
       ['Name', 'ads.test'],
-      ['Bundle', 'ads & trackers (version 42)'],
+      ['Bundle ID', 'ads & trackers (version 42)'],
     ]);
     expect(rows[2]?.[0]).toBe('Block ID');
     const blockId = rows[2]?.[1] ?? '';
@@ -175,7 +175,7 @@ test.describe('block page', () => {
     await page.waitFor(() => document.querySelector('#durations button') !== null, null);
     expect((await details(tab)).slice(0, 3)).toEqual([
       ['Name', 'kids.test'],
-      ['Lookup provider', 'safe-browsing'],
+      ['Lookup provider ID', 'safe-browsing'],
       ['Verdict', 'adult'],
     ]);
     await page.click('#durations button');

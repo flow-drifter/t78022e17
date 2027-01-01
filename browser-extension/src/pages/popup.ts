@@ -52,9 +52,9 @@ export function blockSummary(b: TabBlock): string {
   }
   if (b.lookup !== undefined) {
     const verdict = b.verdict === undefined ? '' : ` (${b.verdict})`;
-    return `lookup ${b.lookup}${verdict}`;
+    return `lookup provider ID ${b.lookup}${verdict}`;
   }
-  return b.bundle === undefined ? 'blocked' : `bundle ${b.bundle}`;
+  return b.bundle === undefined ? 'blocked' : `bundle ID ${b.bundle}`;
 }
 
 function showStatus(el: HTMLElement, text: string, kind: 'info' | 'error' | 'ok' = 'info'): void {
