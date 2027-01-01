@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
-import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { CopyValue } from "./copy";
 
 const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
@@ -24,14 +24,12 @@ function makeDeferred() {
 
 afterEach(() => {
   cleanup();
-  if (originalClipboard) {
-    Object.defineProperty(navigator, "clipboard", originalClipboard);
-  } else {
-    Reflect.deleteProperty(navigator, "clipboard");
-  }
+  vi.useRealTimers();
+  if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
+  else Reflect.deleteProperty(navigator, "clipboard");
 });
 
-describe("CopyValue", () => {
+describe("CopyValue value-bound clipboard feedback", () => {
   it("clears Copied when the value changes and ignores late clipboard resolution, rejection, or unmount", async () => {
     const first = makeDeferred();
     const writeText = vi.fn(() => first.promise);
@@ -83,5 +81,27 @@ describe("CopyValue", () => {
       third.resolve();
       await Promise.resolve();
     });
+  });
+
+  it("says so when the browser refuses", async () => {
+    setClipboardMock(() => Promise.reject(new Error("denied")));
+    render(<CopyValue value="https://dns.example/dns-query/kids" label="Copy DoH URL" />);
+    fireEvent.click(screen.getByRole("button", { name: "Copy DoH URL" }));
+    expect(await screen.findByText("The browser did not allow copying: select the text instead.")).toBeInTheDocument();
+  });
+
+  it("says Copied for four seconds after the last copy", async () => {
+    vi.useFakeTimers();
+    setClipboardMock(() => Promise.resolve());
+    render(<CopyValue value="https://dns.example/dns-query/kids" label="Copy DoH URL" />);
+    const copy = () => act(async () => void fireEvent.click(screen.getByRole("button", { name: "Copy DoH URL" })));
+    const pass = (ms: number) => act(() => void vi.advanceTimersByTime(ms));
+    await copy();
+    pass(3_000);
+    await copy();
+    pass(3_999);
+    expect(screen.getByRole("status")).toHaveTextContent("Copied");
+    pass(1);
+    expect(screen.getByRole("status")).toHaveTextContent("");
   });
 });

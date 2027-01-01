@@ -533,6 +533,25 @@ describe("live in-flight Load more guard and API error isolation", () => {
     goSpy.mockRestore();
   });
 
+  it("closes the phone navigation on Back, which shows the page before", async () => {
+    mockApi([
+      { method: "GET", path: "/settings", body: makeSettings() },
+      { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/alert-kinds", body: [] },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+    ]);
+    renderLive("/administration");
+    await screen.findByRole("heading", { name: "Administration", level: 1 });
+    fireEvent.click(screen.getByRole("link", { name: /^Alerts/ }));
+    await screen.findByRole("heading", { name: "Alerts", level: 1 });
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    expect(screen.getByRole("dialog", { name: "Navigation" })).toBeInTheDocument();
+
+    act(() => window.history.back());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Navigation" })).not.toBeInTheDocument());
+    expect(await screen.findByRole("heading", { name: "Administration", level: 1 })).toBeInTheDocument();
+  });
+
   it("preserves untouched To instants across New York autumn DST in LiveTimePicker and shows ambiguous offsets", () => {
     const previousTz = process.env.TZ;
     process.env.TZ = "America/New_York";
@@ -570,6 +589,39 @@ describe("live in-flight Load more guard and API error isolation", () => {
         from: Date.parse("2026-11-01T05:30:00.000Z"),
         to: originalTo,
       });
+    } finally {
+      vi.useRealTimers();
+      if (previousTz === undefined) delete process.env.TZ;
+      else process.env.TZ = previousTz;
+    }
+  });
+
+  it("refuses a time that New York's clocks skip in spring", () => {
+    const previousTz = process.env.TZ;
+    process.env.TZ = "America/New_York";
+    vi.useFakeTimers();
+    try {
+      // On 8 March 2026 the clocks go from 02:00 to 03:00.
+      const now = Date.parse("2026-03-08T09:00:00.000Z");
+      vi.setSystemTime(now);
+      const onChange = vi.fn();
+      render(
+        <QueryClientProvider client={makeQueryClient()}>
+          <LiveTimePicker range={{ from: now - 6 * 3_600_000, to: now }} onChange={onChange} />
+        </QueryClientProvider>,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Time range" }));
+      fireEvent.click(screen.getByRole("button", { name: "Custom" }));
+      expect(screen.getByRole("button", { name: "Apply" })).toBeEnabled();
+
+      fireEvent.change(screen.getByLabelText("From"), { target: { value: "2026-03-08T02:30:00" } });
+      expect(screen.getByText(/skipped by a clock change/i)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Apply" })).toBeDisabled();
+
+      fireEvent.change(screen.getByLabelText("From"), { target: { value: "2026-03-08T03:30:00" } });
+      expect(screen.queryByText(/skipped by a clock change/i)).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+      expect(onChange).toHaveBeenCalledWith({ from: Date.parse("2026-03-08T07:30:00.000Z"), to: now });
     } finally {
       vi.useRealTimers();
       if (previousTz === undefined) delete process.env.TZ;

@@ -66,6 +66,35 @@ describe("renaming from the inspector title", () => {
     expect(api.puts).toHaveLength(1);
   });
 
+  it("asks for a name when Enter would save none, and keeps the old one when the focus leaves", async () => {
+    const { puts } = serve();
+    renderLive("/proxies/px-1");
+    const title = await openTitle();
+    fireEvent.change(title, { target: { value: "  " } });
+    fireEvent.keyDown(title, { key: "Enter" });
+    expect(await screen.findByText("Enter a name.")).toBeInTheDocument();
+    fireEvent.blur(title);
+    expect(await screen.findByRole("button", { name: "Rename Lab Proxy" })).toBeInTheDocument();
+    expect(puts).toEqual([]);
+  });
+
+  it("leaves the keys of an input method to it, and saves once at the next Enter", async () => {
+    const api = serve();
+    renderLive("/proxies/px-1");
+    const input = await openTitle();
+    fireEvent.change(input, { target: { value: "家庭" } });
+    // WebKit ends the composition before the key, which then has only the code 229.
+    for (const composing of [{ isComposing: true }, { keyCode: 229 }]) {
+      for (const key of ["Enter", "Escape"]) expect(fireEvent.keyDown(input, { key, ...composing })).toBe(true);
+    }
+    expect(input).toHaveValue("家庭");
+    expect(input).toHaveAttribute("aria-busy", "false");
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(await screen.findByRole("button", { name: "Rename 家庭" })).toBeInTheDocument();
+    expect(api.puts).toEqual([{ ...PROXY, name: "家庭" }]);
+  });
+
   it("leaves a name that changed elsewhere alone", async () => {
     const api = serve();
     const { qc } = renderLive("/proxies/px-1");
