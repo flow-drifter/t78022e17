@@ -115,6 +115,12 @@ pub mod ede_code {
         matches!(code, STALE_ANSWER | STALE_NXDOMAIN_ANSWER)
     }
 
+    /// True for the codes by which a resolver says that it filters the name: EDE 15 *Blocked*, 16
+    /// *Censored* and 17 *Filtered* (RFC 8914 §4.16 to §4.18). Its answer isn't the name's own.
+    pub const fn is_filtered(code: u16) -> bool {
+        matches!(code, BLOCKED | CENSORED | FILTERED)
+    }
+
     /// The names in IANA's registry of Extended DNS Error codes, by code.
     const NAMES: [&str; 36] = [
         "Other Error",

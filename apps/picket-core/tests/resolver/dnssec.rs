@@ -956,6 +956,114 @@ async fn an_upstreams_servfail_is_no_candidate() {
     );
 }
 
+/// What an upstream that filters logs for `qname`: a reply without signatures, with `records` and an
+/// Extended DNS Error `code`.
+fn filtered(
+    s: &Setup,
+    (qname, qtype): (&str, RecordType),
+    rcode: ResponseCode,
+    records: &[RData],
+    code: Option<u16>,
+) -> Vec<Value> {
+    let qn = name(&format!("{qname}."));
+    let mut m = Message::new(0, MessageType::Response, OpCode::Query);
+    m.add_query(Query::query(qn.clone(), qtype));
+    m.metadata.response_code = rcode;
+    m.answers.extend(
+        records
+            .iter()
+            .map(|d| Record::from_rdata(qn.clone(), 60, d.clone())),
+    );
+    let mut edns = Edns::new();
+    if let Some(code) = code {
+        edns.options_mut()
+            .insert(EdnsOption::Unknown(15, code.to_be_bytes().to_vec()));
+    }
+    m.edns = Some(edns);
+    s.logged(
+        qname,
+        &qtype.to_string(),
+        m.to_vec().unwrap(),
+        s.c.state.clock.now(),
+    )
+}
+
+/// An answer by which the upstream blocks a name has no signature, also in a signed zone: it isn't
+/// checked, and raises no alert. A denial without a code may be forged, so it still does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upstreams_block_is_no_candidate() {
+    use ResponseCode::{NXDomain, NoError};
+    let s = Setup::new(None).await;
+    let null = [RData::A(A(Ipv4Addr::UNSPECIFIED))];
+    let a = |n| (n, RecordType::A);
+    s.post(
+        [
+            filtered(&s, a("coded.test"), NoError, &null, Some(16)),
+            filtered(&s, a("denied.test"), NXDomain, &[], Some(17)),
+            filtered(&s, ("nodata.test", RecordType::HTTPS), NoError, &[], Some(15)),
+            filtered(&s, a("null.test"), NoError, &null, None),
+        ]
+        .concat(),
+    )
+    .await;
+    run_twice(&s).await;
+    let found: String = s
+        .sql("SELECT coalesce(group_concat(qname || ' ' || qtype || ' ' || outcome, ', '), '') FROM dnssec_results")
+        .await;
+    assert_eq!(found, "");
+    let blocked = [("class", "upstream_blocked")];
+    assert_eq!(s.metric("dnssec_coverage", &blocked).await, 4.0);
+    // A signature that doesn't fit the address, and an address beside the null one, are checked too.
+    let mut forged = s.world.answer_message(&name("www.test."), RecordType::A);
+    for r in &mut forged.answers {
+        if let RData::A(addr) = &mut r.data {
+            *addr = A(Ipv4Addr::UNSPECIFIED);
+        }
+    }
+    let two = [null[0].clone(), RData::A(A(Ipv4Addr::new(192, 0, 2, 66)))];
+    s.post(
+        [
+            filtered(&s, a("gone.test"), NXDomain, &[], None),
+            filtered(&s, a("two.test"), NoError, &two, None),
+            s.logged("www.test", "A", forged.to_vec().unwrap(), s.c.state.clock.now()),
+        ]
+        .concat(),
+    )
+    .await;
+    run_twice(&s).await;
+    for n in ["gone.test", "two.test", "www.test"] {
+        assert_eq!(s.outcome(n).await, "bogus", "{n}");
+    }
+    assert_eq!(s.metric("dnssec_coverage", &blocked).await, 4.0);
+}
+
+/// A denial by which the upstream says that it blocked the name isn't validated, but the cross-check still
+/// asks another resolver about it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upstreams_declared_block_is_cross_checked() {
+    let (s, f) = crosscheck_setup(true).await;
+    f.answers.lock().unwrap().insert(
+        "blocked.unsigned.test".into(),
+        (0, vec![Ipv4Addr::new(192, 0, 2, 77)], None, None),
+    );
+    s.post(filtered(
+        &s,
+        ("blocked.unsigned.test", RecordType::A),
+        ResponseCode::NXDomain,
+        &[],
+        Some(17),
+    ))
+    .await;
+    run_all(&s).await;
+    assert_eq!(s.sql::<i64>("SELECT count(*) FROM dnssec_results").await, 0);
+    assert_eq!(*f.asked.lock().unwrap(), ["blocked.unsigned.test"]);
+    let keys = "SELECT coalesce(group_concat(dedupe_key), '') FROM alerts";
+    assert_eq!(
+        s.sql::<String>(keys).await,
+        "upstream_disagrees:negative:unsigned.test:cloudflare"
+    );
+}
+
 /// A SERVFAIL of the edge's own (no upstream answered, or its firewall refused the answer) says nothing
 /// about the name or the upstream: core asks nobody, in an outage above all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
