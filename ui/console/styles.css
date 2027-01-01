@@ -5180,6 +5180,49 @@ input[type="number"]::-webkit-outer-spin-button {
   min-width: 0;
   overflow-wrap: anywhere;
 }
+.rule-entry {
+  position: relative;
+  border-bottom: 1px solid var(--line);
+}
+.rule-entry summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  /* For the buttons that move and remove it, at the end of its line. */
+  margin-right: var(--rule-buttons, 104px);
+  min-height: 40px;
+  padding-block: 6px;
+  cursor: pointer;
+}
+.rule-entry summary::-webkit-details-marker {
+  display: none;
+}
+.rule-entry summary > span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.rule-entry summary:hover {
+  color: var(--blue);
+}
+.rule-entry details[open] {
+  padding-bottom: 12px;
+}
+.rule-entry details[open] > summary svg {
+  transform: rotate(180deg);
+}
+/* The group around it is open. */
+.rule-entry details:not([open]) > summary > svg:last-of-type {
+  transform: none;
+}
+.rule-entry:only-child {
+  --rule-buttons: 36px;
+}
+.rule-entry > .provider-order {
+  position: absolute;
+  top: 6px;
+  right: 0;
+}
 .live-subcard > strong + * {
   margin-top: 8px;
 }

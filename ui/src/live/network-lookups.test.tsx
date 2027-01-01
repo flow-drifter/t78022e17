@@ -6,6 +6,7 @@ import { expectHint } from "@/test/hints";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { saveEnded } from "@/test/save-bar";
 import { LiveApp } from "./app";
+import { LIVE_INDEXED_SETTINGS } from "./finder-index";
 import { emptyLookupIntent, validateLookupDraft } from "./lookup-editor";
 
 function renderLive(path: string) {
@@ -1643,6 +1644,11 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     expect(screen.getByLabelText("Rule 3 EDE text (optional)")).toHaveValue("");
     expect(screen.getByLabelText("Rule 3 CNAME suffix (optional)")).toHaveValue("");
 
+    // Each rule is one line: its reason, and its verdict.
+    const lines = [...screen.getByRole("group", { name: "Verdict rules" }).querySelectorAll("summary")].map((line) => line.textContent);
+    expect(lines).toEqual(["1. Broad EDE 15 blockBlock", "2. Policy exceptionClean", "3. No EDE NXDOMAINUnknown"]);
+    expect(screen.getByText(/^When none matches, NOERROR and NXDOMAIN are clean, REFUSED is a failed lookup/)).toBeInTheDocument();
+
     // Boundary states for move buttons.
     expect(screen.getByRole("button", { name: "Move rule 1 up" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Move rule 1 down" })).toBeEnabled();
@@ -1824,6 +1830,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     // Single rule hides move buttons until a second rule exists.
     expect(screen.queryByRole("button", { name: "Move rule 1 up" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Add rule/i }));
+    expect(document.activeElement).toHaveTextContent("2. Choose a conditionBlock");
     expect(screen.getByRole("button", { name: "Move rule 1 down" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "Remove rule 2" }));
 
@@ -2328,6 +2335,11 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     renderLive("/lookup-providers/dns-bounds/settings");
     await screen.findByLabelText("Before-answer timeout (ms)");
 
+    // The search opens these by their labels.
+    const searched = LIVE_INDEXED_SETTINGS.resource.filter(({ page, field }) => page === "lookups" && field.includes("lifetime"));
+    expect(searched).toHaveLength(4);
+    for (const { field } of searched) expect(screen.getByLabelText(field)).toBeInTheDocument();
+
     // Self-test expectation offers Block and Clean only (no Unknown), while DNS rules preserve Unknown.
     fireEvent.click(screen.getByRole("combobox", { name: "Expected verdict" }));
     expect(await screen.findByRole("option", { name: "Block" })).toBeInTheDocument();
@@ -2344,24 +2356,31 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
 
     // Reject out-of-range timeouts and TTLs visibly before PUT.
     fireEvent.change(screen.getByLabelText("Before-answer timeout (ms)"), { target: { value: "0" } });
-    fireEvent.change(screen.getByLabelText("Error cache lifetime (seconds)"), { target: { value: "2592001" } });
+    fireEvent.change(screen.getByLabelText("Error cache lifetime"), { target: { value: "30d1s" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText(/Before-answer timeout \(ms\) must be a whole number between 1 and 10000/i, { selector: ".field-error" })).toBeInTheDocument();
-    expect(screen.getByText(/Error cache lifetime \(seconds\) must be a whole number between 0 and 2592000/i, { selector: ".field-error" })).toBeInTheDocument();
+    expect(screen.getByText(/Error cache lifetime must be a time up to 30d/, { selector: ".field-error" })).toBeInTheDocument();
     expect(putBodies).toHaveLength(0);
 
     // Accept legal Core boundary values including explicit 0 TTLs and max 10000/120000/2592000.
     fireEvent.change(screen.getByLabelText("Before-answer timeout (ms)"), { target: { value: "10000" } });
     fireEvent.change(screen.getByLabelText("Background timeout (ms)"), { target: { value: "120000" } });
-    fireEvent.change(screen.getByLabelText("Block verdict lifetime (seconds)"), { target: { value: "0" } });
-    fireEvent.change(screen.getByLabelText("Error cache lifetime (seconds)"), { target: { value: "2592000" } });
+    fireEvent.change(screen.getByLabelText("Block verdict lifetime"), { target: { value: "0" } });
+    // What is typed stays until the box is left, then it reads like the others.
+    const clean = screen.getByLabelText("Clean verdict lifetime");
+    expect(clean).toHaveValue("6h");
+    fireEvent.change(clean, { target: { value: "5400" } });
+    expect(clean).toHaveValue("5400");
+    fireEvent.blur(clean);
+    expect(clean).toHaveValue("1h30m");
+    fireEvent.change(screen.getByLabelText("Error cache lifetime"), { target: { value: "30d" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
 
     await waitFor(() => expect(putBodies).toHaveLength(1));
     expect(putBodies[0]).toMatchObject({
       before_answer_timeout_ms: 10000,
       after_answer_timeout_ms: 120000,
-      cache: { block_ttl_s: 0, error_ttl_s: 2592000 },
+      cache: { block_ttl_s: 0, clean_ttl_s: 5400, error_ttl_s: 2592000 },
       config: { self_test: { name: "bad.example", expect: "clean", cron: "0 */6 * * *" } },
     });
   });
@@ -3509,7 +3528,7 @@ describe("the folded settings of a lookup provider", () => {
     expect(summary("Verdict rules")).toBe("Verdict rules1 rule");
     expect(screen.queryByText("Reset rules to preset")).not.toBeInTheDocument();
     fireEvent.change(timeout, { target: { value: "0" } });
-    fireEvent.change(screen.getByLabelText("Error cache lifetime (seconds)"), { target: { value: "-1" } });
+    fireEvent.change(screen.getByLabelText("Error cache lifetime"), { target: { value: "-1" } });
     apply();
     await waitFor(() => expect(timeout).toBeVisible());
     expect(group("Verdict cache lifetimes")).toHaveAttribute("open");
@@ -3524,9 +3543,16 @@ describe("the folded settings of a lookup provider", () => {
     open({ module: "dns", config: { servers: { group: "g-dns" }, rules: [rule("a")] } }, [
       { method: "PUT", path: "/lookup-providers/fold", refuses: true, body: () => reply(422, { error: { code: "invalid", message: "invalid", issues: [issue] } }) },
     ]);
-    fireEvent.change(await screen.findByLabelText("Rule 1 CNAME suffix (optional)"), { target: { value: "a..b" } });
+    const suffix = await screen.findByLabelText("Rule 1 CNAME suffix (optional)");
+    fireEvent.change(suffix, { target: { value: "a..b" } });
+    expect(suffix).not.toBeVisible();
     apply();
     expect(await screen.findByText(message, { selector: ".field-error" })).toBeVisible();
+    // So does the rule itself, and it stays open while it is corrected.
+    expect(suffix).toBeVisible();
+    fireEvent.change(suffix, { target: { value: "a.b" } });
+    expect(screen.queryByText(message)).not.toBeInTheDocument();
+    expect(suffix).toBeVisible();
   });
 
   it("stays open in the form of a new provider once a change takes the error away", async () => {

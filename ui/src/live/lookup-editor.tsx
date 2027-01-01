@@ -1,5 +1,5 @@
-import { useContext, useMemo, useState, type ReactNode } from "react";
-import { Database, ListChecks, Plus, Timer, X } from "lucide-react";
+import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ChevronDown, Database, ListChecks, Plus, Timer, X } from "lucide-react";
 import { useSecrets } from "@/api/queries/core";
 import type {
   BundleDef,
@@ -16,6 +16,7 @@ import type {
 import { sameJson } from "@/features/lists/inherit";
 import { scopeRefusal } from "@/features/lookup-providers/policy";
 import { moved } from "@/features/profiles/model";
+import { formatExactDuration, parseCoreDuration } from "@/lib/duration";
 import { applyPluginEdits, knownEdits, pluginConfigErrors, untouchedSwitches } from "@/lib/plugin-config";
 import { hasOwnLookupForm, moduleChoices } from "@/lib/plugins";
 import { matchesPattern } from "@/lib/schema";
@@ -200,10 +201,10 @@ const CACHE_TTL_MIN = 0;
 const CACHE_TTL_MAX = 2_592_000;
 
 const CACHE_TTL_FIELDS: ReadonlyArray<{ key: string; label: string; fallback: number }> = [
-  { key: "block_ttl_s", label: "Block verdict lifetime (seconds)", fallback: 86_400 },
-  { key: "clean_ttl_s", label: "Clean verdict lifetime (seconds)", fallback: 21_600 },
-  { key: "unknown_ttl_s", label: "Unknown verdict lifetime (seconds)", fallback: 60 },
-  { key: "error_ttl_s", label: "Error cache lifetime (seconds)", fallback: 30 },
+  { key: "block_ttl_s", label: "Block verdict lifetime", fallback: 86_400 },
+  { key: "clean_ttl_s", label: "Clean verdict lifetime", fallback: 21_600 },
+  { key: "unknown_ttl_s", label: "Unknown verdict lifetime", fallback: 60 },
+  { key: "error_ttl_s", label: "Error cache lifetime", fallback: 30 },
 ];
 
 function plainOption(value: string) {
@@ -894,17 +895,12 @@ function validatePolicyDraft(
     fields,
     summaries,
   });
-  for (const spec of CACHE_TTL_FIELDS) {
-    validateStoredIntegerBound({
-      stored: draft.stored,
-      path: ["cache", spec.key],
-      min: CACHE_TTL_MIN,
-      max: CACHE_TTL_MAX,
-      label: spec.label,
-      fieldKey: `cache.${spec.key}`,
-      fields,
-      summaries,
-    });
+  for (const { key, label } of CACHE_TTL_FIELDS) {
+    if (!hasNested(draft.stored, ["cache", key])) continue;
+    if (!validateIntegerBound(getNested(draft.stored, ["cache", key]), CACHE_TTL_MIN, CACHE_TTL_MAX, label)) continue;
+    const problem = `${label} must be a time up to 30d, such as 1d, 6h or 90s. 0 keeps nothing.`;
+    addFieldError(fields, `cache.${key}`, problem);
+    summaries.push(problem);
   }
 }
 
@@ -1179,8 +1175,27 @@ function ChoiceLoadErrorNote({
   );
 }
 
+const VERDICT_LABEL: Record<DnsRuleDraft["verdict"], string> = { block: "Block", clean: "Clean", unknown: "Unknown" };
+const VERDICT_TONE: Record<DnsRuleDraft["verdict"], string> = { block: "red", clean: "green", unknown: "muted" };
+
+/** A rule in a few words: its reason, else its conditions. */
+function ruleTitle(rule: DnsRuleDraft): string {
+  const codes = rule.ede.includes(NO_EDE) ? "No EDE" : rule.ede.length > 0 && `EDE ${rule.ede.join(", ")}`;
+  const conditions = [
+    rule.rcode.join(", "),
+    codes,
+    rule.ede_text && `EDE text “${rule.ede_text}”`,
+    rule.answers_in && `Addresses in ${rule.answers_in}`,
+    rule.cname_suffix && `CNAME to ${rule.cname_suffix}`,
+    rule.soa && (rule.soa === "true" ? "SOA present" : "No SOA"),
+  ];
+  return escapeControl(rule.reason.trim() || conditions.filter(Boolean).join(" · ") || "Choose a condition");
+}
+
 function DnsRuleCard({
   rule,
+  added,
+  refused,
   index,
   total,
   keepFocus,
@@ -1189,6 +1204,10 @@ function DnsRuleCard({
   onRemove,
 }: Readonly<{
   rule: DnsRuleDraft;
+  /** Just added, so it starts open and takes the focus. */
+  added: boolean;
+  /** Core refuses it, so it opens. */
+  refused: boolean;
   index: number;
   total: number;
   keepFocus: KeepFocus;
@@ -1197,96 +1216,107 @@ function DnsRuleCard({
   onRemove: () => void;
 }>) {
   const num = index + 1;
+  // Opened once: it must not fold again when a change takes the error away.
+  const details = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    if (details.current && (added || refused)) details.current.open = true;
+    if (added) details.current?.querySelector("summary")?.focus();
+  }, [added, refused]);
   return (
-    <div className="live-subcard">
+    <div className="rule-entry">
+      <details ref={details}>
+        <summary>
+          <span>
+            {num}. {ruleTitle(rule)}
+          </span>
+          <small className={VERDICT_TONE[rule.verdict]}>{VERDICT_LABEL[rule.verdict]}</small>
+          <ChevronDown size={15} aria-hidden />
+        </summary>
+        <Field label="Verdict" help="What Picket takes from an answer that meets every condition below. Unknown leaves the decision to the other rules and providers.">
+          <Choice
+            label={`Rule ${num} verdict`}
+            value={rule.verdict}
+            options={Object.entries(VERDICT_LABEL).map(([value, label]) => ({ value, label }))}
+            onChange={(v) => onPatch({ verdict: v as DnsRuleDraft["verdict"] })}
+          />
+        </Field>
+        <Field label="Match reason" help="Shown with the query and in alerts when this rule decides. Leave it empty for a text made from the conditions." optional>
+          <input
+            aria-label={`Rule ${num} reason`}
+            placeholder="Quad9 malware block"
+            value={rule.reason}
+            onChange={(e) => onPatch({ reason: e.target.value })}
+          />
+        </Field>
+        <Field label="Response code" help="The answer has one of these response codes. With none chosen, any code matches.">
+          <MultiChoice
+            label={`Rule ${num} response code`}
+            noun="response codes"
+            options={RCODE_OPTIONS}
+            value={rule.rcode}
+            onChange={(rcode) => onPatch({ rcode })}
+          />
+        </Field>
+        <Field
+          label="Extended DNS error (EDE)"
+          help="Many filtering resolvers say why they refused a name with one of these codes, for example 15 (Blocked). The answer carries at least one of the chosen codes. For a code that is not listed, type its number."
+        >
+          <MultiChoice
+            label={`Rule ${num} extended DNS error`}
+            noun="codes"
+            options={EDE_OPTIONS}
+            value={rule.ede}
+            other={(text) => (/^\d{1,5}$/.test(text) && Number(text) <= 65_535 ? String(Number(text)) : undefined)}
+            // "No code" is a condition of its own, so choosing it replaces the codes, and the reverse.
+            onChange={(ede) => onPatch({ ede: ede.at(-1) === NO_EDE ? [NO_EDE] : ede.filter((code) => code !== NO_EDE) })}
+          />
+        </Field>
+        <Field label="EDE text contains" help="The extra text that comes with an extended DNS error holds this phrase. Upper and lower case count the same." optional>
+          <input
+            aria-label={`Rule ${num} EDE text`}
+            placeholder="malware"
+            value={rule.ede_text}
+            onChange={(e) => onPatch({ ede_text: e.target.value })}
+          />
+        </Field>
+        <Field label="All answers in (IP/CIDR)" help="The answer has addresses, and every one of them is in these addresses or ranges. Separate them with commas. Resolvers often block with 0.0.0.0 and ::." optional>
+          <input
+            aria-label={`Rule ${num} answers`}
+            placeholder="0.0.0.0, ::/128"
+            value={rule.answers_in}
+            onChange={(e) => onPatch({ answers_in: e.target.value })}
+          />
+        </Field>
+        <Field label="CNAME suffix" help="The answer leads by CNAME to a name at or below one of these domains, such as a block page. Separate them with commas." optional>
+          <input
+            aria-label={`Rule ${num} CNAME suffix`}
+            placeholder="blockpage.example, sinkhole.example"
+            value={rule.cname_suffix}
+            onChange={(e) => onPatch({ cname_suffix: e.target.value })}
+          />
+        </Field>
+        <Field label="Authority SOA" help="Whether the authority section of the answer holds an SOA record. A real NXDOMAIN has one, and one made up by a filter often does not.">
+          <Choice
+            label={`Rule ${num} SOA`}
+            value={rule.soa}
+            options={[
+              { value: "", label: "Ignore SOA" },
+              { value: "true", label: "SOA present" },
+              { value: "false", label: "No SOA" },
+            ]}
+            onChange={(v) => onPatch({ soa: v as DnsRuleDraft["soa"] })}
+          />
+        </Field>
+      </details>
       <OrderedRow
         name={`rule ${num}`}
-        label={<strong>Rule {num}</strong>}
+        label=""
         index={index}
         total={total}
         keepFocus={keepFocus}
         onMove={onMove}
         onRemove={onRemove}
       />
-      <Field label="Verdict" help="What Picket takes from an answer that meets every condition below. Unknown leaves the decision to the other rules and providers.">
-        <Choice
-          label={`Rule ${num} verdict`}
-          value={rule.verdict}
-          options={[
-            { value: "block", label: "Block" },
-            { value: "clean", label: "Clean" },
-            { value: "unknown", label: "Unknown" },
-          ]}
-          onChange={(v) => onPatch({ verdict: v as DnsRuleDraft["verdict"] })}
-        />
-      </Field>
-      <Field label="Match reason" help="Shown with the query and in alerts when this rule decides. Leave it empty for a text made from the conditions." optional>
-        <input
-          aria-label={`Rule ${num} reason`}
-          placeholder="Quad9 malware block"
-          value={rule.reason}
-          onChange={(e) => onPatch({ reason: e.target.value })}
-        />
-      </Field>
-      <Field label="Response code" help="The answer has one of these response codes. With none chosen, any code matches.">
-        <MultiChoice
-          label={`Rule ${num} response code`}
-          noun="response codes"
-          options={RCODE_OPTIONS}
-          value={rule.rcode}
-          onChange={(rcode) => onPatch({ rcode })}
-        />
-      </Field>
-      <Field
-        label="Extended DNS error (EDE)"
-        help="Many filtering resolvers say why they refused a name with one of these codes, for example 15 (Blocked). The answer carries at least one of the chosen codes. For a code that is not listed, type its number."
-      >
-        <MultiChoice
-          label={`Rule ${num} extended DNS error`}
-          noun="codes"
-          options={EDE_OPTIONS}
-          value={rule.ede}
-          other={(text) => (/^\d{1,5}$/.test(text) && Number(text) <= 65_535 ? String(Number(text)) : undefined)}
-          // "No code" is a condition of its own, so choosing it replaces the codes, and the reverse.
-          onChange={(ede) => onPatch({ ede: ede.at(-1) === NO_EDE ? [NO_EDE] : ede.filter((code) => code !== NO_EDE) })}
-        />
-      </Field>
-      <Field label="EDE text contains" help="The extra text that comes with an extended DNS error holds this phrase. Upper and lower case count the same." optional>
-        <input
-          aria-label={`Rule ${num} EDE text`}
-          placeholder="malware"
-          value={rule.ede_text}
-          onChange={(e) => onPatch({ ede_text: e.target.value })}
-        />
-      </Field>
-      <Field label="All answers in (IP/CIDR)" help="The answer has addresses, and every one of them is in these addresses or ranges. Separate them with commas. Resolvers often block with 0.0.0.0 and ::." optional>
-        <input
-          aria-label={`Rule ${num} answers`}
-          placeholder="0.0.0.0, ::/128"
-          value={rule.answers_in}
-          onChange={(e) => onPatch({ answers_in: e.target.value })}
-        />
-      </Field>
-      <Field label="CNAME suffix" help="The answer leads by CNAME to a name at or below one of these domains, such as a block page. Separate them with commas." optional>
-        <input
-          aria-label={`Rule ${num} CNAME suffix`}
-          placeholder="blockpage.example, sinkhole.example"
-          value={rule.cname_suffix}
-          onChange={(e) => onPatch({ cname_suffix: e.target.value })}
-        />
-      </Field>
-      <Field label="Authority SOA" help="Whether the authority section of the answer holds an SOA record. A real NXDOMAIN has one, and one made up by a filter often does not.">
-        <Choice
-          label={`Rule ${num} SOA`}
-          value={rule.soa}
-          options={[
-            { value: "", label: "Ignore SOA" },
-            { value: "true", label: "SOA present" },
-            { value: "false", label: "No SOA" },
-          ]}
-          onChange={(v) => onPatch({ soa: v as DnsRuleDraft["soa"] })}
-        />
-      </Field>
     </div>
   );
 }
@@ -1308,9 +1338,13 @@ function DnsRulesEditor({
 }>) {
   const clearError = useContext(ClearErrorContext);
   const { listRef, addRef, keepFocus } = useOrderedRows<HTMLFieldSetElement, HTMLButtonElement>();
+  const [added, setAdded] = useState<string | null>(null);
   const rulesError =
     fieldErrors["config.rules"] ??
     (fieldErrors.config && /\b(?:rules|ede)\b/i.test(fieldErrors.config) ? fieldErrors.config : undefined);
+
+  const refusedRule = /\brules\[(\d+)\]/.exec(rulesError ?? "")?.[1];
+  const refused = refusedRule === undefined ? undefined : Number(refusedRule);
 
   // Without a preset, the rules are only the provider's own.
   const resettable = overridden && canReset;
@@ -1339,12 +1373,14 @@ function DnsRulesEditor({
           Reset rules to preset
         </button>
       )}
-      <p>Checked in order; first rule whose conditions all match wins. DNS rules carry readable match reasons without manual scores.</p>
+      <p>The first rule whose conditions all match decides.</p>
       <fieldset ref={listRef} tabIndex={-1} aria-label="Verdict rules">
         {rules.map((rule, i) => (
           <DnsRuleCard
             key={rule.id}
             rule={rule}
+            added={rule.id === added}
+            refused={i === refused}
             index={i}
             total={rules.length}
             keepFocus={keepFocus}
@@ -1354,17 +1390,20 @@ function DnsRulesEditor({
           />
         ))}
       </fieldset>
+      <p>{rules.length > 0 ? "When none matches" : "Without a rule"}, NOERROR and NXDOMAIN are clean, REFUSED is a failed lookup, and other response codes are unknown.</p>
       <FieldError message={rulesError} />
       {rules.length < 32 && (
         <button
           ref={addRef}
           type="button"
           className="text-link"
-          onClick={() =>
+          onClick={() => {
+            const id = generateRuleUuidHex();
+            setAdded(id);
             updateRules([
               ...rules,
               {
-                id: generateRuleUuidHex(),
+                id,
                 verdict: "block",
                 reason: "",
                 rcode: [],
@@ -1374,8 +1413,8 @@ function DnsRulesEditor({
                 cname_suffix: "",
                 soa: "",
               },
-            ])
-          }
+            ]);
+          }}
         >
           <Plus size={14} /> Add rule
         </button>
@@ -2223,6 +2262,41 @@ function SelfTestEditorSection({
   );
 }
 
+/** A number of seconds, written as a duration such as 1d or 6h. What isn't one stays as typed, for the check before a save. */
+function SecondsInput({
+  label,
+  value,
+  invalid,
+  describedBy,
+  edited,
+  onChange,
+}: Readonly<{
+  label: string;
+  value: number | string;
+  invalid: boolean;
+  describedBy: string | undefined;
+  edited: boolean;
+  onChange: (next: number | string) => void;
+}>) {
+  // Until the box is left, 90 isn't turned into 1m30s under the cursor.
+  const [typed, setTyped] = useState<string | null>(null);
+  const written = typeof value === "number" ? formatExactDuration(value) : value;
+  return (
+    <SettingInput
+      aria-label={label}
+      aria-invalid={invalid || undefined}
+      aria-describedby={describedBy}
+      value={typed !== null && parseCoreDuration(typed) === value ? typed : written}
+      {...editMark(edited)}
+      onChange={(e) => {
+        setTyped(e.target.value);
+        onChange(parseCoreDuration(e.target.value) ?? e.target.value);
+      }}
+      onBlur={() => setTyped(null)}
+    />
+  );
+}
+
 function LookupPolicySections({
   draft,
   saved,
@@ -2375,28 +2449,21 @@ function LookupPolicySections({
         summary={overriddenIn(CACHE_TTL_FIELDS.map(({ key }) => ["cache", key]))}
         open={cacheSectionError || CACHE_TTL_FIELDS.some(({ key }) => fieldErrors[`cache.${key}`]) ? true : undefined}
       >
-        <p className="hint">
-          Valid range: 0–2,592,000 seconds (up to 30 days). Enter 0 to disable caching for a verdict; use Reset to
-          restore the inherited default.
-        </p>
+        <p className="hint">How long a verdict is used again without asking, such as 1d, 6h or 90s: up to 30d, and 0 keeps nothing.</p>
         {CACHE_TTL_FIELDS.map(({ key, label, fallback }) => {
-          const val = numString(readEffectiveValue(draft.stored, effective, ["cache", key]), fallback);
+          const value = readEffectiveValue(draft.stored, effective, ["cache", key]);
           const err = fieldErrors[`cache.${key}`];
           const errId = `lookup-cache-${key}-error`;
           return (
             <div key={key}>
               <InheritedField inline label={label} reset={resetFor(["cache", key])}>
-                <SettingInput
-                  aria-label={label}
-                  aria-invalid={err || cacheSectionError ? true : undefined}
-                  aria-describedby={err ? errId : undefined}
-                  type="number"
-                  min={CACHE_TTL_MIN}
-                  max={CACHE_TTL_MAX}
-                  step={1}
-                  value={val}
-                  {...editMark(edited(["cache", key]))}
-                  onChange={(e) => onSetStored(["cache", key], numberValue(e.target.value))}
+                <SecondsInput
+                  label={label}
+                  value={typeof value === "number" || typeof value === "string" ? value : fallback}
+                  invalid={Boolean(err || cacheSectionError)}
+                  describedBy={err ? errId : undefined}
+                  edited={edited(["cache", key])}
+                  onChange={(next) => onSetStored(["cache", key], next)}
                 />
               </InheritedField>
               <FieldError id={errId} message={err} />
