@@ -829,12 +829,6 @@ async fn retire_deleted_networks(
                         .edges
                         .get(&edge_id)
                         .ok_or_else(|| CoreError::NotFound(format!("no edge {edge_id:?}")))?;
-                    let mut body = def.stored.clone().unwrap_or_else(|| serde_json::json!({}));
-                    if let (Some(b), serde_json::Value::Object(managed)) =
-                        (body.as_object_mut(), crate::config::edge_live::managed_of(def))
-                    {
-                        b.extend(managed);
-                    }
                     let mut list = def.settings.unifi.networks.clone();
                     let mut removed = Vec::new();
                     list.retain(|p| {
@@ -848,10 +842,7 @@ async fn retire_deleted_networks(
                     if let Ok(mut guard) = removed_policies.lock() {
                         *guard = removed;
                     }
-                    if !body.get("unifi").is_some_and(serde_json::Value::is_object) {
-                        body["unifi"] = serde_json::json!({});
-                    }
-                    body["unifi"]["networks"] = serde_json::to_value(&list).unwrap_or_default();
+                    let body = crate::config::edge_live::with_networks(def, &list)?;
                     Ok(crate::config::Op::Update(edge_id.clone(), body))
                 },
                 move |tx, _| {

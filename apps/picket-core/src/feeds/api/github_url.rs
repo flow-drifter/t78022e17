@@ -223,7 +223,7 @@ pub(super) async fn add(
                 };
                 select_file(&before, &mut provider, &url.path, Some(template));
                 // Its intent (#70): what it inherits stays inherited.
-                let data = crate::config::feed_live::provider_body(&provider);
+                let data = crate::config::feed_live::provider_body(&provider)?;
                 let op = match found {
                     Some(_) => Op::Update(provider.id.clone(), data),
                     None => Op::Create(data),

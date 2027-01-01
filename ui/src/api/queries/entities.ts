@@ -129,39 +129,24 @@ export async function composedWrite<T, R>(compose: () => Promise<Composed<T>>, p
   }
 }
 
+/** The view a read-modify-write of a live-default kind starts from. */
+const intentRead = (path: "feeds" | "feed-providers" | "lookup-providers" | "upstreams" | "upstream-groups" | "profiles") => (id: string) =>
+  unwrap(client.GET(`/api/ui/v1/${path}/{id}/resolved`, { params: { path: { id } } })).then((v) => ({ stored: v.stored, revision: v.revision }));
+
 /**
  * The kinds whose read-modify-write starts from a dedicated read: live-default kinds read their
  * stored intent (decision record 0220) so a change to one field never turns an inherited value
  * into an override, and kinds with a server revision (profiles, feeds, feed providers, lookup
- * providers, bundles) carry that `revision` so the write is conditional (`base_revision`).
+ * providers, bundles) carry that `revision` so the write is conditional (`base_revision`). Core
+ * refuses the view of settings that it can't read (`intent_unreadable`), so nothing is written over them.
  */
 const INTENT_READ: Partial<Record<EntityKind, (id: string) => Promise<{ stored: unknown; revision?: string | null }>>> = {
-  feeds: (id) =>
-    unwrap(client.GET("/api/ui/v1/feeds/{id}/resolved", { params: { path: { id } } })).then((v) => {
-      if (v.stored === null || typeof v.stored !== "object" || Array.isArray(v.stored)) {
-        throw new Error("Core could not read what this feed sets here, so it was not changed.");
-      }
-      return { stored: v.stored, revision: v.revision };
-    }),
-  "feed-providers": (id) =>
-    unwrap(client.GET("/api/ui/v1/feed-providers/{id}/resolved", { params: { path: { id } } })).then((v) => {
-      if (v.stored === null || typeof v.stored !== "object" || Array.isArray(v.stored)) {
-        throw new Error("Core could not read what this feed provider sets here, so it was not changed.");
-      }
-      return { stored: v.stored, revision: v.revision };
-    }),
-  "lookup-providers": (id) => unwrap(client.GET("/api/ui/v1/lookup-providers/{id}/resolved", { params: { path: { id } } })).then((v) => ({ stored: v.stored, revision: v.revision })),
-  upstreams: (id) => unwrap(client.GET("/api/ui/v1/upstreams/{id}/resolved", { params: { path: { id } } })).then((v) => ({ stored: v.stored })),
-  "upstream-groups": (id) => unwrap(client.GET("/api/ui/v1/upstream-groups/{id}/resolved", { params: { path: { id } } })).then((v) => ({ stored: v.stored })),
-  // #71: a profile's identity, relationships and the behaviour it sets, with the revision a write
-  // from it is conditional on.
-  // Core refuses a view over an intent it can't read; one without an object is refused here, so a
-  // read-modify-write never drops what is set there.
-  profiles: (id) =>
-    unwrap(client.GET("/api/ui/v1/profiles/{id}/resolved", { params: { path: { id } } })).then((v) => {
-      if (v.stored === null || typeof v.stored !== "object" || Array.isArray(v.stored)) throw new Error("Core could not read what this profile sets here, so it was not changed.");
-      return { stored: v.stored, revision: v.revision };
-    }),
+  feeds: intentRead("feeds"),
+  "feed-providers": intentRead("feed-providers"),
+  "lookup-providers": intentRead("lookup-providers"),
+  upstreams: intentRead("upstreams"),
+  "upstream-groups": intentRead("upstream-groups"),
+  profiles: intentRead("profiles"),
   bundles: (id) => getEntity("bundles", id).then((b) => ({ stored: b, revision: b.revision })),
 };
 

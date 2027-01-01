@@ -1960,7 +1960,7 @@ pub async fn import(
                 .or_else(|| (!s.id.is_empty()).then(|| s.id.clone()))
                 .ok_or_else(|| invalid("a new manual feed needs an id (?id=)"))?;
             let def = new_manual_def(&id, name, &s, made.declared.as_ref(), made.settings.is_some(), &q)?;
-            let body = crate::config::feed_live::feed_body(&def);
+            let body = crate::config::feed_live::feed_body(&def).map_err(anyhow::Error::from)?;
             let own_type = s.misp_type.clone();
             let (state, entries) = (state.clone(), made.entries);
             // Its client may go away between the two: a task of its own does both, so that no empty feed

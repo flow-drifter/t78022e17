@@ -3511,10 +3511,24 @@ async fn discoveries_are_reviewed_and_skipped_files_say_why() {
         b["feeds"].as_array().unwrap().iter().any(|f| f["feed"] == "hz-b"),
         "{b}"
     );
-    let (_, v) = post(
-        &c,
-        "/feed-providers/hz/discoveries/review",
-        json!({"feeds": ["hz-c"], "action": "disable"}),
+    // Not while its stored settings can't be read: what they set would be lost.
+    let intent = async |sql: &'static str| {
+        c.state
+            .db
+            .write(move |db| Ok::<_, anyhow::Error>(db.execute_batch(sql)?))
+            .await
+            .unwrap();
+        let disable = json!({"feeds": ["hz-c"], "action": "disable"});
+        post(&c, "/feed-providers/hz/discoveries/review", disable).await.1
+    };
+    let v = intent(
+        "CREATE TEMP TABLE held AS SELECT intent_json FROM feeds WHERE id = 'hz-c';
+         UPDATE feeds SET intent_json = '{broken' WHERE id = 'hz-c'",
+    )
+    .await;
+    assert_eq!(v["results"][0]["code"], "intent_unreadable", "{v}");
+    let v = intent(
+        "UPDATE feeds SET intent_json = (SELECT intent_json FROM held) WHERE id = 'hz-c'; DROP TABLE held",
     )
     .await;
     assert_eq!(v["results"][0]["ok"], true, "{v}");

@@ -2875,6 +2875,30 @@ async fn network_policies_are_listed_changed_and_followed() {
         );
     }
 
+    // Nor does one for an edge whose stored settings can't be read: it would drop what they set.
+    let intent = async |raw: Option<String>| {
+        let id = id2.clone();
+        c.state
+            .db
+            .write(move |db| {
+                let was: String =
+                    db.query_row("SELECT intent_json FROM edges WHERE id = ?1", [&id], |r| r.get(0))?;
+                if let Some(raw) = raw {
+                    db.execute("UPDATE edges SET intent_json = ?2 WHERE id = ?1", [&id, &raw])?;
+                }
+                Ok::<_, anyhow::Error>(was)
+            })
+            .await
+            .unwrap()
+    };
+    let readable = intent(Some("{broken".into())).await;
+    assert_error(
+        send_policy_put(&c, &id2, &g, monitor.clone()).await,
+        StatusCode::CONFLICT,
+        "intent_unreadable",
+    );
+    assert_eq!(intent(Some(readable)).await, "{broken", "never rewritten");
+
     // e2's LAN gets a policy, which redirects nothing: only e2's config changes.
     let v = put_policy(&c, &id2, &g, monitor).await;
     assert_eq!(

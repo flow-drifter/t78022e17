@@ -22,6 +22,7 @@ use crate::config::live::View;
 use crate::config::model::Model;
 use crate::config::net_live::{self, Kind};
 use crate::config::presets::{self, UpstreamPresetInfo};
+use crate::config::unreadable;
 use crate::metrics::query::UpstreamWindowTotals;
 use crate::state::SharedState;
 use crate::web::error::{ApiError, ApiJson, ApiPath, ApiQuery, ApiResult};
@@ -44,6 +45,7 @@ async fn upstream_resolved(
         .upstreams
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such upstream"))?;
+    unreadable::check(u.stored.as_ref(), "upstream")?;
     let mut v = net_live::view(
         Kind::Upstream,
         &net_live::managed_of_upstream(u),
@@ -71,6 +73,7 @@ async fn group_resolved(State(s): State<SharedState>, ApiPath(id): ApiPath<Strin
         .upstream_groups
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such upstream group"))?;
+    unreadable::check(g.stored.as_ref(), "upstream group")?;
     let mut v = net_live::view(
         Kind::Group,
         &net_live::managed_of_group(g),
@@ -642,6 +645,7 @@ pub fn routes() -> Routes {
                 "The upstream's stored intent, what it inherits from the code defaults and its preset, the definition it runs with, each field's source, and the layers (#12)",
                 "upstreams",
             )
+            .err("409", unreadable::NO_VIEW)
             .ok::<View>(),
             upstream_resolved,
         )
@@ -652,6 +656,7 @@ pub fn routes() -> Routes {
                 "The group's stored intent, what it inherits, the definition it runs with (its preset's members first, then its own upstreams; `members` names the preset's; `preset_members` gives every member the preset offers, the ones left out marked, each with its slot, id, upstream preset and the upstream it is), each field's source, and the layers (#12)",
                 "upstreams",
             )
+            .err("409", unreadable::NO_VIEW)
             .ok::<View>(),
             group_resolved,
         )

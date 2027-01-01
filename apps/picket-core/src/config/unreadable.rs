@@ -4,8 +4,32 @@
 //! After an upgrade that would change what an edge does without a word: an enum value that has another name
 //! now, or a field of another type, needs an upgrade step (`db::upgrade`). So the first start of another
 //! release, and the restore of another one's backup, [`collect`] these values and refuse to go on.
+//! Without one, a record whose stored intent can't be read runs with its last definition, and [`check`] keeps
+//! that intent from being shown or written over in part.
 
 use std::cell::RefCell;
+
+use serde_json::Value;
+
+use crate::error::{CoreError, CoreResult};
+
+/// What the API says of `409 intent_unreadable` for a view.
+pub(crate) const NO_VIEW: &str = "`intent_unreadable`: the stored settings can't be read, so no view is given; `GET` still serves the definition it runs with.";
+
+/// Refuses to start from a stored intent that isn't an object (it is kept as its text): what the record (`what`)
+/// sets isn't known then, so a form, a copy or a read-modify-write would drop it, and its text can hold a
+/// credential. A save of a whole record replaces it.
+pub(crate) fn check(stored: Option<&Value>, what: &str) -> CoreResult<()> {
+    if stored.is_some_and(|intent| !intent.is_object()) {
+        return Err(CoreError::ConflictCode(
+            "intent_unreadable",
+            format!(
+                "this {what}'s stored settings can't be read, so what it sets here isn't known; it runs with its last definition until a save sets them again"
+            ),
+        ));
+    }
+    Ok(())
+}
 
 struct Noted {
     what: String,

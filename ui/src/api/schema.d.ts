@@ -17020,6 +17020,10 @@ export type GetFeedProviderResolvedErrors = {
      */
     401: Error;
     /**
+     * `intent_unreadable`: the stored settings can't be read, so no view is given; `GET` still serves the definition it runs with.
+     */
+    409: Error;
+    /**
      * Error
      */
     default: Error;
@@ -18123,6 +18127,10 @@ export type GetFeedResolvedErrors = {
      * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
      */
     401: Error;
+    /**
+     * `intent_unreadable`: the stored settings can't be read, so no view is given; `GET` still serves the definition it runs with.
+     */
+    409: Error;
     /**
      * Error
      */
@@ -19541,6 +19549,10 @@ export type GetLookupProviderResolvedErrors = {
      * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
      */
     401: Error;
+    /**
+     * `intent_unreadable`: the stored settings can't be read, so no view is given; `GET` still serves the definition it runs with.
+     */
+    409: Error;
     /**
      * Error
      */
@@ -22866,7 +22878,7 @@ export type PutUnifiNetworkPolicyErrors = {
      */
     401: Error;
     /**
-     * `no_controller`, `controller_changed` (read again), `no_snapshot` (only the default policy is taken before the first complete read), `object_missing` (only the default policy is taken for a network gone from the read), `network_disabled`, `network_routed`, `intent_changed` (the stored policy isn't `base` any more: read it again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `no_controller`, `controller_changed` (read again), `no_snapshot` (only the default policy is taken before the first complete read), `object_missing` (only the default policy is taken for a network gone from the read), `network_disabled`, `network_routed`, `intent_changed` (the stored policy isn't `base` any more: read it again), `intent_unreadable` (the gateway's stored settings can't be read: save it whole first). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -23487,6 +23499,10 @@ export type GetUpstreamGroupResolvedErrors = {
      */
     401: Error;
     /**
+     * `intent_unreadable`: the stored settings can't be read, so no view is given; `GET` still serves the definition it runs with.
+     */
+    409: Error;
+    /**
      * Error
      */
     default: Error;
@@ -23787,6 +23803,10 @@ export type GetUpstreamResolvedErrors = {
      * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
      */
     401: Error;
+    /**
+     * `intent_unreadable`: the stored settings can't be read, so no view is given; `GET` still serves the definition it runs with.
+     */
+    409: Error;
     /**
      * Error
      */
