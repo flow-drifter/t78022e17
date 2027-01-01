@@ -276,17 +276,30 @@ pub fn title_name(info: &str, max: usize) -> String {
     }
 }
 
-/// Each event's file name: its title ([`title_name`]). Events that share one are ordered by id,
-/// then UUID: the first keeps the title, each other gets ` [<uuid>]` after it, so a new event
-/// with an old event's title leaves the old event's file alone. An event without a title is
-/// named by its UUID. A title that is another event's UUID or ends in one like that gets the suffix
-/// too, so no title takes a name made here.
-pub fn names(events: Vec<Event>) -> BTreeMap<String, Event> {
-    // True when `title` ends in the UUID of another event than `own`.
-    let ends_in_other = |title: &str, own: &str| {
-        let at = title.len().saturating_sub(own.len());
-        title.get(at..).is_some_and(|end| is_uuid(end) && end != own)
+/// True when `name`, or what it has before a last `]`, ends in the UUID of another event than `own`.
+/// Only that event gets such a name.
+pub fn names_another(name: &str, own: &str) -> bool {
+    let ends_in_other = |s: &str| {
+        let end = s.len().checked_sub(own.len()).and_then(|at| s.get(at..));
+        end.is_some_and(|end| is_uuid(end) && end != own)
     };
+    ends_in_other(name) || name.strip_suffix(']').is_some_and(ends_in_other)
+}
+
+/// Each event's file name. An event that feeds follow keeps the name they know: `followed` holds the
+/// UUID behind each of these names, none of which [`names_another`]. No other event gets such a name,
+/// also when its own event is gone.
+///
+/// Any other event is named by its title ([`title_name`]), or by its UUID without one. Events that
+/// share a title are ordered by id, then UUID: the first gets the title unless it is a followed name,
+/// each other ` [<uuid>]` after it, so a new event with an old event's title leaves the old event's
+/// file alone. A title that [`names_another`] gets the suffix too, so no title takes a name made here.
+pub fn names(events: Vec<Event>, followed: &BTreeMap<String, String>) -> BTreeMap<String, Event> {
+    let mut known: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
+    for (name, uuid) in followed {
+        known.entry(uuid).or_default().push(name);
+    }
+    let mut out = BTreeMap::new();
     let mut groups: BTreeMap<String, Vec<Event>> = BTreeMap::new();
     let mut later = Vec::new();
     for e in events {
@@ -294,15 +307,17 @@ pub fn names(events: Vec<Event>) -> BTreeMap<String, Event> {
         if title.is_empty() {
             title.clone_from(&e.uuid);
         }
-        if title.strip_suffix(']').is_some_and(|t| ends_in_other(t, &e.uuid))
-            || ends_in_other(&title, &e.uuid)
-        {
+        if let Some(names) = known.get(e.uuid.as_str()) {
+            // Several feeds can follow one event: each has its own name for it, and one is listed.
+            if let Some(name) = names.iter().find(|n| ***n == title).or(names.first()) {
+                out.insert((*name).clone(), e);
+            }
+        } else if followed.contains_key(&title) || names_another(&title, &e.uuid) {
             later.push((title, e));
         } else {
             groups.entry(title).or_default().push(e);
         }
     }
-    let mut out = BTreeMap::new();
     for (title, mut group) in groups {
         group.sort_by(|a, b| (a.id.unwrap_or(u64::MAX), &a.uuid).cmp(&(b.id.unwrap_or(u64::MAX), &b.uuid)));
         let mut group = group.into_iter();
