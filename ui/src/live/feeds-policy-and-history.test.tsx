@@ -5,6 +5,7 @@ import type { FeedDef, FeedStatus, ResolvedView, RunDetail, RunRow } from "@/api
 import { parseCoreDuration } from "@/lib/duration";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
+import { saveEnded } from "@/test/save-bar";
 import { queryTime } from "../../console/routes";
 import { clickFeedTransfer, openFeedText, openFeedTransfer } from "@/test/feed-files";
 import { LiveApp } from "./app";
@@ -421,6 +422,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
       });
     });
 
+    await saveEnded();
     // Resetting Domain matching and Large drop removes those keys without touching strict_hostnames or rule_policy.
     fireEvent.click(await screen.findByRole("button", { name: "Reset Domain matching to default" }));
     fireEvent.click(screen.getByRole("button", { name: "Reset Large drop (%) to default" }));
@@ -811,7 +813,8 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
         const put = api.calls.find((c) => c.method === "PUT");
         expect(put?.body).toEqual({ ...list, update_gates: { max_parse_error_ratio: 0.03 } });
       });
-      fireEvent.click(await screen.findByRole("button", { name: "Reset Unreadable lines (%) to default" }));
+      await saveEnded();
+      fireEvent.click(screen.getByRole("button", { name: "Reset Unreadable lines (%) to default" }));
       fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
       await waitFor(async () => expect(await offered()).toEqual(TWO));
     });
@@ -932,7 +935,8 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(putOptions()).toEqual([{ all_as_dns: true }]));
 
-    fireEvent.click(await screen.findByRole("button", { name: "Reset Block $all, $document and $popup rules in DNS too to default" }));
+    await saveEnded();
+    fireEvent.click(screen.getByRole("button", { name: "Reset Block $all, $document and $popup rules in DNS too to default" }));
     fireEvent.click(screen.getByRole("switch", { name: "Block invalid xn-- names as written" }));
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(putOptions()[1]).toEqual({ literal_punycode: true }));
@@ -1764,6 +1768,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
       expect(body.update_gates).toEqual({ max_parse_error_ratio: 0.1 });
     });
 
+    await saveEnded();
     // Switch format from adblock -> hosts and verify format change is persisted.
     fireEvent.click(screen.getByRole("combobox", { name: "Format" }));
     const hostsOpt = await screen.findByRole("option", { name: "Hosts" });

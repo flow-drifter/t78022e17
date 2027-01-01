@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
+import { saveEnded } from "@/test/save-bar";
 import { LiveApp } from "./app";
 
 function renderLive(path: string) {
@@ -179,6 +180,7 @@ async function saveAssignment(api: { calls: Call[] }) {
   expect(saveButton()).toBeEnabled();
   fireEvent.click(saveButton()!);
   await waitFor(() => expect(savedAssignments(api)).toHaveLength(before + 1));
+  await saveEnded();
   const { base, ...changes } = savedAssignments(api).at(-1)!.body as { base: unknown };
   expect(base).toEqual(expect.any(Object));
   return changes;

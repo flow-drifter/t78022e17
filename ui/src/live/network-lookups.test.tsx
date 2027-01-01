@@ -4,6 +4,7 @@ import { makeQueryClient } from "@/lib/query-client";
 import { toggleChoices, typeChoice } from "@/test/choices";
 import { expectHint } from "@/test/hints";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
+import { saveEnded } from "@/test/save-bar";
 import { LiveApp } from "./app";
 import { emptyLookupIntent, validateLookupDraft } from "./lookup-editor";
 
@@ -2631,6 +2632,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       config: { servers: { group: "g-retained" } },
     });
 
+    await saveEnded();
     // Retrying groups loads the real choices and allows explicit replacement.
     failGroups = false;
     fireEvent.click(screen.getAllByRole("button", { name: "Retry" })[0]!);
@@ -2767,6 +2769,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     await waitFor(() => expect(putBodies).toHaveLength(1));
     expect(putBodies[0]).toMatchObject({ id: "http-sync", proxy: "px-all", dns_group: "g-plain" });
 
+    await saveEnded();
     // Switching back to Direct now enforces encrypted-only on the preserved plain dns_group.
     await selectChoiceOption("Outbound proxy", "Direct (no proxy)");
     expect(screen.queryByText(/Direct DNS group is inactive while using a proxy/i)).not.toBeInTheDocument();

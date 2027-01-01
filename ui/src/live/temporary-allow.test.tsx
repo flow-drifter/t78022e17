@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { applyEvent } from "@/api/events";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
+import { saveEnded } from "@/test/save-bar";
 import { LiveApp } from "./app";
 import { unifiClientRowId } from "./unifi-identity";
 
@@ -969,6 +970,7 @@ describe("profile temporary allow settings", () => {
     expect(puts[1]?.temporary_allows).toBeUndefined();
     expect(screen.queryByRole("combobox", { name: "Longest allow" })).not.toBeInTheDocument();
 
+    await saveEnded();
     await waitFor(() =>
       expect(screen.getByRole("switch", { name: "Temporary allows" })).toHaveAttribute("aria-checked", "false"),
     );
@@ -976,6 +978,7 @@ describe("profile temporary allow settings", () => {
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(puts).toHaveLength(3));
     expect(puts[2]?.temporary_allows).toEqual({ self_service: true, ips: true, max_duration: "72h" });
+    await saveEnded();
 
     fireEvent.click(screen.getByRole("switch", { name: "Include IP addresses" }));
     await selectChoiceOption("Longest allow", "4 hours");
