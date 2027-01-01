@@ -447,7 +447,8 @@ function applicableTo(f: FeedDef): FeedStatus["applicable"] {
   const yes = { applies: true, reason: null };
   const no = (what: string) => ({ applies: false, reason: `A ${format} list holds no ${what}` });
   const dns = f.modes?.dns?.mode === "drop" ? { applies: false, reason: "The feed drops its DNS rules" } : yes;
-  const browser = (f.modes?.browser?.mode ?? "drop") === "drop" ? { applies: false, reason: "The feed drops its browser rules" } : yes;
+  const browserMode = f.modes?.browser?.mode ?? (f.provider ? "drop" : "replace");
+  const browser = browserMode === "drop" ? { applies: false, reason: "The feed drops its browser rules" } : yes;
   return {
     "modes.dns": yes,
     "modes.ip": format === "hosts" ? no("IP rules") : yes,

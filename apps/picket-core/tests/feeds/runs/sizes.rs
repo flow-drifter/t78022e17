@@ -319,7 +319,10 @@ async fn other_exceptions_are_not_limited() {
     create_feed(&c, json!({"id": "m", "name": "Mine", "format": "adblock"})).await;
     save_and_run(&c, "m", 1, list).await;
     assert_eq!(outcome(&c, "m").await, is("accepted", ""));
-    assert_eq!(open_keys(&c, "m").len(), kinds.len() * 2_000);
+    // Some of them are browser rules too.
+    let keys = open_keys(&c, "m");
+    let in_dns = keys.iter().filter(|k| !k.starts_with("browser:")).count();
+    assert_eq!(in_dns, kinds.len() * 2_000);
 }
 
 /// A file with more signatures than a feed may have is refused, though it has no DNS or address rules.

@@ -7149,6 +7149,9 @@ export type ModeSpec = {
 };
 
 export type Modes = {
+    /**
+     * Defaults to `drop`; a manual feed's to `replace`.
+     */
     browser?: ModeSpec;
     dns?: ModeSpec;
     ip?: ModeSpec;

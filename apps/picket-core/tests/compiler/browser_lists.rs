@@ -431,7 +431,7 @@ async fn broad_browser_rules_reach_the_lists() {
     }
     assert!(!text.lines().any(|x| x == "*"), "{text}");
     // Browser rules dropped by the feed's mode: none kept, no notice.
-    manual_feed(&c, "df", json!({})).await;
+    manual_feed(&c, "df", json!({"modes": {"browser": {"mode": "drop"}}})).await;
     save(&c, "df", &format!("{}\n||dns.example^\n", broad.join("\n"))).await;
     let p = parse("df").await;
     assert_eq!(p["notices"], json!({"UndelegatedTld": 1}), "{p}");

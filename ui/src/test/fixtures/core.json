@@ -3507,7 +3507,7 @@
         "id": "lookup-exclude",
         "modes": {
           "browser": {
-            "mode": "drop"
+            "mode": "replace"
           },
           "dns": {
             "mode": "replace"
@@ -3545,7 +3545,7 @@
         "id": "manual-allow",
         "modes": {
           "browser": {
-            "mode": "drop"
+            "mode": "replace"
           },
           "dns": {
             "mode": "replace"
@@ -3583,7 +3583,7 @@
         "id": "manual-block",
         "modes": {
           "browser": {
-            "mode": "drop"
+            "mode": "replace"
           },
           "dns": {
             "mode": "replace"
@@ -3621,7 +3621,7 @@
         "id": "manual-warn",
         "modes": {
           "browser": {
-            "mode": "drop"
+            "mode": "replace"
           },
           "dns": {
             "mode": "replace"
@@ -3659,7 +3659,7 @@
         "id": "picket--allow",
         "modes": {
           "browser": {
-            "mode": "drop"
+            "mode": "replace"
           },
           "dns": {
             "mode": "replace"
@@ -3698,7 +3698,7 @@
         "id": "picket--block",
         "modes": {
           "browser": {
-            "mode": "drop"
+            "mode": "replace"
           },
           "dns": {
             "mode": "replace"
@@ -3737,7 +3737,7 @@
         "id": "picket--lookup-exclude",
         "modes": {
           "browser": {
-            "mode": "drop"
+            "mode": "replace"
           },
           "dns": {
             "mode": "replace"
@@ -3779,7 +3779,7 @@
     "id": "manual-block",
     "modes": {
       "browser": {
-        "mode": "drop"
+        "mode": "replace"
       },
       "dns": {
         "mode": "replace"

@@ -78,6 +78,7 @@ pub(super) fn manual_feed(id: &str, name: &str) -> FeedDef {
         id: id.into(),
         name: name.into(),
         rule_policy: RulePolicy::default().resolved(true),
+        modes: Modes::defaults(true),
         system: true,
         // It sets none of its parsing settings or gates: each follows the release's defaults
         // (#70, `feed_live`).

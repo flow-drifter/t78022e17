@@ -24,7 +24,7 @@
 //!
 //! - **Own fields**: `id`, `name`, `category`, `enabled`, `provider`,
 //!   `file`, `system`, and `format`, which says how the file is read and never inherits.
-//! - **Code defaults**: [`UpdateGates`]' and [`Modes`]' defaults, `format_options` (strict
+//! - **Code defaults**: [`UpdateGates`]' defaults, [`Modes::defaults`], `format_options` (strict
 //!   hostnames off; where the format has them, `domains_as: exact`, `bare_ips: keep`,
 //!   `literal_punycode`, `all_as_dns` and `important_all_as_dns` off; a new
 //!   feed stores those it starts with, [`with_starting_options`]) and the rule policy a manual
@@ -570,13 +570,13 @@ fn feed_kind(managed: &Map<String, Value>) -> (FeedFormat, bool) {
 }
 
 /// A feed's code defaults (layer 1), which follow its format (the `format_options` it has)
-/// and whether it is manual (its rule policy).
+/// and whether it is manual (its rule policy and its `modes`).
 pub fn feed_defaults(format: FeedFormat, manual: bool) -> Value {
     json!({
         "update_gates": serde_json::to_value(UpdateGates::default()).unwrap_or(Value::Null),
         "format_options": FormatOptions::default().spelled_out(format),
         "rule_policy": serde_json::to_value(RulePolicy::default().resolved(manual)).unwrap_or(Value::Null),
-        "modes": serde_json::to_value(Modes::default()).unwrap_or(Value::Null),
+        "modes": serde_json::to_value(Modes::defaults(manual)).unwrap_or(Value::Null),
     })
 }
 
@@ -926,7 +926,16 @@ mod tests {
         // A manual adblock list keeps every rule kind, and reads names and addresses as written.
         let (f, _) = resolve_feed(&managed(json!({"id": "m", "format": "adblock"})), &json!({})).unwrap();
         assert_eq!(f.rule_policy.redirects, Some(PolicyOption::Keep));
+        assert_eq!(f.modes.browser.mode, Mode::Replace);
         assert_eq!(f.format_options, FormatOptions::default().effective(f.format));
+        // One set otherwise stays so.
+        let (f, r) = resolve_feed(
+            &managed(json!({"id": "m", "format": "adblock"})),
+            &json!({"modes": {"browser": {"mode": "drop"}}}),
+        )
+        .unwrap();
+        assert_eq!(f.modes.browser.mode, Mode::Drop);
+        assert_eq!(r.inherited["modes"]["browser"]["mode"], "replace");
     }
 
     #[test]

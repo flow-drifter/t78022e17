@@ -57,6 +57,17 @@ fn without_version_alerts(mut answers: Value) -> Value {
     answers
 }
 
+/// With the browser rules that a manual list stores since 1.0.6 without being set to, which `EXPECTED` can't
+/// say for all lists at once. Goes with the folder of 1.0.5.
+fn manual_lists_store_browser_rules(mut feeds: Value) -> Value {
+    for f in feeds["items"].as_array_mut().unwrap() {
+        if f["provider"].is_null() {
+            f["modes"]["browser"]["mode"] = "replace".into();
+        }
+    }
+    feeds
+}
+
 struct Release {
     dir: PathBuf,
     version: String,
@@ -135,6 +146,9 @@ async fn compare(c: &Core, r: &Release, skip: &[&str]) {
         assert!(status.is_success(), "{path}: {status} {now}");
         if path.starts_with("/alerts?") {
             let (was, now) = (without_version_alerts(was.clone()), without_version_alerts(now));
+            differences(&was, &now, path, &mut found);
+        } else if path == "/feeds" {
+            let was = manual_lists_store_browser_rules(was.clone());
             differences(&was, &now, path, &mut found);
         } else {
             differences(was, &now, path, &mut found);
