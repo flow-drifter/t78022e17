@@ -120,6 +120,7 @@ function bySender(health: LookupHealth, text: (sender: LookupHealth["core"]) => 
 function HealthOverTime({ health, expired, range }: Readonly<{ health: LookupHealth; expired: readonly ChartPoint[]; range: TimeSpan }>) {
   const [selected, setSelected] = useState<string[]>([]);
   const shown = ENDINGS.filter(({ id }) => !selected.length || selected.includes(id));
+  const recorded = health.points.some((p) => !p.missing);
   const points = health.points.map(({ time, end, missing, ...counts }): ChartPoint =>
     missing
       ? { time, end, total: null, parts: [] }
@@ -145,7 +146,7 @@ function HealthOverTime({ health, expired, range }: Readonly<{ health: LookupHea
             ending && (
               <span title={ending.help}>
                 <small>{id}</small>
-                <strong>{fmt(health[ending.key])}</strong>
+                <strong>{recorded ? fmt(health[ending.key]) : "—"}</strong>
               </span>
             )
           );
