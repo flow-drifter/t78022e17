@@ -13,9 +13,9 @@ const LIST = { items: [], next_cursor: null };
  * what someone else saves while the next write is on its way.
  */
 function serve<T extends { id: string }>(kind: string, first: T) {
-  const core = { saved: first, puts: 0, down: false, between: null as Partial<T> | null };
+  const core = { saved: first, puts: 0, down: false, listDown: false, between: null as Partial<T> | null };
   const revision = () => JSON.stringify(core.saved);
-  const list = () => (core.down ? reply(500, { error: { code: "internal", message: "the list is away" } }) : { items: [{ ...core.saved, revision: revision() }], next_cursor: null });
+  const list = () => (core.down || core.listDown ? reply(500, { error: { code: "internal", message: "the list is away" } }) : { items: [{ ...core.saved, revision: revision() }], next_cursor: null });
   mockApi([
     { method: "GET", path: `/${kind}`, pure: true, body: list },
     { method: "GET", path: `/${kind}/${first.id}`, pure: true, body: () => ({ ...core.saved, revision: revision() }) },
@@ -122,6 +122,10 @@ const QUEUE: SqsQueueDef = {
 };
 const UPSTREAM = { id: "quad9-1", name: "Quad9", protocol: "dot", ip: "9.9.9.9", port: 853, tls_host: "dns.quad9.net", operator: "quad9" };
 const GROUP = { id: "resolvers", name: "Resolvers", upstreams: ["quad9-1"] };
+const BUNDLE = { id: "ads", name: "Ads", purpose: "block", feeds: [] };
+const PROFILE = { id: "kids", name: "Kids", dns_name: "kids", block: [], allow: [] };
+const FEED = { id: "own", name: "Own", format: "domains", update_gates: { max_parse_error_ratio: 0.1 } };
+const PROVIDER = { id: "lists", name: "Lists", module: "http", config: {}, trigger: { kind: "manual" } };
 
 describe("Reload after a conflict", () => {
   it.each([
@@ -147,24 +151,42 @@ describe("Reload after a conflict", () => {
     expect(core.puts).toBe(0);
   });
 
-  it.each([
-    ["Upstream", "upstreams", "/upstreams/quad9-1/settings", UPSTREAM],
-    ["Upstream group", "upstream-groups", "/upstream-groups/resolvers/settings", GROUP],
-  ])("keeps the edit of a %s until its settings were read again", async (title, kind, path, saved) => {
-    const core = serve<{ id: string; name: string }>(kind, saved);
-    window.history.replaceState(null, "", path);
+  it("shows a feed's settings as they were read again, also when the list of feeds can't be", async () => {
+    const core = serve<{ id: string; name: string }>("feeds", FEED);
+    window.history.replaceState(null, "", "/feeds/own/settings");
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
     fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Named here" } });
     core.saved = { ...core.saved, name: "Named elsewhere" };
+    core.listDown = true;
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-    expect(await screen.findByText(title + " changed elsewhere")).toBeInTheDocument();
-    core.down = true;
-    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
-    expect(await screen.findByText(/Could not reload: the list is away/)).toBeInTheDocument();
-    expect(screen.getByLabelText("Name")).toHaveValue("Named here");
-    core.down = false;
+    expect(await screen.findByText("Feed changed elsewhere")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Reload" }));
     await waitFor(() => expect(screen.getByLabelText("Name")).toHaveValue("Named elsewhere"));
+  });
+
+  it.each([
+    ["Upstream", "upstreams", "/upstreams/quad9-1/settings", UPSTREAM, "Name"],
+    ["Upstream group", "upstream-groups", "/upstream-groups/resolvers/settings", GROUP, "Name"],
+    ["Bundle", "bundles", "/bundles/ads/settings", BUNDLE, "Name"],
+    ["Profile", "profiles", "/profiles/kids/settings", PROFILE, "Profile name"],
+    ["Feed", "feeds", "/feeds/own/settings", FEED, "Name"],
+    ["Feed provider", "feed-providers", "/feed-providers/lists/settings", PROVIDER, "Name"],
+  ])("keeps the edit of a %s until its settings were read again", async (title, kind, path, saved, label) => {
+    const core = serve<{ id: string; name: string }>(kind, saved);
+    window.history.replaceState(null, "", path);
+    render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
+    fireEvent.change(await screen.findByLabelText(label), { target: { value: "Named here" } });
+    core.saved = { ...core.saved, name: "Named elsewhere" };
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    // A bundle's Feeds and Settings tabs both show it.
+    expect((await screen.findAllByText(title + " changed elsewhere")).length).toBeGreaterThan(0);
+    core.down = true;
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    expect((await screen.findAllByText(/Could not reload: the list is away/)).length).toBeGreaterThan(0);
+    expect(screen.getByLabelText(label)).toHaveValue("Named here");
+    core.down = false;
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    await waitFor(() => expect(screen.getByLabelText(label)).toHaveValue("Named elsewhere"));
     expect(screen.queryByText(title + " changed elsewhere")).toBeNull();
     expect(core.puts).toBe(0);
   });

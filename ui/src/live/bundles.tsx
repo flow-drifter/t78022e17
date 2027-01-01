@@ -92,7 +92,7 @@ import { useCreateRoute } from "./create-route";
 import { useLiveSession } from "./provider";
 import { PageReadNote, ReadErrorNote } from "./read-note";
 import { useQueryPages } from "./query-pages";
-import { EntityConflictBanner, LiveDeleteSection } from "./references";
+import { EntityConflictBanner, LiveDeleteSection, useEntityConflictReload } from "./references";
 import { BundleAlerts, BundleSafetySummary, BundleSafetyTab } from "./bundle-safety";
 import { BundleUsers } from "./bundle-users";
 import { LiveBundleTrialCard } from "./trials";
@@ -763,6 +763,7 @@ function useBundleDraft({ bundle, bundles, feedsQuery, formats, copy, go }: Read
 
   const [draft, setDraft] = useState<BundleSettingsDraft | null>(null);
   const [conflict, setConflict] = useState<BundleConflictState | null>(null);
+  const conflictReload = useEntityConflictReload(useEntities("bundles").refetch, () => resetDraft(), conflict ?? bundle.revision);
   const [saveError, setSaveError] = useState("");
   const broad = useBroadReview();
   const base = draft?.base ?? bundle;
@@ -1020,7 +1021,7 @@ function useBundleDraft({ bundle, bundles, feedsQuery, formats, copy, go }: Read
       submitDisabled={Boolean(effectiveConflict)}
       error={saveError}
       cancel={copy ? copy.cancel : resetDraft}
-      saving={saveBundle.isPending}
+      saving={saveBundle.isPending || conflictReload.reloading}
       apply={() => save(null)}
       footerNote={
         <>
@@ -1033,10 +1034,9 @@ function useBundleDraft({ bundle, bundles, feedsQuery, formats, copy, go }: Read
               title={effectiveConflict.count > 1 ? "Bundle changed again elsewhere" : "Bundle changed elsewhere"}
               message={formatConflictMessage("bundle", effectiveConflict.fields, effectiveConflict.count)}
               busy={saveBundle.isPending}
-              onReload={() => {
-                resetDraft();
-                void qc.invalidateQueries({ queryKey: qk.config("bundles") });
-              }}
+              reloading={conflictReload.reloading}
+              reloadError={conflictReload.reloadError}
+              onReload={conflictReload.reload}
               onOverwrite={() => void save(effectiveConflict)}
             />
           )}
