@@ -83,7 +83,7 @@ const MAX_ITEM_BYTES: usize = 200;
 const MAX_VERSION_BYTES: usize = 64;
 const MAX_MODE_BYTES: usize = 32;
 /// Reject report timestamps more than 5 minutes ahead once the edge clock is synchronized.
-const MAX_FUTURE_SKEW_SECS: u64 = 300;
+pub(crate) const MAX_FUTURE_SKEW_SECS: u64 = 300;
 
 /// Live positive external health entries shared between the watcher and session heartbeats.
 #[derive(Default)]

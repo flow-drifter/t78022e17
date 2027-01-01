@@ -59,6 +59,7 @@ use crate::fsutil::{self, WriteOpts, blocking};
 
 mod former;
 pub mod remove;
+pub mod summary;
 
 /// Subdirectory under `<data_dir>` holding AP guard TLS certs, cached binaries, and reports.
 pub const DIR_NAME: &str = "ap-guards";
@@ -67,6 +68,10 @@ const CERTS_FILE: &str = "certificates.json";
 pub const REPORTS_SUBDIR: &str = "reports";
 pub const REPORT_PATH: &str = "/ap-guard/report";
 pub const DEFAULT_LISTEN_PORT: u16 = 8449;
+/// Keys of `ap_guard_deploy_failed` that stand for all access points instead of one's MAC address: the report
+/// receiver, and the download of the release.
+const RECEIVER_KEY: &str = "receiver";
+const RELEASE_KEY: &str = "release";
 const MAX_CONNECTIONS: usize = 16;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1881,10 +1886,29 @@ fn current_certs(receiver: Option<&ActiveReceiver>, base_dir: &Path) -> Option<A
     }
 }
 
+/// The targets with a model that the guard was tested on.
+fn eligible_targets(desired: &ApGuardDesired) -> Vec<&ApGuardTarget> {
+    desired
+        .targets
+        .iter()
+        .flatten()
+        .filter(|t| TESTED_AP_GUARD_MODELS.contains(&t.model.as_str()))
+        .collect()
+}
+
+/// Looks after the access points' guards, and tells the gateway's guard how they are.
+pub async fn run(edge: Arc<Edge>, cfg: ApGuardConfig) -> Result<()> {
+    tokio::select! {
+        ended = reconcile(Arc::clone(&edge), cfg) => ended,
+        // On its own, as one deploy can take minutes.
+        () = summary::run(&edge) => Ok(()),
+    }
+}
+
 /// Runs the AP guard LAN HTTPS report receiver and Core-driven SSH deploy/update worker.
 /// Stays completely idle (no files created, no ports bound) until `cfg.listen` is configured,
 /// persisted AP state exists, or Core targets at least one tested AP model.
-pub async fn run(edge: Arc<Edge>, cfg: ApGuardConfig) -> Result<()> {
+async fn reconcile(edge: Arc<Edge>, cfg: ApGuardConfig) -> Result<()> {
     let base_dir = edge.layout.root.join(DIR_NAME);
     let rep_dir = reports_dir(&edge.layout.root);
     let state_path = base_dir.join("state.json");
@@ -1897,13 +1921,7 @@ pub async fn run(edge: Arc<Edge>, cfg: ApGuardConfig) -> Result<()> {
 
     loop {
         let desired = edge.ap_guard.desired();
-        let eligible: Vec<&ApGuardTarget> = desired
-            .targets
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .filter(|t| TESTED_AP_GUARD_MODELS.contains(&t.model.as_str()))
-            .collect();
+        let eligible = eligible_targets(&desired);
 
         // If the gateway's LAN IP changed (auto-detected listen shifted), rebind cleanly.
         let mut receiver_failed = false;
@@ -1990,7 +2008,7 @@ fn report_receiver_failure(edge: &Edge, error: Option<String>) {
     let current = match error {
         Some(e) => vec![(
             AP_GUARD_DEPLOY_FAILED.to_owned(),
-            Some("receiver".to_owned()),
+            Some(RECEIVER_KEY.to_owned()),
             Some(serde_json::json!({ "error": e })),
         )],
         None => Vec::new(),
@@ -2069,7 +2087,7 @@ async fn prune_former_targets(ctx: &mut ReconcileCtx<'_>, targets: &[ApGuardTarg
         return;
     }
     ctx.backoff
-        .retain(|k, _| k == "release" || active_macs.contains(k.as_str()));
+        .retain(|k, _| k == RELEASE_KEY || active_macs.contains(k.as_str()));
 
     let active_reports: BTreeSet<String> = targets.iter().map(|t| ap_guard_report_name(&t.mac)).collect();
     prune_removed_reports(ctx.rep_dir, &active_reports);
@@ -2216,23 +2234,23 @@ async fn ensure_guard_binary_cached<'a>(
 ) -> Option<&'a [u8]> {
     if cache.is_none() {
         let inputs = AttemptInputs::Release(offer.clone());
-        if let Some(b) = retry_backoff(ctx.backoff, "release", &inputs)
+        if let Some(b) = retry_backoff(ctx.backoff, RELEASE_KEY, &inputs)
             && now_mono < b.next_try
         {
             *cache = Some(Err(b.last_error.clone()));
         } else {
             match fetch_verified_guard_binary(ctx.edge, ctx.base_dir, offer).await {
                 Ok(bytes) => {
-                    ctx.backoff.remove("release");
+                    ctx.backoff.remove(RELEASE_KEY);
                     *cache = Some(Ok(bytes));
                 }
                 Err(e) => {
                     let err_text = crate::diag::cap_chain(&e);
                     tracing::warn!(error = %err_text, "AP guard binary download/verify failed");
-                    let prev = retry_backoff(ctx.backoff, "release", &inputs);
+                    let prev = retry_backoff(ctx.backoff, RELEASE_KEY, &inputs);
                     let (failures, next_try) = compute_retry_backoff(prev.map_or(0, |b| b.failures));
                     ctx.backoff.insert(
-                        "release".to_owned(),
+                        RELEASE_KEY.to_owned(),
                         BackoffEntry {
                             failures,
                             next_try,
@@ -2524,7 +2542,7 @@ async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, el
     if let Some(Err(err_text)) = &binary_bytes_cache {
         failed_conditions.push((
             AP_GUARD_DEPLOY_FAILED.to_owned(),
-            Some("release".to_owned()),
+            Some(RELEASE_KEY.to_owned()),
             Some(serde_json::json!({
                 "version": offer.version,
                 "error": err_text,

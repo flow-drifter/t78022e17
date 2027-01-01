@@ -793,6 +793,8 @@ fn spawn_external_health_and_ap_guard(edge: &Arc<Edge>, tuning: &Tuning, is_tria
         if !t.extra_dirs.contains(&ap_rep) {
             t.extra_dirs.push(ap_rep);
         }
+    } else {
+        crate::ap_guard::summary::clear(&edge.layout.root);
     }
     edge.supervisor
         .spawn("external-health", Kind::Background, move || {
