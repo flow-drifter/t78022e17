@@ -1847,13 +1847,13 @@ describe("live #1333 upstreams and upstream groups parity", () => {
     expect(screen.queryByText("Enter a name for the upstream.")).not.toBeInTheDocument();
 
     // 5. Preview error shows Retry; retrying surfaces preset_problem beside PresetParamControls.
-    fireEvent.change(screen.getByLabelText("Profile"), { target: { value: "bad id!" } });
+    fireEvent.change(screen.getByLabelText("NextDNS configuration ID"), { target: { value: "bad id!" } });
     expect(await screen.findByText("Could not preview preset")).toBeInTheDocument();
     failPreview = false;
     const previewNote = screen.getByText("Could not preview preset").closest(".note") as HTMLElement;
     fireEvent.click(within(previewNote).getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("Preset problem")).toBeInTheDocument();
-    expect(screen.getByText(/NextDNS configuration ID/i)).toBeInTheDocument();
+    expect(screen.getByText(/the NextDNS configuration ID, letters and digits/)).toBeInTheDocument();
 
     // 6. UpstreamGroupCreateForm failed dependency load shows Retry and recovers.
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));

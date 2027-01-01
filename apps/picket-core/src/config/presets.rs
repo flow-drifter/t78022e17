@@ -131,7 +131,7 @@ pub struct ServiceParams {
 #[serde(deny_unknown_fields)]
 pub struct NextDnsParams {
     /// The NextDNS configuration ID (e.g. `abc123`).
-    #[schemars(regex(pattern = r"^[A-Za-z0-9]{1,32}$"))]
+    #[schemars(title = "NextDNS configuration ID", regex(pattern = r"^[A-Za-z0-9]{1,32}$"))]
     pub profile: String,
     /// `dot` (default) or `doh`.
     #[serde(default)]
@@ -155,7 +155,7 @@ pub struct TransportParams {
 #[serde(deny_unknown_fields)]
 pub struct NextDnsGroupParams {
     /// The NextDNS configuration ID (e.g. `abc123`).
-    #[schemars(regex(pattern = r"^[A-Za-z0-9]{1,32}$"))]
+    #[schemars(title = "NextDNS configuration ID", regex(pattern = r"^[A-Za-z0-9]{1,32}$"))]
     pub profile: String,
     /// `dot` (default) or `doh`.
     #[serde(default)]
