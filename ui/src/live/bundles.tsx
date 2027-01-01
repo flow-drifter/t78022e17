@@ -43,7 +43,6 @@ import {
   Identity,
   InlineEdit,
   LinkRow,
-  ListSearch,
   Note,
   PanelAction,
   type PanelItem,
@@ -357,16 +356,12 @@ function asBundlePurposeFilter(value: string | undefined): "" | BundlePurpose {
 export function LiveBundlesPage({
   selectedId,
   rowLink,
-  search,
-  onSearchChange,
   filters,
   onRouteChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  search: string;
-  onSearchChange: (next: string) => void;
   filters?: LiveFilters;
   onRouteChange?: (patch: { search?: string; filters?: LiveFilters }) => void;
   go: Go;
@@ -394,29 +389,20 @@ export function LiveBundlesPage({
     [statusesQuery.data],
   );
 
-  const needle = search.trim().toLowerCase();
-  const visible = bundles.filter((b) => {
-    const p = b.purpose ?? "block";
-    if (purposeFilter && p !== purposeFilter) return false;
-    if (!needle) return true;
-    return (b.name ?? "").toLowerCase().includes(needle) || (b.id ?? "").toLowerCase().includes(needle);
-  });
+  const visible = bundles.filter((b) => !purposeFilter || (b.purpose ?? "block") === purposeFilter);
 
   return (
     <ListPage
       label="Bundles"
       className="bundles"
+      actions={<CreateBundlePanel go={go} />}
       tools={
-        <>
-          <ListSearch label="Search bundles" value={search} onChange={(e) => onSearchChange(e.target.value)} />
-          <Choice
-            label="Filter by purpose"
-            value={purposeFilter}
-            onChange={setPurposeFilter}
-            options={[{ value: "", label: "All purposes" }, ...PURPOSE_OPTIONS]}
-          />
-          <CreateBundlePanel go={go} />
-        </>
+        <Choice
+          label="Filter by purpose"
+          value={purposeFilter}
+          onChange={setPurposeFilter}
+          options={[{ value: "", label: "All purposes" }, ...PURPOSE_OPTIONS]}
+        />
       }
       notes={
         <>

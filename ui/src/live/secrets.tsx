@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { KeyRound, Lock, Plus, Router } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import {
@@ -21,7 +21,6 @@ import {
   Identity,
   InlineEdit,
   LinkRow,
-  ListSearch,
   Note,
   Panels,
   Section,
@@ -100,46 +99,23 @@ function edgeDeliverySummary(secret: SecretView): { label: string; tone: string 
 export function LiveSecretsPage({
   selectedId,
   rowLink,
-  search,
-  onSearchChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  search: string;
-  onSearchChange: (next: string) => void;
   go: Go;
 }>) {
   const secretsQuery = useSecrets();
-  const total = secretsQuery.data?.length ?? 0;
-  const needle = search.trim().toLowerCase();
-  const secrets = useMemo(() => {
-    const items = secretsQuery.data ?? [];
-    if (!needle) return items;
-    return items.filter(
-      (s) =>
-        s.name.toLowerCase().includes(needle) ||
-        (s.display_name ?? "").toLowerCase().includes(needle) ||
-        s.source.toLowerCase().includes(needle),
-    );
-  }, [secretsQuery.data, needle]);
+  const secrets = secretsQuery.data ?? [];
 
   return (
     <ListPage
       label="Secrets"
-      tools={
-        <>
-          <ListSearch
-            label="Filter secrets"
-            placeholder="Filter by display name, key, or source"
-            value={search}
-            onChange={(e) => onSearchChange(e.target.value)}
-          />
-          <a className="action secondary" {...go.link("secrets", CREATE_ID)}>
-            <Plus size={15} />
-            New secret
-          </a>
-        </>
+      actions={
+        <a className="action secondary" {...go.link("secrets", CREATE_ID)}>
+          <Plus size={15} />
+          New secret
+        </a>
       }
       notes={<PageReadNote query={secretsQuery} severity="critical" title="Could not load secrets" />}
       columns={[
@@ -150,8 +126,8 @@ export function LiveSecretsPage({
       ]}
       query={secretsQuery}
       loading="Loading secrets…"
-      empty={secrets.length === 0 && (needle ? "No secrets match this filter." : "No secrets stored in Core yet.")}
-      count={liveCountText(secrets.length, total, "secret", "secrets")}
+      empty={secrets.length === 0 && "No secrets stored in Core yet."}
+      count={liveCountText(secrets.length, "secret", "secrets")}
     >
       {secrets.map((s) => {
         const delivery = edgeDeliverySummary(s);

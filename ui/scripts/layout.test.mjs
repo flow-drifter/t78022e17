@@ -3016,6 +3016,54 @@ test("live New header links open creation routes by click, Enter and new tab, ke
   }
 });
 
+// What each list has above its table: the buttons beside the title, and its filters.
+const LIST_CONTROLS = {
+  "unifi-devices": [["New gateway"], []],
+  networks: [[], ["All", "Assigned", "Unassigned", "Needs attention"]],
+  profiles: [["New profile"], []],
+  feeds: [["New feed", "Import feed"], ["Filter feeds", "Filter by category"]],
+  bundles: [["New bundle"], ["Filter by purpose"]],
+  "feed-providers": [["New provider"], ["Filter providers"]],
+  "lookup-providers": [["New lookup provider"], []],
+  upstreams: [["New upstream"], []],
+  "upstream-groups": [["New upstream group"], []],
+  "forward-zones": [["New forward zone"], []],
+  "trust-stores": [["New trust store"], []],
+  proxies: [["New proxy"], []],
+  "sqs-queues": [["New SQS queue"], []],
+  secrets: [["New secret"], []],
+  plugins: [["Upload plugin"], []],
+};
+
+test("live lists have their buttons beside the title and their filters right above the table", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(5_000);
+  await installLiveCoreStub(page, { startSignedIn: true });
+  for (const [slug, [actions, filters]] of Object.entries(LIST_CONTROLS)) {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(liveURL + "/" + slug);
+    const heading = page.locator(".page-heading");
+    const tools = page.locator("main.workspace .log-tools");
+    for (const name of actions) await heading.getByRole("link", { name, exact: true }).waitFor();
+    for (const name of filters) await tools.locator(`[aria-label="${name}"], button:text-is("${name}")`).waitFor();
+    assert.equal(await tools.count(), filters.length ? 1 : 0, slug);
+    assert.equal(await page.locator("main.workspace").getByRole("searchbox").count(), 0, slug);
+    for (const width of [1280, 390, 320]) {
+      await page.setViewportSize({ width, height: 800 });
+      assert.deepEqual(await layoutBoundsViolations(page), [], `${slug} at ${width}px`);
+      const title = await heading.locator("h1").boundingBox();
+      const box = await heading.boundingBox();
+      // A long button goes below the title on a narrow screen, and starts where the title does.
+      for (const name of actions) {
+        const button = await heading.getByRole("link", { name, exact: true }).boundingBox();
+        assert.ok(button.x > title.x + title.width || (width === 320 && button.x === title.x), `${slug}: ${name} at ${width}px`);
+      }
+      assert.ok(box.height <= (width === 320 ? 110 : 80), `${slug}: heading of ${box.height}px at ${width}px`);
+    }
+  }
+});
+
 // A 1x1 PNG standing in for an image Core cached.
 const CACHED_PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
@@ -3679,7 +3727,7 @@ for (const mode of ["live", "demo"]) {
     const page = await context.newPage();
     page.setDefaultTimeout(10_000);
     if (mode === "live") await installLiveCoreStub(page, { startSignedIn: true });
-    await page.goto(mode === "live" ? liveURL + "/profiles" : demoURL + "#profiles");
+    await page.goto(mode === "live" ? liveURL + "/client-devices" : demoURL + "#profiles");
     const list = page.url();
     const row = page.locator("main.workspace .grid tbody tr").first();
     const name = row.locator("td:first-child a span").last();
@@ -3715,7 +3763,7 @@ for (const mode of ["live", "demo"]) {
     await page.goBack();
     // The demo has its search in a menu.
     if (mode === "live") {
-      await page.getByRole("searchbox").first().fill("default");
+      await page.getByRole("searchbox").first().fill("architecture");
       await page.getByRole("searchbox").first().selectText();
     }
     for (const cell of [row.locator("a").first(), row.locator("td").last()]) {
@@ -4429,7 +4477,6 @@ test("live keyboard entry and close follow visible profile rows in both themes",
   t.after(() => page.close());
   page.setDefaultTimeout(5_000);
   const live = await installLiveCoreStub(page, { startSignedIn: true });
-  const search = page.getByLabel("Search profiles");
   const rows = page.locator("main.workspace a.row-link");
   const close = page.getByRole("button", { name: "Close details" });
   for (const theme of ["light", "dark"]) {
@@ -4443,23 +4490,18 @@ test("live keyboard entry and close follow visible profile rows in both themes",
     await page.keyboard.press("ArrowDown");
     await page.waitForURL(liveURL + "/profiles/work");
     await close.and(page.locator(":focus-visible")).waitFor();
-    // Change the visible list while the inspector is open, then remove the selected row.
-    await search.fill("work");
-    await close.focus();
     await page.keyboard.press("ArrowUp");
-    assert.equal(page.url(), liveURL + "/profiles/work?q=work");
-    await search.fill("kids");
+    await page.waitForURL(liveURL + "/profiles/default");
+    await page.keyboard.press("Escape");
+    await page.waitForURL(liveURL + "/profiles");
+    await rows.first().and(page.locator(":focus-visible")).waitFor();
+    // The form for a new record has no row to go back to.
+    await page.goto(liveURL + "/profiles/new");
     await close.focus();
-    await page.keyboard.press("ArrowDown");
-    assert.equal(page.url(), liveURL + "/profiles/work?q=kids");
     await page.keyboard.press("Escape");
-    await search.and(page.locator(":focus-visible")).waitFor();
-    await rows.first().focus();
-    await page.keyboard.press("Enter");
-    await close.and(page.locator(":focus-visible")).waitFor();
-    await page.keyboard.press("Escape");
-    await page.waitForURL(liveURL + "/profiles?q=kids");
-    await rows.and(page.locator(":focus-visible")).waitFor();
+    await page.waitForURL(liveURL + "/profiles");
+    await page.getByRole("link", { name: "New profile" }).and(page.locator(":focus-visible")).waitFor();
+    assert.equal(new URL(page.url()).pathname, "/profiles");
   }
 });
 

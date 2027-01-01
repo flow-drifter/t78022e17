@@ -139,10 +139,10 @@ describe("the state of a page in its address", () => {
   it("forgets what a tab shows with its record, and keeps it from other pages and tabs", () => {
     const at = (path: string) => readLiveRoute(new URL(path, "http://picket.test"));
     const records = at("/feeds/manual-block/records?q=block&find=example&update=4&sort=name");
-    expect(records).toMatchObject({ search: "block", view: { find: "example" } });
+    expect(records).toMatchObject({ search: "", view: { find: "example" } });
     expect(records.filters).toBeUndefined();
-    expect(livePathOf({ ...records, tab: "History" })).toBe("/feeds/manual-block/history?q=block");
-    expect(livePathOf({ ...records, id: undefined, tab: undefined })).toBe("/feeds?q=block");
+    expect(livePathOf({ ...records, tab: "History" })).toBe("/feeds/manual-block/history");
+    expect(livePathOf({ ...records, id: undefined, tab: undefined })).toBe("/feeds");
     expect(at("/profiles?connection=wired&temporary=any").filters).toBeUndefined();
     // The list's own filter of the same name isn't the inspector's.
     expect(at("/browser-integration?profile=kids")).toEqual({ page: "browser", id: undefined, tab: undefined, search: "", view: { profile: "kids" } });
@@ -167,14 +167,28 @@ describe("links that keep a list", () => {
     ["/trust-stores", "New trust store", "/trust-stores/new"],
   ])("%s: %s", async (list, name, path) => {
     api();
+    // A search that the list had in an older release is left out.
     open(`${list}?q=kid`);
     fireEvent.click(await screen.findByRole("link", { name }));
-    await waitFor(() => expect(address()).toBe(`${path}?q=kid`));
+    await waitFor(() => expect(address()).toBe(path));
     fireEvent.click(await screen.findByRole("button", { name: "Close details" }));
-    await waitFor(() => expect(address()).toBe(`${list}?q=kid`));
+    await waitFor(() => expect(window.location.pathname).toBe(list));
+    await waitFor(() => expect(screen.getByRole("link", { name })).toHaveFocus());
   });
 
-  it("goes back to the searched list after a delete, and Back doesn't open the record again", async () => {
+  it("shows every record at an old address with a search, and applies its filters", async () => {
+    mockApi([{
+      path: "/feeds",
+      body: { items: [{ id: "a", name: "Ads", category: "privacy" }, { id: "b", name: "Phishing", category: "security" }, { id: "c", name: "Malware", category: "security" }], next_cursor: null },
+    }]);
+    open("/feeds?q=phish&category=security");
+    expect(await screen.findByRole("link", { name: "Phishing" })).toHaveAttribute("href", "/feeds/b?category=security");
+    expect(screen.getByRole("link", { name: "Malware" })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Ads" })).toBeNull();
+    expect(screen.queryByRole("searchbox")).toBeNull();
+  });
+
+  it("goes back to the list after a delete, and Back doesn't open the record again", async () => {
     let deleted = false;
     const zone = { id: "lan", zone: "home.lan", group: "cloudflare" };
     mockApi([
@@ -183,14 +197,13 @@ describe("links that keep a list", () => {
       { method: "DELETE", path: "/forward-zones/lan", body: () => { deleted = true; return { id: "lan", entity: null, warnings: [] }; } },
     ]);
     open("/forward-zones");
-    fireEvent.change(await screen.findByRole("searchbox", { name: /^Search forward/ }), { target: { value: "home" } });
     fireEvent.click(await screen.findByRole("link", { name: /home\.lan/ }));
-    await waitFor(() => expect(address()).toBe("/forward-zones/lan?q=home"));
+    await waitFor(() => expect(address()).toBe("/forward-zones/lan"));
     fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
     fireEvent.click(await screen.findByRole("button", { name: "Delete forward zone" }));
     const dialog = await screen.findByRole("dialog", { name: "Delete this forward zone?" });
     fireEvent.click(within(dialog).getByRole("button", { name: "Confirm delete" }));
-    await waitFor(() => expect(address()).toBe("/forward-zones?q=home"));
+    await waitFor(() => expect(address()).toBe("/forward-zones"));
     // The list has taken the record's place in the history.
     expect(window.history.state).toMatchObject({ picketIndex: 1 });
     expect(screen.queryByRole("complementary", { name: "Details" })).toBeNull();
@@ -202,15 +215,15 @@ describe("links that keep a list", () => {
       { method: "GET", path: "/profiles", body: { items: [kids], next_cursor: null } },
       { method: "GET", path: "/profiles/kids/resolved", body: { revision: "r1", stored: kids, inherited: {}, effective: kids } },
     ]);
-    const first = open("/profiles/kids/settings?q=kid");
+    const first = open("/profiles/kids/settings");
     fireEvent.click(await screen.findByRole("button", { name: "Duplicate profile" }));
-    await waitFor(() => expect(address()).toBe("/profiles/kids/duplicate?q=kid"));
+    await waitFor(() => expect(address()).toBe("/profiles/kids/duplicate"));
     first.unmount();
     open();
     expect(await screen.findByText("Duplicate profile", { selector: "strong" })).toBeInTheDocument();
     expect(await screen.findByLabelText("Profile name")).toHaveValue("Kids copy");
     window.history.back();
-    await waitFor(() => expect(address()).toBe("/profiles/kids/settings?q=kid"));
+    await waitFor(() => expect(address()).toBe("/profiles/kids/settings"));
     expect(await screen.findByLabelText("Profile name")).toHaveValue("Kids");
   });
 

@@ -15,7 +15,6 @@ import {
   FactList,
   Identity,
   InlineEdit,
-  ListSearch,
   Note,
   Panels,
   Section,
@@ -92,56 +91,33 @@ function listQueueBadge(
 export function LiveQueuesPage({
   selectedId,
   rowLink,
-  search,
-  onSearchChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  search: string;
-  onSearchChange: (next: string) => void;
   go: Go;
 }>) {
   const queuesQuery = useEntities("sqs-queues");
   const statusesQuery = useSqsQueueStatuses();
   const proxiesQuery = useEntities("proxies");
   const openAlertsQuery = useOpenAlerts();
-  const total = queuesQuery.data?.length ?? 0;
-  const needle = search.trim().toLowerCase();
+  const queues = queuesQuery.data ?? [];
 
   const proxyNames = new Map((proxiesQuery.data ?? []).map((p) => [p.id, p.name || p.id]));
   const statusesById = useMemo(
     () => new Map((statusesQuery.data ?? []).map((s) => [s.queue, s])),
     [statusesQuery.data],
   );
-  const queues = useMemo(() => {
-    const items = queuesQuery.data ?? [];
-    if (!needle) return items;
-    return items.filter(
-      (q) =>
-        q.name.toLowerCase().includes(needle) ||
-        q.id.toLowerCase().includes(needle) ||
-        q.queue_url.toLowerCase().includes(needle),
-    );
-  }, [queuesQuery.data, needle]);
   const openAlerts = openAlertsQuery.data ?? [];
 
   return (
     <ListPage
       label="SQS queues"
-      tools={
-        <>
-          <ListSearch
-            label="Filter SQS queues"
-            placeholder="Filter queues by name, ID, or URL"
-            value={search}
-            onChange={(e) => onSearchChange(e.target.value)}
-          />
-          <a className="action secondary" {...go.link("queues", CREATE_ID)}>
-            <Plus size={15} />
-            New SQS queue
-          </a>
-        </>
+      actions={
+        <a className="action secondary" {...go.link("queues", CREATE_ID)}>
+          <Plus size={15} />
+          New SQS queue
+        </a>
       }
       notes={
         <>
@@ -158,8 +134,8 @@ export function LiveQueuesPage({
       columns={["Queue", "Route", "Status"]}
       query={queuesQuery}
       loading="Loading SQS queues…"
-      empty={queues.length === 0 && (needle ? "No SQS queues match this filter." : "No SQS queues configured.")}
-      count={liveCountText(queues.length, total, "SQS queue", "SQS queues")}
+      empty={queues.length === 0 && "No SQS queues configured."}
+      count={liveCountText(queues.length, "SQS queue", "SQS queues")}
     >
       {queues.map((q) => {
         const st = statusesById.get(q.id);

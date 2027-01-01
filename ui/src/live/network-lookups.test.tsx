@@ -906,7 +906,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     });
   });
 
-  it("syncs search to the URL and selects rows on click across live upstreams, proxies, and lookups", async () => {
+  it("opens an old address with a search as the whole list, and selects a row by a click on any cell", async () => {
     mockApi([
       {
         method: "GET",
@@ -935,14 +935,12 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
 
     renderLive("/upstreams?q=quad");
     expect(await screen.findByText("Quad9 DoT")).toBeInTheDocument();
-    expect(screen.queryByText("Cloudflare DoT")).not.toBeInTheDocument();
-    expect(screen.getByLabelText("Search upstreams")).toHaveValue("quad");
-    expect(screen.getByText("Showing 1 of 2 upstreams")).toBeInTheDocument();
+    expect(screen.getByText("Cloudflare DoT")).toBeInTheDocument();
+    expect(screen.getByText("Showing 2 upstreams")).toBeInTheDocument();
 
-    // Clicking a non-link cell selects the row while preserving ?q=quad.
     fireEvent.click(screen.getByText("DoT · 9.9.9.9:853"));
     expect(await screen.findByText("Endpoint health")).toBeInTheDocument();
-    expect(window.location.pathname + window.location.search).toBe("/upstreams/u-q9?q=quad");
+    expect(window.location.pathname + window.location.search).toBe("/upstreams/u-q9");
   });
 
   it("applies lookup preset previews across renders and omits qtype override when creating a preset provider", async () => {
@@ -3324,7 +3322,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     expect(await within(branchCard).findByText(/Requested \(req-bran\)/i)).toBeInTheDocument();
   });
 
-  it("hides provider ID on create, preserves generated UUID across failed retries, and filters list by DNS rule IDs (#1192)", async () => {
+  it("hides provider ID on create and preserves the generated UUID across failed retries (#1192)", async () => {
     const postBodies: Record<string, unknown>[] = [];
     let createAttempt = 0;
 
@@ -3422,18 +3420,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     expect(await screen.findByRole("link", { name: "Quad9 Primary" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Quad9 Secondary" })).toBeInTheDocument();
 
-    // 1. Lookup list search matches custom rule ID (1 provider) and shared preset rule ID (both providers).
-    const searchInput = screen.getByLabelText("Search lookup providers");
-    fireEvent.change(searchInput, { target: { value: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } });
-    expect(screen.getByRole("link", { name: "Quad9 Primary" })).toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: "Quad9 Secondary" })).not.toBeInTheDocument();
-
-    fireEvent.change(searchInput, { target: { value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } });
-    expect(screen.getByRole("link", { name: "Quad9 Primary" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Quad9 Secondary" })).toBeInTheDocument();
-    fireEvent.change(searchInput, { target: { value: "" } });
-
-    // 2. New lookup provider dialog has no editable ID field and reuses the same generated UUID across failed retries.
+    // The New lookup provider dialog has no editable ID field and reuses the same generated UUID across failed retries.
     fireEvent.click(screen.getByRole("link", { name: /New lookup provider/i }));
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).queryByLabelText(/^ID$/i)).not.toBeInTheDocument();

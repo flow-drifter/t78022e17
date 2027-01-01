@@ -348,7 +348,6 @@ async function verifyLiveBundleVersionUpdate(
     bundleId,
     bundleName,
     feedId,
-    searchQuery,
     expectedInitialHead,
     baseVersion,
     nextRuleContent,
@@ -364,7 +363,7 @@ async function verifyLiveBundleVersionUpdate(
     "expectedInitialHead must be a full published head",
   );
   const initialShort = expectedInitialHead.slice(0, 16);
-  const expectedPath = `/bundles/${bundleId}?q=${encodeURIComponent(searchQuery)}`;
+  const expectedPath = `/bundles/${bundleId}?purpose=block`;
 
   await page.goto(`${adminUrl}${expectedPath}`);
   await page.getByRole("heading", { name: "Bundles" }).waitFor({ timeout });
@@ -438,10 +437,10 @@ async function verifyLiveBundleVersionUpdate(
     assert.equal(reloaded, false, "Bundle version update must not reload the page");
     assert.equal(await page.evaluate(() => window.__liveCoreNoReload), sentinel);
 
-    // Confirm URL search, filter input, inspector, and table row selection all survived the live refresh.
+    // Confirm the address, the filter, the inspector and table row selection all survived the live refresh.
     const currentUrl = new URL(page.url());
     assert.equal(currentUrl.pathname + currentUrl.search, expectedPath);
-    assert.equal(await page.getByLabel("Search bundles", { exact: true }).inputValue(), searchQuery);
+    assert.match(await page.getByRole("combobox", { name: "Filter by purpose" }).innerText(), /Block/);
     assert.match(await page.locator(".inspector .identity").innerText(), /Block bundle/);
     assert.equal(
       await page.locator('.grid tbody tr[aria-selected="true"]', { hasText: bundleName }).count(),
@@ -598,9 +597,9 @@ test("embedded live UI completes first login, short password setup, theme save, 
   assert.equal(await page.getByRole("textbox", { name: "Idle timeout" }).inputValue(), "1h30m");
 
   // 4b. Verify real bundle_version WebSocket invalidation updates a mounted live screen without reload:
-  //     seed a known initial published head for e2e-block, open /bundles/e2e-block?q=e2e, apply a
+  //     seed a known initial published head for e2e-block, open /bundles/e2e-block?purpose=block, apply a
   //     distinct manual feed edit, observe the matching bundle_version event, and assert that exact
-  //     published head renders in place while selection and URL search survive.
+  //     published head renders in place while the selection and the filter in the address survive.
   await apiJson(page, "POST", core.adminUrl + "/api/ui/v1/feeds", {
     id: "e2e-manual",
     name: "E2E manual",
@@ -626,7 +625,6 @@ test("embedded live UI completes first login, short password setup, theme save, 
     bundleId: "e2e-block",
     bundleName: "E2E block",
     feedId: "e2e-manual",
-    searchQuery: "e2e",
     expectedInitialHead: initialHead,
     baseVersion: initialSave.version,
     nextRuleContent: "blocked.example\n",
@@ -637,19 +635,19 @@ test("embedded live UI completes first login, short password setup, theme save, 
   // 4c. Repeat key verify-links.mjs checks against live Core routes: middle-click new tab, search/filter reload,
   //     Back navigation, live Finder middle-click, and exact timestamps without per-cell tab stops.
   await page.getByLabel("Close details").click();
-  assert.equal(new URL(page.url()).pathname + new URL(page.url()).search, "/bundles?q=e2e");
+  assert.equal(new URL(page.url()).pathname + new URL(page.url()).search, "/bundles?purpose=block");
   const bundleRowLink = page.locator(".grid tbody a.row-link", { hasText: "E2E block" });
-  assert.equal(await bundleRowLink.getAttribute("href"), "/bundles/e2e-block?q=e2e");
+  assert.equal(await bundleRowLink.getAttribute("href"), "/bundles/e2e-block?purpose=block");
   const [bundleTab] = await Promise.all([
     context.waitForEvent("page"),
     bundleRowLink.click({ button: "middle" }),
   ]);
   // The placeholder shown while the bundle loads has a heading too: wait for the bundle's own text.
   await bundleTab.locator(".inspector .identity", { hasText: "Block bundle" }).waitFor();
-  assert.equal(new URL(bundleTab.url()).pathname + new URL(bundleTab.url()).search, "/bundles/e2e-block?q=e2e");
+  assert.equal(new URL(bundleTab.url()).pathname + new URL(bundleTab.url()).search, "/bundles/e2e-block?purpose=block");
   await bundleTab.getByLabel("Close details").click();
-  assert.equal(new URL(bundleTab.url()).pathname + new URL(bundleTab.url()).search, "/bundles?q=e2e");
-  assert.equal(await bundleTab.getByLabel("Search bundles", { exact: true }).inputValue(), "e2e");
+  assert.equal(new URL(bundleTab.url()).pathname + new URL(bundleTab.url()).search, "/bundles?purpose=block");
+  assert.match(await bundleTab.getByRole("combobox", { name: "Filter by purpose" }).innerText(), /Block/);
   await bundleTab.close();
   assert.equal(await page.locator(".inspector").count(), 0);
 
@@ -1394,7 +1392,6 @@ test("embedded live checks fail on a broken live write or missing bundle version
         bundleId: "neg-block",
         bundleName: "Neg block",
         feedId: "neg-manual",
-        searchQuery: "neg",
         expectedInitialHead: initialHead,
         baseVersion: initialSave.version,
         nextRuleContent: "dropped-event.example\n",
@@ -1479,7 +1476,6 @@ test("embedded live checks fail on a broken live write or missing bundle version
         bundleId: "neg-block",
         bundleName: "Neg block",
         feedId: "neg-manual",
-        searchQuery: "neg",
         expectedInitialHead: afterDroppedHead,
         baseVersion: currentFile.version,
         nextRuleContent: "stale-ui.example\n",

@@ -6,6 +6,7 @@ import { icons } from "./icons";
 import { pages, preset, session } from "./model";
 import { readQueryWindow, writeQueryWindow } from "./period";
 import {
+  SEARCH_PAGES,
   CREATE_ID,
   LIVE_CREATE_PAGES,
   TIME_SCOPED_PAGES,
@@ -20,6 +21,9 @@ import {
 import { parseRangeSearchOptional, presetRange } from "./time-span";
 import { fieldPath, settingIndex } from "./setting-search";
 import { settingsSections } from "./settings";
+
+/** What is left of a search in the address of a page. */
+const keptSearch = (page: keyof typeof pages) => (SEARCH_PAGES.has(page) ? "filter term" : "");
 
 describe("console routes, links, and icon registry", () => {
   it("registers a unique title and icon for every page", () => {
@@ -120,8 +124,8 @@ describe("console routes, links, and icon registry", () => {
       const url = new URL(built, "https://picket.test");
       expect(readLiveRoute({ pathname: url.pathname, search: url.search }), key).toEqual(
         standaloneField
-          ? { page: key, id: undefined, tab: undefined, field: "item/a b", search: "filter term" }
-          : { page: key, id: "item/a b", tab: undefined, search: "filter term" },
+          ? { page: key, id: undefined, tab: undefined, field: "item/a b", search: "" }
+          : { page: key, id: "item/a b", tab: undefined, search: keptSearch(key) },
       );
     }
 

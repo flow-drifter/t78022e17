@@ -845,16 +845,12 @@ function feedFilterStatus(params: {
 export function LiveFeedsPage({
   selectedId,
   rowLink,
-  search,
-  onSearchChange,
   filters,
   onRouteChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  search: string;
-  onSearchChange: (next: string) => void;
   filters?: LiveFilters;
   onRouteChange?: (patch: { search?: string; filters?: LiveFilters }) => void;
   go: Go;
@@ -907,7 +903,6 @@ export function LiveFeedsPage({
   const statusBlocked = (showFilter === "held" || showFilter === "attention") && !statusesLoaded;
   const bundlesBlocked = showFilter === "unused" && !bundlesLoaded;
 
-  const needle = search.trim().toLowerCase();
   const visible =
     statusBlocked || bundlesBlocked
       ? []
@@ -919,13 +914,7 @@ export function LiveFeedsPage({
           if (showFilter === "unused" && usedFeedIds.has(id)) return false;
           if (showFilter === "attention" && !feedNeedsAttention(f, st)) return false;
           if (showFilter === "held" && !hasHeldOrRejected(st)) return false;
-          if (categoryFilter && (f.category ?? "mixed") !== categoryFilter) return false;
-          if (!needle) return true;
-          return (
-            (f.name ?? "").toLowerCase().includes(needle) ||
-            id.toLowerCase().includes(needle) ||
-            (f.provider ?? "").toLowerCase().includes(needle)
-          );
+          return !categoryFilter || (f.category ?? "mixed") === categoryFilter;
         });
 
   const filterStatus = feedFilterStatus({
@@ -942,9 +931,20 @@ export function LiveFeedsPage({
     <ListPage
       label="Feeds"
       className="feeds"
+      actions={
+        <>
+          <CreateManualFeedPanel
+            go={go}
+            onInstalled={(outcome) => {
+              setPresetOutcome(outcome);
+              notify(presetInstallToastMessage(outcome));
+            }}
+          />
+          <ImportFeedPanel route={importRoute} go={go} />
+        </>
+      }
       tools={
         <>
-          <ListSearch label="Search feeds" value={search} onChange={(e) => onSearchChange(e.target.value)} />
           <Choice
             label="Filter feeds"
             value={showFilter}
@@ -964,14 +964,6 @@ export function LiveFeedsPage({
             onChange={(v) => updateFeedFilter("category", v)}
             options={[{ value: "", label: "All categories" }, ...CATEGORY_OPTIONS]}
           />
-          <CreateManualFeedPanel
-            go={go}
-            onInstalled={(outcome) => {
-              setPresetOutcome(outcome);
-              notify(presetInstallToastMessage(outcome));
-            }}
-          />
-          <ImportFeedPanel route={importRoute} go={go} />
         </>
       }
       notes={

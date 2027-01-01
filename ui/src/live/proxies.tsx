@@ -20,7 +20,6 @@ import {
   FactList,
   Identity,
   InlineEdit,
-  ListSearch,
   Note,
   Panels,
   QuickActions,
@@ -97,49 +96,25 @@ function validateProxyEndpoint(raw: string): string | null {
 export function LiveProxiesPage({
   selectedId,
   rowLink,
-  search,
-  onSearchChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  search: string;
-  onSearchChange: (next: string) => void;
   go: Go;
 }>) {
   const proxiesQuery = useEntities("proxies");
   const openAlertsQuery = useOpenAlerts();
-  const total = proxiesQuery.data?.length ?? 0;
-  const needle = search.trim().toLowerCase();
-
-  const proxies = useMemo(() => {
-    const items = proxiesQuery.data ?? [];
-    if (!needle) return items;
-    return items.filter(
-      (p) =>
-        p.name.toLowerCase().includes(needle) ||
-        p.id.toLowerCase().includes(needle) ||
-        p.address.toLowerCase().includes(needle),
-    );
-  }, [proxiesQuery.data, needle]);
+  const proxies = proxiesQuery.data ?? [];
   const openAlerts = openAlertsQuery.data ?? [];
 
   return (
     <ListPage
       label="Proxies"
-      tools={
-        <>
-          <ListSearch
-            label="Filter proxies"
-            placeholder="Filter proxies by name, ID, or address"
-            value={search}
-            onChange={(e) => onSearchChange(e.target.value)}
-          />
-          <a className="action secondary" {...go.link("proxies", CREATE_ID)}>
-            <Plus size={15} />
-            New proxy
-          </a>
-        </>
+      actions={
+        <a className="action secondary" {...go.link("proxies", CREATE_ID)}>
+          <Plus size={15} />
+          New proxy
+        </a>
       }
       notes={<PageReadNote query={proxiesQuery} severity="critical" title="Could not load proxies" />}
       columns={[
@@ -150,8 +125,8 @@ export function LiveProxiesPage({
       ]}
       query={proxiesQuery}
       loading="Loading proxies…"
-      empty={proxies.length === 0 && (needle ? "No proxies match this filter." : "No outbound proxies configured.")}
-      count={liveCountText(proxies.length, total, "proxy", "proxies")}
+      empty={proxies.length === 0 && "No outbound proxies configured."}
+      count={liveCountText(proxies.length, "proxy", "proxies")}
     >
       {proxies.map((p) => (
         <ListRow

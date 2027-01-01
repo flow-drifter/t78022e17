@@ -1,5 +1,7 @@
-import { Children, isValidElement, type ReactElement, type ReactNode } from "react";
+import { Children, isValidElement, useContext, type ReactElement, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import type { LucideIcon } from "lucide-react";
+import { HeadingActions } from "../../console/overlay-context";
 import type { LinkProps } from "../../console/routes";
 import { ListCount, Loading } from "./loading";
 import { sortAriaValue, SortIcon } from "./sorting";
@@ -31,10 +33,11 @@ function ColumnHeader({ column }: Readonly<{ column: Exclude<ListColumn, string>
   );
 }
 
-/** The parts every list page shares: tools, notices, table, loading and empty states, count. */
+/** The parts every list page shares: actions, filters, notices, table, loading and empty states, count. */
 export function ListPage({
   label,
   className,
+  actions,
   tools,
   notes,
   columns,
@@ -49,7 +52,10 @@ export function ListPage({
   /** The table's accessible name. */
   label: string;
   className?: string;
-  tools: ReactNode;
+  /** The buttons that add a record. They stand beside the page's title. */
+  actions?: ReactNode;
+  /** The filters. */
+  tools?: ReactNode;
   notes?: ReactNode;
   columns: readonly ListColumn[];
   query: Readonly<{ isPending: boolean; error: unknown }>;
@@ -63,10 +69,12 @@ export function ListPage({
   more?: ReactNode;
   children: ReactNode;
 }>) {
+  const heading = useContext(HeadingActions);
   const nothingRead = Boolean(query.error) && Children.count(children) === 0;
   return (
     <>
-      <div className="log-tools">{tools}</div>
+      {heading && createPortal(actions, heading)}
+      {tools && <div className="log-tools">{tools}</div>}
       {notes}
       <div className="grid-scroll">
         <table aria-label={label} className={className ? `grid ${className}` : "grid"}>

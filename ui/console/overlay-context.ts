@@ -14,3 +14,6 @@ export const UnreachableShown = createContext(false);
 
 /** Where a full page shows the buttons of its changed forms: across its bottom, outside what scrolls. */
 export const SaveDock = createContext<HTMLElement | null>(null);
+
+/** Where a list page shows the buttons that add a record: in the page's heading, beside its title. */
+export const HeadingActions = createContext<HTMLElement | null>(null);

@@ -991,16 +991,12 @@ function asProviderStateFilter(value: string | undefined): ProviderStateFilter {
 export function LiveProvidersPage({
   selectedId,
   rowLink,
-  search,
-  onSearchChange,
   filters,
   onRouteChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  search: string;
-  onSearchChange: (next: string) => void;
   filters?: LiveFilters;
   onRouteChange?: (patch: { search?: string; filters?: LiveFilters }) => void;
   go: Go;
@@ -1037,20 +1033,12 @@ export function LiveProvidersPage({
   );
   const reviewBlocked = stateFilter === "review" && !statusesLoaded;
 
-  const needle = search.trim().toLowerCase();
   const visible = reviewBlocked
     ? []
     : providers.filter((p) => {
         if (stateFilter === "enabled" && p.enabled === false) return false;
         if (stateFilter === "disabled" && p.enabled !== false) return false;
-        if (stateFilter === "review" && (statuses.get(p.id ?? "")?.pending_review ?? 0) === 0) return false;
-        if (!needle) return true;
-        return (
-          (p.name ?? "").toLowerCase().includes(needle) ||
-          (p.id ?? "").toLowerCase().includes(needle) ||
-          (p.module ?? "").toLowerCase().includes(needle) ||
-          (modules.get(p.module ?? "")?.name ?? "").toLowerCase().includes(needle)
-        );
+        return stateFilter !== "review" || (statuses.get(p.id ?? "")?.pending_review ?? 0) > 0;
       });
 
   const awaitingStatuses = reviewBlocked && statusesQuery.isPending;
@@ -1062,33 +1050,32 @@ export function LiveProvidersPage({
     <ListPage
       label="Feed providers"
       className="providers"
-      tools={
-        <>
-          <ListSearch label="Search providers" value={search} onChange={(e) => onSearchChange(e.target.value)} />
-          <Choice
-            label="Filter providers"
-            value={stateFilter}
-            onChange={(v) => setStateFilter(v as "all" | "enabled" | "disabled" | "review")}
-            options={[
-              { value: "all", label: "All providers" },
-              { value: "enabled", label: "Enabled" },
-              { value: "disabled", label: "Disabled" },
-              {
-                value: "review",
-                label: totalPendingReview > 0 ? `Needs review (${fmt(totalPendingReview)})` : "Needs review",
-              },
-            ]}
+      actions={
+        !datasetReplaced && (
+          <CreateProviderPanel
+            go={go}
+            onInstalled={(outcome) => {
+              setPresetOutcome(outcome);
+              notify(presetInstallToastMessage(outcome));
+            }}
           />
-          {!datasetReplaced && (
-            <CreateProviderPanel
-              go={go}
-              onInstalled={(outcome) => {
-                setPresetOutcome(outcome);
-                notify(presetInstallToastMessage(outcome));
-              }}
-            />
-          )}
-        </>
+        )
+      }
+      tools={
+        <Choice
+          label="Filter providers"
+          value={stateFilter}
+          onChange={(v) => setStateFilter(v as "all" | "enabled" | "disabled" | "review")}
+          options={[
+            { value: "all", label: "All providers" },
+            { value: "enabled", label: "Enabled" },
+            { value: "disabled", label: "Disabled" },
+            {
+              value: "review",
+              label: totalPendingReview > 0 ? `Needs review (${fmt(totalPendingReview)})` : "Needs review",
+            },
+          ]}
+        />
       }
       notes={
         <>

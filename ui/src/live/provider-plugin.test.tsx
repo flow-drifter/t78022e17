@@ -511,9 +511,11 @@ describe("the way from a provider or an alert to the plugin", () => {
     expect(await screen.findByText('The plugin "Example list" was removed.')).toBeInTheDocument();
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     expect(await screen.findByText(/^The plugin "Example list" was removed\. The plugin has to check/)).toBeInTheDocument();
-    for (const [term, found] of [["example li", true], ["example_li", true], ["other", false]] as const) {
-      fireEvent.change(screen.getByLabelText("Search providers"), { target: { value: term } });
-      await waitFor(() => expect(screen.queryAllByRole("row", { name: /Example threats/ })).toHaveLength(found ? 1 : 0));
+    fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
+    const input = await screen.findByLabelText("Search everywhere");
+    for (const [term, found] of [["example li", 1], ["example_li", 1], ["other", 0]] as const) {
+      fireEvent.change(input, { target: { value: term } });
+      await waitFor(() => expect(screen.queryAllByRole("link", { name: /^Example threats.*Feed providers · / })).toHaveLength(found));
     }
   });
 

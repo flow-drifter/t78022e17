@@ -901,14 +901,15 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
     expect(bodyRowsAsc[0]?.textContent).toContain("Branch Office");
     expect(bodyRowsAsc[1]?.textContent).toContain("Main Office");
 
-    // Search by additional profile display name (differs from ID "p-kids").
-    const searchInput = screen.getByRole("searchbox", { name: /Search networks/i });
-    fireEvent.change(searchInput, { target: { value: "Kids Bedtime" } });
-    expect(screen.getByText(/Main Office/)).toBeInTheDocument();
-    expect(screen.queryByText(/Branch Office/)).not.toBeInTheDocument();
+    // The global search finds it by its additional profile's display name (differs from ID "p-kids").
+    fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
+    fireEvent.change(await screen.findByLabelText("Search everywhere"), { target: { value: "Kids Bedtime" } });
+    const finder = within(screen.getByRole("dialog", { name: "Search Picket" }));
+    const found = await finder.findByRole("link", { name: /Main Office/ });
+    expect(finder.queryByRole("link", { name: /Branch Office/ })).not.toBeInTheDocument();
 
     // Open Main Office: shows rename notice + readable gateway, default profile, additional profile, client & alert links.
-    fireEvent.click(screen.getByRole("link", { name: /Main Office/i }));
+    fireEvent.click(found);
     expect(await screen.findByText("Network renamed in UniFi")).toBeInTheDocument();
     expect(screen.getByText("Original LAN")).toBeInTheDocument();
     const related = within(screen.getByText("Related").closest("section") as HTMLElement);

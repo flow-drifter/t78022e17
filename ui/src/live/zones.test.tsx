@@ -22,7 +22,7 @@ async function pickChoice(label: string | RegExp, optionName: string | RegExp) {
 }
 
 describe("live Forward zones and profile routing (#1057)", () => {
-  it("lists, filters, creates, inspects, edits, handles conflicts, and deletes forward zones against Core", async () => {
+  it("lists, creates, inspects, edits, handles conflicts, and deletes forward zones against Core", async () => {
     let zones: ForwardZoneDef[] = [
       { id: "corp-lan", zone: "corp.internal", group: "g-local", fallback: "none" },
     ];
@@ -129,13 +129,6 @@ describe("live Forward zones and profile routing (#1057)", () => {
     expect(await screen.findByText("corp.internal")).toBeInTheDocument();
     expect(screen.getByText("Local Router")).toBeInTheDocument();
     expect(screen.getByText("1 profile")).toBeInTheDocument();
-
-    // Filter narrows list and clearing restores it.
-    const search = screen.getByRole("searchbox", { name: "Search forward zones" });
-    fireEvent.change(search, { target: { value: "nomatch" } });
-    expect(await screen.findByText("No forward zones match this filter.")).toBeInTheDocument();
-    fireEvent.change(search, { target: { value: "" } });
-    expect(await screen.findByText("corp.internal")).toBeInTheDocument();
 
     // Click New forward zone -> /forward-zones/new; invalid uppercase zone & missing group are caught inline.
     fireEvent.click(screen.getByRole("link", { name: /New forward zone/i }));

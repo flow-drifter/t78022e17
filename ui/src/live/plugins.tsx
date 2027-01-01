@@ -27,7 +27,7 @@ import {
   type PluginUploads,
 } from "../../console/plugins";
 import { NamesCell } from "../../console/more";
-import { ListSearch, Note, Panels, Section } from "../../console/primitives";
+import { Note, Panels, Section } from "../../console/primitives";
 import { PluginPerformanceView, PluginResourceTitle } from "../../console/resource-charts";
 import type { Go, LinkProps, SelectTab } from "../../console/routes";
 import { relativeTime } from "../../console/time";
@@ -114,32 +114,19 @@ function NewPlugin({ maxSize, go }: Readonly<{ maxSize: number | undefined; go: 
 export function LivePluginsPage({
   selectedId,
   rowLink,
-  search,
-  onSearchChange,
   go,
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
-  search: string;
-  onSearchChange: (next: string) => void;
   go: Go;
 }>) {
   const query = usePlugins();
   const plugins = query.data?.items ?? [];
-  const needle = search.trim().toLowerCase();
-  const shown = plugins.filter((p) =>
-    [p.name ?? "", p.module, p.version, ...p.providers.map((used) => used.name)].some((text) => text.toLowerCase().includes(needle)),
-  );
   return (
     <ListPage
       label="Plugins"
       className="plugins"
-      tools={
-        <>
-          <ListSearch label="Search plugins" value={search} onChange={(e) => onSearchChange(e.target.value)} />
-          <NewPlugin maxSize={query.data?.max_size} go={go} />
-        </>
-      }
+      actions={<NewPlugin maxSize={query.data?.max_size} go={go} />}
       notes={
         <PageReadNote query={query} severity="critical" title="Could not load plugins" />
       }
@@ -153,12 +140,12 @@ export function LivePluginsPage({
       query={query}
       loading="Loading plugins…"
       empty={
-        shown.length === 0 &&
-        (needle ? "No plugins match this search." : "No plugins yet. A plugin adds a source of feeds or a lookup service that Picket doesn't have by itself.")
+        plugins.length === 0 &&
+        "No plugins yet. A plugin adds a source of feeds or a lookup service that Picket doesn't have by itself."
       }
-      count={liveCountText(shown.length, plugins.length, "plugin", "plugins")}
+      count={liveCountText(plugins.length, "plugin", "plugins")}
     >
-      {shown.map((p) => (
+      {plugins.map((p) => (
         <ListRow
           key={p.module}
           selected={selectedId === p.module}
