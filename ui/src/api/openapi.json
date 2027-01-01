@@ -1842,7 +1842,7 @@
             "description": "The open alerts, exact."
           },
           "state": {
-            "description": "`ok`, or `partial` when more than 20,000 alerts are open (the groups then come\nfrom the newest of them; `counts` stays exact).",
+            "description": "`ok`, or `partial` when more than 20,000 alerts are open (the groups then come\nfrom the most severe of them; `counts` stays exact).",
             "type": "string"
           },
           "waiting": {

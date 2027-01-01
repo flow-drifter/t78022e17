@@ -1084,6 +1084,7 @@ describe("bounded related-alert verification", () => {
     });
     if (more) {
       expect(await screen.findByText("Related alert search incomplete")).toBeInTheDocument();
+      expect(screen.getByText("Only 40 alerts were checked, the open and most severe ones first.")).toBeInTheDocument();
       expect(screen.getByRole("link", { name: "Browse traffic alerts" })).toHaveAttribute("href", "/alerts?state=all&area=traffic");
     } else {
       await screen.findByText("No related alerts verified.");

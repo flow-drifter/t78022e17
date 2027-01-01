@@ -97,7 +97,7 @@ pub struct Attention {
     /// The open alerts, exact.
     pub counts: AlertCounts,
     /// `ok`, or `partial` when more than 20,000 alerts are open (the groups then come
-    /// from the newest of them; `counts` stays exact).
+    /// from the most severe of them; `counts` stays exact).
     pub state: String,
 }
 
