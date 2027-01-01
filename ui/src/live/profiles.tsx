@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState, type ReactNode } from "react";
-import { Copy, FlaskConical, Globe, Layers, MonitorSmartphone, Network, Plus, Radar, Route, ShieldCheck } from "lucide-react";
+import { FlaskConical, Globe, Layers, MonitorSmartphone, Network, Plus, Radar, Route, ShieldCheck } from "lucide-react";
 import { ApiError, StaleEntity, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { useSettings } from "@/api/queries/core";
@@ -77,6 +77,7 @@ import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
 import { useDecisions } from "../../console/view-state";
 import { nameIn } from "./entity-name";
+import { DuplicateSection, useCopySeed } from "./duplicate";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
@@ -1596,23 +1597,7 @@ function ProfileEditorForm({
 
       <NestedCreateDialog request={groupCreateReq} onClose={() => setGroupCreateReq(null)} />
 
-      {!isNew && onDuplicate && (
-        <div className="delete-row">
-          <button
-            type="button"
-            className="action text-link"
-            disabled={dirty}
-            title={
-              dirty
-                ? "Apply or cancel changes before duplicating"
-                : "Copy this profile's settings into a new profile with a fresh ID"
-            }
-            onClick={onDuplicate}
-          >
-            <Copy size={15} /> Duplicate profile
-          </button>
-        </div>
-      )}
+      {!isNew && onDuplicate && <DuplicateSection noun="profile" dirty={dirty} onDuplicate={onDuplicate} />}
 
       {!isNew && profile?.system && (
         <div className="delete-row">
@@ -2198,7 +2183,7 @@ function ProfileDraftPanel({
   go,
   dismiss,
 }: Readonly<{
-  duplicateFrom: DuplicateSeed | null;
+  duplicateFrom: DuplicateSeed | undefined;
   profiles: readonly ProfileDef[];
   groups: readonly UpstreamGroupDef[];
   groupsStatus: ResourceReadState;
@@ -2221,7 +2206,7 @@ function ProfileDraftPanel({
           profile={undefined}
           resolved={undefined}
           isNew
-          duplicateFrom={duplicateFrom ?? undefined}
+          duplicateFrom={duplicateFrom}
           existingProfiles={profiles}
           groups={groups}
           groupsStatus={groupsStatus}
@@ -2239,19 +2224,11 @@ function ProfileDraftPanel({
   );
 }
 
-/** What a copy starts from: the profile as it was when the form opened, or null while it is read. */
-function useDuplicateSeed(
-  open: boolean,
-  profile: ProfileDef | undefined,
-  resolved: ReturnType<typeof useProfileResolved>,
-): DuplicateSeed | null {
-  const [seed, setSeed] = useState<DuplicateSeed | null>(null);
-  if (!open && seed) setSeed(null);
-  if (open && !seed && profile && resolved.data) {
-    const { effective, stored } = resolved.data;
-    setSeed({ source: isPlainObject(effective) ? effective : profile, stored });
-  }
-  return open ? seed : null;
+/** What a copy of the profile starts from, once it can be read. */
+function duplicateSource(profile: ProfileDef | undefined, resolved: ResolvedView | undefined): (() => DuplicateSeed) | undefined {
+  if (!profile || !resolved) return undefined;
+  const { effective, stored } = resolved;
+  return () => ({ source: isPlainObject(effective) ? effective : profile, stored });
 }
 
 export function LiveProfileInspector({
@@ -2294,7 +2271,7 @@ export function LiveProfileInspector({
     error: hasLookupAttachments ? lookupScopesQuery.error : null,
     onRetry: () => void lookupScopesQuery.refetch(),
   };
-  const duplicateFrom = useDuplicateSeed(tab === "Duplicate", profile, resolvedQuery);
+  const duplicateFrom = useCopySeed(tab === "Duplicate", duplicateSource(profile, resolvedQuery.data));
   const usage = usageQuery.data?.find((u) => u.profile === profileId);
   const groups = useMemo(() => groupsQuery.data ?? [], [groupsQuery.data]);
   const bundles = useMemo(() => bundlesQuery.data ?? [], [bundlesQuery.data]);
