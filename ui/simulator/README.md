@@ -8,7 +8,7 @@ leaves the page, and what you change lasts until it is reloaded.
 npm run demo                          # development server
 npm run demo -- --port 5180 --host    # on a given port, also for other machines
 npm run demo:preview                  # the built demo, which loads faster; takes the same options
-npm run test:demo                     # every page in Chromium, in every sample
+npm run test:demo                     # every page in Chromium, in every sample and several widths
 ```
 
 The account menu chooses the sample data, and what goes wrong. Both can be in the address too, such as
