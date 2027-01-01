@@ -54,7 +54,9 @@ async function open(path: string, { bundle: more = {}, feeds = ["alpha", "bravo"
   ]);
   const { qc } = renderLive(path);
   const sent = () => api.calls.filter((c) => c.method === "PUT").map((c) => (c.body as BundleDef).feeds);
-  return { qc, listed, sent };
+  /** Somebody else changes the bundle. */
+  const elsewhere = (change: Partial<BundleDef>) => void (bundle = { ...bundle, ...change });
+  return { qc, listed, sent, elsewhere };
 }
 
 const shown = () => within(screen.getByRole("tabpanel"));
@@ -159,6 +161,16 @@ describe("a feed of the bundle", () => {
     click("Add charlie");
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(order()).toEqual(["alpha", "charlie", "Not in this bundle", "bravo"]));
+  });
+
+  it("leaves no draft behind when it is added and taken away again", async () => {
+    const { qc, elsewhere } = await open("/bundles/main/feeds");
+    fireEvent.click(await screen.findByRole("button", { name: "Add charlie" }));
+    click(/^charlie/);
+    click("Undo adding charlie");
+    elsewhere({ feeds: [{ feed: "alpha" }, { feed: "bravo" }], revision: "2" });
+    await qc.invalidateQueries({ queryKey: qk.config("bundles") });
+    await waitFor(() => expect(order()).toEqual(["alpha", "bravo", "Not in this bundle", "charlie"]));
   });
 
   it("can have an id that every object has as a property", async () => {
