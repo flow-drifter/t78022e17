@@ -5,7 +5,7 @@ import { useOpenAlerts } from "@/api/queries/alerts";
 import { useReferences } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
 import type { Alert, CertificateSummary, TrustStoreDef } from "@/api/types";
-import { isSlug, slugFromName } from "@/lib/ids";
+import { idFromName, isSlug } from "@/lib/ids";
 import { merge3 } from "@/lib/merge";
 import { pemProblem } from "@/lib/pem";
 import { escapeControl } from "@/lib/text";
@@ -426,7 +426,7 @@ export function TrustStoreForm({
             {...editMark(!isNew && name !== baseDraft.name)}
             onChange={(e) => {
               const next = e.target.value;
-              patchDraft(isNew && !idEdited ? { name: next, id: slugFromName(next) } : { name: next });
+              patchDraft(isNew && !idEdited ? { name: next, id: idFromName(next) } : { name: next });
             }}
           />
         </Field>

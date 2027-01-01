@@ -483,6 +483,7 @@ fn resolve_id<H: Handler>(m: &Model, def: &mut H::Def, path_id: Option<&str>) ->
                     kind.as_str()
                 )));
             }
+            validate::check_new_id(kind, "id", id)?;
         }
     }
     Ok(id.clone())

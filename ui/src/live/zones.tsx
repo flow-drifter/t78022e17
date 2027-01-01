@@ -6,7 +6,7 @@ import { useEdges } from "@/api/queries/edges";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
 import type { ForwardZoneDef, ProfileDef, UpstreamGroupDef } from "@/api/types";
 import { zoneUsers } from "@/features/network/references";
-import { isSlug, slugFromName } from "@/lib/ids";
+import { idFromName, isSlug } from "@/lib/ids";
 import { merge3 } from "@/lib/merge";
 import { ZONE_FALLBACK, label as termLabel, options as termOptions } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -448,7 +448,7 @@ function ForwardZoneForm({
               {...editMark(!isNew && zone !== baseDraft.zone)}
               onChange={(e) => {
                 const next = e.target.value;
-                patchDraft(isNew && !idEdited ? { zone: next, id: slugFromName(next) } : { zone: next });
+                patchDraft(isNew && !idEdited ? { zone: next, id: idFromName(next) } : { zone: next });
               }}
             />
           </Field>

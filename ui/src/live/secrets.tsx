@@ -11,7 +11,7 @@ import {
 import { useEdges } from "@/api/queries/edges";
 import { useControllers } from "@/api/queries/unifi";
 import type { SecretView } from "@/api/types";
-import { slugFromName } from "@/lib/ids";
+import { idFromName } from "@/lib/ids";
 import { SECRET_NAME } from "@/lib/secret-refs";
 import { SECRET_DELIVERY } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -264,7 +264,7 @@ export function SecretCreateForm({
               onChange={(e) => {
                 const next = e.target.value;
                 setDisplayName(next);
-                if (!nameEdited) setName(slugFromName(next));
+                if (!nameEdited) setName(idFromName(next));
               }}
             />
           </Field>

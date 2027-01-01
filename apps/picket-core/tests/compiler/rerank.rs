@@ -31,7 +31,7 @@ async fn bundle() -> Core {
     let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
     for (feed, text) in [
         ("old", block_rules("o", OLD)),
-        ("new", block_rules("n", NEW)),
+        ("later", block_rules("n", NEW)),
         ("hot", block_rules("h", 300)),
         ("cold", block_rules("c", 200)),
         ("allow", "@@||allowed.example^\n".to_string()),
@@ -40,7 +40,7 @@ async fn bundle() -> Core {
         save(&c, feed, &text).await;
         time.advance(Duration::from_secs(3600));
     }
-    let feeds = json!([{"feed": "old", "tier": "auto"}, {"feed": "new", "tier": "auto"},
+    let feeds = json!([{"feed": "old", "tier": "auto"}, {"feed": "later", "tier": "auto"},
         {"feed": "hot", "tier": "hot"}, {"feed": "cold", "tier": "cold"}, {"feed": "allow", "tier": "hot"}]);
     put_entity(
         &c,

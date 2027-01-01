@@ -4180,7 +4180,11 @@ async fn add_by_url(
                 }
                 None => {
                     let (base_id, readable) = super::select::http_identity(&url);
-                    let taken = |c: &str| model.feed_providers.contains_key(c) || model.feeds.contains_key(c);
+                    let taken = |c: &str| {
+                        c == crate::config::validate::NEW_ID
+                            || model.feed_providers.contains_key(c)
+                            || model.feeds.contains_key(c)
+                    };
                     let id = body
                         .provider
                         .clone()

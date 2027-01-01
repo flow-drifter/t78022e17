@@ -15,6 +15,7 @@ import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { socket } from "@/test/sockets";
 import { clickFeedTransfer, openFeedText } from "@/test/feed-files";
 import { LiveApp } from "./app";
+import { buildImportQuery } from "./feeds";
 
 function renderLive(path: string) {
   window.history.replaceState(null, "", path);
@@ -147,6 +148,12 @@ async function openNewFeedImport(importedFeedId = "imported", extraRoutes: Route
     textarea: screen.getByLabelText<HTMLTextAreaElement>("Import content"),
   };
 }
+
+it("imports an exported feed with its id, unless that is `new`, which no new feed gets", () => {
+  const opts = { name: "", format: "plain", category: "security", replace: false, generatedId: "made" } as const;
+  expect(buildImportQuery(undefined, "json-export", { id: "src" }, opts)).not.toHaveProperty("id");
+  expect(buildImportQuery(undefined, "json-export", { id: "new" }, opts)).toHaveProperty("id", "made");
+});
 
 describe("live feed import input invalidation and latest-choice semantics (#1065)", () => {
   it("invalidates a prior file immediately while a second file is inspecting and blocks saving stale content after failure", async () => {

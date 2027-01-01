@@ -455,28 +455,28 @@ async fn a_new_provider_over_the_limit_alerts_at_once_without_a_feed() {
     let time = ManualTime::new();
     let c = core_set(&srv, &time, json!({"feeds": {"max_download_mib": 1}})).await;
     let r = ui(&c, Method::POST, "/feed-providers")
-        .json(&json!({"id": "new", "name": "New", "module": "http", "config": {"url": format!("https://{HOST}/n.txt")}}))
+        .json(&json!({"id": "late", "name": "New", "module": "http", "config": {"url": format!("https://{HOST}/n.txt")}}))
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
     wait_until("the provider's alert", || async {
-        alert(&c, "feed_provider_down:new").await.is_some() && !c.state.feeds.is_checking("new")
+        alert(&c, "feed_provider_down:late").await.is_some() && !c.state.feeds.is_checking("late")
     })
     .await;
-    let a = alert(&c, "feed_provider_down:new").await.unwrap();
+    let a = alert(&c, "feed_provider_down:late").await.unwrap();
     assert_eq!(a.title, "Feed provider New: the list is over the download limit");
     assert_eq!(a.details["last_error"], OVER);
-    assert!(c.state.feeds.provider_feeds("new").is_empty());
+    assert!(c.state.feeds.provider_feeds("late").is_empty());
 
-    c.state.feeds.clear_last_check("new");
+    c.state.feeds.clear_last_check("late");
     set_limit(&c, 2).await;
     wait_until("the feed and its first file", || async {
-        !c.state.feeds.provider_feeds("new").is_empty() && checks(&c, "new").await >= 1
+        !c.state.feeds.provider_feeds("late").is_empty() && checks(&c, "late").await >= 1
     })
     .await;
     assert_eq!(
-        alert(&c, "feed_provider_down:new").await.unwrap().state,
+        alert(&c, "feed_provider_down:late").await.unwrap().state,
         AlertState::Resolved
     );
 }

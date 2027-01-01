@@ -804,9 +804,11 @@ export function contractViolations(method: string, path: string, query: URLSearc
   }
   // config/validate.rs `RESERVED_IDS`: the API's own paths take these names (`GET /edges/pending`,
   // `POST /feeds/import`) and filters take `all` and `each` for every edge, so core refuses an edge or a feed so named (`422`, issue `reserved_id`).
-  const edgeId = (body as { id?: unknown } | null)?.id;
-  if (method === "POST" && found.template === "/edges" && (edgeId === "pending" || edgeId === "all" || edgeId === "each")) out.push(`POST /edges: 422 reserved_id: "${edgeId}" can't be used as the id of an edge`);
+  const newId = (body as { id?: unknown } | null)?.id;
+  if (method === "POST" && found.template === "/edges" && (newId === "pending" || newId === "all" || newId === "each")) out.push(`POST /edges: 422 reserved_id: "${newId}" can't be used as the id of an edge`);
   if (method === "POST" && found.template === "/feeds" && (body as { id?: unknown } | null)?.id === "import") out.push('POST /feeds: 422 reserved_id: "import" can\'t be used as the id of a feed');
+  // config/validate.rs `NEW_ID`: no object is made with the id `new`.
+  if (method === "POST" && /^\/[a-z-]+$/.test(found.template) && newId === "new") out.push(`POST ${found.template}: 422 reserved_id: "new" can't be used as the id of a new object`);
   // web/api.rs `fp_from_path`: pending-edge approve and delete take the unpadded 43-char base64url key_path, never the `SHA256:` display fingerprint.
   if (
     (method === "POST" && found.template === "/edges/pending/{fp}/approve") ||

@@ -16,6 +16,12 @@ export function slugFromName(name: string, max = 64): string {
   return out.replace(/^-+/, "").slice(0, max).replace(/-+$/, "");
 }
 
+/** `slug` as the id of a new object. Core refuses `new`, as the page that adds one is at `/<list>/new`: it gets a number, as a taken id does. */
+export const newObjectId = (slug: string) => (slug === "new" ? "new-2" : slug);
+
+/** The id of a new object by its name. */
+export const idFromName = (name: string) => newObjectId(slugFromName(name));
+
 /**
  * A profile id: a DNS label (lowercase letters, digits, hyphens; at most 63; no hyphen at either
  * end) that never ends in `-all`, since that names the full browser list.
@@ -23,7 +29,7 @@ export function slugFromName(name: string, max = 64): string {
 export function profileIdFromName(name: string): string {
   let id = slugFromName(name, 63);
   while (id.endsWith("-all")) id = id.slice(0, -"-all".length).replace(/-+$/, "");
-  return id === "none" ? "" : id;
+  return id === "none" ? "" : newObjectId(id);
 }
 
 /** core's check for slug ids (config/validate.rs `is_slug`). */
