@@ -338,8 +338,17 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     const bundles: BundleDef[] = [
       { id: "block-main", name: "Main block", purpose: "block", feeds: [{ feed: "ex-active" }] },
     ];
+    let profilesFail = true;
 
     const api = mockApi([
+      {
+        path: "/profiles",
+        pure: true,
+        body: () =>
+          profilesFail
+            ? reply(500, { error: { code: "internal", message: "profiles are away" } })
+            : { items: [{ id: "guests", name: "Guests", block: [], allow: [], trial_bundles: ["block-main"] }], next_cursor: null },
+      },
       { path: "/download-modules", body: [{ id: "github", lists_files: true, formats: ["adblock", "plain"] }] },
       { path: "/feed-providers", body: () => ({ items: [provider] }) },
       { path: "/feed-provider-status", body: { items: [] } },
@@ -476,9 +485,14 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     fireEvent.click(within(panel).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     fireEvent.click(screen.getByRole("button", { name: "Remove feed" }));
+    expect(await screen.findByText(/Affected bundles: Main block\. Could not check affected profiles\./)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    profilesFail = false;
+    fireEvent.click(screen.getByRole("button", { name: "Remove feed" }));
     const removeDialog = await screen.findByRole("dialog", { name: "Remove 1 feed?" });
     const removeBtn = within(removeDialog).getByRole("button", { name: "Remove feed" });
-    expect(screen.getByText(/Affected bundles: Main block/)).toBeVisible();
+    expect(await screen.findByText(/Affected bundles: Main block\. Affects 1 profile\./)).toBeVisible();
     fireEvent.click(removeBtn);
 
     await waitFor(() => {

@@ -1938,7 +1938,11 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
         method: "GET",
         path: "/profiles",
         body: {
-          items: [{ id: "default", name: "Default", block: ["blk-1"], allow: [] }],
+          items: [
+            { id: "default", name: "Default", block: ["blk-1"], allow: [] },
+            { id: "guests", name: "Guests", block: [], allow: [], trial_bundles: ["blk-1"] },
+            { id: "office", name: "Office", block: [], allow: [] },
+          ],
           next_cursor: null,
         },
       },
@@ -1970,7 +1974,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     expect(remove.closest(".delete-row")).not.toBeNull();
     fireEvent.click(remove);
     expect(await screen.findByText(/Main Block/)).toBeInTheDocument();
-    expect(screen.getByText(/Affects 1 profile/i)).toBeInTheDocument();
+    expect(screen.getByText(/Affects 2 profiles/i)).toBeInTheDocument();
     expect(screen.getByText(/lists\/ads\.txt/)).toBeInTheDocument();
 
     // Cancel keeps the feed.

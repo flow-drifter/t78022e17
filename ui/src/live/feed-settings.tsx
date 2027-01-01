@@ -38,6 +38,7 @@ import {
 } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { LoadingCards } from "./loading";
+import { profilesWithBundles } from "./bundle-helpers";
 import { feedFormatLabel } from "./download-url";
 import { allRulesText, stoppingThreshold } from "./feed-history";
 import { FIELD_HELP } from "./field-help";
@@ -1759,11 +1760,7 @@ function FeedDeleteSection({
   if (feed.system) return unavailableFeedDelete("Built-in system feeds cannot be deleted.");
 
   const affectedBundles = (refsQuery.data?.used_by ?? []).filter((u) => u.kind === "bundle");
-  const affectedBundleIds = new Set(affectedBundles.map((b) => b.id));
-  const affectedProfiles = (profilesQuery.data ?? []).filter((p) => {
-    const ids = [...(p.block ?? []), ...(p.allow ?? [])];
-    return ids.some((bid) => affectedBundleIds.has(bid));
-  });
+  const affectedProfiles = profilesWithBundles(profilesQuery.data ?? [], affectedBundles);
   const refsPending = refsQuery.isPending;
 
   async function handleDelete() {
