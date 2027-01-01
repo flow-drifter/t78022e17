@@ -109,6 +109,38 @@ def add_objects(api: Api, ca: str, dns_port: int, https_port: int) -> dict[str, 
     return created
 
 
+def choose_beside_defaults(api: Api) -> None:
+    """What an admin can set apart from Picket's own defaults, which every release may change. Call it after
+    `add_objects`. Only for the data of a release: generated requests don't need it."""
+    # A rule of Picket's own lists, and a feed that Picket gives a system bundle.
+    api.call("PUT", "/feeds/picket--block/picket-rules/firefox-dns-over-https", {"on": False})
+    off, bundle = "picket--lookup-exclude", api.call("GET", "/bundles/lookup-exclude")
+    bundle["feeds"] = [f for f in bundle["feeds"] if f["feed"] != off]
+    api.call("PUT", "/bundles/lookup-exclude", {**bundle, "picket_off": [off]})
+    # The default profile follows Picket's upstream group. This one names the same group itself.
+    default = api.call("GET", "/profiles/default")["upstream_group"]
+    api.call("POST", "/profiles", {"id": "pinned", "name": "pinned", "upstream_group": default})
+
+    # The three ways a block bundle can ignore rules of a provider's list, which has downloaded.example and
+    # shared.example: by the common ignores, which take the first, by its own, which take the second, or not.
+    rule = urllib.parse.quote("||downloaded.example^")
+    api.call("POST", "/feeds", {"id": "ownignored", "name": "ownignored", "format": "plain", "category": "mixed"})
+    api.call("PUT", "/feeds/ownignored/file", "shared.example\n")
+    api.call("POST", "/bundles", {"id": "ownignores", "name": "ownignores", "purpose": "ignore",
+                                  "feeds": [{"feed": "ownignored"}]})
+    for name, ignore in (("commonignored", None), ("ownignored", {"bundle": "ownignores"}), ("noneignored", {"bundle": None})):
+        api.call("POST", "/bundles", {"id": name, "name": name, "purpose": "block", "feeds": [{"feed": "provider0"}],
+                                      "ignore": ignore})
+    preview = f"/ignore-preview?feed=provider0&bundle=commonignored&rule={rule}"
+    wait_for("the rules of a download", lambda: api.call("GET", preview)["rules"])
+    entry = api.call("GET", preview)["entry"]
+
+    # Rules with a comment at the end of their line, as the console saves them.
+    for feed, line in (("manual-ignore", entry), ("manual-block", "||commented.example^"),
+                       ("manual-allow", "@@||commented-allow.example^")):
+        api.call("POST", f"/feeds/{feed}/file/lines", {"lines": [f"{line}  # why it is here"]})
+
+
 def connect_edge(api: Api, key: str, controller: dict[str, str]) -> str:
     """Approves the test edge and gives the network of its simulated UniFi controller a profile.
 

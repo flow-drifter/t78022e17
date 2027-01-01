@@ -46,7 +46,13 @@ from run import (
     start_servers,
     stop,
 )
-from sample_data import add_objects, connect_edge, send_queries, wait_for
+from sample_data import (
+    add_objects,
+    choose_beside_defaults,
+    connect_edge,
+    send_queries,
+    wait_for,
+)
 
 # Collections of objects, and what is read for each feed.
 COLLECTIONS = ("bundles", "edges", "feed-providers", "feeds", "forward-zones", "lookup-providers", "profiles", "proxies",
@@ -59,8 +65,21 @@ MISSING = object()
 def read(api: Api) -> dict[str, object]:
     answers = {f"/{path}": api.call("GET", f"/{path}") for path in (*COLLECTIONS, *SINGLE)}
     for feed in answers["/feeds"]["items"]:
-        path = f"/feeds/{urllib.parse.quote(feed['id'], safe='')}/entries?limit=100"
-        answers[path] = api.call("GET", path)
+        path = f"/feeds/{urllib.parse.quote(feed['id'], safe='')}"
+        answers[f"{path}/entries?limit=100"] = api.call("GET", f"{path}/entries?limit=100")
+        if feed.get("picket"):
+            # Without their texts, which any release may reword.
+            rules = api.call("GET", f"{path}/picket-rules")
+            answers[f"{path}/picket-rules"] = [{k: rule.get(k) for k in ("id", "on", "why")} for rule in rules]
+    for profile in answers["/profiles"]["items"]:
+        # What it sets itself. The rest follows the defaults of the release.
+        path = f"/profiles/{urllib.parse.quote(profile['id'], safe='')}/resolved"
+        answers[path] = {"stored": api.call("GET", path)["stored"]}
+    answers["/feeds/manual-ignore/uses"] = api.call("GET", "/feeds/manual-ignore/uses")
+    for bundle in ("commonignored", "ownignored", "noneignored"):
+        for name in ("downloaded.example", "shared.example"):
+            path = f"/bundles/{bundle}/explain?name={name}"
+            answers[path] = {"outcome": api.call("GET", path)["outcome"]}
     return answers
 
 
@@ -105,6 +124,7 @@ def record(out: Path, logs: Path, quick: bool) -> None:
             ca = start_servers(work)
             api = start_core(processes, core, data, logs / "core.log")
             add_objects(api, ca, DNS_PORT, HTTPS_PORT)
+            choose_beside_defaults(api)
             key, controller = start_edges(processes, edge_binary, output(core, "identity", "--data-dir", data).strip(), work, logs)
             connect_edge(api, key, controller)
             send_queries(api, EDGE_PORT)
