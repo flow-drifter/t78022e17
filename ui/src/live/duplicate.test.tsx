@@ -123,3 +123,47 @@ describe("duplicating an upstream group", () => {
     expect(screen.queryByText("Duplicate upstream group")).toBeNull();
   });
 });
+
+describe("duplicating an upstream", () => {
+  const copyOf = (stored: Rec, others: unknown[] = []) => {
+    const view = viewOf("upstream", stored);
+    return open(`/upstreams/${String(stored.id)}/settings`, "upstreams", [
+      list("/upstreams", [view.effective, ...others]),
+      { method: "GET", path: `/upstreams/${String(stored.id)}/resolved`, body: view },
+    ]);
+  };
+
+  it("keeps a preset and what is set over it", async () => {
+    const stored = { id: "q9", name: "Quad9", preset: { id: "quad9", params: { transport: "dot", address: "v4a" } }, port: 8853 };
+    const api = copyOf(stored);
+    await duplicate("upstream");
+    await panel("Duplicate upstream");
+    expect(screen.getByLabelText("Port")).toHaveValue(8853);
+    create("Create upstream");
+    expect(await screen.findByText("Upstream duplicated")).toBeInTheDocument();
+    expect(api.posts).toEqual([{ ...stored, id: "quad9-copy", name: "Quad9 copy" }]);
+    await waitFor(() => expect(window.location.pathname).toBe("/upstreams/quad9-copy"));
+  });
+
+  it("keeps every setting of one without a preset", async () => {
+    const stored = {
+      id: "lan", name: "LAN", preset: null, protocol: "doh", ip: "192.0.2.53", port: 8443, tls_host: "dns.example",
+      path: "/q", operator: "lan", trust_store: "roots", block_page_ips: ["192.0.2.99"],
+    };
+    const api = copyOf(stored, [{ id: "lan-copy", name: "Another" }]);
+    await duplicate("upstream");
+    await panel("Duplicate upstream");
+    create("Create upstream");
+    expect(await screen.findByText("Upstream duplicated")).toBeInTheDocument();
+    expect(api.posts).toEqual([{ ...stored, id: "lan-copy-2", name: "LAN copy" }]);
+  });
+
+  it("isn't offered for a member of a group's preset", async () => {
+    open("/upstreams/cf--v4a/duplicate", "upstreams", [
+      list("/upstreams", [{ id: "cf--v4a", name: "Cloudflare 1", owner: "cf", protocol: "dot", ip: "1.1.1.1" }]),
+      { method: "GET", path: "/upstreams/cf--v4a/resolved", body: viewOf("upstream", { id: "cf--v4a", name: "Cloudflare 1" }) },
+    ]);
+    expect(await screen.findByText("Managed by upstream group")).toBeInTheDocument();
+    expect(screen.queryByText("Duplicate upstream")).toBeNull();
+  });
+});

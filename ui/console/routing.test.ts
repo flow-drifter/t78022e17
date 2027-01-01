@@ -222,6 +222,7 @@ describe("console routes, links, and icon registry", () => {
     for (const [path, page] of [
       ["profiles", "profiles"],
       ["upstream-groups", "groups"],
+      ["upstreams", "upstreams"],
     ] as const) {
       const address = `/${path}/kids/duplicate`;
       const copy = readLiveRoute({ pathname: address, search: "" });

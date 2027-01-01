@@ -301,6 +301,11 @@ function upstreamStoredOverrides(resolved: ResolvedView): Record<string, unknown
   return copy;
 }
 
+/** What the upstream itself sets, without what it inherits. */
+function storedUpstreamDraft(name: string, resolved: ResolvedView): UpstreamDraftState {
+  return { name, preset: parsePresetRef(asRecord(resolved.stored).preset), overrides: upstreamStoredOverrides(resolved) };
+}
+
 function detachedOverridesFromEffective(
   overrides: Record<string, unknown>,
   effective: Record<string, unknown>,
@@ -896,6 +901,8 @@ function UpstreamSettingsForm({
   presets,
   upstreams,
   trustStores,
+  duplicateProblem,
+  onDuplicate,
   onReload,
 }: Readonly<{
   upstream: UpstreamDef;
@@ -903,6 +910,8 @@ function UpstreamSettingsForm({
   presets: UpstreamPresetInfo[];
   upstreams: UpstreamDef[];
   trustStores: TrustStoreDef[];
+  duplicateProblem: string | undefined;
+  onDuplicate: () => void;
   onReload: () => void;
 }>) {
   const { notify } = useLiveSession();
@@ -910,11 +919,7 @@ function UpstreamSettingsForm({
   const previewTask = useLatestAsync();
   const upstreamId = upstream.id ?? "";
   const initialDraft = useMemo<UpstreamDraftState>(
-    () => ({
-      name: upstream.name || upstreamId,
-      preset: parsePresetRef(asRecord(resolved.stored).preset),
-      overrides: upstreamStoredOverrides(resolved),
-    }),
+    () => storedUpstreamDraft(upstream.name || upstreamId, resolved),
     [upstream, upstreamId, resolved],
   );
   const [draftOverride, setDraftOverride] = useState<UpstreamDraftState | null>(null);
@@ -1143,13 +1148,20 @@ function UpstreamSettingsForm({
           onResetField={handleResetField}
         />
       </Section>
+      <DuplicateSection noun="upstream" dirty={dirty} problem={duplicateProblem} onDuplicate={onDuplicate} />
     </InlineEdit>
   );
 }
 
 const NEW_UPSTREAM = { protocol: "dot", port: 853 };
 
+interface UpstreamCopy {
+  draft: UpstreamDraftState;
+  resolved: ResolvedView;
+}
+
 function NewUpstreamDialog({
+  copy,
   open,
   onClose,
   presets,
@@ -1157,6 +1169,8 @@ function NewUpstreamDialog({
   trustStores,
   onCreated,
 }: Readonly<{
+  /** The upstream that the form starts as a copy of, in the inspector of the original. */
+  copy?: UpstreamCopy;
   open: boolean;
   onClose: () => void;
   presets: UpstreamPresetInfo[];
@@ -1167,17 +1181,19 @@ function NewUpstreamDialog({
   const { notify } = useLiveSession();
   const saveUpstream = useSaveEntity("upstreams");
   const previewTask = useLatestAsync();
-  const [name, setName] = useState("");
+  const Panel = copy ? CopyPanel : CreatePanel;
+  const start = copy?.draft ?? { name: "", preset: null, overrides: NEW_UPSTREAM };
+  const [name, setName] = useState(start.name);
   const [idOverride, setIdOverride] = useState("");
-  const [preset, setPreset] = useState<PresetRef | null>(null);
-  const [overrides, setOverrides] = useState<Record<string, unknown>>(NEW_UPSTREAM);
-  const [preview, setPreview] = useState<Record<string, unknown>>(NEW_UPSTREAM);
-  const [presetProblem, setPresetProblem] = useState<string | null>(null);
+  const [preset, setPreset] = useState<PresetRef | null>(start.preset);
+  const [overrides, setOverrides] = useState<Record<string, unknown>>(start.overrides);
+  const [preview, setPreview] = useState<Record<string, unknown>>(copy ? asRecord(copy.resolved.effective) : NEW_UPSTREAM);
+  const [presetProblem, setPresetProblem] = useState(copy?.resolved.preset_problem ?? null);
   const [previewError, setPreviewError] = useState("");
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
   const operators = useMemo(() => knownOperators(upstreams), [upstreams]);
-  const computedId = idOverride.trim() || slugify(name);
+  const computedId = idOverride.trim() || freeId(slugify(name), copy ? upstreams : []);
 
   function resetForm() {
     previewTask.cancel();
@@ -1258,6 +1274,11 @@ function NewUpstreamDialog({
       setFieldErrors({ name: "Enter a name for the upstream." });
       return;
     }
+    const nameProblem = copy && copyNameProblem("upstream", name, upstreams);
+    if (nameProblem) {
+      setFieldErrors({ name: nameProblem });
+      return;
+    }
     if (!isSlug(computedId) || computedId.includes("--")) {
       setFieldErrors({ id: 'Upstream ID must be a lowercase slug without "--".' });
       return;
@@ -1281,9 +1302,10 @@ function NewUpstreamDialog({
     const body = buildUpstreamPayload(computedId, { name, preset, overrides }) as unknown as UpstreamDef;
     try {
       await saveUpstream.mutateAsync({ body });
-      notify("Upstream created");
+      notify(copy ? "Upstream duplicated" : "Upstream created");
       onCreated(computedId);
-      onClose();
+      // A copy's form goes with the page of the original.
+      if (!copy) onClose();
     } catch (err) {
       const mapped = mapWriteError(err);
       if (Object.keys(mapped.fields).length > 0) setFieldErrors(mapped.fields);
@@ -1292,9 +1314,9 @@ function NewUpstreamDialog({
   }
 
   return (
-    <CreatePanel
+    <Panel
       open={open}
-      title="New upstream"
+      title={copy ? "Duplicate upstream" : "New upstream"}
       onOpen={resetForm}
       onClose={onClose}
     >
@@ -1302,7 +1324,7 @@ function NewUpstreamDialog({
         <InlineEdit
           noValidate
           dirty
-          unsaved={Boolean(name || idOverride || preset) || !sameJson(overrides, NEW_UPSTREAM)}
+          unsaved={idOverride !== "" || !sameJson({ name, preset, overrides }, start)}
           errorTitle="Could not create upstream"
           submit="Create upstream"
           saving={saveUpstream.isPending}
@@ -1369,7 +1391,7 @@ function NewUpstreamDialog({
           </Section>
         </InlineEdit>
       )}
-    </CreatePanel>
+    </Panel>
   );
 }
 
@@ -1447,7 +1469,7 @@ export function LiveUpstreamsPage({
 
 export function LiveUpstreamInspector({
   upstreamId,
-  tab,
+  tab: routeTab,
   setTab,
   go,
   dismiss,
@@ -1458,6 +1480,8 @@ export function LiveUpstreamInspector({
   go: Go;
   dismiss: () => void;
 }>) {
+  // Until a copy can start, its settings say what is missing.
+  const tab = routeTab === "Duplicate" ? "Settings" : routeTab;
   const saveName = useRenameEntity("upstreams", upstreamId);
   const { notify } = useLiveSession();
   const upstreamsQuery = useEntities("upstreams");
@@ -1471,6 +1495,28 @@ export function LiveUpstreamInspector({
 
   const upstreams = upstreamsQuery.data ?? [];
   const upstream = upstreams.find((u) => u.id === upstreamId);
+
+  const { view: copyView, problem: duplicateProblem } = copySource(resolvedQuery);
+  const copy = useCopySeed<UpstreamCopy>(
+    routeTab === "Duplicate",
+    // A member of a group's preset is the group's.
+    upstream && !upstream.owner && copyView
+      ? () => ({ draft: storedUpstreamDraft(copyName(upstream, upstreams), copyView), resolved: copyView })
+      : undefined,
+  );
+  if (copy) {
+    return (
+      <NewUpstreamDialog
+        copy={copy}
+        open
+        onClose={() => setTab("Settings")}
+        presets={presetsQuery.data ?? []}
+        upstreams={upstreams}
+        trustStores={trustStoresQuery.data ?? []}
+        onCreated={(id) => go("upstreams", id)}
+      />
+    );
+  }
 
   function renderBody() {
     if (upstreamsQuery.isPending) return <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Settings"], tab, "Loading upstream…")} />;
@@ -1538,6 +1584,8 @@ export function LiveUpstreamInspector({
           presets={presetsQuery.data ?? []}
           upstreams={upstreams}
           trustStores={trustStoresQuery.data ?? []}
+          duplicateProblem={duplicateProblem}
+          onDuplicate={() => setTab("Duplicate")}
           onReload={() => void resolvedQuery.refetch()}
         />
       );
