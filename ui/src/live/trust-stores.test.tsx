@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { describe, expect, it } from "vitest";
 import type { Alert, CertificateSummary, TrustStoreDef } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
+import { GENERATED_ID } from "@/test/generated-id";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
 import { buildFinderResults } from "./finder-index";
@@ -331,7 +332,7 @@ describe("trust store save warnings and validation separation", () => {
     const saved: unknown[] = [];
     mockApi([
       { method: "GET", path: "/trust-stores", body: { items: [], next_cursor: null } },
-      { method: "POST", path: "/trust-stores", body: (c: Call) => { saved.push(c.body); return reply(201, { id: "branch-ca", entity: c.body, warnings: [] }); } },
+      { method: "POST", path: "/trust-stores", body: (c: Call) => { saved.push(c.body); return reply(201, { id: (c.body as TrustStoreDef).id, entity: c.body, warnings: [] }); } },
     ]);
     renderLive("/trust-stores/new");
     fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Branch CA" } });
@@ -340,7 +341,7 @@ describe("trust store save warnings and validation separation", () => {
     await screen.findByText("Could not create trust store");
     expect(saved).toEqual([]);
     fireEvent.click(screen.getByRole("button", { name: "Create trust store" }));
-    await waitFor(() => expect(saved).toEqual([{ id: "branch-ca", name: "Branch CA", mozilla_roots: true, pem: "" }]));
+    await waitFor(() => expect(saved).toEqual([{ id: GENERATED_ID, name: "Branch CA", mozilla_roots: true, pem: "" }]));
   });
 
   it("surfaces relevant Core warnings on creation and replacement while keeping validation errors distinct", async () => {
@@ -380,7 +381,7 @@ describe("trust store save warnings and validation separation", () => {
         pure: true,
         body: (c: Call) => ({
           kind: c.query.get("kind") ?? "trust_store",
-          id: c.query.get("id") ?? "branch-ca",
+          id: c.query.get("id"),
           complete: true,
           used_by: [],
           uses: [],
@@ -414,7 +415,7 @@ describe("trust store save warnings and validation separation", () => {
       },
       {
         method: "PUT",
-        path: "/trust-stores/branch-ca",
+        path: /^\/trust-stores\/[^/]+$/,
         refuses: true,
         body: (c: Call) => {
           putStage += 1;
@@ -446,7 +447,7 @@ describe("trust store save warnings and validation separation", () => {
                   {
                     severity: "error",
                     entity: "trust_store",
-                    id: "branch-ca",
+                    id: body.id,
                     field: "pem",
                     code: "bad_trust_store",
                     message: "certificate 1 (line 1) isn't an X.509 certificate",

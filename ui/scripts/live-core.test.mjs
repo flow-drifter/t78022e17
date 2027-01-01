@@ -956,7 +956,9 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   await pickChoice(page, "Upstream group", "Lab Resolver");
   await page.getByRole("button", { name: "Create forward zone" }).click();
   await page.getByText("Forward zone created").waitFor();
-  await page.waitForURL(/\/forward-zones\/lab-example$/);
+  // Its ID is generated.
+  await page.waitForURL(/\/forward-zones\/[0-9a-f-]{36}$/);
+  const zoneId = new URL(page.url()).pathname.split("/").at(-1);
 
   // 4. Edit the existing non-default profile (/profiles/work/settings), check invalid input, and save.
   await page.goto(core.adminUrl + "/profiles/work/settings");
@@ -1050,7 +1052,7 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   }
   await inspector.getByRole("tab", { name: "Overview" }).click();
   await zoneLink.click();
-  await page.waitForURL(/\/forward-zones\/lab-example$/);
+  await page.waitForURL(`**/forward-zones/${zoneId}`);
   const backToProfile = page.locator(".inspector").getByRole("link", { name: /Work/i });
   await backToProfile.waitFor();
   await backToProfile.click();
@@ -1058,7 +1060,7 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
 
   // Confirm Core's stored intent kept overrides and left untouched temporary_allows inherited.
   const resolvedWork = await apiJson(page, "GET", core.adminUrl + "/api/ui/v1/profiles/work/resolved");
-  assert.deepEqual(resolvedWork.stored.forward_zones, ["lab-example"]);
+  assert.deepEqual(resolvedWork.stored.forward_zones, [zoneId]);
   assert.deepEqual(resolvedWork.stored.lookup_providers, [
     { provider: "lp-beta", timing: "before_answer", include_bundles: [], exclude_bundles: [] },
     { provider: "lp-alpha", timing: "after_answer", include_bundles: [], exclude_bundles: [] },
@@ -1137,7 +1139,7 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   await page.reload();
   const dupResolved = await apiJson(page, "GET", core.adminUrl + "/api/ui/v1/profiles/work-copy/resolved");
   assert.equal(dupResolved.stored.id, "work-copy");
-  assert.deepEqual(dupResolved.stored.forward_zones, ["lab-example"]);
+  assert.deepEqual(dupResolved.stored.forward_zones, [zoneId]);
   assert.deepEqual(dupResolved.stored.lookup_providers, resolvedWork.stored.lookup_providers);
   assert.deepEqual(dupResolved.stored.block_response, resolvedWork.stored.block_response);
   assert.deepEqual(dupResolved.stored.ttl, resolvedWork.stored.ttl);

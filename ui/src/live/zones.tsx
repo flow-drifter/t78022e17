@@ -6,7 +6,7 @@ import { useEdges } from "@/api/queries/edges";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
 import type { ForwardZoneDef, ProfileDef, UpstreamGroupDef } from "@/api/types";
 import { zoneUsers } from "@/features/network/references";
-import { idFromName, isSlug } from "@/lib/ids";
+import { generateEntityId } from "@/lib/ids";
 import { merge3 } from "@/lib/merge";
 import { ZONE_FALLBACK, label as termLabel, options as termOptions } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -22,7 +22,7 @@ import {
 } from "../../console/primitives";
 import { CREATE_ID, countLabel, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { InspectorShell } from "./inspector-shell";
-import { copyableList, CopyPanel, DuplicateSection, freeId, useCopySeed } from "./duplicate";
+import { copyableList, CopyPanel, DuplicateSection, useCopySeed } from "./duplicate";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";
 import { sortedList, type ListRoute } from "./sorting";
@@ -165,7 +165,6 @@ export function LiveForwardZonesPage({
 }
 
 interface ForwardZoneDraft {
-  id: string;
   zone: string;
   group: string;
   fallback: ZoneFallback;
@@ -173,7 +172,6 @@ interface ForwardZoneDraft {
 
 function draftFromZone(z?: ForwardZoneDef): ForwardZoneDraft {
   return {
-    id: z?.id ?? "",
     zone: z?.zone ?? "",
     group: z?.group ?? "",
     fallback: zoneFallbackOf(z),
@@ -181,18 +179,12 @@ function draftFromZone(z?: ForwardZoneDef): ForwardZoneDraft {
 }
 
 function validateZoneSubmission(input: {
-  isNew: boolean;
-  id: string;
   zone: string;
   group: string;
 }): Record<string, string> {
   const errs: Record<string, string> = {};
   const zoneProblem = validateZoneName(input.zone);
   if (zoneProblem) errs.zone = zoneProblem;
-
-  if (input.isNew && !isSlug(input.id)) {
-    errs.id = "ID must start with a lowercase letter or digit and use only a–z, 0–9, - or _.";
-  }
 
   if (!input.group) {
     errs.group = "Choose the upstream group that answers for this zone.";
@@ -244,8 +236,8 @@ function ForwardZoneForm({
   onCancel,
 }: Readonly<{
   existing?: ForwardZoneDef;
-  /** The zone that a new one starts as a copy of, and all zones. */
-  copy?: { source: ForwardZoneDef; zones: readonly ForwardZoneDef[] };
+  /** The zone that a new one starts as a copy of. */
+  copy?: ForwardZoneDef;
   duplicateProblem?: string;
   onDuplicate?: () => void;
   onSaved?: (id: string) => void;
@@ -262,20 +254,20 @@ function ForwardZoneForm({
   const isNew = !existing;
   const [edits, setEdits] = useState<ForwardZoneDraft | null>(null);
   const [editBase, setEditBase] = useState<ForwardZoneDef | undefined>(undefined);
-  const [idEdited, setIdEdited] = useState(false);
+  const [newId] = useState(generateEntityId);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState("");
   const [staleEntity, setStaleEntity] = useState<StaleEntity<ForwardZoneDef> | null>(null);
   const [groupCreateReq, setGroupCreateReq] = useState<Dependency | null>(null);
 
   // A copy is for another domain, so that is left to enter.
-  const savedDraft = draftFromZone(copy ? { ...copy.source, id: "", zone: "" } : existing);
+  const savedDraft = draftFromZone(copy ? { ...copy, zone: "" } : existing);
   const draft = edits ?? savedDraft;
   const baseZone = editBase ?? existing;
   const baseDraft = draftFromZone(baseZone);
 
-  const { id, zone, group, fallback } = draft;
-  const hasNewInput = Boolean(zone || id) || group !== savedDraft.group || fallback !== savedDraft.fallback;
+  const { zone, group, fallback } = draft;
+  const hasNewInput = Boolean(zone) || group !== savedDraft.group || fallback !== savedDraft.fallback;
   const dirty = isNew
     ? true
     : edits !== null &&
@@ -349,12 +341,10 @@ function ForwardZoneForm({
     setFieldErrors({});
     setStaleEntity(null);
 
-    const trimmedId = (existing?.id ?? id).trim();
+    const id = existing?.id ?? newId;
     const normalizedZone = normalizeZoneInput(zone);
     const trimmedGroup = group.trim();
     const errs = validateZoneSubmission({
-      isNew,
-      id: trimmedId,
       zone: normalizedZone,
       group: trimmedGroup,
     });
@@ -365,7 +355,7 @@ function ForwardZoneForm({
 
     const body: ForwardZoneDef = {
       ...baseZone,
-      id: trimmedId,
+      id,
       zone: normalizedZone,
       group: trimmedGroup,
       fallback,
@@ -383,7 +373,7 @@ function ForwardZoneForm({
       setFieldErrors({});
       if (copy) notify("Forward zone duplicated");
       else notify(isNew ? "Forward zone created" : "Forward zone saved");
-      onSaved?.(trimmedId);
+      onSaved?.(id);
     } catch (e) {
       const mapped = mapWriteError(e);
       const nextFields = mapZoneWriteFields(mapped);
@@ -440,32 +430,9 @@ function ForwardZoneForm({
               placeholder="home.arpa"
               value={zone}
               {...editMark(!isNew && zone !== baseDraft.zone)}
-              onChange={(e) => {
-                const next = e.target.value;
-                patchDraft(isNew && !idEdited ? { zone: next, id: freeId(idFromName(next), copy?.zones ?? []) } : { zone: next });
-              }}
+              onChange={(e) => patchDraft({ zone: e.target.value })}
             />
           </Field>
-
-          {isNew && (
-            <Field
-              label="ID"
-              help="Unique identifier for this forward zone (lowercase letters, digits, hyphens, or underscores)."
-              error={fieldErrors.id}
-            >
-              <input
-                aria-label="ID"
-                spellCheck={false}
-                autoComplete="off"
-                placeholder="home-arpa"
-                value={id}
-                onChange={(e) => {
-                  setIdEdited(true);
-                  patchDraft({ id: e.target.value });
-                }}
-              />
-            </Field>
-          )}
 
           <Field
             label="Upstream group"
@@ -524,7 +491,7 @@ function ForwardZoneForm({
           {isNew && (
             <Note title="Assign to profiles after creating">
               <p>
-                {copy && <>Profiles that use {escapeControl(copy.source.zone || copy.source.id || "")} keep the original. </>}
+                {copy && <>Profiles that use {escapeControl(copy.zone || copy.id || "")} keep the original. </>}
                 A new forward zone routes nothing until at least one profile selects it in Profile settings. Names in a
                 forward zone bypass bundles, lookup providers, and response checks.
               </p>
@@ -581,7 +548,7 @@ export function LiveForwardZoneInspector({
       <CopyPanel title="Duplicate forward zone" onClose={() => setTab("Settings")}>
         {(close) => (
           <ForwardZoneForm
-            copy={{ source: copy, zones: zonesQuery.data ?? [] }}
+            copy={copy}
             onSaved={(id) => go("zones", id)}
             onCancel={close}
           />
@@ -624,13 +591,7 @@ export function LiveForwardZoneInspector({
     const overview = (
       <>
         <Identity icon={<Route size={22} />} title={escapeControl(zone.zone || id)}>
-          <code>{escapeControl(id)}</code>
-          {groupId && (
-            <>
-              {" · "}
-              <span>{escapeControl(group?.name || groupId)}</span>
-            </>
-          )}
+          {groupId && <span>{escapeControl(group?.name || groupId)}</span>}
         </Identity>
 
         <Section title="Filtering">

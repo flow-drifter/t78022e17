@@ -12,6 +12,7 @@ import type {
 } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { typeChoice } from "@/test/choices";
+import { GENERATED_ID } from "@/test/generated-id";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { NetStore } from "@/test/net-model";
 import { LiveApp } from "./app";
@@ -687,15 +688,15 @@ describe("live #1067 shared DNS group eligibility and inline creation", () => {
     fireEvent.click(within(proxyDialog).getByRole("button", { name: "Create proxy" }));
     await waitFor(() => expect(createdProxies).toHaveLength(1));
     expect(createdProxies[0]).toMatchObject({
-      id: "core-egress",
+      id: GENERATED_ID,
       reachable_from: { core: true, edges: [] },
     });
     await waitFor(() => expect(within(dialog).getByRole("combobox", { name: "Outbound proxy" })).toHaveTextContent("Core egress"));
 
     // 3. If the chosen proxy becomes unreachable from Core before submit, inline creation refuses submit.
-    const egressIdx = proxies.findIndex((p) => p.id === "core-egress");
+    const egressIdx = proxies.findIndex((p) => p.name === "Core egress");
     const egressProxy = proxies[egressIdx];
-    if (!egressProxy) throw new Error("expected created core-egress proxy");
+    if (!egressProxy) throw new Error("expected created Core egress proxy");
     proxies[egressIdx] = { ...egressProxy, reachable_from: { core: false, edges: [] } };
     await act(async () => {
       await qc.invalidateQueries({ queryKey: qk.config("proxies") });
@@ -735,7 +736,7 @@ describe("live #1067 shared DNS group eligibility and inline creation", () => {
     await waitFor(() => expect(savedSettingsPatch).toBeDefined());
     expect(savedSettingsPatch).toEqual({
       retention: { short_term: "5d" },
-      crosscheck: { enabled: true, group: "independent-quad9" },
+      crosscheck: { enabled: true, group: GENERATED_ID },
     });
   });
 
@@ -998,7 +999,7 @@ describe("live #1067 upstream provider identity", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Create upstream" }));
     await waitFor(() => expect(createdBodies).toHaveLength(1));
     expect(createdBodies[0]).toMatchObject({
-      id: "office-resolver",
+      id: GENERATED_ID,
       operator: "office-dns",
       protocol: "udp",
       ip: "192.168.1.53",
@@ -1357,7 +1358,7 @@ describe("live #1333 upstreams and upstream groups parity", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Create upstream" }));
     await waitFor(() => expect(postBodies).toHaveLength(1));
     expect(postBodies[0]).toMatchObject({
-      id: "detached-lan",
+      id: GENERATED_ID,
       preset: null,
       protocol: "udp",
       ip: "192.168.1.53",

@@ -29,7 +29,7 @@ import type {
 import { UPSTREAM_GROUP_LAYERS, UPSTREAM_LAYERS, overIntent, sameJson } from "@/features/lists/inherit";
 import { groupTransport } from "@/features/network/references";
 import { moved } from "@/features/profiles/model";
-import { isSlug } from "@/lib/ids";
+import { generateEntityId } from "@/lib/ids";
 import { GROUP_STRATEGY, label, options, UPSTREAM_PROTOCOL } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
@@ -66,7 +66,7 @@ import {
   type ProxyReachRequirement,
 } from "./dns-groups";
 import { CreatePanel } from "./create-panel";
-import { CopyPanel, copyName, copyNameProblem, copySource, DuplicateSection, freeId, useCopySeed } from "./duplicate";
+import { CopyPanel, copyName, copyNameProblem, copySource, DuplicateSection, useCopySeed } from "./duplicate";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { ListPage, ListRow } from "./list-page";
@@ -88,7 +88,6 @@ import {
   type PresetRef,
   protocolLabel,
   senderOptions,
-  slugify,
   useLatestAsync,
 } from "./helpers";
 import { useCreateRoute } from "./create-route";
@@ -1184,8 +1183,8 @@ function NewUpstreamDialog({
   const previewTask = useLatestAsync();
   const Panel = copy ? CopyPanel : CreatePanel;
   const start = copy?.draft ?? { name: "", preset: null, overrides: NEW_UPSTREAM };
+  const [id, setId] = useState(generateEntityId);
   const [name, setName] = useState(start.name);
-  const [idOverride, setIdOverride] = useState("");
   const [preset, setPreset] = useState<PresetRef | null>(start.preset);
   const [overrides, setOverrides] = useState<Record<string, unknown>>(start.overrides);
   const [preview, setPreview] = useState<Record<string, unknown>>(copy ? asRecord(copy.resolved.effective) : NEW_UPSTREAM);
@@ -1194,12 +1193,11 @@ function NewUpstreamDialog({
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
   const operators = useMemo(() => knownOperators(upstreams), [upstreams]);
-  const computedId = idOverride.trim() || freeId(slugify(name), copy ? upstreams : []);
 
   function resetForm() {
     previewTask.cancel();
+    setId(generateEntityId());
     setName("");
-    setIdOverride("");
     setPreset(null);
     setOverrides(NEW_UPSTREAM);
     setPreview(NEW_UPSTREAM);
@@ -1226,7 +1224,7 @@ function NewUpstreamDialog({
     void previewTask.run(
       (signal) =>
         resolveUpstreamDraft(
-          buildUpstreamPayload(computedId || "new-upstream", {
+          buildUpstreamPayload(id, {
             name: name || "New upstream",
             preset: nextPreset,
             overrides: nextOverrides,
@@ -1280,10 +1278,6 @@ function NewUpstreamDialog({
       setFieldErrors({ name: nameProblem });
       return;
     }
-    if (!isSlug(computedId) || computedId.includes("--")) {
-      setFieldErrors({ id: 'Upstream ID must be a lowercase slug without "--".' });
-      return;
-    }
     // An invalid port also stops the preset preview, so check it before a preset problem that may be stale.
     const portError = validatePort(overrides.port);
     if (portError) {
@@ -1300,11 +1294,11 @@ function NewUpstreamDialog({
       setFieldErrors({ preset: presetProblem });
       return;
     }
-    const body = buildUpstreamPayload(computedId, { name, preset, overrides }) as unknown as UpstreamDef;
+    const body = buildUpstreamPayload(id, { name, preset, overrides }) as unknown as UpstreamDef;
     try {
       await saveUpstream.mutateAsync({ body });
       notify(copy ? "Upstream duplicated" : "Upstream created");
-      onCreated(computedId);
+      onCreated(id);
       // A copy's form goes with the page of the original.
       if (!copy) onClose();
     } catch (err) {
@@ -1325,7 +1319,7 @@ function NewUpstreamDialog({
         <InlineEdit
           noValidate
           dirty
-          unsaved={idOverride !== "" || !sameJson({ name, preset, overrides }, start)}
+          unsaved={!sameJson({ name, preset, overrides }, start)}
           errorTitle="Could not create upstream"
           submit="Create upstream"
           saving={saveUpstream.isPending}
@@ -1343,19 +1337,7 @@ function NewUpstreamDialog({
                 onChange={(e) => {
                   setName(e.target.value);
                   setError("");
-                  setFieldErrors((prev) => clearErrorKeys(prev, ["name", "id"]));
-                }}
-              />
-            </Field>
-            <Field label="ID" error={fieldErrors.id}>
-              <input
-                aria-label="ID"
-                placeholder={computedId}
-                value={idOverride}
-                onChange={(e) => {
-                  setIdOverride(e.target.value);
-                  setError("");
-                  setFieldErrors((prev) => clearErrorKeys(prev, ["id"]));
+                  setFieldErrors((prev) => clearErrorKeys(prev, ["name"]));
                 }}
               />
             </Field>
@@ -2613,14 +2595,6 @@ function eligibilityErrorFields(message: string): Record<string, string> {
   return { upstreams: message };
 }
 
-function validateGroupFormIdentity(name: string, computedId: string): { nameError?: string; idError?: string } {
-  if (!name.trim()) return { nameError: "Enter a name for the upstream group." };
-  if (!isSlug(computedId) || computedId.includes("--")) {
-    return { idError: 'Group ID must be a lowercase slug without "--".' };
-  }
-  return {};
-}
-
 interface GroupCopy {
   draft: GroupDraftState;
   resolved: ResolvedView;
@@ -2659,7 +2633,7 @@ export function UpstreamGroupCreateForm({
   const saveGroup = useSaveEntity("upstream-groups");
   const previewTask = useLatestAsync();
 
-  const [idOverride, setIdOverride] = useState("");
+  const [id] = useState(generateEntityId);
   const start = copy?.draft ?? NEW_GROUP;
   const [draft, setDraft] = useState(start);
   const [effective, setEffective] = useState<Record<string, unknown>>(
@@ -2676,7 +2650,6 @@ export function UpstreamGroupCreateForm({
   const edges = useMemo(() => edgesQuery.data ?? [], [edgesQuery.data]);
   const standaloneUpstreams = useMemo(() => allUpstreams.filter((u) => !u.owner), [allUpstreams]);
   const copyPeers = copy && (groupsQuery.data ?? []);
-  const computedId = idOverride.trim() || freeId(slugify(draft.name), copyPeers ?? []);
   const presetMembers = extractPresetMembers(effective);
   const baseDataLoaded =
     upstreamsQuery.data !== undefined &&
@@ -2731,7 +2704,7 @@ export function UpstreamGroupCreateForm({
     void previewTask.run(
       (signal) =>
         resolveUpstreamGroupDraft(
-          buildGroupPayload(computedId || "new-group", { ...next, name: next.name || "New group" }),
+          buildGroupPayload(id, { ...next, name: next.name || "New group" }),
           signal,
         ),
       (view) => {
@@ -2763,7 +2736,7 @@ export function UpstreamGroupCreateForm({
     if (!draft.preset || resolvedPresetKey === presetKey) {
       return { effective, problem: presetProblem, exclude: draft.exclude };
     }
-    const view = await resolveUpstreamGroupDraft(buildGroupPayload(computedId, draft));
+    const view = await resolveUpstreamGroupDraft(buildGroupPayload(id, draft));
     if (!stillActive()) return null;
     const nextEffective = groupFallback(view);
     const nextProblem = view.preset_problem ?? null;
@@ -2783,13 +2756,8 @@ export function UpstreamGroupCreateForm({
       setFieldErrors({ name: nameProblem });
       return;
     }
-    const identity = validateGroupFormIdentity(draft.name, computedId);
-    if (identity.nameError) {
-      setFieldErrors({ name: identity.nameError });
-      return;
-    }
-    if (identity.idError) {
-      setFieldErrors({ id: identity.idError });
+    if (!draft.name.trim()) {
+      setFieldErrors({ name: "Enter a name for the upstream group." });
       return;
     }
 
@@ -2820,11 +2788,11 @@ export function UpstreamGroupCreateForm({
         return;
       }
 
-      const body = buildGroupPayload(computedId, finalDraft) as unknown as UpstreamGroupDef;
+      const body = buildGroupPayload(id, finalDraft) as unknown as UpstreamGroupDef;
       await saveGroup.mutateAsync({ body });
       if (!stillActive()) return;
       notify(copy ? "Upstream group duplicated" : "Upstream group created");
-      onCreated(computedId);
+      onCreated(id);
     } catch (err) {
       if (!stillActive()) return;
       const mapped = mapWriteError(err);
@@ -2836,7 +2804,7 @@ export function UpstreamGroupCreateForm({
     }
   }
 
-  const dirty = idOverride !== "" || !sameJson(draft, start);
+  const dirty = !sameJson(draft, start);
 
   return (
     <InlineEdit
@@ -2875,20 +2843,8 @@ export function UpstreamGroupCreateForm({
             value={draft.name}
             onChange={(e) => {
               setError("");
-              setFieldErrors((prev) => clearErrorKeys(prev, ["name", "id"]));
+              setFieldErrors((prev) => clearErrorKeys(prev, ["name"]));
               setDraft((prev) => ({ ...prev, name: e.target.value }));
-            }}
-          />
-        </Field>
-        <Field label="ID" error={fieldErrors.id}>
-          <input
-            aria-label="ID"
-            placeholder={computedId}
-            value={idOverride}
-            onChange={(e) => {
-              setIdOverride(e.target.value);
-              setError("");
-              setFieldErrors((prev) => clearErrorKeys(prev, ["id"]));
             }}
           />
         </Field>

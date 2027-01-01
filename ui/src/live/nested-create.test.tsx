@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { describe, expect, it } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
 import { typeChoice } from "@/test/choices";
+import { GENERATED_ID } from "@/test/generated-id";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { LiveApp } from "./app";
 
@@ -160,7 +161,9 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     // Retry succeeds, selects the created trust store, and keeps parent open without writing it.
     fireEvent.click(within(childDialog).getByRole("button", { name: "Create trust store" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "New trust store" })).not.toBeInTheDocument());
-    expect(api.calls.filter((c) => c.method === "POST" && c.path === "/trust-stores")).toHaveLength(2);
+    // The hidden ID is that of the first attempt, so a lost answer can't leave two stores.
+    const attempts = api.calls.filter((c) => c.method === "POST" && c.path === "/trust-stores");
+    expect(attempts.map((c) => (c.body as { id: string }).id)).toEqual([GENERATED_ID, trustStores[0]?.id]);
     expect(api.calls.filter((c) => c.method === "POST" && c.path === "/upstreams")).toHaveLength(0);
     expect(within(parentDialog).queryByText("Could not create upstream")).not.toBeInTheDocument();
     expect(within(parentDialog).getByRole("combobox", { name: "Trust store" })).toHaveTextContent("Internal CA");
@@ -196,14 +199,14 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     await waitFor(() => expect(createdUpstreams).toHaveLength(1));
     expect(api.calls.filter((c) => c.method === "POST" && c.path === "/upstreams")).toHaveLength(1);
     expect(createdUpstreams[0]).toMatchObject({
-      id: "corp-dot",
+      id: GENERATED_ID,
       name: "Corp DoT",
       protocol: "dot",
       ip: "198.51.100.10",
       port: 853,
       operator: "corp",
       tls_host: "dns.corp.example",
-      trust_store: "internal-ca",
+      trust_store: trustStores[0]?.id,
     });
   });
 
@@ -358,16 +361,16 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     expect(within(parentDialog).getByLabelText<HTMLInputElement>("Name").value).toBe("Encrypted Group");
     expect(api.calls.filter((c) => c.method === "POST" && c.path === "/upstream-groups")).toHaveLength(0);
 
-    // Explicit parent submit writes exactly one upstream group referencing corp-proxy.
+    // Explicit parent submit writes exactly one upstream group referencing Corp Proxy.
     fireEvent.click(within(parentDialog).getByRole("button", { name: "Create upstream group" }));
     await waitFor(() => expect(createdGroups).toHaveLength(1));
     expect(api.calls.filter((c) => c.method === "POST" && c.path === "/upstream-groups")).toHaveLength(1);
     expect(createdGroups[0]).toMatchObject({
-      id: "encrypted-group",
+      id: GENERATED_ID,
       name: "Encrypted Group",
       upstreams: ["u-dot"],
       strategy: "failover",
-      proxy: "corp-proxy",
+      proxy: proxies.find((p) => p.name === "Corp Proxy")?.id,
     });
   });
 
@@ -523,8 +526,8 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     expect(createdProviders[0]).toMatchObject({
       name: "Threat Intel API",
       module: "http_json",
-      proxy: "lookup-proxy",
-      trust_store: "lookup-ca",
+      proxy: proxies.find((p) => p.name === "Lookup Proxy")?.id,
+      trust_store: trustStores.find((s) => s.name === "Lookup CA")?.id,
       config: {
         method: "GET",
         url: "https://api.example.net/v1/{domain}",
@@ -577,7 +580,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     expect(savedUpstreams[0]).toMatchObject({
       id: "u-dot",
       name: "Corp DoT Updated",
-      trust_store: "edit-ca",
+      trust_store: GENERATED_ID,
     });
   });
 
@@ -1032,7 +1035,6 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     await chooseOption("Protocol", "mTLS tunnel", proxyDialog);
     fireEvent.click(within(proxyDialog).getByRole("button", { name: "Create proxy" }));
     expect(await within(proxyDialog).findByText("Enter a proxy name.", { selector: ".field-error" })).toBeInTheDocument();
-    expect(within(proxyDialog).getByText(/Proxy ID must start/i, { selector: ".field-error" })).toBeInTheDocument();
     expect(within(proxyDialog).getByText(/Enter an IP address and port/i, { selector: ".field-error" })).toBeInTheDocument();
     expect(within(proxyDialog).getByText(/Paste the PEM client certificate/i, { selector: ".field-error" })).toBeInTheDocument();
     expect(within(proxyDialog).getByText(/Select a secret holding the mTLS client private key/i, { selector: ".field-error" })).toBeInTheDocument();
@@ -1087,13 +1089,13 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     expect(screen.getByRole("combobox", { name: "Outbound proxy" })).toHaveTextContent("Relay Proxy");
     expect(proxies).toHaveLength(1);
     expect(proxies[0]).toMatchObject({
-      id: "relay-proxy",
+      id: GENERATED_ID,
       name: "Relay Proxy",
       protocol: "mtls_tunnel",
       address: "192.0.2.50:8443",
       reachable_from: { core: true, edges: "all" },
       tls_server_name: "relay.corp.example",
-      trust_store: "relay-ca",
+      trust_store: GENERATED_ID,
       authentication: {
         client_certificate: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
         client_key_secret: "${secret:relay-key}",
@@ -1622,9 +1624,9 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     fireEvent.click(within(parentDialog).getByRole("button", { name: "Create upstream" }));
     await waitFor(() => expect(createdUpstreams).toHaveLength(1));
     expect(createdUpstreams[0]).toMatchObject({
-      id: "branch-dot",
+      id: GENERATED_ID,
       name: "Branch DoT",
-      trust_store: "expiring-imported-ca",
+      trust_store: GENERATED_ID,
     });
   });
 
@@ -1736,7 +1738,7 @@ describe("standalone proxy editor lifecycle (#1421)", () => {
         refuses: true,
         body: async (c: Call) => {
           const body = c.body as Record<string, unknown>;
-          if (body.id === "standalone-late-proxy") {
+          if (body.name === "Standalone Late Proxy") {
             await delayedOverview.promise;
             proxies.push(body);
             return reply(201, {
@@ -1754,12 +1756,12 @@ describe("standalone proxy editor lifecycle (#1421)", () => {
               ],
             });
           }
-          if (body.id === "switch-late-proxy") {
+          if (body.name === "Switch Late Proxy") {
             await delayedSwitch.promise;
             proxies.push(body);
             return reply(201, { id: body.id, entity: body, warnings: [] });
           }
-          if (body.id === "fail-late-proxy") {
+          if (body.name === "Fail Late Proxy") {
             return await delayedFailure.promise;
           }
           proxies.push(body);
@@ -1784,7 +1786,7 @@ describe("standalone proxy editor lifecycle (#1421)", () => {
       delayedOverview.resolve(undefined);
       await Promise.resolve();
     });
-    await waitFor(() => expect(proxies.some((p) => p.id === "standalone-late-proxy")).toBe(true));
+    await waitFor(() => expect(proxies.some((p) => p.name === "Standalone Late Proxy")).toBe(true));
     await act(async () => {
       await Promise.resolve();
     });
@@ -1810,7 +1812,7 @@ describe("standalone proxy editor lifecycle (#1421)", () => {
     expect(window.location.pathname).toBe("/proxies/px-other");
 
     await settleDeferred(api, "/proxies", () => delayedSwitch.resolve(undefined), () => {
-      expect(proxies.some((p) => p.id === "switch-late-proxy")).toBe(true);
+      expect(proxies.some((p) => p.name === "Switch Late Proxy")).toBe(true);
     });
     expect(window.location.pathname).toBe("/proxies/px-other");
     expect(within(inspector).getByRole("heading", { name: "Other Proxy" })).toBeInTheDocument();
@@ -1872,7 +1874,7 @@ describe("standalone proxy editor lifecycle (#1421)", () => {
 
     // 5. Ordinary create still selects the newly created proxy and shows creation notice.
     fireEvent.click(screen.getByRole("button", { name: "Create proxy" }));
-    await waitFor(() => expect(window.location.pathname).toBe("/proxies/ordinary-proxy"));
+    await waitFor(() => expect(window.location.pathname).toBe(`/proxies/${String(proxies.at(-1)?.id)}`));
     expect(await screen.findByText("Proxy created")).toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "Ordinary Proxy" })).toBeInTheDocument();
   });

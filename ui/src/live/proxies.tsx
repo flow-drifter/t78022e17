@@ -8,7 +8,7 @@ import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entit
 import { useTestProxy } from "@/api/queries/network";
 import type { Alert, Issue, ProxyAuth, ProxyDef, ProxyTestResult, ReachableFrom } from "@/api/types";
 import { PROTOCOLS, isProtocol, protocolLabel } from "@/features/proxies/proxy-endpoint";
-import { idFromName, isSlug } from "@/lib/ids";
+import { generateEntityId } from "@/lib/ids";
 import { isIpAddress } from "@/lib/ip";
 import { merge3Together } from "@/lib/merge";
 import { holdsPrivateKey, pemProblem, PRIVATE_KEY_DISCARDED } from "@/lib/pem";
@@ -35,7 +35,7 @@ import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
 import { sortedList, type ListRoute } from "./sorting";
 import { Loading, loadingPanels } from "./loading";
-import { copyableList, CopyPanel, copyName, copyNameProblem, DuplicateSection, freeId, useCopySeed } from "./duplicate";
+import { copyableList, CopyPanel, copyName, copyNameProblem, DuplicateSection, useCopySeed } from "./duplicate";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { probeLabel, probeTone } from "./helpers";
@@ -165,7 +165,6 @@ export function LiveProxiesPage({
 
 interface ProxyDraftState {
   name: string;
-  id: string;
   protocol: NonNullable<ProxyDef["protocol"]>;
   address: string;
   core: boolean;
@@ -219,7 +218,6 @@ function draftFromProxy(p?: ProxyDef, defaults: ProxyDraftDefaults = {}): ProxyD
   const defaultEdgeMode: EdgeReachMode = defaults.edgesRequired ? "all" : "none";
   return {
     name: p?.name ?? "",
-    id: p?.id ?? "",
     protocol: p?.protocol ?? "https",
     address: p?.address ?? "",
     core: defaults.coreRequired ? true : p?.reachable_from?.core !== false,
@@ -309,15 +307,11 @@ function validateProxyReachability(
 
 function validateProxyDraft(
   d: ProxyDraftState,
-  opts: { existingId?: string; coreRequired?: boolean },
+  opts: { id: string; coreRequired?: boolean },
 ): { body?: ProxyDef; errors: Record<string, string> } {
   const errors: Record<string, string> = {};
-  const id = (opts.existingId ?? d.id).trim();
   const name = d.name.trim();
   if (!name) errors.name = "Enter a proxy name.";
-  if (!opts.existingId && !isSlug(id)) {
-    errors.id = "Proxy ID must start with a lowercase letter or digit and use only a–z, 0–9, - or _.";
-  }
   const addrErr = validateProxyEndpoint(d.address);
   if (addrErr) errors.address = addrErr;
 
@@ -333,7 +327,7 @@ function validateProxyDraft(
   return {
     errors,
     body: {
-      id,
+      id: opts.id,
       name,
       protocol: d.protocol,
       address: d.address.trim(),
@@ -358,7 +352,6 @@ function proxyOver(base: ProxyDef, mine: ProxyDef, current: ProxyDef): ProxyDef 
 
 const DRAFT_TO_ERROR_KEYS: Record<keyof ProxyDraftState, readonly string[]> = {
   name: ["name"],
-  id: ["id"],
   protocol: [
     "protocol",
     "authentication",
@@ -389,7 +382,7 @@ const DRAFT_TO_ERROR_KEYS: Record<keyof ProxyDraftState, readonly string[]> = {
   trustStore: ["trust_store"],
 };
 
-function visibleProxyErrorFields(draft: ProxyDraftState, isNew: boolean): Set<string> {
+function visibleProxyErrorFields(draft: ProxyDraftState): Set<string> {
   const fields = new Set<string>([
     "name",
     "protocol",
@@ -398,7 +391,6 @@ function visibleProxyErrorFields(draft: ProxyDraftState, isNew: boolean): Set<st
     "reachable_from.edges",
     "authentication",
   ]);
-  if (isNew) fields.add("id");
   if (draft.protocol === "mtls_tunnel") {
     fields.add("authentication.client_certificate");
     fields.add("authentication.client_key_secret");
@@ -703,7 +695,7 @@ export function ProxyForm({
   );
   const savedDraft = useMemo(() => draftFromProxy(copy?.start ?? existing, defaultOpts), [copy?.start, existing, defaultOpts]);
   const [editState, setEditState] = useState<{ base?: ProxyDef; draft: ProxyDraftState } | null>(null);
-  const [idEdited, setIdEdited] = useState(false);
+  const [newId] = useState(generateEntityId);
   const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState("");
@@ -779,7 +771,7 @@ export function ProxyForm({
       setStaleEntity(mapped.staleEntity as StaleEntity<ProxyDef>);
       return;
     }
-    const { fields, bannerMessage } = extractProxyWriteErrors(mapped, visibleProxyErrorFields(draft, isNew));
+    const { fields, bannerMessage } = extractProxyWriteErrors(mapped, visibleProxyErrorFields(draft));
     setFieldErrors(fields);
     setSaveError(bannerMessage);
   }
@@ -796,7 +788,7 @@ export function ProxyForm({
     setFieldErrors({});
     setStaleEntity(null);
 
-    const validated = validateProxyDraft(draft, { existingId: existing?.id, coreRequired });
+    const validated = validateProxyDraft(draft, { id: existing?.id ?? newId, coreRequired });
     const nameProblem = copy && copyNameProblem("proxy", draft.name, copy.proxies);
     if (!validated.body || nameProblem) {
       setFieldErrors(nameProblem ? { ...validated.errors, name: nameProblem } : validated.errors);
@@ -844,30 +836,9 @@ export function ProxyForm({
           placeholder={isNew ? "e.g. Egress proxy" : undefined}
           value={draft.name}
           {...editMark(!isNew && draft.name !== initial.name)}
-          onChange={(e) => {
-            const nextName = e.target.value;
-            patchDraft({
-              name: nextName,
-              ...(isNew && !idEdited ? { id: freeId(idFromName(nextName), copy?.proxies ?? []) } : {}),
-            });
-          }}
+          onChange={(e) => patchDraft({ name: e.target.value })}
         />
       </Field>
-      {isNew && (
-        <Field label="ID" error={fieldErrors.id}>
-          <input
-            aria-label="ID"
-            required
-            spellCheck={false}
-            value={draft.id}
-            placeholder="egress-proxy"
-            onChange={(e) => {
-              setIdEdited(true);
-              patchDraft({ id: e.target.value });
-            }}
-          />
-        </Field>
-      )}
       <Field
         label="Protocol"
         help="Choose how Picket connects to the proxy. HTTPS and mTLS encrypt this connection. An mTLS tunnel also requires a client certificate."
@@ -1065,8 +1036,7 @@ function ProxyReachabilityTest({ proxyId }: Readonly<{ proxyId: string }>) {
 }
 
 function copyOfProxy(source: ProxyDef, proxies: readonly ProxyDef[]): ProxyDef {
-  const name = copyName(source, proxies);
-  return { ...source, name, id: freeId(idFromName(name), proxies) };
+  return { ...source, name: copyName(source, proxies) };
 }
 
 export function LiveProxyInspector({
@@ -1154,9 +1124,6 @@ export function LiveProxyInspector({
         <Identity icon={<Network size={22} />} title={escapeControl(proxy.name || proxy.id)}>
           <span>
             {protocolLabel(proxy.protocol)} · {escapeControl(proxy.address)}
-          </span>
-          <span>
-            · <code>{escapeControl(proxy.id)}</code>
           </span>
         </Identity>
 

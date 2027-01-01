@@ -228,7 +228,7 @@ describe("profile routing dependencies, nested upstream group create, and warnin
 
     fireEvent.click(screen.getByRole("button", { name: "Create profile" }));
     await waitFor(() => expect(createdProfiles).toHaveLength(1));
-    expect(createdProfiles[0]?.upstream_group).toBe("edge-dns");
+    expect(createdProfiles[0]?.upstream_group).toBe(groups.find((g) => g.name === "Edge DNS")?.id);
   });
 
   it("shows independent blocked-reply warnings inline and surfaces Core Outcome.warnings across create redirect and updates (#1311)", async () => {

@@ -6,7 +6,7 @@ import { useReferences, useSecrets, useSqsQueueStatus, useSqsQueueStatuses } fro
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
 import { useProviderStatuses } from "@/api/queries/lists";
 import type { Alert, FeedProviderDef, ProviderStatus, ProxyDef, QueueStatus, SecretView, SqsQueueDef } from "@/api/types";
-import { idFromName, isSlug } from "@/lib/ids";
+import { generateEntityId } from "@/lib/ids";
 import { merge3Together } from "@/lib/merge";
 import { secretNameOf, secretReference } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
@@ -187,7 +187,6 @@ export function LiveQueuesPage({
 
 interface QueueDraft {
   name: string;
-  id: string;
   queueUrl: string;
   accessMode: "plain" | "secret";
   accessKeyPlain: string;
@@ -200,7 +199,6 @@ function draftFromQueue(q?: SqsQueueDef): QueueDraft {
   const accessRef = secretNameOf(q?.access_key_id);
   return {
     name: q?.name ?? "",
-    id: q?.id ?? "",
     queueUrl: q?.queue_url ?? "",
     accessMode: accessRef ? "secret" : "plain",
     accessKeyPlain: accessRef ? "" : (q?.access_key_id ?? ""),
@@ -263,16 +261,12 @@ function validateQueueProxy(
 
 function buildQueueDef(
   draft: QueueDraft,
-  existing: SqsQueueDef | undefined,
+  id: string,
   deps: QueueDependencyContext,
 ): { body?: SqsQueueDef; fieldErrors?: Record<string, string>; error?: string } {
-  const id = (existing?.id ?? draft.id).trim();
   const name = draft.name.trim();
   const queueUrl = draft.queueUrl.trim();
   if (!name) return { error: "Enter a queue name." };
-  if (!existing && !isSlug(id)) {
-    return { error: "Queue ID must start with a lowercase letter or digit and use only a–z, 0–9, - or _." };
-  }
   const urlMatch = SQS_URL_RE.exec(queueUrl);
   if (!urlMatch?.[1] || urlMatch[1].length > 80) {
     const msg = "Use a queue URL like https://sqs.eu-west-1.amazonaws.com/123456789012/lists.";
@@ -435,7 +429,7 @@ export function QueueForm({
   const isNew = !existing;
   const savedDraft = useMemo(() => draftFromQueue(existing), [existing]);
   const [editState, setEditState] = useState<QueueEditState>(EMPTY_QUEUE_EDIT);
-  const [idEdited, setIdEdited] = useState(false);
+  const [newId] = useState(generateEntityId);
   const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState("");
@@ -500,7 +494,7 @@ export function QueueForm({
     setFieldErrors({});
     setStaleEntity(null);
 
-    const built = buildQueueDef(draft, existing, {
+    const built = buildQueueDef(draft, existing?.id ?? newId, {
       proxiesConfirmed,
       proxies,
       secretsConfirmed,
@@ -568,30 +562,9 @@ export function QueueForm({
           required
           value={draft.name}
           {...editMark(!isNew && draft.name !== initial.name)}
-          onChange={(e) => {
-            const nextName = e.target.value;
-            patchDraft({
-              name: nextName,
-              ...(isNew && !idEdited ? { id: idFromName(nextName) } : {}),
-            });
-          }}
+          onChange={(e) => patchDraft({ name: e.target.value })}
         />
       </Field>
-      {isNew && (
-        <Field label="ID">
-          <input
-            aria-label="ID"
-            required
-            spellCheck={false}
-            value={draft.id}
-            placeholder="partner-events"
-            onChange={(e) => {
-              setIdEdited(true);
-              patchDraft({ id: e.target.value });
-            }}
-          />
-        </Field>
-      )}
       <Field
         label="Queue URL"
         help="Amazon SQS queue URL (https://sqs.<region>.amazonaws.com/<12-digit-account>/<queue>)."
@@ -955,9 +928,6 @@ export function LiveQueueInspector({
               {activity.badgeLabel}
             </State>
           )}
-          <span>
-            · <code>{escapeControl(queue.id)}</code>
-          </span>
           {statusQuery.isError && status && <State tone="amber">Refresh failed</State>}
         </Identity>
 
