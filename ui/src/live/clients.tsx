@@ -1517,6 +1517,22 @@ function buildNetworkInheritanceContext(opts: {
   };
 }
 
+/** A network without a profile isn't redirected to Picket, so what its devices get there is up to the firewall. */
+function UnansweredNote({ network, named }: Readonly<{ network: ReactNode; named: boolean }>) {
+  const encryptedOff = useEncryptedDnsOff();
+  const namedWorks = named && !encryptedOff;
+  return (
+    <Note severity="warning" title={namedWorks ? "Picket doesn’t answer this device’s ordinary DNS" : "Picket doesn’t answer this device"}>
+      <p>
+        {network} has no active profile, so Picket doesn’t filter its DNS. If the firewall blocks other DNS servers there,
+        the device has no {namedWorks ? "ordinary DNS" : "DNS at all"}. Choose a profile for the network, or one for this
+        device here.
+      </p>
+      {namedWorks && <p>Encrypted DNS that names one of its profiles still works.</p>}
+    </Note>
+  );
+}
+
 function ClientSettingsTab({
   client,
   rename,
@@ -1540,6 +1556,7 @@ function ClientSettingsTab({
   inventoryRefreshing,
   edgeOnline,
   networkContext,
+  unansweredNote,
   settingsLoading,
 }: Readonly<{
   client: UnifiClientView;
@@ -1564,6 +1581,7 @@ function ClientSettingsTab({
   inventoryRefreshing: boolean;
   edgeOnline: boolean | undefined;
   networkContext: ClientNetworkInheritanceContext | undefined;
+  unansweredNote: ReactNode;
   settingsLoading: boolean;
 }>) {
   return (
@@ -1591,6 +1609,7 @@ function ClientSettingsTab({
         inventoryRefreshing={inventoryRefreshing}
         edgeOnline={edgeOnline}
         networkContext={networkContext}
+        note={unansweredNote}
       />
     </div>
   );
@@ -1995,6 +2014,22 @@ export function LiveClientInspector({
                 inventoryRefreshing={clientsQuery.isFetching || statusQuery.isFetching}
                 edgeOnline={edgeOnline}
                 networkContext={networkContext}
+                unansweredNote={
+                  effective.ordinaryRefusal === "network_unassigned" && (
+                    <UnansweredNote
+                      network={
+                        row.networkId ? (
+                          <a className="text-link" {...go.link("networks", encodeNetworkKey(row.edge, row.networkId))}>
+                            {escapeControl(network?.name || row.networkId)}
+                          </a>
+                        ) : (
+                          "Its network"
+                        )
+                      }
+                      named={effective.namedOnly}
+                    />
+                  )
+                }
                 settingsLoading={clientSettingsLoading}
               />
             ),
