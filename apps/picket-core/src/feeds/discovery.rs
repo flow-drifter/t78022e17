@@ -650,35 +650,50 @@ pub(super) mod tests {
         (dir, headless)
     }
 
-    pub(in crate::feeds) async fn hold_writer(
-        state: &SharedState,
-    ) -> (
-        std::sync::mpsc::Sender<()>,
-        impl std::future::Future<Output = anyhow::Result<()>>,
-    ) {
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let barrier = state
-            .db
-            .enqueue_write(move |_| {
-                entered_tx.send(()).unwrap();
-                release_rx.recv().unwrap_or_default();
-                Ok::<_, anyhow::Error>(())
-            })
-            .await
-            .unwrap();
-        entered_rx.await.unwrap();
-        (release_tx, barrier)
-    }
-
-    pub(in crate::feeds) async fn wait_pending(state: &SharedState, want: usize) {
+    /// Waits until `want` writes wait for the writer, which a test holds. Any write counts, one of Core's own
+    /// tasks too: it is no proof that a certain one waits.
+    pub(in crate::feeds) async fn queued(state: &SharedState, want: usize) {
         tokio::time::timeout(Duration::from_secs(5), async {
             while state.db.pending_writes() < want {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
-        .expect("expected writes to queue behind the writer barrier");
+        .expect("writes to queue behind the writer");
+    }
+
+    /// A configuration change that has begun on the writer and waits there.
+    pub(in crate::feeds) struct Begun {
+        release: std::sync::mpsc::Sender<()>,
+        change: tokio::task::JoinHandle<crate::error::CoreResult<Option<crate::config::Outcome>>>,
+    }
+
+    /// Begins the change `op` and holds it on the writer: one asked for now comes after it.
+    pub(in crate::feeds) async fn begin(state: &SharedState, kind: EntityKind, op: Op) -> Begun {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let state = state.clone();
+        let change = tokio::spawn(async move {
+            state
+                .config
+                .apply_if(kind, Actor::ui(None), Default::default(), move |_| {
+                    entered_tx.send(()).unwrap();
+                    released.recv().unwrap_or_default();
+                    Ok(Some(op))
+                })
+                .await
+        });
+        entered_rx.await.unwrap();
+        Begun { release, change }
+    }
+
+    impl Begun {
+        /// Lets the change go on once another write waits behind it, and waits for its end.
+        pub(in crate::feeds) async fn finish(self, state: &SharedState) {
+            queued(state, 1).await;
+            self.release.send(()).unwrap();
+            self.change.await.unwrap().unwrap();
+        }
     }
 
     pub(in crate::feeds) async fn config_revision(state: &SharedState) -> i64 {
@@ -704,25 +719,17 @@ pub(super) mod tests {
         });
         let edited_body = serde_json::to_value(&edited).unwrap();
 
-        let (release, barrier) = hold_writer(&state).await;
+        let first = begin(
+            &state,
+            EntityKind::Bundle,
+            Op::Update("block-common".into(), edited_body),
+        )
+        .await;
 
-        let s1 = state.clone();
-        let op_edit = tokio::spawn(async move {
-            s1.config
-                .apply(
-                    EntityKind::Bundle,
-                    Op::Update("block-common".into(), edited_body),
-                    Actor::ui(None),
-                    None,
-                )
-                .await
-        });
-        wait_pending(&state, 1).await;
-
-        let s2 = state.clone();
+        let s = state.clone();
         let add = tokio::spawn(async move {
             review_one(
-                &s2,
+                &s,
                 "prov",
                 "prov",
                 &ReviewAction::AddToBundle {
@@ -732,11 +739,7 @@ pub(super) mod tests {
             )
             .await
         });
-        wait_pending(&state, 2).await;
-
-        release.send(()).unwrap();
-        barrier.await.unwrap();
-        op_edit.await.unwrap().unwrap();
+        first.finish(&state).await;
         add.await.unwrap().unwrap();
 
         let bundle = state.config.model().await.unwrap().bundles["block-common"].clone();
@@ -777,25 +780,17 @@ pub(super) mod tests {
         let edited_body = serde_json::to_value(&edited).unwrap();
         let rev_before = config_revision(&state).await;
 
-        let (release, barrier) = hold_writer(&state).await;
+        let first = begin(
+            &state,
+            EntityKind::Bundle,
+            Op::Update("block-common".into(), edited_body),
+        )
+        .await;
 
-        let s1 = state.clone();
-        let op_edit = tokio::spawn(async move {
-            s1.config
-                .apply(
-                    EntityKind::Bundle,
-                    Op::Update("block-common".into(), edited_body),
-                    Actor::ui(None),
-                    None,
-                )
-                .await
-        });
-        wait_pending(&state, 1).await;
-
-        let s2 = state.clone();
+        let s = state.clone();
         let add = tokio::spawn(async move {
             review_one(
-                &s2,
+                &s,
                 "prov",
                 "prov",
                 &ReviewAction::AddToBundle {
@@ -805,11 +800,7 @@ pub(super) mod tests {
             )
             .await
         });
-        wait_pending(&state, 2).await;
-
-        release.send(()).unwrap();
-        barrier.await.unwrap();
-        op_edit.await.unwrap().unwrap();
+        first.finish(&state).await;
         add.await.unwrap().unwrap();
 
         assert_eq!(
@@ -844,25 +835,12 @@ pub(super) mod tests {
             .await
             .unwrap();
 
-        let (release, barrier) = hold_writer(&state).await;
+        let first = begin(&state, EntityKind::Bundle, Op::Delete("temp-block".into())).await;
 
-        let s1 = state.clone();
-        let delete = tokio::spawn(async move {
-            s1.config
-                .apply(
-                    EntityKind::Bundle,
-                    Op::Delete("temp-block".into()),
-                    Actor::ui(None),
-                    None,
-                )
-                .await
-        });
-        wait_pending(&state, 1).await;
-
-        let s2 = state.clone();
+        let s = state.clone();
         let add = tokio::spawn(async move {
             review_one(
-                &s2,
+                &s,
                 "prov",
                 "prov",
                 &ReviewAction::AddToBundle {
@@ -872,11 +850,7 @@ pub(super) mod tests {
             )
             .await
         });
-        wait_pending(&state, 2).await;
-
-        release.send(()).unwrap();
-        barrier.await.unwrap();
-        delete.await.unwrap().unwrap();
+        first.finish(&state).await;
         let err = add.await.unwrap().unwrap_err();
         assert_eq!(err.code, "not_found");
         assert!(
@@ -895,20 +869,12 @@ pub(super) mod tests {
         let (_dir, headless) = headless_state().await;
         let state = headless.state().clone();
 
-        let (release, barrier) = hold_writer(&state).await;
+        let first = begin(&state, EntityKind::Feed, Op::Delete("prov".into())).await;
 
-        let s1 = state.clone();
-        let delete = tokio::spawn(async move {
-            s1.config
-                .apply(EntityKind::Feed, Op::Delete("prov".into()), Actor::ui(None), None)
-                .await
-        });
-        wait_pending(&state, 1).await;
-
-        let s2 = state.clone();
+        let s = state.clone();
         let add = tokio::spawn(async move {
             review_one(
-                &s2,
+                &s,
                 "prov",
                 "prov",
                 &ReviewAction::AddToBundle {
@@ -918,11 +884,7 @@ pub(super) mod tests {
             )
             .await
         });
-        wait_pending(&state, 2).await;
-
-        release.send(()).unwrap();
-        barrier.await.unwrap();
-        delete.await.unwrap().unwrap();
+        first.finish(&state).await;
         let err = add.await.unwrap().unwrap_err();
         assert_eq!(err.code, "not_found");
         assert!(

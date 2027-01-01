@@ -385,6 +385,105 @@ async fn sqs_payload_delivery_attributes_failure_backoff_restart_and_full_check_
     assert!(q.lock().unwrap().bad_auth.is_empty());
 }
 
+/// Two feeds that get a new run with each check, both busy when a check comes: each gets the check it
+/// missed, and the checks end, though each finds the other feed busy.
+async fn both_feeds_catch_up(messages: bool) {
+    use picket_core::scheduler::Priority;
+    let (srv, q, _) = servers().await;
+    let time = picket_core::clock::ManualTime::new();
+    let shared = Arc::new(SqsPayloadTestState::default());
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        payload_opts(&srv, &time, Arc::clone(&shared)),
+    )
+    .await;
+    q.lock().unwrap().db = Some(c.dir.path().join("core.db"));
+    secrets(&c).await;
+    save_config(&c, Method::POST, "/sqs-queues", &queue("q", QUEUE)).await;
+    save_config(
+        &c,
+        Method::POST,
+        "/feed-providers",
+        &json!({
+            "id": "p", "name": "Payload Provider", "module": "sqs_payload_test", "config": {},
+            "files": [
+                {"match": "group-a.txt", "feed": {"format": "plain"}},
+                {"match": "group-b.txt", "feed": {"format": "plain"}}
+            ],
+            "trigger": {"kind": "sqs", "queue": "q", "match": [], "backstop": "1h", "min_interval": "0s"}
+        }),
+    )
+    .await;
+    reloaded(&c).await;
+    let checks = || shared.seen.lock().unwrap().len();
+    wait_until("the first check", || async { checks() == 1 && provider_idle(&c) }).await;
+
+    // The runs of the next check wait, so the one after it finds both feeds busy.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let g = gate.clone();
+    c.state
+        .scheduler
+        .heavy
+        .submit_fn("test", "block", Priority::P0, move || async move {
+            g.notified().await;
+            Ok(())
+        });
+    wait_until("the blocking job", || async {
+        c.state.scheduler.heavy.stats().running.as_deref() == Some("test:block")
+    })
+    .await;
+    let feeds = ["p-group-a", "p-group-b"];
+    check_provider(&c, "p").await;
+    wait_until("both feeds busy", || async {
+        !c.state.feeds.is_checking("p") && feeds.iter().all(|f| c.state.feeds.is_busy(f))
+    })
+    .await;
+    if messages {
+        // Both at once: no more are received while a check is wanted for the first.
+        let mut q = q.lock().unwrap();
+        q.push_body("m1", r#"{"group":"group-a"}"#);
+        q.push_body("m2", r#"{"group":"group-b"}"#);
+    } else {
+        check_provider(&c, "p").await;
+    }
+    let pending = if messages { 2 } else { 0 };
+    wait_until("the check that leaves both out", || async {
+        !c.state.feeds.is_checking("p")
+            && feeds.iter().all(|f| c.state.feeds.owed(f).is_some())
+            && pending_payload_count(&c, "p").await == pending
+    })
+    .await;
+    let last: i64 = q_i64(&c, "SELECT max(id) FROM feed_provider_checks").await;
+    let before = checks();
+    gate.notify_one();
+    for feed in feeds {
+        let sql = format!(
+            "SELECT count(*) FROM feed_checks WHERE feed_id = '{feed}' AND provider_check_id > {last}"
+        );
+        wait_until("the check the feed missed", || async {
+            q_i64(&c, &sql).await > 0
+        })
+        .await;
+    }
+    wait_until("the end of the checks", || async {
+        assert!(checks() < before + 20, "the checks go on and on");
+        provider_idle(&c)
+            && feeds.iter().all(|f| c.state.feeds.owed(f).is_none())
+            && pending_payload_count(&c, "p").await == 0
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn busy_feeds_catch_up_on_a_check() {
+    both_feeds_catch_up(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn busy_feeds_catch_up_on_messages() {
+    both_feeds_catch_up(true).await;
+}
+
 /// The module did its part, but the disk has no room for the list by then: the messages stay for the retry.
 #[tokio::test(flavor = "multi_thread")]
 async fn messages_stay_while_their_list_cannot_be_stored() {

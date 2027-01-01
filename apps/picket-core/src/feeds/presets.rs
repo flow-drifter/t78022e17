@@ -1535,7 +1535,7 @@ mod tests {
         }
     }
 
-    use super::super::discovery::tests::{config_revision, hold_writer, wait_pending};
+    use super::super::discovery::tests::{begin, config_revision, queued};
 
     async fn headless_state() -> (tempfile::TempDir, crate::run::Headless) {
         let dir = tempfile::tempdir().unwrap();
@@ -1592,26 +1592,18 @@ mod tests {
         });
         let edited_body = serde_json::to_value(&edited).unwrap();
 
-        let (release, barrier) = hold_writer(&state).await;
+        let first = begin(
+            &state,
+            EntityKind::Bundle,
+            Op::Update("block-common".into(), edited_body),
+        )
+        .await;
 
-        let s1 = state.clone();
-        let op_edit = tokio::spawn(async move {
-            s1.config
-                .apply(
-                    EntityKind::Bundle,
-                    Op::Update("block-common".into(), edited_body),
-                    Actor::ui(None),
-                    None,
-                )
-                .await
-        });
-        wait_pending(&state, 1).await;
-
-        let s2 = state.clone();
+        let s = state.clone();
         let preset_add = tokio::spawn(async move {
             let p = get("private-ipv4").unwrap();
             bundle_feeds(
-                &s2,
+                &s,
                 p,
                 Installed {
                     feeds: vec!["private-ipv4".into()],
@@ -1621,11 +1613,7 @@ mod tests {
             )
             .await
         });
-        wait_pending(&state, 2).await;
-
-        release.send(()).unwrap();
-        barrier.await.unwrap();
-        op_edit.await.unwrap().unwrap();
+        first.finish(&state).await;
         let installed = preset_add.await.unwrap().unwrap();
 
         assert!(installed.bundle_added);
@@ -1654,26 +1642,18 @@ mod tests {
         let edited_body = serde_json::to_value(&edited).unwrap();
         let rev_before = config_revision(&state).await;
 
-        let (release, barrier) = hold_writer(&state).await;
+        let first = begin(
+            &state,
+            EntityKind::Bundle,
+            Op::Update("block-common".into(), edited_body),
+        )
+        .await;
 
-        let s1 = state.clone();
-        let op_edit = tokio::spawn(async move {
-            s1.config
-                .apply(
-                    EntityKind::Bundle,
-                    Op::Update("block-common".into(), edited_body),
-                    Actor::ui(None),
-                    None,
-                )
-                .await
-        });
-        wait_pending(&state, 1).await;
-
-        let s2 = state.clone();
+        let s = state.clone();
         let preset_add = tokio::spawn(async move {
             let p = get("private-ipv4").unwrap();
             bundle_feeds(
-                &s2,
+                &s,
                 p,
                 Installed {
                     feeds: vec!["private-ipv4".into()],
@@ -1683,11 +1663,7 @@ mod tests {
             )
             .await
         });
-        wait_pending(&state, 2).await;
-
-        release.send(()).unwrap();
-        barrier.await.unwrap();
-        op_edit.await.unwrap().unwrap();
+        first.finish(&state).await;
         let installed = preset_add.await.unwrap().unwrap();
 
         assert!(!installed.bundle_added);
@@ -1707,7 +1683,11 @@ mod tests {
         let (_dir, headless) = headless_state().await;
         let state = headless.state().clone();
 
-        let (release, barrier) = hold_writer(&state).await;
+        let writer = state.db.pause_writer();
+        // The pause itself has left the queue.
+        while state.db.pending_writes() > 0 {
+            tokio::task::yield_now().await;
+        }
 
         let s1 = state.clone();
         let v4 = tokio::spawn(async move {
@@ -1722,12 +1702,11 @@ mod tests {
             )
             .await
         });
-        wait_pending(&state, 1).await;
 
-        let s2 = state.clone();
+        let s = state.clone();
         let v6 = tokio::spawn(async move {
             bundle_feeds(
-                &s2,
+                &s,
                 get("private-ipv6").unwrap(),
                 Installed {
                     feeds: vec!["private-ipv6".into()],
@@ -1737,20 +1716,25 @@ mod tests {
             )
             .await
         });
-        wait_pending(&state, 2).await;
-
-        release.send(()).unwrap();
-        barrier.await.unwrap();
+        queued(&state, 2).await;
+        drop(writer);
         let r4 = v4.await.unwrap().unwrap();
         let r6 = v6.await.unwrap().unwrap();
 
         assert!(r4.bundle_added);
         assert!(r6.bundle_added);
         let bundle = state.config.model().await.unwrap().bundles["block-common"].clone();
-        let feed_ids: Vec<&str> = bundle.feeds.iter().map(|f| f.feed.as_str()).collect();
+        // Either may come first.
+        let feed_ids: std::collections::BTreeSet<&str> =
+            bundle.feeds.iter().map(|f| f.feed.as_str()).collect();
         assert_eq!(
             feed_ids,
-            vec!["manual-block", "picket--block", "private-ipv4", "private-ipv6"]
+            std::collections::BTreeSet::from([
+                "manual-block",
+                "picket--block",
+                "private-ipv4",
+                "private-ipv6"
+            ])
         );
     }
 
@@ -1775,27 +1759,14 @@ mod tests {
             .await
             .unwrap();
 
-        let (release, barrier) = hold_writer(&state).await;
+        let first = begin(&state, EntityKind::Bundle, Op::Delete("temp-block".into())).await;
 
-        let s1 = state.clone();
-        let delete = tokio::spawn(async move {
-            s1.config
-                .apply(
-                    EntityKind::Bundle,
-                    Op::Delete("temp-block".into()),
-                    Actor::ui(None),
-                    None,
-                )
-                .await
-        });
-        wait_pending(&state, 1).await;
-
-        let s2 = state.clone();
+        let s = state.clone();
         let preset_add = tokio::spawn(async move {
             let mut p = get("private-ipv4").unwrap().clone();
             p.bundle = Some("temp-block".into());
             bundle_feeds(
-                &s2,
+                &s,
                 &p,
                 Installed {
                     feeds: vec!["private-ipv4".into()],
@@ -1805,11 +1776,7 @@ mod tests {
             )
             .await
         });
-        wait_pending(&state, 2).await;
-
-        release.send(()).unwrap();
-        barrier.await.unwrap();
-        delete.await.unwrap().unwrap();
+        first.finish(&state).await;
         let installed = preset_add.await.unwrap().unwrap();
 
         assert!(!installed.bundle_added);
