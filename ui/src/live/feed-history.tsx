@@ -86,12 +86,16 @@ function policyOptionLabel(option: string): string {
     .join(", ");
 }
 
+/** Whether a check of the content stopped the run, or something else ended it. */
+const gateTerm = (run: RunRow) => (run.gate_kind === "outcome" ? "Outcome" : "Gate");
+
 export function resolutionSummary(res: Resolution): ReactNode {
   const byMap: Record<string, string> = {
     check: "a confirming check",
     download: "a newer download",
     admin: "an administrator",
     settings_changed: "a settings change",
+    replay: "a new reading of the file",
   };
   const by = byMap[res.by] ?? escapeControl(res.by);
   const when = timestamp(res.at);
@@ -783,7 +787,7 @@ function runMetaRows(run: RunRow): FactRow[] {
     { label: "Status", value: <State tone={runStatusTone(statusKey)}>{statusLabel}</State> },
     { label: "Kind", value: kindLabel },
   ];
-  if (gLabel) rows.push({ label: run.gate_kind === "outcome" ? "Outcome" : "Gate", value: gLabel });
+  if (gLabel) rows.push({ label: gateTerm(run), value: gLabel });
   if (run.source_run) rows.push({ label: "Applied from run", value: `#${run.source_run}` });
   if (run.resolution) rows.push({ label: "Resolution", value: resolutionSummary(run.resolution) });
   if (run.updated_at) rows.push({ label: "Source updated", value: timestamp(run.updated_at) });
@@ -982,7 +986,7 @@ export function FeedHistoryTab({
                     </div>
                     <div className="under">
                       {runCountsLine(row)}
-                      {gLabel ? ` · Gate: ${gLabel}` : ""}
+                      {gLabel ? ` · ${gateTerm(row)}: ${gLabel}` : ""}
                     </div>
                     {row.error && <div className="under">{escapeControl(row.error)}</div>}
                     {expanded && (
