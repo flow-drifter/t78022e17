@@ -12,7 +12,7 @@ use picket_lookup::plugin::{ConfigDescription, ModuleDescription, Plugin, Runner
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
-use super::switch::{By, Changed, Named, Said, Setting, journal, refused, settings};
+use super::switch::{By, Changed, Named, Said, its_own, journal, refused, settings};
 use crate::config::model::{LookupProviderDef, Model};
 use crate::config::{Actor, EntityKind, live, validate};
 use crate::error::{CoreError, CoreResult};
@@ -176,8 +176,7 @@ pub async fn plan(
                 });
             }
             Err(reason) => {
-                let kept = settings(&p.config, &next);
-                plan.edited.push(with_its_own(&new_one, &new, p, &kept).await);
+                plan.edited.push(with_its_own(&new_one, &new, p, &next).await);
                 plan.kept.push(Said {
                     provider: named(p),
                     reason,
@@ -189,44 +188,24 @@ pub async fn plan(
     Ok(plan)
 }
 
-/// `p` with the values that it keeps set by itself. Otherwise its next save would take the defaults that the build
-/// refuses, whatever it changes. A setting that it doesn't have is null then, but for one that the build doesn't
-/// take that way.
+/// `p` with the values that it runs with set by itself where the build's defaults, in `next`, are others, as
+/// [`its_own`] says.
 async fn with_its_own(
     plugin: &Plugin,
     modules: &Catalogues,
     p: &LookupProviderDef,
-    kept: &[Setting],
+    next: &Value,
 ) -> LookupProviderDef {
-    let has = |key: &str| p.config.get(key).is_some();
-    let missing: Vec<&str> = kept.iter().map(|s| &*s.key).filter(|k| !has(k)).collect();
-    let with = |nulls: &[&str]| {
-        let mut stored = live::stored_of(p);
-        if let Some(stored) = stored.as_object_mut() {
-            let config = stored.entry("config").or_insert_with(|| json!({}));
-            for setting in kept {
-                if has(&setting.key) || nulls.contains(&&*setting.key) {
-                    config[&setting.key] = setting.old.clone();
-                }
-            }
-        }
-        LookupProviderDef {
-            stored: Some(stored),
-            ..p.clone()
-        }
-    };
-    let all_but = |out: &&str| missing.iter().copied().filter(|k| k != out).collect::<Vec<_>>();
-    // Each is a question to the build: one, and one more for each setting that is missing beside another.
-    let others = missing.iter().map(all_but).filter(|nulls| !nulls.is_empty());
-    for nulls in std::iter::once(missing.clone()).chain(others) {
-        let next = with(&nulls);
-        if let Ok(resolved) = live::resolve_definition(modules, &next)
+    let mut edited = p.clone();
+    for stored in its_own(&p.config, live::stored_of(p), next) {
+        edited.stored = Some(stored);
+        if let Ok(resolved) = live::resolve_definition(modules, &edited)
             && answer(plugin, &resolved.config).await.is_ok()
         {
-            return next;
+            break;
         }
     }
-    with(&[])
+    edited
 }
 
 /// Puts the build behind `runner` in the place of what runs the module now.
