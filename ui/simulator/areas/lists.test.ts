@@ -47,6 +47,29 @@ test("a new installation has the system's lists only, and nothing has run in an 
   expect(runs.some((r) => down.core.wasDown(Date.parse(r.downloaded_at ?? "")))).toBe(false);
 });
 
+test("the records of an ignore list say whether they ignore anything", async () => {
+  const { ask, clock, get } = testCore();
+  const ignores = async (feed: string) => (await get<Page<Schemas["EntryView"]>>(`/feeds/${feed}/entries`)).body.items.map((e) => e.ignores);
+  await ask("PUT", `/feeds/${FEED.manualIgnore}/file`, "||cdn.example^\n198.51.100.0/24\n@@||shop.example^\n||ads.example^$client=192.0.2.7\n");
+  clock.advance(WAIT);
+  expect(await ignores(FEED.manualIgnore)).toEqual([true, true, false, false]);
+  expect(new Set(await ignores(FEED.threats))).toEqual(new Set([null]));
+});
+
+test("an ignore bundle takes out the rules for the same name, whatever the form of its own", async () => {
+  const { core, clock, ask } = testCore();
+  const listed = LISTED.find((l) => l.does === "block" && l.bundle === BUNDLE.block && core.config.feeds.get(l.feed)?.provider && l.rule === `||${l.name}^`);
+  const ignoring = async (rule: string) => {
+    await ask("PUT", `/feeds/${FEED.manualIgnore}/file`, rule + "\n");
+    clock.advance(WAIT);
+    return core.areas.lists.decide(PROFILE.default, listed?.name ?? "") === undefined;
+  };
+  expect(listed).toBeDefined();
+  expect(await ignoring("||other.example^")).toBe(false);
+  expect(await ignoring(`||${listed?.name}^$client=192.0.2.7`)).toBe(false);
+  for (const rule of [`||${listed?.name}^`, `||${listed?.name}^$important`, `0.0.0.0 ${listed?.name}`]) expect(await ignoring(rule), rule).toBe(true);
+});
+
 test("the rules that the samples name are in their feeds, and decide their names", async () => {
   const { core, get } = testCore();
   for (const { name, does, feed, bundle, rule, line } of LISTED) {

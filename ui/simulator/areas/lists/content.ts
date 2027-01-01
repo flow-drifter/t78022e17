@@ -1,7 +1,7 @@
 // What a feed holds: the rules of a text, or those of a long downloaded list. Such a list is some written lines and, for
 // all others, a rule made from the number of its line, so that a list of 600,000 rules is no larger than one of ten.
 import type { FeedDef } from "../../../src/api/types";
-import { holds, isAddress, parseText, rulesOfLine, ruleTarget, type Format, type Parsed, type Rule, type RuleType, type Totals } from "./rules";
+import { blockedTarget, holds, isAddress, parseText, rulesOfLine, ruleTarget, type Format, type Parsed, type Rule, type RuleType, type Totals } from "./rules";
 import type { Schemas } from "../../routes";
 
 export interface LongList {
@@ -148,6 +148,11 @@ export class Content {
     const line = Number(MADE_NAME.exec(name)?.[2] ?? 0);
     const made = line && !this.#written.has(line) ? this.#made(line) : undefined;
     return made?.target === name ? [made] : [];
+  }
+
+  /** Whether an ignore bundle with this feed takes out the rules for a name, address or range. One with conditions doesn't. */
+  ignores(target: string): boolean {
+    return [...(this.#targets.get(target) ?? []), ...this.#madeFor(target)].some((r) => !r.conditional && blockedTarget(r) === target);
   }
 
   /** The block rules written for a name, address or range. */

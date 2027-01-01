@@ -250,6 +250,13 @@ export function breadth(r: Rule): "broad" | "public_suffix" | "private_suffix" |
   return r.target.includes(".") ? undefined : "broad";
 }
 
+/**
+ * What a block is written for, whatever its form and options: the rules that an ignore bundle takes out are those for
+ * exactly the same name, address or range. None for a pattern.
+ */
+export const blockedTarget = (r: Rule) =>
+  (r.effect === "block" && ["dns_exact", "dns_subdomains", "ip_literal", "ip_range"].includes(r.kind) ? r.target : undefined);
+
 /** The name, address or range that a whole rule is written for; null for a wildcard, a pattern or a rule with conditions. */
 export function ruleTarget(text: string): string | null {
   const { rule } = splitRule(text);
