@@ -22,6 +22,15 @@ use crate::web::openapi::{Components, Op, Routes};
 use crate::web::protect::PeerAddr;
 use crate::web::session::Authenticated;
 
+/// A provider that uses a plugin.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct PluginProvider {
+    #[serde(flatten)]
+    pub provider: Named,
+    /// Only a feed provider can be disabled.
+    pub enabled: bool,
+}
+
 /// A plugin.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct PluginView {
@@ -45,7 +54,7 @@ pub struct PluginView {
     pub off: bool,
     /// Its program was removed. It is listed while a provider names the module.
     pub removed: bool,
-    pub providers: Vec<Named>,
+    pub providers: Vec<PluginProvider>,
     /// Of a lookup plugin, whose process stays while it is used. Null for a download plugin, which is started for
     /// each check.
     pub process: Option<ProcessView>,
@@ -84,14 +93,24 @@ async fn list(State(s): State<SharedState>) -> ApiResult<Json<PluginList>> {
                     let of_module = model.feed_providers.values().filter(|p| p.module == r.module);
                     (
                         modules.downloads.waiting(&r.module),
-                        of_module.map(Named::of).collect(),
+                        of_module
+                            .map(|p| PluginProvider {
+                                provider: Named::of(p),
+                                enabled: p.enabled,
+                            })
+                            .collect(),
                     )
                 }
                 Kind::Lookup => {
                     let of_module = model.lookup_providers.values().filter(|p| p.module == r.module);
                     (
                         modules.lookups.waiting(&r.module),
-                        of_module.map(super::lookup::named).collect(),
+                        of_module
+                            .map(|p| PluginProvider {
+                                provider: super::lookup::named(p),
+                                enabled: true,
+                            })
+                            .collect(),
                     )
                 }
             };

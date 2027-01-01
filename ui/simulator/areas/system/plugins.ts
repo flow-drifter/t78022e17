@@ -16,6 +16,9 @@ type Summary = Schemas["Summary"];
 const MIB = 1 << 20;
 const MAX_SIZE = 200 * MIB;
 
+/** A provider as an answer names it. */
+const called = ({ id, name }: { id?: string; name?: string }): Named => ({ id: id ?? "", name: name ?? id ?? "" });
+
 /** The settings of a download plugin, with a control of each kind. */
 const downloadSchema = (maxAge: number) => ({
   type: "object",
@@ -106,7 +109,11 @@ export class Plugins {
 
   list(): View[] {
     return this.#stored
-      .map((p) => ({ ...p, providers: this.providersOf(p.module) }))
+      .map((p) => ({
+        ...p,
+        // Only a feed provider can be disabled.
+        providers: this.#using(p.module).map((used) => ({ ...called(used), enabled: !("enabled" in used) || used.enabled !== false })),
+      }))
       .filter((p) => !p.removed || p.providers.length > 0)
       .sort((a, b) => a.module.localeCompare(b.module));
   }
@@ -127,7 +134,7 @@ export class Plugins {
   }
 
   providersOf(module: string): Named[] {
-    return this.#using(module).map(({ id, name }) => ({ id: id ?? "", name: name ?? id ?? "" }));
+    return this.#using(module).map(called);
   }
 
   begin(size: number): Schemas["UploadPermit"] {
@@ -235,8 +242,8 @@ export class Plugins {
   }
 
   lookOn(module: string): Schemas["SwitchOn"] {
-    const { file_name, version, providers } = found(this.get(module), "plugin");
-    return { build: file_name, version, providers, changed: [], moved: [], kept: [], refused: [] };
+    const { file_name, version } = found(this.get(module), "plugin");
+    return { build: file_name, version, providers: this.providersOf(module), changed: [], moved: [], kept: [], refused: [] };
   }
 
   switchOn(module: string, build: string) {

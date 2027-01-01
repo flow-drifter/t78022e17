@@ -18,7 +18,7 @@ const plugin = (more: Partial<PluginView> = {}): PluginView => ({
   size: 9_437_184,
   uploaded_at: "2026-12-30T10:00:00Z",
   waiting: null, off: false, removed: false, built_in: null, set_aside: false,
-  providers: [{ id: "threats", name: "Example threats" }],
+  providers: [{ id: "threats", name: "Example threats", enabled: true }],
   ...more,
 });
 
@@ -96,6 +96,14 @@ describe("the page Plugins", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     expect(await screen.findByText("example_list-1.4.0")).toBeInTheDocument();
     expect(screen.getByText("9.0 MiB")).toBeInTheDocument();
+  });
+
+  it("marks a disabled provider on the plugin's page, and not in the list", async () => {
+    setUp({ items: [plugin({ providers: [{ id: "threats", name: "Example threats", enabled: false }, { id: "ads", name: "Example ads", enabled: true }] })] });
+    renderLive("/plugins/example_list");
+    expect(await screen.findByRole("link", { name: /^Example threats ?Disabled$/ })).toHaveAttribute("href", "/feed-providers/threats");
+    expect(screen.getByRole("link", { name: "Example ads" })).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: /example_list/ })).not.toHaveTextContent("Disabled");
   });
 
   it("charts what a plugin used, with its limit", async () => {
@@ -700,9 +708,9 @@ describe("removing a plugin", () => {
 
   it("names the providers that will wait, and tells Core which ones the person saw", async () => {
     const providers = [
-      { id: "a", name: "First" },
-      { id: "b", name: "Second" },
-      { id: "c", name: "Third" },
+      { id: "a", name: "First", enabled: true },
+      { id: "b", name: "Second", enabled: true },
+      { id: "c", name: "Third", enabled: true },
     ];
     const { made } = setUp({ items: [plugin({ providers })], routes: [{ method: "DELETE", path: "/plugins/example_list", status: 204 }] });
     renderLive("/plugins/example_list/settings");
@@ -745,7 +753,7 @@ describe("removing a plugin", () => {
         method: "DELETE",
         path: "/plugins/example_list",
         body: () => {
-          items = [plugin({ providers: [...plugin().providers, { id: "late", name: "Late list" }] })];
+          items = [plugin({ providers: [...plugin().providers, { id: "late", name: "Late list", enabled: true }] })];
           return refusal(409, "in_use", 'the provider "Late list" uses the plugin too: look at it again');
         },
       },
@@ -763,7 +771,7 @@ describe("removing a plugin", () => {
 });
 
 describe("a plugin with many providers", () => {
-  const providers = Array.from({ length: 100 }, (_, i) => ({ id: `p${i}`, name: `Partner list ${i + 1}` }));
+  const providers = Array.from({ length: 100 }, (_, i) => ({ id: `p${i}`, name: `Partner list ${i + 1}`, enabled: true }));
 
   it("names two in the list and says how many more there are", async () => {
     setUp({ items: [plugin({ providers })] });

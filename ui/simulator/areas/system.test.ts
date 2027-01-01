@@ -221,6 +221,15 @@ describe("plugins", () => {
     expect(states(await plugin(get, PLUGIN.team))).toEqual([true, false]);
   });
 
+  test("the list says which providers are disabled, and no other answer does", async () => {
+    const { core, ask, get } = testCore();
+    core.config["feed-providers"].save({ id: "off", name: "Off", module: PLUGIN.example, enabled: false });
+    expect((await plugin(get, PLUGIN.example))?.providers).toContainEqual({ id: "off", name: "Off", enabled: false });
+    expect((await plugin(get, PLUGIN.reputation))?.providers.every((p) => p.enabled)).toBe(true);
+    const { body } = await ask<Schemas["SwitchOn"]>("POST", `/plugins/${PLUGIN.example}/on/look`);
+    expect(body.providers).toContainEqual({ id: "off", name: "Off" });
+  });
+
   test("an uploaded file adds one, updates one, or is refused", async () => {
     const { ask, get } = testCore();
     const added = await upload(ask, "phone-lists-1.2.0");
