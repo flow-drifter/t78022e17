@@ -52,12 +52,10 @@ import { DeviceArt } from "../../console/art";
 import { CopyValue } from "../../console/copy";
 import {
   Action,
-  Choice,
   FactList,
   HeaderLink,
   Identity,
   LinkRow,
-  ListSearch,
   Note,
   Panels,
   Section,
@@ -71,6 +69,7 @@ import { rangeLabel, windowTime, type RangeAnswered, type TimeSpan } from "../..
 import { useDecisions } from "../../console/view-state";
 import { readSort, writeSort } from "./sorting";
 import { InspectorShell } from "./inspector-shell";
+import { ListFilters } from "./filter-menu";
 import { ListPage, ListRow } from "./list-page";
 import { Loading, loadingFacts, loadingPanels } from "./loading";
 import { ChartLoading } from "./chart-loading";
@@ -80,14 +79,11 @@ import {
   compareClientRows,
   countClientTemporaryAccess,
   clientFiltersOf,
-  DEFAULT_CLIENT_FILTERS,
-  routeClientFilters,
   NONE_PROFILE,
   describeClientConnection,
   describeClientEffective,
   findKnownUnifiDeviceForClientKey,
   formatClientsFooter,
-  hasActiveClientFilters,
   matchesClientFilters,
   matchesClientSearch,
   matchesDeviceAllows,
@@ -246,97 +242,76 @@ function ClientsTableRow({
 
 function ClientFilterToolbar({
   search,
-  onSearchChange,
   filters,
-  onFiltersChange,
+  routeFilters,
+  onRouteChange,
   profiles,
-  profilesPending,
   edges,
 }: Readonly<{
   search: string;
-  onSearchChange: (next: string) => void;
   filters: ClientFilterState;
-  onFiltersChange: (next: ClientFilterState) => void;
+  routeFilters: LiveFilters | undefined;
+  onRouteChange: (patch: { search?: string; filters?: LiveFilters }) => void;
   profiles: readonly ProfileDef[];
-  profilesPending: boolean;
   edges: readonly EdgeView[];
 }>) {
-  const profileOptions = [
-    { value: "all", label: "All profiles" },
-    { value: NONE_PROFILE, label: "Unassigned / refused" },
-    ...profiles
-      .filter((p): p is ProfileDef & { id: string } => Boolean(p.id))
-      .map(profileChoice),
-  ];
-  const edgeOptions = [
-    { value: "all", label: "All gateways" },
-    ...edges
-      .filter((e): e is EdgeView & { id: string } => Boolean(e.id))
-      .map((e) => ({ value: e.id, label: escapeControl(e.name || e.id) })),
-  ];
-  const activeFilters = hasActiveClientFilters(filters);
-
+  const edgeOptions = edges
+    .filter((e): e is EdgeView & { id: string } => Boolean(e.id))
+    .map((e) => ({ value: e.id, label: escapeControl(e.name || e.id) }));
+  const all = "all";
   return (
-    <>
-      <ListSearch
-        label={"Search " + lowerLabel(pages.clients)}
-        value={search}
-        onChange={(e) => onSearchChange(e.target.value)}
-      />
-      <Choice
-        label="State filter"
-        value={filters.state}
-        options={[
-          { value: "all", label: "All states" },
-          { value: "online", label: "Online" },
-          { value: "offline", label: "Offline" },
-        ]}
-        onChange={(v) => onFiltersChange({ ...filters, state: v as ClientFilterState["state"] })}
-      />
-      <Choice
-        label="Connection filter"
-        value={filters.connection}
-        options={[
-          { value: "all", label: "All connections" },
-          { value: "wired", label: "Wired" },
-          { value: "wireless", label: "Wireless" },
-        ]}
-        onChange={(v) => onFiltersChange({ ...filters, connection: v as ClientFilterState["connection"] })}
-      />
-      <Choice
-        label="Temporary access filter"
-        value={filters.tempAccess}
-        options={[
-          { value: "all", label: "All temporary access" },
-          { value: "any", label: "Any temporary access" },
-          { value: "active", label: "Active allows" },
-          { value: "pending", label: "Pending requests" },
-          { value: "refused", label: "Refused requests" },
-        ]}
-        onChange={(v) => onFiltersChange({ ...filters, tempAccess: v as ClientFilterState["tempAccess"] })}
-      />
-      {(profiles.length > 0 || profilesPending) && (
-        <Choice
-          label="Profile filter"
-          value={filters.profile}
-          options={profileOptions}
-          onChange={(v) => onFiltersChange({ ...filters, profile: v })}
-        />
-      )}
-      {edges.length > 1 && (
-        <Choice
-          label="Gateway filter"
-          value={filters.edge}
-          options={edgeOptions}
-          onChange={(v) => onFiltersChange({ ...filters, edge: v })}
-        />
-      )}
-      {activeFilters && (
-        <button type="button" className="text-link" onClick={() => onFiltersChange(DEFAULT_CLIENT_FILTERS)}>
-          Clear filters
-        </button>
-      )}
-    </>
+    <ListFilters
+      filters={routeFilters}
+      onChange={onRouteChange}
+      search={{ label: "Search " + lowerLabel(pages.clients), value: search }}
+      items={[
+        {
+          kind: "state",
+          param: "state",
+          value: filters.state,
+          all,
+          options: [
+            { value: "online", label: "Online" },
+            { value: "offline", label: "Offline" },
+          ],
+        },
+        {
+          kind: "connection",
+          param: "connection",
+          value: filters.connection,
+          all,
+          options: [
+            { value: "wired", label: "Wired" },
+            { value: "wireless", label: "Wireless" },
+          ],
+        },
+        {
+          kind: "access",
+          param: "temporary",
+          value: filters.tempAccess,
+          all,
+          options: [
+            { value: "any", label: "Any temporary access" },
+            { value: "active", label: "Active allows" },
+            { value: "pending", label: "Pending requests" },
+            { value: "refused", label: "Refused requests" },
+          ],
+        },
+        {
+          kind: "profile",
+          param: "profile",
+          value: filters.profile,
+          all,
+          options: [
+            { value: NONE_PROFILE, label: "Unassigned / refused" },
+            ...profiles.filter((p) => Boolean(p.id)).map(profileChoice),
+          ],
+        },
+        ...(edges.length > 1 || filters.edge !== all
+          ? [{ kind: "gateway", param: "edge", value: filters.edge, all, options: edgeOptions } as const]
+          : []),
+      ]}
+    />
   );
 }
 
@@ -542,7 +517,6 @@ export function LiveClientsPage({
   selectedId,
   rowLink,
   search,
-  onSearchChange,
   filters: routeFilters,
   onRouteChange,
   range,
@@ -551,7 +525,6 @@ export function LiveClientsPage({
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
   search: string;
-  onSearchChange: (next: string) => void;
   filters?: LiveFilters;
   onRouteChange: (patch: { search?: string; filters?: LiveFilters }) => void;
   range: TimeSpan;
@@ -629,11 +602,10 @@ export function LiveClientsPage({
       tools={
         <ClientFilterToolbar
           search={search}
-          onSearchChange={onSearchChange}
           filters={filters}
-          onFiltersChange={(next) => onRouteChange({ filters: cleanLiveFilters({ ...routeFilters, ...routeClientFilters(next) }) })}
+          routeFilters={routeFilters}
+          onRouteChange={onRouteChange}
           profiles={profiles}
-          profilesPending={profilesQuery.isPending}
           edges={edges}
         />
       }

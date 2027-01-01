@@ -8,6 +8,7 @@ import {
   chooseComboboxOption as choose,
   makeProviderFile as makeFile,
   makeProviderStatus,
+  chooseFilter,
 } from "./provider-test-helpers";
 
 describe("Discovery review workflow and pending counts (#1281)", () => {
@@ -192,7 +193,7 @@ describe("Discovery review workflow and pending counts (#1281)", () => {
     const listView = render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
     expect(await screen.findByText("2 to review")).toBeVisible();
     expect(screen.getByText("1 skipped")).toBeVisible();
-    await choose("Filter providers", "Needs review (2)");
+    await chooseFilter("Needs review (2)");
     const providersTable = screen.getByRole("table", { name: "Feed providers" });
     expect(within(providersTable).getByText("GitHub Feeds")).toBeVisible();
     expect(within(providersTable).queryByText("Clean Provider")).toBeNull();

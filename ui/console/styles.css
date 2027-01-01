@@ -631,7 +631,10 @@ kbd svg {
   display: flex;
   gap: 8px;
 }
-.heading-actions:empty {
+.heading-tools { margin-left: auto; }
+.period ~ .heading-tools { margin-left: 0; }
+.heading-actions:empty,
+.heading-tools:empty {
   display: none;
 }
 .page-heading h1 {
@@ -3309,6 +3312,8 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
 }
 @container workspace (max-width:379px) {
   .period .short-range { display: inline; }
+  /* Two buttons leave room for the Filter button only without their icons. */
+  .heading-actions:has(> * + *) .action svg { display: none; }
   .period .range-label,
   .counter,
   .period > .lucide-clock-3 {
@@ -5409,7 +5414,6 @@ input[type="number"]::-webkit-outer-spin-button {
 .administration summary, .panel-body summary {cursor:pointer}
 .log-tools {display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:0 var(--pad) 14px}
 .log-tools .choice {width:auto;height:auto;min-height:var(--control-height);padding-block:3px;min-width:100px;max-width:min(100%,230px)}
-.log-tools .segments {flex:0 0 auto;flex-wrap:wrap;max-width:100%}
 .log-tools .setting {gap:8px;margin:0 6px}
 .log-tools .source-search {flex:1 1 130px;min-width:0}
 .log-tools .source-search input {width:100%;height:var(--control-height)}

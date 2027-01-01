@@ -80,6 +80,9 @@ Three page kinds, each with a fixed skeleton (`components/patterns/page.tsx`):
 - **Collection** — title, one-sentence description of the concept (first use explains it), a
   primary "create" action, filters, and a table whose first column is the object and whose other
   columns are *state* (what it is doing) rather than configuration.
+  Every list with filters has the same ones as Queries (`src/live/filter-menu.tsx`): a Filter button
+  at the end of the title's row, whose panel opens on the state, and a chip above the table for each
+  filter that is set, a default one included. A click on a chip clears it.
 - **Object** — breadcrumb, one line with the title and paired badges for its defining facts (what
   the kind is, `about`, opens from a button beside the title: the page is about this one), a **summary band**
   (current state, attention, status chain where the object is delivered to edges), then tabs:

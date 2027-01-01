@@ -83,7 +83,7 @@ function setUp(config: Record<string, unknown>, put: () => unknown = () => ({ id
 }
 
 const save = () => fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-const type = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+const type = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label, { selector: "input, textarea" }), { target: { value } });
 /** Types at the end of what the control holds then, one key after the other. */
 const press = (label: string, keys: string) => {
   for (const key of keys) type(label, screen.getByLabelText<HTMLInputElement>(label).value + key);
@@ -209,7 +209,7 @@ describe("the settings of a plugin's provider", () => {
     type("Filter", '{"minimum"');
     expect(screen.queryByRole("alert")).toBeNull();
     save();
-    await waitFor(() => expect(screen.getByLabelText("Filter")).toHaveAccessibleDescription("Filter: this isn't valid JSON."));
+    await waitFor(() => expect(screen.getByLabelText("Filter", { selector: "textarea" })).toHaveAccessibleDescription("Filter: this isn't valid JSON."));
     // The browser itself refuses a number out of its range.
     type("Filter", "");
     type("Longest age", "0");
@@ -242,7 +242,7 @@ describe("the settings of a plugin's provider", () => {
     await screen.findByLabelText("List URL");
     type("Filter", '{"minimum": 50}');
     save();
-    await waitFor(() => expect(screen.getByLabelText("Filter")).toHaveAccessibleDescription("this list has no scores"));
+    await waitFor(() => expect(screen.getByLabelText("Filter", { selector: "textarea" })).toHaveAccessibleDescription("this list has no scores"));
     field = "config";
     type("Filter", '{"minimum": 51}');
     save();

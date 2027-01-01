@@ -395,7 +395,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
       path === "/alerts" && query.get("state") === "open" && query.get("edge") === "e1",
     )).toBe(true));
     expect(await screen.findByText("Gateway alert 12")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Clear gateway filter for Home gateway" }));
+    fireEvent.click(screen.getByRole("button", { name: "Clear gateway filter Home gateway" }));
     await waitFor(() => expect(window.location.search).toBe("?state=open"));
   });
 

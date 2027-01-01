@@ -64,6 +64,7 @@ import { useListPage } from "../../console/table";
 import { readSort, writeSort } from "./sorting";
 import { relativeTime, timestamp } from "../../console/time";
 import { Field } from "./field";
+import { ListFilters } from "./filter-menu";
 import { InspectorShell } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
 import { Loading, LoadingCards, loadingFacts, loadingPanels } from "./loading";
@@ -228,6 +229,12 @@ function NetworksTableRow({
   );
 }
 
+const NETWORK_STATES = [
+  { value: "attention", label: "Needs attention" },
+  { value: "assigned", label: "Assigned" },
+  { value: "unassigned", label: "Unassigned" },
+] as const;
+
 export function LiveNetworksPage({
   selectedId,
   rowLink,
@@ -248,16 +255,13 @@ export function LiveNetworksPage({
 
   const sortKey = filters?.sort;
   const sort = useMemo<NetworkSortState>(() => readSort(sortKey, NETWORK_COLUMNS, NETWORK_ORDER), [sortKey]);
-  const stateFilter = filters?.state ?? "";
+  const stateFilter = NETWORK_STATES.find(({ value }) => value === filters?.state)?.value ?? "";
   const edgeFilter = filters?.edge ?? "";
   const profileFilter = filters?.profile ?? "";
 
-  function setFilter(key: "state" | "edge" | "profile" | "sort", value: string) {
-    onRouteChange({ filters: cleanLiveFilters({ ...filters, [key]: value }) });
-  }
-
   function toggleSort(column: NetworkSortColumn) {
-    setFilter("sort", writeSort({ column, desc: sort.column === column && !sort.desc }, NETWORK_ORDER));
+    const next = writeSort({ column, desc: sort.column === column && !sort.desc }, NETWORK_ORDER);
+    onRouteChange({ filters: cleanLiveFilters({ ...filters, sort: next }) });
   }
 
   const networks = useMemo(() => networksQuery.data ?? [], [networksQuery.data]);
@@ -307,7 +311,6 @@ export function LiveNetworksPage({
     const seen = new Map<string, string>();
     for (const r of allRows) seen.set(r.edge, r.gatewayLabel);
     return [
-      { value: "", label: "All gateways" },
       ...[...seen.entries()]
         .toSorted((a, b) => a[1].localeCompare(b[1]))
         .map(([value, label]) => ({ value, label })),
@@ -323,7 +326,6 @@ export function LiveNetworksPage({
       if (b.profile !== NONE_PROFILE && !seen.has(b.profile)) seen.set(b.profile, undefined);
     }
     return [
-      { value: "", label: "All profiles" },
       { value: NONE_PROFILE, label: "None" },
       ...[...seen.entries()]
         .toSorted(([a, p], [b, q]) => (p?.name || a).localeCompare(q?.name || b))
@@ -377,41 +379,17 @@ export function LiveNetworksPage({
       label="Networks"
       className="networks"
       tools={
-        <>
-          <fieldset className="segments" aria-label="Filter networks by state">
-            {[
-              { value: "", label: "All" },
-              { value: "assigned", label: "Assigned" },
-              { value: "unassigned", label: "Unassigned" },
-              { value: "attention", label: "Needs attention" },
-            ].map((opt) => (
-              <button
-                key={opt.value || "all"}
-                type="button"
-                aria-pressed={stateFilter === opt.value}
-                onClick={() => setFilter("state", opt.value)}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </fieldset>
-          {gatewayOptions.length > 2 && (
-            <Choice
-              label="Gateway filter"
-              value={edgeFilter}
-              options={gatewayOptions}
-              onChange={(v) => setFilter("edge", v)}
-            />
-          )}
-          {(profileFilterOptions.length > 2 || profilesQuery.isPending) && (
-            <Choice
-              label="Profile filter"
-              value={profileFilter}
-              options={profileFilterOptions}
-              onChange={(v) => setFilter("profile", v)}
-            />
-          )}
-        </>
+        <ListFilters
+          filters={filters}
+          onChange={onRouteChange}
+          items={[
+            { kind: "state", param: "state", value: stateFilter, options: NETWORK_STATES },
+            ...(gatewayOptions.length > 1 || edgeFilter
+              ? [{ kind: "gateway", param: "edge", value: edgeFilter, options: gatewayOptions } as const]
+              : []),
+            { kind: "profile", param: "profile", value: profileFilter, options: profileFilterOptions },
+          ]}
+        />
       }
       notes={
         <>

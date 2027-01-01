@@ -7,7 +7,7 @@ import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
 import { buildFinderResults, LIVE_INDEXED_SETTINGS, type FinderData } from "./finder-index";
-import { chooseComboboxOption } from "./provider-test-helpers";
+import { chooseFilter } from "./provider-test-helpers";
 
 const T0 = "2026-12-19T05:00:00Z";
 
@@ -694,7 +694,7 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
       inspectorAside.getBoundingClientRect = () =>
         ({ left: 800, right: 1200, top: 0, bottom: 900, width: 400, height: 900, x: 800, y: 0, toJSON: () => ({}) });
     }
-    await chooseComboboxOption("Filter feeds", "Provider");
+    await chooseFilter("Provider");
     await act(async () => {
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     });

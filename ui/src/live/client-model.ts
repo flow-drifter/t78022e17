@@ -505,14 +505,6 @@ export interface ClientFilterState {
   edge: string;
 }
 
-export const DEFAULT_CLIENT_FILTERS: ClientFilterState = {
-  state: "all",
-  connection: "all",
-  tempAccess: "all",
-  profile: "all",
-  edge: "all",
-};
-
 export interface ClientRowContext {
   row: CombinedClientRow;
   edgeName: string;
@@ -605,34 +597,12 @@ export function clientFiltersOf(route: LiveFilters | undefined): ClientFilterSta
   };
 }
 
-/** The address's names of the filters, empty for those that take all. */
-export function routeClientFilters({ state, connection, tempAccess, profile, edge }: ClientFilterState): LiveFilters {
-  const chosen = (value: string) => (value === "all" ? "" : value);
-  return {
-    state: chosen(state),
-    connection: chosen(connection),
-    temporary: chosen(tempAccess),
-    profile: chosen(profile),
-    edge: chosen(edge),
-  };
-}
-
 export function matchesClientFilters(ctx: ClientRowContext, filters: ClientFilterState): boolean {
   if (filters.state !== "all" && ctx.connection.presence !== filters.state) return false;
   if (filters.connection !== "all" && ctx.connection.connectionKind !== filters.connection) return false;
   if (filters.edge !== "all" && ctx.row.edge !== filters.edge) return false;
   if (!matchesProfileFilter(ctx.effective, filters.profile)) return false;
   return matchesTempAccessFilter(ctx.allows, filters.tempAccess);
-}
-
-export function hasActiveClientFilters(filters: ClientFilterState): boolean {
-  return (
-    filters.state !== "all" ||
-    filters.connection !== "all" ||
-    filters.tempAccess !== "all" ||
-    filters.profile !== "all" ||
-    filters.edge !== "all"
-  );
 }
 
 const PRESENCE_RANK: Record<ClientPresence, number> = { online: 0, offline: 1 };

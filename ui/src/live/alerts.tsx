@@ -17,7 +17,6 @@ import {
   ScrollText,
   Search,
   Settings,
-  X,
 } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { client, request, unwrap } from "@/api/http";
@@ -59,12 +58,10 @@ import {
   Action,
   ActionHint,
   AlertIcon,
-  Choice,
   FactList,
   HeaderLink,
   Identity,
   LinkRow,
-  ListSearch,
   Note,
   Panels,
   QuickActions,
@@ -135,6 +132,7 @@ import {
   strField,
   toQueryInstant,
 } from "./helpers";
+import { ListFilters } from "./filter-menu";
 import { ListPage, ListRow } from "./list-page";
 import { alertNetworkId, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
@@ -3053,72 +3051,6 @@ function asAlertAreaFilter(value: string | undefined): AlertAreaFilter {
   return "all";
 }
 
-function AlertsFilterBar({
-  stateFilter,
-  typeFilter,
-  severityFilter,
-  areaFilter,
-  search,
-  onStateChange,
-  onTypeChange,
-  onSeverityChange,
-  onAreaChange,
-  onSearchChange,
-}: Readonly<{
-  stateFilter: AlertStateFilter;
-  typeFilter: AlertTypeFilter;
-  severityFilter: "all" | AlertSeverity;
-  areaFilter: AlertAreaFilter;
-  search: string;
-  onStateChange: (v: AlertStateFilter) => void;
-  onTypeChange: (v: AlertTypeFilter) => void;
-  onSeverityChange: (v: "all" | AlertSeverity) => void;
-  onAreaChange: (v: AlertAreaFilter) => void;
-  onSearchChange: (v: string) => void;
-}>) {
-  return (
-    <>
-      <ListSearch label="Filter loaded alerts" value={search} onChange={(e) => onSearchChange(e.target.value)} />
-      <Choice
-        label="Alert state"
-        value={stateFilter}
-        options={[
-          { value: "all", label: "All states" },
-          ...options(ALERT_STATE),
-        ]}
-        onChange={(v) => onStateChange(v as AlertStateFilter)}
-      />
-      <Choice
-        label="Alert type"
-        value={typeFilter}
-        options={[
-          { value: "all", label: "All types" },
-          ...options(ALERT_TYPE),
-        ]}
-        onChange={(v) => onTypeChange(v as AlertTypeFilter)}
-      />
-      <Choice
-        label="Alert severity"
-        value={severityFilter}
-        options={[
-          { value: "all", label: "All severities" },
-          ...options(SEVERITY),
-        ]}
-        onChange={(v) => onSeverityChange(v as "all" | AlertSeverity)}
-      />
-      <Choice
-        label="Alert area"
-        value={areaFilter}
-        options={[
-          { value: "all", label: "All areas" },
-          ...options(ALERT_AREA),
-        ]}
-        onChange={(v) => onAreaChange(v as AlertAreaFilter)}
-      />
-    </>
-  );
-}
-
 function AlertCountsBar({
   counts,
   isError,
@@ -3204,18 +3136,6 @@ function buildAlertFilter(
   return out;
 }
 
-function nextAlertFilters(
-  filters: LiveFilters | undefined,
-  key: "state" | "type" | "severity" | "area" | "edge",
-  value: string,
-): LiveFilters | undefined {
-  const next: LiveFilters = { ...filters };
-  // The address holds only what differs from the page's defaults: open alerts, and no other filter.
-  if (value === (key === "state" ? "open" : "all")) Reflect.deleteProperty(next, key);
-  else next[key] = value;
-  return Object.keys(next).length > 0 ? next : undefined;
-}
-
 function indexKindTitles(kinds: readonly AlertKindView[] | undefined): Map<string, string> {
   const map = new Map<string, string>();
   for (const k of kinds ?? []) map.set(k.kind, k.title);
@@ -3283,10 +3203,6 @@ export function LiveAlertsPage({
   const areaFilter = asAlertAreaFilter(filters?.area);
   const edge = filters?.edge;
 
-  function setFilterKey(key: "state" | "type" | "severity" | "area" | "edge", value: string) {
-    onRouteChange({ filters: nextAlertFilters(filters, key, value) });
-  }
-
   const filter = useMemo<AlertFilter>(
     () => buildAlertFilter(stateFilter, typeFilter, severityFilter, areaFilter, edge),
     [stateFilter, typeFilter, severityFilter, areaFilter, edge],
@@ -3327,33 +3243,30 @@ export function LiveAlertsPage({
       label="Alerts"
       className="alerts"
       tools={
-        <AlertsFilterBar
-          stateFilter={stateFilter}
-          typeFilter={typeFilter}
-          severityFilter={severityFilter}
-          areaFilter={areaFilter}
-          search={search}
-          onStateChange={(v) => setFilterKey("state", v)}
-          onTypeChange={(v) => setFilterKey("type", v)}
-          onSeverityChange={(v) => setFilterKey("severity", v)}
-          onAreaChange={(v) => setFilterKey("area", v)}
-          onSearchChange={(next) => onRouteChange({ search: next })}
+        <ListFilters
+          filters={filters}
+          onChange={onRouteChange}
+          search={{ label: "Filter loaded alerts", value: search }}
+          items={[
+            { kind: "state", param: "state", value: stateFilter, all: "all", initial: "open", options: options(ALERT_STATE) },
+            { kind: "type", param: "type", value: typeFilter, all: "all", options: options(ALERT_TYPE) },
+            { kind: "severity", param: "severity", value: severityFilter, all: "all", options: options(SEVERITY) },
+            { kind: "area", param: "area", value: areaFilter, all: "all", options: options(ALERT_AREA) },
+            ...(edgeNameById.size > 1 || edge
+              ? [
+                  {
+                    kind: "gateway",
+                    param: "edge",
+                    value: edge ?? "",
+                    options: [...edgeNameById].map(([value, name]) => ({ value, label: escapeControl(name) })),
+                  } as const,
+                ]
+              : []),
+          ]}
         />
       }
       notes={
         <>
-          {edge && (
-            <div className="filter-chips">
-              <button
-                type="button"
-                className="clear-filter"
-                aria-label={`Clear gateway filter for ${edgeName(edgesQuery.data, edge)}`}
-                onClick={() => setFilterKey("edge", "all")}
-              >
-                Gateway: {edgeName(edgesQuery.data, edge)} <X size={13} />
-              </button>
-            </div>
-          )}
           <AlertCountsBar
             counts={countsQuery.data}
             isError={countsQuery.isError}

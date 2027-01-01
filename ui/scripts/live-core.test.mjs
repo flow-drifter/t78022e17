@@ -440,7 +440,7 @@ async function verifyLiveBundleVersionUpdate(
     // Confirm the address, the filter, the inspector and table row selection all survived the live refresh.
     const currentUrl = new URL(page.url());
     assert.equal(currentUrl.pathname + currentUrl.search, expectedPath);
-    assert.match(await page.getByRole("combobox", { name: "Filter by purpose" }).innerText(), /Block/);
+    await page.getByRole("button", { name: "Clear purpose filter Block", exact: true }).waitFor();
     assert.match(await page.locator(".inspector .identity").innerText(), /Block bundle/);
     assert.equal(
       await page.locator('.grid tbody tr[aria-selected="true"]', { hasText: bundleName }).count(),
@@ -647,7 +647,7 @@ test("embedded live UI completes first login, short password setup, theme save, 
   assert.equal(new URL(bundleTab.url()).pathname + new URL(bundleTab.url()).search, "/bundles/e2e-block?purpose=block");
   await bundleTab.getByLabel("Close details").click();
   assert.equal(new URL(bundleTab.url()).pathname + new URL(bundleTab.url()).search, "/bundles?purpose=block");
-  assert.match(await bundleTab.getByRole("combobox", { name: "Filter by purpose" }).innerText(), /Block/);
+  await bundleTab.getByRole("button", { name: "Clear purpose filter Block", exact: true }).waitFor();
   await bundleTab.close();
   assert.equal(await page.locator(".inspector").count(), 0);
 

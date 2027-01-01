@@ -8,6 +8,7 @@ import { mockApi, reply } from "@/test/mock-api";
 import { livePathOf, readLiveRoute, viewKeys, type Page } from "../../console/routes";
 import { alertLogRange } from "./alert-findings";
 import { LiveApp } from "./app";
+import { chooseFilter } from "./provider-test-helpers";
 import { makeClient, makeClientRoutes, T0, T1 } from "./clients-test-fixtures";
 
 afterEach(cleanup);
@@ -34,6 +35,11 @@ const choice = (label: string, option: string): Control => ({
     fireEvent.click(found);
   },
   shown: () => waitFor(() => expect(screen.getByRole("combobox", { name: label })).toHaveTextContent(option)),
+});
+/** A list's filter: chosen in its panel, and shown as a chip. */
+const filter = (kind: string, option: string, group?: string): Control => ({
+  use: () => chooseFilter(option, group),
+  shown: () => screen.findByRole("button", { name: `Clear ${kind} filter ${option}` }),
 });
 const search = (label: RegExp, term: string): Control => ({
   use: async () => void fireEvent.change(await screen.findByRole("searchbox", { name: label }), { target: { value: term } }),
@@ -67,15 +73,22 @@ const sorted = (column: string, order: "ascending" | "descending"): Control => (
 });
 
 const STATES: [path: string, control: Control, address: string][] = [
-  ["/client-devices", choice("State filter", "Online"), "/client-devices?state=online"],
-  ["/client-devices", choice("Connection filter", "Wired"), "/client-devices?connection=wired"],
-  ["/client-devices", choice("Temporary access filter", "Active allows"), "/client-devices?temporary=active"],
-  ["/client-devices", choice("Profile filter", "Kids"), "/client-devices?profile=kids"],
-  ["/client-devices", choice("Gateway filter", "Cabin"), "/client-devices?gateway=e2"],
+  ["/client-devices", filter("state", "Online"), "/client-devices?state=online"],
+  ["/client-devices", filter("connection", "Wired", "Connection"), "/client-devices?connection=wired"],
+  ["/client-devices", filter("access", "Active allows", "Access"), "/client-devices?temporary=active"],
+  ["/client-devices", filter("profile", "Kids", "Profiles"), "/client-devices?profile=kids"],
+  ["/client-devices", filter("gateway", "Cabin", "Gateways"), "/client-devices?gateway=e2"],
   ["/client-devices", sorted("Queries", "descending"), "/client-devices?sort=-queries"],
   ["/client-devices?state=online", sorted("Client", "descending"), "/client-devices?state=online&sort=-name"],
   ["/networks", sorted("Gateway", "ascending"), "/networks?sort=gateway"],
-  ["/networks", pressed("Unassigned"), "/networks?state=unassigned"],
+  ["/networks", filter("state", "Unassigned"), "/networks?state=unassigned"],
+  ["/networks?state=unassigned", filter("profile", "Kids", "Profiles"), "/networks?state=unassigned&profile=kids"],
+  ["/alerts", filter("state", "Resolved"), "/alerts?state=resolved"],
+  ["/alerts", filter("severity", "Warning", "Severity"), "/alerts?severity=warning"],
+  ["/feeds", filter("status", "Held / rejected"), "/feeds?show=held"],
+  ["/feeds?show=held", filter("category", "Security", "Category"), "/feeds?show=held&category=security"],
+  ["/bundles", filter("purpose", "Allow"), "/bundles?purpose=allow"],
+  ["/feed-providers", filter("status", "Disabled"), "/feed-providers?state=disabled"],
   ["/diagnostics", choice("Minimum severity", "Error only"), "/diagnostics?severity=error"],
   ["/diagnostics", choice("Log range", "Last hour"), "/diagnostics?window=1h"],
   ["/feeds/manual-block/records", search(/^Search records/, "example"), "/feeds/manual-block/records?find=example"],

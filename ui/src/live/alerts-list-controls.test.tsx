@@ -6,7 +6,7 @@ import { alertFrame } from "@/test/events";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { openSocket, reconnect, socket, sockets } from "@/test/sockets";
 import { LiveApp } from "./app";
-import { chooseComboboxOption } from "./provider-test-helpers";
+import { chooseFilter } from "./provider-test-helpers";
 
 afterEach(cleanup);
 
@@ -210,7 +210,8 @@ describe("Alerts list controls, type filter, search, and filter-preserving delet
     renderLive("/alerts");
     expect(await screen.findByText("Lost heartbeat")).toBeInTheDocument();
 
-    const searchInput = screen.getByRole("searchbox", { name: /Filter loaded alerts/i });
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+    const searchInput = await screen.findByRole("searchbox", { name: /Filter loaded alerts/i });
 
     // Matches gateway display name ("Cabin Router").
     fireEvent.change(searchInput, { target: { value: "Cabin Router" } });
@@ -407,7 +408,7 @@ describe("Alerts list default: open alerts, the most severe first", () => {
 
     await waitFor(() => expect(titles()).toEqual(["Redirect missing", "Lookup is slow"]));
     expect(api.calls.filter((c) => c.path === "/alerts")).toHaveLength(1);
-    expect(screen.getByRole("combobox", { name: "Alert state" })).toHaveTextContent("Open");
+    expect(screen.getByRole("button", { name: "Clear state filter Open" })).toBeVisible();
     expect(await screen.findByRole("status", { name: "Alert counts" })).toHaveTextContent(
       "All open alerts: 3 (1 critical · 1 warning · 1 info)",
     );
@@ -422,7 +423,7 @@ describe("Alerts list default: open alerts, the most severe first", () => {
     renderLive("/alerts");
     await waitFor(() => expect(titles()).toEqual(["Redirect missing"]));
 
-    await chooseComboboxOption("Alert state", "All states");
+    fireEvent.click(screen.getByRole("button", { name: "Clear state filter Open" }));
     await waitFor(() => expect(titles()).toEqual(["Redirect missing", "Cabin went offline"]));
     expect(address()).toBe("/alerts?state=all");
 
@@ -436,11 +437,11 @@ describe("Alerts list default: open alerts, the most severe first", () => {
     await waitFor(() => expect(titles()).toEqual(["Redirect missing", "Cabin went offline"]));
     expect(address()).toBe("/alerts?state=all");
 
-    await chooseComboboxOption("Alert state", "Resolved");
+    await chooseFilter("Resolved");
     await waitFor(() => expect(titles()).toEqual(["Cabin went offline"]));
     expect(address()).toBe("/alerts?state=resolved");
 
-    await chooseComboboxOption("Alert state", "Open");
+    await chooseFilter("Open");
     await waitFor(() => expect(titles()).toEqual(["Redirect missing"]));
     expect(address()).toBe("/alerts");
   });

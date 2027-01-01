@@ -5,7 +5,7 @@ import { ListSearch, MultiCheck } from "./primitives";
 import { fmt } from "./routes";
 
 export const filterKinds = [
-  "status", "access", "preset", "guard", "lookup", "trial", "device", "gateway", "network", "profile", "category", "type", "area", "severity", "component", "feed", "bundle",
+  "state", "status", "access", "preset", "guard", "lookup", "trial", "connection", "device", "gateway", "network", "profile", "purpose", "category", "type", "area", "severity", "component", "feed", "bundle",
 ] as const;
 export type FilterKind = (typeof filterKinds)[number];
 type FilterOption = { id: string; text: string; label: ReactNode; chip?: ReactNode };

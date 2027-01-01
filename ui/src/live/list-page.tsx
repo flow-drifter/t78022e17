@@ -74,7 +74,7 @@ export function ListPage({
   return (
     <>
       {heading && createPortal(actions, heading)}
-      {tools && <div className="log-tools">{tools}</div>}
+      {tools}
       {notes}
       <div className="grid-scroll">
         <table aria-label={label} className={className ? `grid ${className}` : "grid"}>
