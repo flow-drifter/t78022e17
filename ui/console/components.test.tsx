@@ -754,7 +754,7 @@ describe("chart ranges, status windows, and queue labels", () => {
     expect(screen.getByText("80%")).toBeInTheDocument();
     expect(screen.getByText(/Last reading · 2 ms/)).toBeInTheDocument();
     expect(screen.getByText("25%")).toBeInTheDocument();
-    expect(screen.getByText("1,024 MiB")).toBeInTheDocument();
+    expect(screen.getByText("1.0 GiB")).toBeInTheDocument();
     for (const label of ["Gateway cache hit rate", "Gateway DNS latency · Median", "Router CPU", "Router Memory"]) {
       const slider = screen.getByRole("slider", { name: label });
       expect(slider.querySelectorAll(".bucket")).toHaveLength(3);
@@ -766,7 +766,7 @@ describe("chart ranges, status windows, and queue labels", () => {
     expect(screen.getByText("45%")).toBeInTheDocument();
     expect(screen.getByText(/Last reading · 45 ms/)).toBeInTheDocument();
     expect(screen.getByText("60%")).toBeInTheDocument();
-    expect(screen.getByText("1,536 MiB")).toBeInTheDocument();
+    expect(screen.getByText("1.5 GiB")).toBeInTheDocument();
     for (const label of ["Gateway cache hit rate", "Gateway DNS latency · Median", "Router CPU", "Router Memory"]) {
       const slider = screen.getByRole("slider", { name: label });
       expect(slider.querySelectorAll(".bucket")).toHaveLength(3);
