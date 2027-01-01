@@ -287,7 +287,7 @@ pub struct BundleSaveQuery {
     #[schemars(regex(pattern = REVISION_PATTERN))]
     pub base_revision: Option<String>,
     /// Refuse the save with `409 broad_blocks_review` when members or rule types it adds to a
-    /// block bundle would make blocks of a whole top-level domain, a public suffix or most names
+    /// block bundle, or entries that are no longer ignored, would make blocks of a whole top-level domain, a public suffix or most names
     /// effective, `details` naming them. Send it again without this once they are reviewed.
     #[serde(default)]
     pub review_broad: bool,

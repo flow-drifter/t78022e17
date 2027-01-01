@@ -56,6 +56,11 @@ pub enum Error {
     /// The store does not keep what this run of the feed read. Not "no match".
     #[error("feed {feed} can no longer be read at run {run}")]
     Unavailable { feed: String, run: i64 },
+    /// A build then keeps the bundle's last version, and its alert says so.
+    #[error(
+        "its ignore bundle has more than {max} entries; take some out of the bundle's feeds, or choose another ignore bundle"
+    )]
+    TooManyIgnored { max: usize },
     #[error(transparent)]
     Store(#[from] anyhow::Error),
 }

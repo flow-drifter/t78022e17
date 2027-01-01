@@ -41,8 +41,10 @@ entry. The browser lists read their rules' text by themselves and ask `ignore::I
 (`BuildState::ignores` and the feed runs). Each entry that came or went is looked up in the providers' feeds. The
 keys it concerns are compiled again with the names below them, so that rules come back that the ignored one had
 made superfluous. No list is read again. A broad block that comes back raises its alert, and one that is ignored
-resolves it. Since the feeds aren't in the definition hash, choosing another ignore bundle is an incremental build
-too, and an update to this release builds nothing anew.
+resolves it. The console asks first: saving an ignore list, an ignore bundle or a bundle's setting with
+`review_broad` is refused with the broad blocks that would come back, unless it has to read more ignored entries
+than the limit below. Since the feeds aren't in the definition hash, choosing another ignore bundle is an
+incremental build too, and an update to this release builds nothing anew.
 
 **Versions.** The stored definition names the ignore feeds and the members that come from a provider, and the feed
 runs say what they held. Versions of earlier releases name none and are read as before, so the compiler version

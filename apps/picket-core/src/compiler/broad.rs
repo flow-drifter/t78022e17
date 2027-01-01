@@ -1,14 +1,14 @@
 //! The broad blocks an edit would make effective, for the operator to review before saving it: a
 //! bundle's new members or rule types (`PUT bundles/{id}?review_broad=true`), and a manual feed's
-//! file, where dropping a `$badfilter` line or an exception restores the rule it cancelled
-//! (`PUT feeds/{id}/file?review_broad=true`). The save is then refused with what it found, and
-//! goes through when sent without the parameter. Builds nobody is watching raise the
-//! [`super::guard`] alerts for the same rules instead.
+//! file, where dropping a `$badfilter` line or an exception restores the rule it cancelled, and
+//! dropping an entry of an ignore list those it took (`PUT feeds/{id}/file?review_broad=true`). The
+//! save is then refused with what it found, and goes through when sent without the parameter. Builds
+//! nobody is watching raise the [`super::guard`] alerts for the same rules instead.
 //!
 //! A pattern is listed whether or not the bundle's pattern budget admits it, as the alerts do.
 //!
-//! Only block bundles are reviewed, whose feeds' cancellations stay in the feed
-//! ([`Spec::isolates_feeds`]), so a member the edit doesn't touch can't gain a rule.
+//! Only what block bundles block is reviewed. Their feeds' cancellations stay in the feed
+//! ([`Spec::isolates_feeds`]), so a member that the edit doesn't touch gains a rule only where less is ignored.
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -18,18 +18,21 @@ use std::sync::OnceLock;
 use anyhow::Result;
 use picket_rules::badfilter::{BadfilterEffect, resolve};
 use picket_rules::exclusion::{LocalExceptions, anchor, is_local_exception};
+use picket_rules::flags::Flags;
+use picket_rules::ip::is_broad_range;
 use picket_rules::name::reverse_dotted;
 use picket_rules::rule::Suppressor;
-use picket_rules::{Rule, RuleType};
+use picket_rules::{Kind, Rule, RuleType};
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use super::guard::{Breadth, Identity, breadth, exempted, public_suffix_names};
+use super::guard::{Breadth, Identity, breadth, exempted, may_be_broad, public_suffix_names};
+use super::ignore::{self, Ignored, Target};
 use super::source::{LocalByFeed, MAX_LOCAL_EXCEPTIONS, Row, View, badfilter_effects, standing_rows};
 use super::spec::{self, Member, Runs, Spec};
 use crate::config::model::{BundlePurpose, Mode, Tier};
-use crate::config::{EntityKind, Op, Proposed, SaveOpts};
+use crate::config::{EntityKind, Model, Op, Proposed, SaveOpts};
 use crate::entries::Entries;
 use crate::entries::seg::OrderedEntries;
 use crate::feeds::types::IngestParams;
@@ -305,8 +308,9 @@ fn review(
 }
 
 /// The broad blocks bundle `id` would gain by `body`, its proposed definition: those of the
-/// members it adds or takes more rule types from, and those that it no longer ignores. `None`: none, or not a block bundle. What
-/// a save of `body` with `opts` is refused for refuses this too.
+/// members it adds or takes more rule types from, and those that it no longer ignores. Of an ignore
+/// bundle, those that the block bundles get back. `None`: none, or a bundle of another purpose. What a
+/// save of `body` with `opts` is refused for refuses this too.
 pub async fn review_bundle(
     state: &AppState,
     id: &str,
@@ -316,7 +320,14 @@ pub async fn review_bundle(
     let change = Proposed::Entity(EntityKind::Bundle, Op::Update(id.to_string(), body));
     let proposed = state.config.preview(change, opts).await?;
     let current = state.config.model().await?;
-    let of = |m: &crate::config::Model| {
+    if proposed
+        .bundles
+        .get(id)
+        .is_some_and(|b| b.purpose == BundlePurpose::Ignore)
+    {
+        return Ok(review_fewer_lists(state, &current, &proposed).await?);
+    }
+    let of = |m: &Model| {
         let spec = m.bundles.get(id).map(|d| Spec::of(d, m));
         spec.filter(Spec::isolates_feeds)
     };
@@ -352,19 +363,32 @@ pub async fn review_bundle(
             let gained = gained(c, &before, exceptions_of(c, &before)?.as_ref(), &after)?;
             review(&gained, room.full, |r| Ok(view.raw_of(c, r)?.unwrap_or_default()))
         })
-        .await?;
-    Ok(found)
+        .await;
+    Ok(unless_too_many(found)?)
 }
 
 /// The broad blocks manual feed `id` would gain by the staged text at `file`, as the feed is
-/// defined now and in the rule types the block bundles listing it take. `None`: none, or no block
-/// bundle lists it. A disabled feed's too: nothing asks when it is enabled.
+/// defined now and in the rule types the block bundles listing it take; of an ignore list, those that
+/// it would bring back ([`review_ignored`]). `None`: none, or no block bundle lists or ignores it. A
+/// disabled feed's too: nothing asks when it is enabled.
 pub(crate) async fn review_feed(
     state: &AppState,
     id: &str,
     file: std::path::PathBuf,
 ) -> Result<Option<BroadReview>> {
     let model = state.config.model().await?;
+    if let Some(def) = model.feeds.get(id) {
+        let ignoring: Vec<Spec> = model
+            .bundles
+            .values()
+            .map(|b| Spec::of(b, &model))
+            .filter(|s| s.isolates_feeds() && s.ignores.iter().any(|f| f == id))
+            .collect();
+        // Such a list is in no block bundle.
+        if !ignoring.is_empty() {
+            return review_ignored(state, ignoring, id, IngestParams::of(def), file).await;
+        }
+    }
     let mut types = BTreeSet::new();
     for b in model.bundles.values() {
         let spec = Spec::of(b, &model);
@@ -437,6 +461,184 @@ pub(crate) async fn review_feed(
         .db
         .read(move |c| review_rules(c, &entries, &spec, &feed, &params, &aggregates, parsed, room))
         .await
+}
+
+/// The broad blocks that come back when an ignore bundle of `current` has fewer lists in `proposed`.
+async fn review_fewer_lists(
+    state: &AppState,
+    current: &Model,
+    proposed: &Model,
+) -> Result<Option<BroadReview>> {
+    let (mut lists, mut ignoring) = (BTreeSet::new(), Vec::new());
+    for (id, b) in &proposed.bundles {
+        let new = Spec::of(b, proposed);
+        let Some(old) = current.bundles.get(id).filter(|_| new.isolates_feeds()) else {
+            continue;
+        };
+        let mut less = Spec::of(old, current).ignores;
+        less.retain(|f| !new.ignores.contains(f));
+        if !less.is_empty() {
+            lists.extend(less);
+            ignoring.push(new);
+        }
+    }
+    if ignoring.is_empty() {
+        return Ok(None);
+    }
+    let (entries, lists) = (state.entries.clone(), Vec::from_iter(lists));
+    let found = state.db.read(move |c| {
+        let feeds = ignoring.iter().flat_map(Spec::feeds);
+        let snapshot = entries.snapshot(feeds.chain(lists.iter().map(String::as_str)));
+        let gone = ignore::at(&entries, &lists, &snapshot.runs)?;
+        let gone = gone.iter().filter(|t| takes_broad(t)).cloned().collect();
+        brought_back(c, &entries, &ignoring, &snapshot.runs, &gone)
+    });
+    unless_too_many(found.await)
+}
+
+/// The broad blocks that bundles `ignoring` take again when the text at `file` replaces what ignore list `id` has.
+/// None while the list has too many entries to hold: such a bundle keeps its last version until a build works,
+/// whose alerts name them.
+async fn review_ignored(
+    state: &AppState,
+    mut ignoring: Vec<Spec>,
+    id: &str,
+    params: IngestParams,
+    file: std::path::PathBuf,
+) -> Result<Option<BroadReview>> {
+    let (entries, feed, now) = (state.entries.clone(), id.to_string(), state.clock.now());
+    let found = state.db.read(move |c| {
+        let snapshot = entries.snapshot(ignoring.iter().flat_map(Spec::feeds));
+        let listed = ignore::at(&entries, std::slice::from_ref(&feed), &snapshot.runs)?;
+        let gone = gone_with(c, &feed, &params, &listed, &file, now)?;
+        if gone.is_empty() {
+            return Ok(None);
+        }
+        for spec in &mut ignoring {
+            spec.ignores.retain(|f| *f != feed);
+        }
+        brought_back(c, &entries, &ignoring, &snapshot.runs, &gone)
+    });
+    unless_too_many(found.await)
+}
+
+/// What `feed` ignores now (`listed`) and no longer with the text at `file`, where it can be a broad block.
+fn gone_with(
+    c: &Connection,
+    feed: &str,
+    params: &IngestParams,
+    listed: &Ignored,
+    file: &std::path::Path,
+    now: jiff::Timestamp,
+) -> Result<BTreeSet<Target>> {
+    let replaced = crate::feeds::ingest::replaces_all(c, feed, params)?;
+    // An aggregating rule type keeps the entries that the file no longer has.
+    let goes = |t: &Target| {
+        let rule_type = match t {
+            Target::Range(_) => RuleType::Ip,
+            Target::Name(_) | Target::Below(_) => RuleType::Dns,
+        };
+        replaced || params.mode(rule_type) != Mode::Aggregate
+    };
+    let broad = listed.iter().filter(|t| takes_broad(t) && goes(t));
+    let mut gone: BTreeSet<Target> = broad.cloned().collect();
+    if gone.is_empty() {
+        return Ok(gone);
+    }
+    let open = || std::fs::File::open(file).map(std::io::BufReader::new);
+    crate::feeds::ingest::kept_rules(open, params, now, |e| {
+        if let Some(t) = Target::of_entry(&e.rule) {
+            gone.remove(&t);
+        }
+    })?;
+    Ok(gone)
+}
+
+/// True when an entry for `target` can take a broad block.
+fn takes_broad(target: &Target) -> bool {
+    match target {
+        Target::Range(r) => is_broad_range(r),
+        Target::Name(key) | Target::Below(key) => may_be_broad(Kind::Name, key, Flags::B_SUBS, true),
+    }
+}
+
+/// The broad blocks that bundles `specs`, which ignored `gone`, take again with the ignore lists they have left.
+fn brought_back(
+    c: &Connection,
+    entries: &Entries,
+    specs: &[Spec],
+    runs: &Runs,
+    gone: &BTreeSet<Target>,
+) -> Result<Option<BroadReview>> {
+    let (mut total, mut rules) = (0usize, Vec::new());
+    let (mut seen, mut room) = (HashSet::new(), Room::new());
+    'specs: for spec in specs {
+        let view = match View::new(entries, spec, runs) {
+            // Its next build fails too.
+            Err(crate::entries::Error::TooManyIgnored { .. }) => continue,
+            view => view?,
+        };
+        let mut local = None;
+        for target in gone {
+            for row in broad_of(c, &view, &mut local, target)? {
+                let identity = Identity::from_row(&row);
+                if seen.contains(&identity) {
+                    continue;
+                }
+                if !room.holds(&row, "") {
+                    break 'specs;
+                }
+                seen.insert(identity);
+                total += 1;
+                if rules.len() < REVIEW_RULES
+                    && let Some(breadth) = breadth(&row.rule)
+                {
+                    let (rule, line) = view.raw_of(c, &row)?.unwrap_or_default();
+                    rules.push(BroadBlock {
+                        feed: row.feed,
+                        rule,
+                        line,
+                        breadth,
+                    });
+                }
+            }
+        }
+    }
+    let more = room.full;
+    Ok((total > 0 || more).then_some(BroadReview { total, more, rules }))
+}
+
+/// The broad blocks for exactly `target` in force in `view`. `local`: its feeds' exceptions, once read.
+fn broad_of(
+    c: &Connection,
+    view: &View<'_>,
+    local: &mut Option<Option<LocalByFeed>>,
+    target: &Target,
+) -> Result<Vec<Row>> {
+    let taken = view.taken_by(c, target)?.into_iter();
+    let at: BTreeSet<(&str, String)> = taken.map(|(m, e)| (m.feed.as_str(), e.key)).collect();
+    if local.is_none() && !at.is_empty() {
+        *local = Some(exceptions_of(c, view)?);
+    }
+    let local = local.as_ref().and_then(Option::as_ref);
+    let mut out = Vec::new();
+    for (feed, key) in at {
+        let rows = in_force(local, view.stored_at(c, &key, Some(feed), &mut 0)?);
+        out.extend(
+            rows.into_iter()
+                .filter(|r| Target::of(&r.rule).as_ref() == Some(target)),
+        );
+    }
+    Ok(out)
+}
+
+/// What a review found, or nothing where a bundle has more ignored entries than a build takes: no review may
+/// stand in the way of taking some out or choosing another ignore bundle.
+fn unless_too_many(found: Result<Option<BroadReview>>) -> Result<Option<BroadReview>> {
+    found.or_else(|e| match e.downcast_ref() {
+        Some(crate::entries::Error::TooManyIgnored { .. }) => Ok(None),
+        _ => Err(e),
+    })
 }
 
 /// The review of a file of `feed`, the one member of `spec`, whose rules that matter are `parsed`;
