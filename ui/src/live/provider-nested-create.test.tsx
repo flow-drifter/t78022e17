@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { describe, expect, it } from "vitest";
 import type { FeedProviderDef, ProxyDef, SecretView, SqsQueueDef, TrustStoreDef } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
+import { GENERATED_ID } from "@/test/generated-id";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
 import { makeProviderStatus, makeSecret } from "./provider-test-helpers";
@@ -192,9 +193,9 @@ describe("nested SQS queue, secret, header secret, proxy, and trust store creati
     await waitFor(() => expect(providers).toHaveLength(1));
     expect(providers[0]).toMatchObject({
       name: "Nested HTTP Source",
-      proxy: "core-egress",
-      trust_store: "private-ca",
-      trigger: { kind: "sqs", queue: "partner-events" },
+      proxy: GENERATED_ID,
+      trust_store: GENERATED_ID,
+      trigger: { kind: "sqs", queue: GENERATED_ID },
       config: {
         url: "https://lists.example/nested.txt",
         headers: {
@@ -326,7 +327,7 @@ describe("nested SQS queue, secret, header secret, proxy, and trust store creati
     // 4. Explicitly apply parent changes and verify persisted selection after reload.
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Provider saved")).toBeInTheDocument();
-    expect(savedProvider.trigger).toMatchObject({ kind: "sqs", queue: "active-queue" });
+    expect(savedProvider.trigger).toMatchObject({ kind: "sqs", queue: queues.find((q) => q.name === "Active Queue")?.id });
     expect((savedProvider.config as Record<string, unknown>).url).toBe("https://lists.example/v2.txt");
 
     unmount();

@@ -4,10 +4,11 @@ import openapi from "@/api/openapi.json";
 import { makeQueryClient } from "@/lib/query-client";
 import { providerIntentView } from "@/test/feed-core";
 import { resolveIntent } from "@/test/lookup-core";
+import { GENERATED_ID } from "@/test/generated-id";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { viewOf } from "@/test/net-model";
 import { LiveApp } from "./app";
-import { copyName, freeId } from "./duplicate";
+import { copyName } from "./duplicate";
 
 type Rec = Record<string, unknown>;
 const list = (path: string, items: unknown[]): Route => ({ method: "GET", path, pure: true, body: { items, next_cursor: null } });
@@ -36,17 +37,13 @@ const panel = async (title: string) => (await screen.findByText(title, { selecto
 const duplicate = async (noun: string) => fireEvent.click(await screen.findByRole("button", { name: `Duplicate ${noun}` }));
 const create = (button: string) => fireEvent.click(screen.getByRole("button", { name: button }));
 
-describe("the name and ID of a copy", () => {
+describe("the name of a copy", () => {
   it("takes the first that no other record has", () => {
     const records = [{ id: "quad9", name: "Quad9" }, { id: "quad9-copy", name: "QUAD9 copy " }];
     expect(copyName({ name: "Cloudflare" }, records)).toBe("Cloudflare copy");
     expect(copyName({ name: "Quad9" }, records)).toBe("Quad9 copy 2");
     expect(copyName({ name: "Quad9 copy" }, records)).toBe("Quad9 copy 2");
     expect(copyName({ name: "x".repeat(128) }, records)).toHaveLength(100);
-    expect(freeId("quad9", records)).toBe("quad9-2");
-    expect(freeId("new-group", records)).toBe("new-group");
-    const long = "x".repeat(48);
-    expect(freeId(long, [{ id: long }])).toBe(`${"x".repeat(44)}-2`);
   });
 });
 
@@ -68,7 +65,7 @@ describe("duplicating an upstream group", () => {
     list("/upstreams", ["own-a", "own-b"].map((id) => ({ id, name: id, protocol: "dot", ip: "192.0.2.1", port: 853, tls_host: "dns.example", operator: "example" }))),
   ];
 
-  it("copies what the group sets, under a name and an ID that are free", async () => {
+  it("copies what the group sets, under a name that is free and an ID of its own", async () => {
     const api = open("/upstream-groups/cloudflare/settings", "upstream-groups", routes([{ ...effective, system: true }, { id: "other", name: "Cloudflare copy" }]));
     await duplicate("upstream group");
     const form = within(await panel("Duplicate upstream group"));
@@ -79,9 +76,9 @@ describe("duplicating an upstream group", () => {
     create("Create upstream group");
     expect(await screen.findByText("Upstream group duplicated")).toBeInTheDocument();
     // The preset stays a reference, and `optimistic`, which the original inherits, isn't sent.
-    expect(api.posts).toEqual([{ ...stored, id: "cloudflare-copy-2", name: "Cloudflare copy 2" }]);
+    expect(api.posts).toEqual([{ ...stored, id: GENERATED_ID, name: "Cloudflare copy 2" }]);
     expect(api.writes()).toHaveLength(1);
-    await waitFor(() => expect(window.location.pathname).toBe("/upstream-groups/cloudflare-copy-2"));
+    await waitFor(() => expect(window.location.pathname).toBe(`/upstream-groups/${String(api.posts[0]?.id)}`));
   });
 
   it("refuses a name that is taken, and goes back to the original by Cancel", async () => {
@@ -144,8 +141,8 @@ describe("duplicating an upstream", () => {
     expect(screen.getByLabelText("Port")).toHaveValue(8853);
     create("Create upstream");
     expect(await screen.findByText("Upstream duplicated")).toBeInTheDocument();
-    expect(api.posts).toEqual([{ ...stored, id: "quad9-copy", name: "Quad9 copy" }]);
-    await waitFor(() => expect(window.location.pathname).toBe("/upstreams/quad9-copy"));
+    expect(api.posts).toEqual([{ ...stored, id: GENERATED_ID, name: "Quad9 copy" }]);
+    await waitFor(() => expect(window.location.pathname).toBe(`/upstreams/${String(api.posts[0]?.id)}`));
   });
 
   it("keeps every setting of one without a preset", async () => {
@@ -153,12 +150,12 @@ describe("duplicating an upstream", () => {
       id: "lan", name: "LAN", preset: null, protocol: "doh", ip: "192.0.2.53", port: 8443, tls_host: "dns.example",
       path: "/q", operator: "lan", trust_store: "roots", block_page_ips: ["192.0.2.99"],
     };
-    const api = copyOf(stored, [{ id: "lan-copy", name: "Another" }]);
+    const api = copyOf(stored);
     await duplicate("upstream");
     await panel("Duplicate upstream");
     create("Create upstream");
     expect(await screen.findByText("Upstream duplicated")).toBeInTheDocument();
-    expect(api.posts).toEqual([{ ...stored, id: "lan-copy-2", name: "LAN copy" }]);
+    expect(api.posts).toEqual([{ ...stored, id: GENERATED_ID, name: "LAN copy" }]);
   });
 
   it("isn't offered for a member of a group's preset", async () => {
@@ -424,22 +421,19 @@ describe("duplicating a forward zone", () => {
     const form = within(await panel("Duplicate forward zone"));
     expect(window.location.pathname).toBe("/forward-zones/home/duplicate");
     expect(form.getByLabelText("DNS zone")).toHaveValue("");
-    expect(form.getByLabelText("ID")).toHaveValue("");
+    expect(form.queryByLabelText("ID")).toBeNull();
     expect(form.getByText(/Profiles that use home\.arpa keep the original\./)).toBeInTheDocument();
     create("Create forward zone");
     expect(await screen.findByText("Enter a DNS zone, such as home.arpa or 2.0.192.in-addr.arpa.")).toBeInTheDocument();
     expect(api.writes()).toEqual([]);
 
-    // The ID comes from the domain, and is free.
-    fireEvent.change(form.getByLabelText("DNS zone"), { target: { value: "lab.example" } });
-    expect(form.getByLabelText("ID")).toHaveValue("lab-example-2");
     fireEvent.change(form.getByLabelText("DNS zone"), { target: { value: "2.0.192.in-addr.arpa" } });
     create("Create forward zone");
     expect(await screen.findByText("Forward zone duplicated")).toBeInTheDocument();
-    expect(api.posts).toEqual([{ id: "2-0-192-in-addr-arpa", zone: "2.0.192.in-addr.arpa", group: "lan", fallback: "default" }]);
+    expect(api.posts).toEqual([{ id: GENERATED_ID, zone: "2.0.192.in-addr.arpa", group: "lan", fallback: "default" }]);
     // No profile is changed.
     expect(api.writes()).toHaveLength(1);
-    await waitFor(() => expect(window.location.pathname).toBe("/forward-zones/2-0-192-in-addr-arpa"));
+    await waitFor(() => expect(window.location.pathname).toBe(`/forward-zones/${String(api.posts[0]?.id)}`));
   });
 
   it("takes the original's domain too, which another profile can send elsewhere", async () => {
@@ -454,7 +448,7 @@ describe("duplicating a forward zone", () => {
     fireEvent.change(form.getByLabelText("DNS zone"), { target: { value: "home.arpa" } });
     create("Create forward zone");
     expect(await screen.findByText("Forward zone duplicated")).toBeInTheDocument();
-    expect(again.posts).toMatchObject([{ id: "home-arpa-2", zone: "home.arpa" }]);
+    expect(again.posts).toMatchObject([{ id: GENERATED_ID, zone: "home.arpa" }]);
   });
 });
 
@@ -476,13 +470,13 @@ describe("duplicating a proxy", () => {
     await duplicate("proxy");
     const form = within(await panel("Duplicate proxy"));
     expect(form.getByLabelText("Name")).toHaveValue("Egress copy");
-    expect(form.getByLabelText("ID")).toHaveValue("egress-copy-2");
+    expect(form.queryByLabelText("ID")).toBeNull();
     create("Create proxy");
     expect(await screen.findByText("Proxy duplicated")).toBeInTheDocument();
-    expect(api.posts).toEqual([{ ...egress, id: "egress-copy-2", name: "Egress copy" }]);
+    expect(api.posts).toEqual([{ ...egress, id: GENERATED_ID, name: "Egress copy" }]);
     // Nothing that uses the original is changed, and the copy isn't tested.
     expect(api.writes()).toHaveLength(1);
-    await waitFor(() => expect(window.location.pathname).toBe("/proxies/egress-copy-2"));
+    await waitFor(() => expect(window.location.pathname).toBe(`/proxies/${String(api.posts[0]?.id)}`));
   });
 
   it("copies the client certificate of an mTLS tunnel with its key's secret", async () => {
@@ -492,7 +486,7 @@ describe("duplicating a proxy", () => {
     await panel("Duplicate proxy");
     create("Create proxy");
     expect(await screen.findByText("Proxy duplicated")).toBeInTheDocument();
-    expect(api.posts).toEqual([{ ...relay, id: "egress-copy-2", name: "Egress copy" }]);
+    expect(api.posts).toEqual([{ ...relay, id: GENERATED_ID, name: "Egress copy" }]);
   });
 
   it("discards a private key that is pasted with the client certificate", async () => {
@@ -541,7 +535,7 @@ describe("duplicating a proxy", () => {
     expect(api.writes()).toEqual([]);
     create("Create proxy");
     expect(await screen.findByText("Proxy duplicated")).toBeInTheDocument();
-    expect(api.posts).toEqual([{ ...relay, id: "egress-copy-2", name: "Egress copy" }]);
+    expect(api.posts).toEqual([{ ...relay, id: GENERATED_ID, name: "Egress copy" }]);
   });
 
   it("saves at once after a key was discarded if the proxy then uses no client certificate", async () => {

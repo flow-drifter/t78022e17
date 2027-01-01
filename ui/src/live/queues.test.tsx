@@ -954,21 +954,21 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
         refuses: true,
         body: async (c: Call) => {
           const body = c.body as SqsQueueDef;
-          if (body.id === "late-overview-queue") {
+          if (body.name === "Late Overview Queue") {
             await new Promise<void>((res) => {
               resolveOverview = res;
             });
             queues.push(body);
             return reply(201, { id: body.id, entity: body, warnings: [] });
           }
-          if (body.id === "late-switch-queue") {
+          if (body.name === "Late Switch Queue") {
             await new Promise<void>((res) => {
               resolveSwitch = res;
             });
             queues.push(body);
             return reply(201, { id: body.id, entity: body, warnings: [] });
           }
-          if (body.id === "late-fail-queue") {
+          if (body.name === "Late Fail Queue") {
             return await new Promise<unknown>((res) => {
               resolveFailure = res;
             });
@@ -1005,7 +1005,7 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
       resolveOverview();
       await Promise.resolve();
     });
-    await waitFor(() => expect(queues.some((q) => q.id === "late-overview-queue")).toBe(true));
+    await waitFor(() => expect(queues.some((q) => q.name === "Late Overview Queue")).toBe(true));
     await act(async () => {
       await Promise.resolve();
     });
@@ -1036,7 +1036,7 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
       resolveSwitch();
       await Promise.resolve();
     });
-    await waitFor(() => expect(queues.some((q) => q.id === "late-switch-queue")).toBe(true));
+    await waitFor(() => expect(queues.some((q) => q.name === "Late Switch Queue")).toBe(true));
     await waitFor(() =>
       expect(api.calls.filter((c) => c.method === "GET" && c.path === "/sqs-queues").length).toBeGreaterThan(getsBefore2),
     );
@@ -1119,7 +1119,7 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
 
     // 5. Ordinary create still selects the new SQS queue and shows creation notice.
     fireEvent.click(screen.getByRole("button", { name: "Create SQS queue" }));
-    await waitFor(() => expect(window.location.pathname).toBe("/sqs-queues/ordinary-queue"));
+    await waitFor(() => expect(window.location.pathname).toBe(`/sqs-queues/${queues.at(-1)?.id}`));
     expect(await screen.findByText("SQS queue created")).toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "Ordinary Queue" })).toBeInTheDocument();
   });

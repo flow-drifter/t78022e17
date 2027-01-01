@@ -5,7 +5,7 @@ import { useOpenAlerts } from "@/api/queries/alerts";
 import { useReferences } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
 import type { Alert, CertificateSummary, TrustStoreDef } from "@/api/types";
-import { idFromName, isSlug } from "@/lib/ids";
+import { generateEntityId } from "@/lib/ids";
 import { merge3, omitKey } from "@/lib/merge";
 import { holdsPrivateKey, pemProblem, PRIVATE_KEY_DISCARDED } from "@/lib/pem";
 import { escapeControl } from "@/lib/text";
@@ -205,7 +205,6 @@ export function LiveTrustStoresPage({
 
 interface TrustStoreDraft {
   name: string;
-  id: string;
   mozillaRoots: boolean;
   pem: string;
 }
@@ -213,7 +212,6 @@ interface TrustStoreDraft {
 function draftFromTrustStore(store?: TrustStoreDef): TrustStoreDraft {
   return {
     name: store?.name ?? "",
-    id: store?.id ?? "",
     mozillaRoots: store?.mozilla_roots ?? true,
     pem: store?.pem ?? "",
   };
@@ -251,22 +249,18 @@ export function PemFileImportButton({
 
 function validateTrustStoreBody(
   draft: TrustStoreDraft,
-  existingId: string | undefined,
+  id: string,
   keyDiscarded: boolean,
 ): { ok: true; body: TrustStoreDef } | { ok: false; message: string; fieldErrors?: Record<string, string> } {
   // Said once more, so that nobody saves without the certificate that was pasted with the key.
   if (keyDiscarded) return { ok: false, message: PRIVATE_KEY_DISCARDED };
   const trimmedName = draft.name.trim();
-  const trimmedId = (existingId ?? draft.id).trim();
   if (!trimmedName) return { ok: false, message: "Enter a trust store name." };
-  if (!existingId && !isSlug(trimmedId)) {
-    return { ok: false, message: "ID must start with a lowercase letter or digit and use only a–z, 0–9, - or _." };
-  }
   const problem = pemProblem(draft.pem, draft.mozillaRoots);
   if (problem) return { ok: false, message: problem, fieldErrors: { pem: problem } };
   return {
     ok: true,
-    body: { id: trimmedId, name: trimmedName, mozilla_roots: draft.mozillaRoots, pem: draft.pem },
+    body: { id, name: trimmedName, mozilla_roots: draft.mozillaRoots, pem: draft.pem },
   };
 }
 
@@ -294,7 +288,7 @@ export function TrustStoreForm({
   const isNew = !existing;
   const [edits, setEdits] = useState<TrustStoreDraft | null>(null);
   const [editBase, setEditBase] = useState<TrustStoreDef | undefined>(undefined);
-  const [idEdited, setIdEdited] = useState(false);
+  const [newId] = useState(generateEntityId);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState("");
   const [staleEntity, setStaleEntity] = useState<StaleEntity<TrustStoreDef> | null>(null);
@@ -304,11 +298,11 @@ export function TrustStoreForm({
   const baseStore = editBase ?? existing;
   const baseDraft = draftFromTrustStore(baseStore);
 
-  const { name, id, mozillaRoots, pem } = draft;
+  const { name, mozillaRoots, pem } = draft;
   const trustChanged =
     Boolean(baseStore) && (pem !== baseDraft.pem || mozillaRoots !== baseDraft.mozillaRoots);
   const dirty = isNew
-    ? Boolean(name || id || pem || !mozillaRoots)
+    ? Boolean(name || pem || !mozillaRoots)
     : edits !== null && (name !== baseDraft.name || trustChanged);
 
   function clearDraftState() {
@@ -352,7 +346,7 @@ export function TrustStoreForm({
     setFieldErrors({});
     setStaleEntity(null);
     conflictReload.clearReloadError();
-    const validated = validateTrustStoreBody(draft, existing?.id, fieldErrors.pem === PRIVATE_KEY_DISCARDED);
+    const validated = validateTrustStoreBody(draft, existing?.id ?? newId, fieldErrors.pem === PRIVATE_KEY_DISCARDED);
     if (!validated.ok) {
       if (validated.fieldErrors) setFieldErrors(validated.fieldErrors);
       throw new Error(validated.message);
@@ -414,27 +408,9 @@ export function TrustStoreForm({
             required
             value={name}
             {...editMark(!isNew && name !== baseDraft.name)}
-            onChange={(e) => {
-              const next = e.target.value;
-              patchDraft(isNew && !idEdited ? { name: next, id: idFromName(next) } : { name: next });
-            }}
+            onChange={(e) => patchDraft({ name: e.target.value })}
           />
         </Field>
-        {isNew && (
-          <Field label="ID">
-            <input
-              aria-label="ID"
-              required
-              spellCheck={false}
-              value={id}
-              placeholder="internal-ca"
-              onChange={(e) => {
-                setIdEdited(true);
-                patchDraft({ id: e.target.value });
-              }}
-            />
-          </Field>
-        )}
         <Toggle
           label="Include Mozilla roots"
           help="Trust standard public certificate authorities alongside any custom CA certificates below."

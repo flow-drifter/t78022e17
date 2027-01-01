@@ -6,28 +6,10 @@ import type {
   ProxyProbeState,
   UpstreamHealthState,
 } from "@/api/types";
-import { newObjectId } from "@/lib/ids";
 import { escapeControl } from "@/lib/text";
 import type { AlertSeverity } from "../../console/primitives";
 import { DECISIONS } from "../../console/decisions";
 import { fmt } from "../../console/routes";
-
-function trimDashes(value: string): string {
-  let start = 0;
-  let end = value.length;
-  while (start < end && value[start] === "-") start += 1;
-  while (end > start && value[end - 1] === "-") end -= 1;
-  return value.slice(start, end);
-}
-
-export function slugify(text: string, maxLen = 48): string {
-  const collapsed = text
-    .trim()
-    .toLowerCase()
-    .replaceAll(/[^a-z0-9]+/g, "-");
-  const clean = trimDashes(trimDashes(collapsed).slice(0, maxLen));
-  return newObjectId(clean || "item");
-}
 
 export function normalizeOperator(raw: string): string {
   return raw.trim().toLowerCase();

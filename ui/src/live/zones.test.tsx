@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { describe, expect, it } from "vitest";
 import type { EdgeView, ForwardZoneDef, ProfileDef, ProxyDef, UpstreamDef, UpstreamGroupDef } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
+import { GENERATED_ID } from "@/test/generated-id";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { checkRoute, nameCheck } from "@/test/name-check";
 import { LiveApp } from "./app";
@@ -141,16 +142,17 @@ describe("live Forward zones and profile routing (#1057)", () => {
     expect(screen.getByText(/Choose the upstream group/i)).toBeInTheDocument();
     expect(api.calls.some((c) => c.method === "POST" && c.path === "/forward-zones")).toBe(false);
 
-    // Trailing dot is normalized to match Core's decode behavior; ID auto-derives cleanly.
+    // Trailing dot is normalized to match Core's decode behavior; the ID is hidden.
     fireEvent.change(zoneInput, { target: { value: "home.arpa." } });
-    expect(screen.getByLabelText<HTMLInputElement>("ID").value).toBe("home-arpa");
+    expect(screen.queryByLabelText("ID")).not.toBeInTheDocument();
     await pickChoice("Upstream group", "Local Router");
 
     fireEvent.click(screen.getByRole("button", { name: "Create forward zone" }));
     expect(await screen.findByText("Forward zone created")).toBeInTheDocument();
-    await waitFor(() => expect(window.location.pathname).toBe("/forward-zones/home-arpa"));
-    expect(zones.find((z) => z.id === "home-arpa")).toEqual({
-      id: "home-arpa",
+    const made = zones.find((z) => z.zone === "home.arpa")?.id;
+    await waitFor(() => expect(window.location.pathname).toBe(`/forward-zones/${made}`));
+    expect(zones.find((z) => z.id === made)).toEqual({
+      id: GENERATED_ID,
       zone: "home.arpa",
       group: "g-local",
       fallback: "none",
@@ -185,14 +187,14 @@ describe("live Forward zones and profile routing (#1057)", () => {
     fireEvent.click(within(inspector).getByRole("tab", { name: "Settings" }));
 
     // Simulate concurrent edit elsewhere before saving.
-    zones = zones.map((z) => (z.id === "home-arpa" ? { ...z, zone: "lan.home.arpa" } : z));
+    zones = zones.map((z) => (z.id === made ? { ...z, zone: "lan.home.arpa" } : z));
     fireEvent.click(within(inspector).getByRole("button", { name: "Apply Changes" }));
     expect(await within(inspector).findByText("Forward zone changed elsewhere")).toBeInTheDocument();
 
     // Overwrite saves cleanly.
     fireEvent.click(within(inspector).getByRole("button", { name: "Save mine over it" }));
     expect(await screen.findByText("Forward zone saved")).toBeInTheDocument();
-    expect(zones.find((z) => z.id === "home-arpa")).toMatchObject({ fallback: "default", zone: "lan.home.arpa" });
+    expect(zones.find((z) => z.id === made)).toMatchObject({ fallback: "default", zone: "lan.home.arpa" });
 
     // Delete unused forward zone succeeds and returns to /zones.
     fireEvent.click(within(inspector).getByRole("tab", { name: "Overview" }));
@@ -203,7 +205,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Confirm delete" }));
     expect(await screen.findByText("Forward zone deleted")).toBeInTheDocument();
     await waitFor(() => expect(window.location.pathname).toBe("/forward-zones"));
-    expect(zones.some((z) => z.id === "home-arpa")).toBe(false);
+    expect(zones.some((z) => z.id === made)).toBe(false);
   });
 
   it("handles invalid destination 422s, blocks in-use deletion, and surfaces Core 422 delete rejection", async () => {
@@ -582,7 +584,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
     expect(screen.getByLabelText<HTMLInputElement>("DNS zone").value).toBe("home.arpa");
     fireEvent.click(screen.getByRole("button", { name: "Create forward zone" }));
     expect(await screen.findByText("Forward zone created")).toBeInTheDocument();
-    expect(zones.find((z) => z.id === "home-arpa")?.group).toBe("home-dns");
+    expect(zones.find((z) => z.zone === "home.arpa")?.group).toBe(groups.find((g) => g.name === "Home DNS")?.id);
 
     // Live Finder locates forward zones and navigates directly.
     fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
@@ -738,7 +740,7 @@ describe("live Forward zones #1333 parity (group preservation, reachability, war
     await pickChoice("Upstream group", "Cloudflare");
     await pickChoice("While the group is down", "Use the profile's upstream group");
     fireEvent.click(screen.getByRole("button", { name: "Create forward zone" }));
-    await waitFor(() => expect(window.location.pathname).toBe("/forward-zones/warn-internal"));
+    await waitFor(() => expect(window.location.pathname).toBe(`/forward-zones/${zones.find((z) => z.zone === "warn.internal")?.id}`));
     expect(await screen.findByText('Forward zone "warn.internal" saved with a warning')).toBeInTheDocument();
     expect(screen.getByText("Created private zone falls back to default upstream when down.")).toBeInTheDocument();
     // The zone saved before keeps its own warning.
@@ -863,7 +865,7 @@ describe("live Forward zones #1333 parity (group preservation, reachability, war
 
     // Resolve the late nested creation response; newer draft must remain Gateway Reachable Group!
     resolveLateGroup(undefined);
-    await waitFor(() => expect(groups.some((g) => g.id === "late-group")).toBe(true));
+    await waitFor(() => expect(groups.some((g) => g.name === "Late Group")).toBe(true));
     expect(newerCombo).toHaveTextContent("Gateway Reachable Group");
 
     // 4. Profile Check a name includes edge-own-name caveat for forwarded and local-default names, not localhost.

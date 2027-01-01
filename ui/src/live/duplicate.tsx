@@ -110,18 +110,6 @@ export function copyNameProblem(noun: string, name: string, records: readonly Na
   return records.some((r) => folded(r.name ?? "") === folded(name)) ? `Another ${noun} has this name.` : undefined;
 }
 
-/** `id`, or the next one like it that no other record has. */
-export function freeId(id: string, records: readonly Named[]): string {
-  const taken = new Set(records.map((r) => r.id));
-  let free = id;
-  let n = 1;
-  while (taken.has(free)) {
-    n += 1;
-    free = `${id.slice(0, 44)}-${n}`.replace(/-{2,}/, "-");
-  }
-  return free;
-}
-
 /** What Core shows in place of a credential that an old release stored in clear. It refuses a save with it. */
 const PLACEHOLDER = "<redacted>";
 
