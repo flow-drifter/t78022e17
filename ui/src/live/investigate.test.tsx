@@ -359,7 +359,7 @@ describe("live query investigations, timelines, expired logs, and coverage (#100
 
     const chart = await screen.findByRole("slider", { name: /1 query/ });
     expect(chart).toContainElement(await screen.findByText("Expired"));
-    expect(chart.querySelector(".chart-expiry")).toHaveTextContent(/^Expired$/);
+    expect(chart.querySelector(".missing-label")).toHaveTextContent(/^Expired$/);
     expect(screen.queryByText("Partial query log coverage")).not.toBeInTheDocument();
     expect(chart.querySelectorAll(".chart-expired .bucket")).toHaveLength(1);
     fireEvent.focus(chart);
@@ -506,7 +506,7 @@ describe("live query investigations, timelines, expired logs, and coverage (#100
     const count = Number(chart.getAttribute("aria-valuemax"));
     expect(count).toBeGreaterThan(1);
     expect(count).toBeLessThanOrEqual(101);
-    expect(chart.querySelectorAll(".chart-expiry")).toHaveLength(1);
+    expect(chart.querySelectorAll(".missing-label")).toHaveLength(1);
     fireEvent.focus(chart);
     const first = chart.getAttribute("aria-valuetext");
     fireEvent.keyDown(chart, { key: "End" });

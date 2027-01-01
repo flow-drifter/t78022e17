@@ -758,7 +758,7 @@ describe("chart ranges, status windows, and queue labels", () => {
     for (const label of ["Gateway cache hit rate", "Gateway DNS latency · Median", "Router CPU", "Router Memory"]) {
       const slider = screen.getByRole("slider", { name: label });
       expect(slider.querySelectorAll(".bucket")).toHaveLength(3);
-      expect(slider.querySelectorAll(".bucket.missing")).toHaveLength(2);
+      expect(slider.querySelectorAll(".missing .bucket")).toHaveLength(2);
     }
 
     // At exact end boundary 09:00, 08:45-09:00 is complete while 09:00-09:15 stays a gap.
@@ -770,7 +770,7 @@ describe("chart ranges, status windows, and queue labels", () => {
     for (const label of ["Gateway cache hit rate", "Gateway DNS latency · Median", "Router CPU", "Router Memory"]) {
       const slider = screen.getByRole("slider", { name: label });
       expect(slider.querySelectorAll(".bucket")).toHaveLength(3);
-      expect(slider.querySelectorAll(".bucket.missing")).toHaveLength(1);
+      expect(slider.querySelectorAll(".missing .bucket")).toHaveLength(1);
     }
   });
 
@@ -894,11 +894,8 @@ describe("chart ranges, status windows, and queue labels", () => {
       <EdgePerformanceView perf={perf} stepS={900} range={range} online hasReported tail={false} onTailChange={() => {}} />,
     );
     const slider = screen.getByRole("slider", { name: "Gateway cache hit rate" });
-    const buckets = slider.querySelectorAll(".bucket");
-    expect(buckets).toHaveLength(3);
-    expect(buckets[0]).not.toHaveClass("missing");
-    expect(buckets[1]).not.toHaveClass("missing");
-    expect(buckets[2]).toHaveClass("missing");
+    const buckets = Array.from(slider.querySelectorAll(".bucket"));
+    expect(buckets.map((bucket) => bucket.closest(".missing") !== null)).toEqual([false, false, true]);
 
     // Bucket 1 (0 hits, 0 misses) explains zero lookups rather than missing data.
     fireEvent.focus(slider);
@@ -1424,8 +1421,8 @@ describe("chart ranges, status windows, and queue labels", () => {
 
     // Isolating Picket Edge shows Edge CPU and Memory without gaps.
     fireEvent.click(edgeBtn);
-    expect(screen.getByRole("slider", { name: "Picket Edge CPU" }).querySelectorAll(".bucket.missing")).toHaveLength(0);
-    expect(screen.getByRole("slider", { name: "Picket Edge Memory" }).querySelectorAll(".bucket.missing")).toHaveLength(0);
+    expect(screen.getByRole("slider", { name: "Picket Edge CPU" }).querySelectorAll(".missing .bucket")).toHaveLength(0);
+    expect(screen.getByRole("slider", { name: "Picket Edge Memory" }).querySelectorAll(".missing .bucket")).toHaveLength(0);
 
     // Combined Picket Edge + Firewall helper must NOT treat absent helper as 0.
     fireEvent.click(helperBtn);
@@ -1486,7 +1483,7 @@ describe("chart ranges, status windows, and queue labels", () => {
 
     const missingFlags = (name: string) =>
       Array.from(screen.getByRole("slider", { name }).querySelectorAll(".bucket")).map((el) =>
-        el.classList.contains("missing"),
+        el.closest(".missing") !== null,
       );
 
     // All-selected: steps 0..2 present, steps 3..4 missing (no router total).

@@ -183,11 +183,13 @@ export function QueueDepthHistory({
   chart,
   intervals,
   range,
+  firstReading,
   headingPrefix = "Highest sampled",
 }: Readonly<{
   chart: Chart | undefined;
   intervals: readonly StepInterval[];
   range: TimeSpan;
+  firstReading?: number;
   headingPrefix?: string;
 }>) {
   const [selected, setSelected] = useState<string[]>([]);
@@ -203,6 +205,7 @@ export function QueueDepthHistory({
   const last = points.at(-1);
   const complete = points.flatMap((p) => (p.total === null ? [] : [p.total]));
   if (!first || !last || !complete.length) return <p>No queue readings in this time range.</p>;
+  if (last.total === null) last.note = "Stale data";
 
   return (
     <>
@@ -226,16 +229,12 @@ export function QueueDepthHistory({
           </>
         )}
       </ChartFilters>
-      {complete.length !== points.length && (
-        <p className="amber">
-          {last.total === null ? "Stale data" : "Incomplete data"} · Stripes mark missing readings.
-        </p>
-      )}
       <ChartBars
         empty="No active jobs"
         summary={`Core active jobs (${rangeLabel(range)})`}
         unit="Active jobs"
         points={points}
+        firstReading={firstReading}
       />
       <div className="ticks">
         <span>{timestamp(first.time, tick(first.time), { inline: true })}</span>

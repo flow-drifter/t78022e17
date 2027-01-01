@@ -62,7 +62,7 @@ function DeliveryStatusRow({
       {gap && (
         <p>
           {last ? (
-            <>Last complete interval ended {timestamp(last.end)}. Stripes mark missing readings.</>
+            <>Last complete interval ended {timestamp(last.end)}.</>
           ) : (
             "No complete readings in this time range."
           )}
