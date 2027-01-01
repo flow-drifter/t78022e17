@@ -509,6 +509,49 @@ describe("duplicating a proxy", () => {
     expect(screen.queryByText(/private key, so it was discarded/)).toBeNull();
   });
 
+  const discardKey = async () => {
+    const certificate = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    const relay = { ...egress, protocol: "mtls_tunnel", authentication: { client_certificate: certificate, client_key_secret: "${secret:key}" } };
+    const api = open("/proxies/egress/duplicate", "proxies", routes(relay));
+    await panel("Duplicate proxy");
+    const key = "-----BEGIN PRIVATE KEY-----\nbm90IGEga2V5\n-----END PRIVATE KEY-----\n";
+    fireEvent.change(screen.getByLabelText("Client certificate (PEM)"), { target: { value: key } });
+    return { api, relay };
+  };
+
+  const choose = async (protocol: string) => {
+    const trigger = screen.getByRole("combobox", { name: "Protocol" });
+    fireEvent.click(trigger);
+    const option = await screen.findByRole("option", { name: protocol });
+    fireEvent.pointerDown(option);
+    fireEvent.mouseDown(option);
+    fireEvent.click(option);
+    await waitFor(() => expect(trigger).toHaveTextContent(protocol));
+  };
+
+  it("refuses to save once after a key was discarded, and then saves with the certificate that was there", async () => {
+    const { api, relay } = await discardKey();
+    // The message is about the certificate, which the other protocols only hide.
+    await choose("HTTPS");
+    expect(screen.queryByText(/That text holds a private key/)).toBeNull();
+    await choose("mTLS tunnel");
+    create("Create proxy");
+    await screen.findByText("Could not create proxy");
+    expect(screen.getByText(/That text holds a private key, so it was discarded/)).toBeInTheDocument();
+    expect(api.writes()).toEqual([]);
+    create("Create proxy");
+    expect(await screen.findByText("Proxy duplicated")).toBeInTheDocument();
+    expect(api.posts).toEqual([{ ...relay, id: "egress-copy-2", name: "Egress copy" }]);
+  });
+
+  it("saves at once after a key was discarded if the proxy then uses no client certificate", async () => {
+    const { api } = await discardKey();
+    await choose("HTTPS");
+    create("Create proxy");
+    expect(await screen.findByText("Proxy duplicated")).toBeInTheDocument();
+    expect(api.posts).toMatchObject([{ protocol: "https" }]);
+  });
+
   it("asks for a password that isn't a stored secret, and refuses a name that is taken", async () => {
     const api = open("/proxies/egress/duplicate", "proxies", routes({ ...egress, authentication: { username: "picket", password_secret: "<redacted>" } }));
     const form = within(await panel("Duplicate proxy"));

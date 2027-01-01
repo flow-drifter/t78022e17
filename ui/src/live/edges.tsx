@@ -148,7 +148,7 @@ import {
 import { LiveEdgeActivity, LiveEdgePerformance } from "./edge-telemetry";
 import { EquipmentTemporaryAccessSection } from "./equipment-temp-access";
 import { NestedCreateDialog } from "./nested-create";
-import { protocolLabel } from "./helpers";
+import { omitKey, protocolLabel } from "./helpers";
 import { cleanupOwnershipKind, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
 import { ClientsLeftOutNote } from "./clients-left-out";
@@ -2666,10 +2666,7 @@ function ControllerSettingsForm({
       const next = { ...prev };
       if (patch.url !== undefined) Reflect.deleteProperty(next, "url");
       if (patch.secretName !== undefined) Reflect.deleteProperty(next, "api_key_secret");
-      if (patch.trust !== undefined) {
-        Reflect.deleteProperty(next, "pin_sha256");
-        Reflect.deleteProperty(next, "trust_store");
-      }
+      if (patch.trust !== undefined) Reflect.deleteProperty(next, "trust_store");
       return next;
     });
     setDraft((prev) => {
@@ -2696,8 +2693,12 @@ function ControllerSettingsForm({
       setFieldErrors((prev) => ({ ...prev, pin_sha256: PRIVATE_KEY_DISCARDED }));
       return;
     }
+    clearPinError();
     patchDraft({ trust: { by: "pem", value } });
   }
+
+  // Switching to CA and back keeps it: the form still has to say that a pasted certificate was discarded.
+  const clearPinError = () => setFieldErrors((prev) => omitKey(prev, "pin_sha256"));
 
   const url = draft?.url ?? savedUrl;
   const secretName = draft?.secretName ?? savedSecretName;
@@ -2826,6 +2827,12 @@ function ControllerSettingsForm({
   async function requestSave(forceOverwrite: boolean) {
     if (savingRef.current || reloading) return;
     const mark = session.mark();
+    // Said once more, so that nobody saves without the certificate that was pasted with the key.
+    if (trust.by === "pem" && fieldErrors.pin_sha256 === PRIVATE_KEY_DISCARDED) {
+      clearPinError();
+      setSaveError(PRIVATE_KEY_DISCARDED);
+      return;
+    }
     setFieldErrors({});
     setSaveError("");
     const validated = await validateControllerDraft();
@@ -2956,7 +2963,7 @@ function ControllerSettingsForm({
           savedPin={savedPin}
           savedWithPublic={savedWithPublic}
           fingerprint={entered.fingerprint}
-          error={fieldErrors.pin_sha256 || fieldErrors.trust_store || entered.error}
+          error={trust.by === "pem" ? fieldErrors.pin_sha256 || entered.error : fieldErrors.trust_store}
           onSwitch={switchTrust}
           onEditPem={editPem}
           onChooseStore={(value) => patchDraft({ trust: { by: "ca", value } })}
