@@ -22,12 +22,12 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use picket_api::edge_config::ApGuardTarget;
 use picket_api::session::condition_kind::AP_GUARD_LEFT_BEHIND;
-use picket_api::unifi::TESTED_AP_GUARD_MODELS;
+use picket_api::unifi::{TESTED_AP_GUARD_MODELS, ap_guard_report_name};
 use picket_unifi::api::WDevice;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use super::{ApDeployRecord, ApDeployStateFile, CertRecord, ReconcileCtx, SshAuth};
+use super::{ApDeployRecord, ApDeployStateFile, CertRecord, ReconcileCtx, SshAuth, report_file};
 use crate::conditions::Source;
 use crate::edge::Edge;
 use crate::fsutil::blocking;
@@ -87,6 +87,8 @@ pub(super) fn mark(ctx: &mut ReconcileCtx<'_>, targets: &[ApGuardTarget]) -> Res
     for (mac, rec) in &mut next.by_mac {
         let Some(device_id) = active.get(mac.as_str()) else {
             rec.former.get_or_insert_default();
+            // It is deleted once this is saved.
+            rec.report_dropped |= report_file(ctx.rep_dir, &ap_guard_report_name(mac)).try_exists()?;
             continue;
         };
         if device_id.is_none() && rec.device_id.is_some() {

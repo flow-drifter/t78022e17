@@ -276,6 +276,11 @@ impl ApGuard {
     }
 }
 
+/// Where the receiver stores the reports of the guard that is called `report_name`.
+fn report_file(reports_dir: &Path, report_name: &str) -> PathBuf {
+    reports_dir.join(format!("{report_name}.json"))
+}
+
 /// Directory containing AP guard reports read by [`crate::external_health`].
 pub fn reports_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(DIR_NAME).join(REPORTS_SUBDIR)
@@ -474,6 +479,10 @@ struct ApDeployRecord {
     deployed_at_unix: i64,
     /// Its name in UniFi, for messages once it is no target.
     name: String,
+    /// The edge deleted its report since the deploy, as it was no target for a while. So until the next one,
+    /// which can take ten minutes, none is missing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    report_dropped: bool,
     /// Set while Core doesn't name the AP as a target ([`former`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     former: Option<former::Former>,
@@ -744,7 +753,7 @@ impl ReceiverState {
         let Ok(pinned) = sanitize_and_pin_report(&bytes, &report_name) else {
             return reply(StatusCode::BAD_REQUEST, "");
         };
-        let dest = self.reports_dir.join(format!("{report_name}.json"));
+        let dest = report_file(&self.reports_dir, &report_name);
         if let Err(e) = blocking(|| fsutil::atomic_write(&dest, &pinned, WriteOpts::mode(0o644))) {
             tracing::warn!(error = %crate::diag::cap(e), "failed storing AP guard report");
             return reply(StatusCode::INTERNAL_SERVER_ERROR, "");
@@ -2168,6 +2177,7 @@ async fn handle_steady_ap(
     let failures_before = failed_conditions.len();
     if let Some(ref rec) = prev
         && health.is_none()
+        && !rec.report_dropped
         && now_unix.saturating_sub(rec.deployed_at_unix) >= MISSING_REPORT_GRACE_SECS
     {
         failed_conditions.push((
@@ -2347,6 +2357,7 @@ async fn record_ap_deploy_outcome(
                     pin_sha256: ctx.pin_sha256.to_owned(),
                     deployed_at_unix: started.as_second(),
                     name: target.name.clone(),
+                    report_dropped: false,
                     former: None,
                 },
             );
@@ -4339,12 +4350,71 @@ pub(crate) mod tests {
         h.running.shutdown().await;
     }
 
+    /// The next report takes up to ten minutes, and the one before went when Core no longer named the AP.
+    #[tokio::test]
+    async fn an_ap_that_is_a_target_again_misses_no_report_that_the_edge_deleted() {
+        let mut h = Harness::start().await;
+        let (ap, offer) = (ap_target(), undeliverable_offer());
+        let targets = std::slice::from_ref(&ap);
+        let report_name = ap_guard_report_name(&ap.mac);
+        let report = report_file(&h.rep_dir, &report_name);
+        h.certs
+            .lock()
+            .unwrap()
+            .ensure(&ap.mac, ap.device_id.as_deref(), &report_name)
+            .unwrap();
+        let deployed = ApDeployRecord {
+            device_id: ap.device_id.clone(),
+            version: offer.version.clone(),
+            blake3: offer.binary_blake3.clone(),
+            report_url: h.ctx().report_url.to_owned(),
+            pin_sha256: h.ctx().pin_sha256.to_owned(),
+            deployed_at_unix: Timestamp::now().as_second() - 2 * MISSING_REPORT_GRACE_SECS,
+            ..Default::default()
+        };
+
+        // One that never reported is a failure, whether it stays a target or comes back.
+        h.deploy_state.by_mac.insert(ap.mac.clone(), deployed.clone());
+        h.reconcile_offer(&offer, targets).await;
+        assert_eq!(h.deploy_failures(), [Some(ap.mac.clone())]);
+        h.reconcile_offer(&offer, &[]).await;
+        h.reconcile_offer(&offer, targets).await;
+        assert_eq!(h.deploy_failures(), [Some(ap.mac.clone())]);
+
+        std::fs::create_dir_all(&h.rep_dir).unwrap();
+        std::fs::write(&report, "{}").unwrap();
+        // Left out for several rounds, and again before its next report.
+        for _ in 0..2 {
+            h.reconcile_offer(&offer, &[]).await;
+            h.reconcile_offer(&offer, &[]).await;
+            assert!(!report.try_exists().unwrap());
+            // As after a restart of the edge.
+            h.deploy_state = ApDeployStateFile::load(&h.state_path).unwrap();
+            h.reconcile_offer(&offer, targets).await;
+            assert_eq!(h.deploy_failures(), []);
+        }
+
+        // The next deploy has to bring a report of its own.
+        record_ap_deploy_outcome(
+            &mut h.ctx(),
+            &ap,
+            &offer,
+            Timestamp::from_second(deployed.deployed_at_unix).unwrap(),
+            Ok(()),
+            &mut Vec::new(),
+        )
+        .await;
+        h.reconcile_offer(&offer, targets).await;
+        assert_eq!(h.deploy_failures(), [Some(ap.mac.clone())]);
+        h.running.shutdown().await;
+    }
+
     #[tokio::test]
     async fn a_report_from_before_a_factory_reset_goes_even_while_the_ap_is_offline() {
         let mut h = Harness::start().await;
         let ap = ap_target();
         let name = ap_guard_report_name(&ap.mac);
-        let report = h.rep_dir.join(format!("{name}.json"));
+        let report = report_file(&h.rep_dir, &name);
         let adopted_as = |id: Option<&str>| ApGuardTarget {
             device_id: id.map(str::to_owned),
             connected: false,
