@@ -889,6 +889,7 @@ function LookupSettingsForm({
   edges,
   requireEdges,
   bundles,
+  bundlesState,
   secrets,
   trustStores,
   pluginLink,
@@ -908,9 +909,10 @@ function LookupSettingsForm({
   proxiesState?: LookupChoiceQueryState;
   edges: EdgeView[];
   requireEdges: boolean;
-  bundles: BundleDef[];
+  bundles: readonly BundleDef[] | undefined;
+  bundlesState: LookupChoiceQueryState;
   secrets: SecretView[];
-  trustStores: TrustStoreDef[];
+  trustStores: readonly TrustStoreDef[] | undefined;
   pluginLink: LinkProps;
   /** The provider is a copy that isn't saved yet. */
   copy?: { providers: readonly LookupProviderDef[]; missing: string[][]; onCreated: (id: string) => void; cancel: () => void };
@@ -1107,6 +1109,7 @@ function LookupSettingsForm({
         edges={edges}
         requireEdges={requireEdges}
         bundles={bundles}
+        bundlesState={bundlesState}
         secrets={secrets}
         trustStores={trustStores}
         fieldErrors={fieldErrors}
@@ -1142,6 +1145,7 @@ function NewLookupProviderDialog({
   proxies,
   proxiesState,
   bundles,
+  bundlesState,
   secrets,
   trustStores,
   onCreated,
@@ -1155,9 +1159,10 @@ function NewLookupProviderDialog({
   upstreams: UpstreamDef[];
   proxies: ProxyDef[];
   proxiesState?: LookupChoiceQueryState;
-  bundles: BundleDef[];
+  bundles: readonly BundleDef[] | undefined;
+  bundlesState: LookupChoiceQueryState;
   secrets: SecretView[];
-  trustStores: TrustStoreDef[];
+  trustStores: readonly TrustStoreDef[] | undefined;
   onCreated: (id: string) => void;
 }>) {
   const { notify } = useLiveSession();
@@ -1298,6 +1303,7 @@ function NewLookupProviderDialog({
               proxies={proxies}
               proxiesState={proxiesState}
               bundles={bundles}
+              bundlesState={bundlesState}
               secrets={secrets}
               trustStores={trustStores}
               fieldErrors={fieldErrors}
@@ -1575,9 +1581,10 @@ export function LiveLookupsPage({
         upstreams={upstreamsQuery.data ?? []}
         proxies={proxiesQuery.data ?? []}
         proxiesState={toChoiceState(proxiesQuery)}
-        bundles={bundlesQuery.data ?? []}
+        bundles={bundlesQuery.data}
+        bundlesState={toChoiceState(bundlesQuery)}
         secrets={secretsQuery.data ?? []}
-        trustStores={trustStoresQuery.data ?? []}
+        trustStores={trustStoresQuery.data}
         onCreated={(id) => go("lookups", id)}
       />
     </>
@@ -1764,9 +1771,10 @@ export function LiveLookupInspector({
     proxies: proxiesQuery.data ?? [],
     proxiesState: toChoiceState(proxiesQuery),
     edges,
-    bundles: bundlesQuery.data ?? [],
+    bundles: bundlesQuery.data,
+    bundlesState: toChoiceState(bundlesQuery),
     secrets: secretsQuery.data ?? [],
-    trustStores: trustStoresQuery.data ?? [],
+    trustStores: trustStoresQuery.data,
     pluginLink,
   };
   const { view: copyView, problem: duplicateProblem } = copySource(resolvedQuery);

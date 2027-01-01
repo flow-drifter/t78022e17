@@ -586,7 +586,7 @@ function UpstreamTlsFields({
   tlsHost: string;
   dohPath: string;
   trustStore: string;
-  trustStores: TrustStoreDef[];
+  trustStores: readonly TrustStoreDef[] | undefined;
   hasPreset: boolean;
   sourceLabel: string;
   fieldErrors: Record<string, string>;
@@ -768,7 +768,7 @@ function UpstreamFields({
   effective: Record<string, unknown>;
   fieldErrors: Record<string, string>;
   operators: string[];
-  trustStores: TrustStoreDef[];
+  trustStores: readonly TrustStoreDef[] | undefined;
   onPatchOverrides: (patch: Record<string, unknown>) => void;
   onResetField: (key: string) => void;
 }>) {
@@ -911,7 +911,7 @@ function UpstreamSettingsForm({
   resolved: ResolvedView;
   presets: UpstreamPresetInfo[];
   upstreams: UpstreamDef[];
-  trustStores: TrustStoreDef[];
+  trustStores: readonly TrustStoreDef[] | undefined;
   duplicateProblem: string | undefined;
   onDuplicate: () => void;
   onReload: ReloadEntity;
@@ -1175,7 +1175,7 @@ function NewUpstreamDialog({
   onClose: () => void;
   presets: UpstreamPresetInfo[];
   upstreams: UpstreamDef[];
-  trustStores: TrustStoreDef[];
+  trustStores: readonly TrustStoreDef[] | undefined;
   onCreated: (id: string) => void;
 }>) {
   const { notify } = useLiveSession();
@@ -1448,7 +1448,7 @@ export function LiveUpstreamsPage({
         onClose={create.close}
         presets={presetsQuery.data ?? []}
         upstreams={upstreams}
-        trustStores={trustStoresQuery.data ?? []}
+        trustStores={trustStoresQuery.data}
         onCreated={(id) => go("upstreams", id)}
       />
     </>
@@ -1500,7 +1500,7 @@ export function LiveUpstreamInspector({
         onClose={() => setTab("Settings")}
         presets={presetsQuery.data ?? []}
         upstreams={upstreams}
-        trustStores={trustStoresQuery.data ?? []}
+        trustStores={trustStoresQuery.data}
         onCreated={(id) => go("upstreams", id)}
       />
     );
@@ -1571,7 +1571,7 @@ export function LiveUpstreamInspector({
           resolved={resolvedQuery.data}
           presets={presetsQuery.data ?? []}
           upstreams={upstreams}
-          trustStores={trustStoresQuery.data ?? []}
+          trustStores={trustStoresQuery.data}
           duplicateProblem={duplicateProblem}
           onDuplicate={() => setTab("Duplicate")}
           onReload={() => resolvedQuery.refetch()}
