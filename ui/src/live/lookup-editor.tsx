@@ -2549,7 +2549,8 @@ export function LookupFormFields({
   onResetStored: (path: readonly string[]) => void;
   onPatchDraft: (patch: Partial<LookupIntentDraft>) => void;
   onTrustStoreChange: (trustStore: string | null) => void;
-  onClearCachedChange: (clear: boolean) => void;
+  /** None for a copy, which has no cached verdicts yet. */
+  onClearCachedChange?: (clear: boolean) => void;
   /** The settings of the module in use, as Core merged them when they were read. A new provider has the inherited ones. */
   config?: Record<string, unknown>;
   /** What the settings of the module are without the provider's own. */
@@ -2700,7 +2701,7 @@ export function LookupFormFields({
         onResetStored={onResetStored}
       />
 
-      {!isNew && (
+      {!isNew && onClearCachedChange && (
         <Section title="Cached verdicts">
           <Toggle
             label="Clear cached verdicts on save"

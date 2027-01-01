@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { describe, expect, it } from "vitest";
 import openapi from "@/api/openapi.json";
 import { makeQueryClient } from "@/lib/query-client";
+import { resolveIntent } from "@/test/lookup-core";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { viewOf } from "@/test/net-model";
 import { LiveApp } from "./app";
@@ -220,5 +221,94 @@ describe("duplicating a bundle", () => {
     create("Create bundle");
     expect(await screen.findByText("Bundle duplicated")).toBeInTheDocument();
     expect(api.posts).toMatchObject([{ name: "Guests", purpose: "allow", feeds: [] }]);
+  });
+});
+
+describe("duplicating a lookup provider", () => {
+  const routes = (stored: Rec): Route[] => [
+    list("/lookup-providers", [resolveIntent(stored).effective]),
+    { method: "GET", path: `/lookup-providers/${String(stored.id)}/resolved`, body: resolveIntent(stored) },
+    list("/secrets", [{ name: "key" }]),
+    list("/upstream-groups", [{ id: "quad9", name: "Quad9", upstreams: ["q9"] }]),
+    list("/upstreams", [{ id: "q9", name: "Quad9", protocol: "dot", ip: "9.9.9.9", port: 853, tls_host: "dns.quad9.net", operator: "quad9" }]),
+  ];
+
+  it("copies what is set, with new IDs for the DNS verdict rules, and none of its state", async () => {
+    const stored = {
+      id: "q9", name: "Quad9", module: "dns", preset: { id: "quad9", params: {} }, category: "privacy",
+      config: {
+        servers: { group: "quad9" },
+        rules: [{ id: "1".repeat(32), verdict: "block", when: { rcode: ["NXDOMAIN"] } }, { id: "2".repeat(32), verdict: "clean", when: { rcode: ["NOERROR"] } }],
+      },
+      scope: { exclude_bundles: ["lookup-exclude"] }, limits: { rps: 5 },
+      cache_generation: "00000000000000aa", last_self_test: { at: "2026-12-31T10:00:00Z", result: "pass" },
+    };
+    const { cache_generation: _generation, last_self_test: _test, ...settings } = stored;
+    const api = open("/lookup-providers/q9/settings", "lookup-providers", routes(stored));
+    await duplicate("lookup provider");
+    const form = within(await panel("Duplicate lookup provider"));
+    expect(form.getByLabelText("Name")).toHaveValue("Quad9 copy");
+    expect(form.queryByText("Clear cached verdicts on save")).toBeNull();
+    create("Create provider");
+    expect(await screen.findByText("Lookup provider duplicated")).toBeInTheDocument();
+
+    const sent = api.posts[0] as typeof settings;
+    const ids = sent.config.rules.map((rule) => rule.id);
+    expect(new Set([...ids, ...stored.config.rules.map((rule) => rule.id)]).size).toBe(4);
+    expect(sent.id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(sent).toEqual({
+      ...settings, id: sent.id, name: "Quad9 copy",
+      config: { ...stored.config, rules: stored.config.rules.map((rule, i) => ({ ...rule, id: ids[i] })) },
+    });
+    await waitFor(() => expect(window.location.pathname).toBe(`/lookup-providers/${sent.id}`));
+  });
+
+  it("copies the rules of a plugin as they are", async () => {
+    const stored = { id: "names", name: "Names", module: "name_check", preset: null, config: { rules: ["spam", "phishing"] } };
+    const schema = { type: "object", properties: { rules: { type: "array", items: { type: "string" }, title: "Rules" } } };
+    const api = open("/lookup-providers/names/duplicate", "lookup-providers", [
+      { method: "GET", path: "/lookup-modules", body: [{ id: "name_check", plugin: true, waiting: null, config_schema: schema, presets: [] }] },
+      ...routes(stored),
+    ]);
+    await panel("Duplicate lookup provider");
+    create("Create provider");
+    expect(await screen.findByText("Lookup provider duplicated")).toBeInTheDocument();
+    expect(api.posts).toMatchObject([{ name: "Names copy", module: "name_check", config: stored.config }]);
+  });
+
+  const http = (headers: Rec, url = "https://api.example/{domain}") => ({
+    id: "risk", name: "Risk", module: "http_json", preset: null, dns_group: "quad9",
+    config: { method: "GET", url, headers, verdict: { path: "$.score", block_if: ">= 7" } },
+  });
+
+  it("refers to the same stored secret", async () => {
+    const stored = http({ "X-Key": "${secret:key}" });
+    const api = open("/lookup-providers/risk/duplicate", "lookup-providers", routes(stored));
+    await panel("Duplicate lookup provider");
+    expect(screen.queryByText("Enter these values again")).toBeNull();
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: " risk " } });
+    create("Create provider");
+    expect((await screen.findAllByText("Another lookup provider has this name.")).length).toBeGreaterThan(0);
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Risk two" } });
+    create("Create provider");
+    expect(await screen.findByText("Lookup provider duplicated")).toBeInTheDocument();
+    expect(api.posts).toMatchObject([{ name: "Risk two", config: { headers: { "X-Key": "${secret:key}" } } }]);
+  });
+
+  it("asks again for what Core keeps hidden, and never sends the placeholder", async () => {
+    const api = open("/lookup-providers/risk/duplicate", "lookup-providers", routes(http({ "X-Key": "<redacted>" }, "https://api.example/{domain}?apikey=<redacted>")));
+    await panel("Duplicate lookup provider");
+    expect(screen.getByText("Enter these values again").closest(".note")).toHaveTextContent("url, headers › X-Key");
+    expect(document.body).not.toHaveTextContent("<redacted>");
+    create("Create provider");
+    await waitFor(() => expect(screen.getAllByRole("alert").length).toBeGreaterThan(0));
+    fireEvent.change(screen.getByLabelText("URL template"), { target: { value: "https://api.example/{domain}" } });
+    create("Create provider");
+    expect((await screen.findAllByText("Enter a value for headers › X-Key.")).length).toBeGreaterThan(0);
+    expect(api.writes()).toEqual([]);
+    fireEvent.change(screen.getByLabelText("Header 1 value"), { target: { value: "${secret:key}" } });
+    create("Create provider");
+    expect(await screen.findByText("Lookup provider duplicated")).toBeInTheDocument();
+    expect(api.posts).toMatchObject([{ config: { url: "https://api.example/{domain}", headers: { "X-Key": "${secret:key}" } } }]);
   });
 });

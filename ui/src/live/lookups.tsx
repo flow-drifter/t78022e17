@@ -64,6 +64,17 @@ import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { RecentQueriesLoading } from "./chart-loading";
 import { CreatePanel } from "./create-panel";
 import { QueryRows } from "./edge-telemetry";
+import {
+  CopyPanel,
+  copyNameProblem,
+  copySource,
+  DuplicateSection,
+  missingSecretProblem,
+  MissingSecretsNote,
+  providerCopy,
+  useCopySeed,
+  type ProviderCopy,
+} from "./duplicate";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";
 import { Loading, LoadingCards, loadingPanels } from "./loading";
@@ -71,6 +82,7 @@ import { isLookupProviderSync } from "./dns-groups";
 import {
   asRecord,
   asString,
+  generateRuleUuidHex,
   liveCountText,
   lookupStateLabel,
   lookupStateTone,
@@ -83,6 +95,7 @@ import {
   buildLookupPayload,
   deleteNested,
   emptyLookupIntent,
+  getNested,
   lookupIntentFromResolved,
   mapLookupWriteErrors,
   resetIntentPath,
@@ -880,6 +893,9 @@ function LookupSettingsForm({
   secrets,
   trustStores,
   pluginLink,
+  copy,
+  duplicateProblem,
+  onDuplicate,
 }: Readonly<{
   provider: LookupProviderDef;
   resolved: ResolvedView;
@@ -897,6 +913,10 @@ function LookupSettingsForm({
   secrets: SecretView[];
   trustStores: TrustStoreDef[];
   pluginLink: LinkProps;
+  /** The provider is a copy that isn't saved yet. */
+  copy?: { providers: readonly LookupProviderDef[]; missing: string[][]; onCreated: (id: string) => void; cancel: () => void };
+  duplicateProblem?: string;
+  onDuplicate?: () => void;
 }>) {
   const { notify } = useLiveSession();
   const saveProvider = useSaveEntity("lookup-providers");
@@ -957,6 +977,12 @@ function LookupSettingsForm({
     setSaveError("");
   }
 
+  function refuse(fields: Record<string, string>, message: string): never {
+    setFieldErrors(fields);
+    setSaveError(message);
+    throw new Error(message);
+  }
+
   async function handleSave(overwrite = false) {
     setSaveError("");
     setFieldErrors({});
@@ -974,15 +1000,24 @@ function LookupSettingsForm({
       groupsError: Boolean(groupsState?.isError),
       proxiesError: Boolean(proxiesState?.isError),
       schema,
+      isNew: copy !== undefined,
     });
-    if (validation) {
-      setFieldErrors(validation.fields);
-      setSaveError(validation.message);
-      throw new Error(validation.message);
+    if (validation) refuse(validation.fields, validation.message);
+    if (copy) {
+      const nameProblem = copyNameProblem("lookup provider", edited.name, copy.providers);
+      if (nameProblem) refuse({ name: nameProblem }, nameProblem);
+      const secretProblem = missingSecretProblem(buildLookupPayload(providerId, edited), copy.missing);
+      if (secretProblem) refuse({}, secretProblem);
     }
     const baseSnapshot = editBase?.stored ?? comparableLookupStored(resolved.stored);
     try {
       const body = buildLookupPayload(providerId, edited);
+      if (copy) {
+        await saveProvider.mutateAsync({ body });
+        notify("Lookup provider duplicated");
+        copy.onCreated(providerId);
+        return;
+      }
       await saveProvider.mutateAsync({
         id: providerId,
         body,
@@ -1020,9 +1055,11 @@ function LookupSettingsForm({
   return (
     <InlineEdit
       noValidate
-      dirty={dirty}
+      dirty={dirty || copy !== undefined}
+      unsaved={dirty}
+      submit={copy && "Create provider"}
       error={saveError}
-      cancel={resetDraft}
+      cancel={copy ? copy.cancel : resetDraft}
       saving={saveProvider.isPending}
       apply={() => handleSave(false)}
       footerNote={
@@ -1040,9 +1077,10 @@ function LookupSettingsForm({
         )
       }
     >
+      {copy && <MissingSecretsNote missing={copy.missing} />}
       <LookupFormFields
         draft={draft}
-        saved={initialDraft}
+        saved={copy ? undefined : initialDraft}
         nameField={
           <Field label="Name" error={fieldErrors.name}>
             <input
@@ -1084,11 +1122,12 @@ function LookupSettingsForm({
         }}
         onPatchDraft={(patch) => mutateDraft((cur) => ({ ...cur, ...patch }))}
         onTrustStoreChange={(trustStore) => mutateDraft((cur) => ({ ...cur, trustStore }))}
-        onClearCachedChange={(clearCachedOnSave) => mutateDraft((cur) => ({ ...cur, clearCachedOnSave }))}
+        onClearCachedChange={copy ? undefined : (clearCachedOnSave) => mutateDraft((cur) => ({ ...cur, clearCachedOnSave }))}
         config={editBase?.config ?? config}
         inherited={editBase?.inherited ?? inheritedConfig(resolved)}
         pluginLink={pluginLink}
       />
+      {onDuplicate && <DuplicateSection noun="lookup provider" dirty={dirty} problem={duplicateProblem} onDuplicate={onDuplicate} />}
     </InlineEdit>
   );
 }
@@ -1554,9 +1593,18 @@ function LookupIdentity({
   );
 }
 
+/** A new provider with what is set in this one. The verdict rules of a DNS provider get IDs of their own. */
+function copyOfLookup(source: LookupProviderDef, view: ResolvedView, providers: readonly LookupProviderDef[]): ProviderCopy<LookupProviderDef> {
+  const copy = providerCopy(source, view, providers);
+  const rules = source.module === "dns" ? getNested(asRecord(copy.resolved.stored), ["config", "rules"]) : undefined;
+  if (!Array.isArray(rules)) return copy;
+  const own = rules.map((rule) => ({ ...asRecord(rule), id: generateRuleUuidHex() }));
+  return { ...copy, resolved: { ...copy.resolved, stored: setNested(asRecord(copy.resolved.stored), ["config", "rules"], own) } };
+}
+
 export function LiveLookupInspector({
   providerId,
-  tab,
+  tab: routeTab,
   setTab,
   go,
   dismiss,
@@ -1567,6 +1615,8 @@ export function LiveLookupInspector({
   go: Go;
   dismiss: () => void;
 }>) {
+  // Until a copy can start, its settings say what is missing.
+  const tab = routeTab === "Duplicate" ? "Settings" : routeTab;
   const saveName = useRenameEntity("lookup-providers", providerId);
   const { notify } = useLiveSession();
   const providersQuery = useEntities("lookup-providers");
@@ -1657,6 +1707,48 @@ export function LiveLookupInspector({
         return next;
       });
     }
+  }
+
+  // Until the groups and what they use are read, the saved one would look missing.
+  const choicesPending =
+    groupsQuery.isPending ||
+    upstreamsQuery.isPending ||
+    proxiesQuery.isPending ||
+    (modulesQuery.isPending && !hasOwnLookupForm(provider?.module ?? ""));
+  const choices = {
+    modules: modulesQuery.data ?? [],
+    modulesState: toChoiceState(modulesQuery),
+    groups: groupsQuery.data ?? [],
+    groupsState: toChoiceState(groupsQuery),
+    upstreams: upstreamsQuery.data ?? [],
+    proxies: proxiesQuery.data ?? [],
+    proxiesState: toChoiceState(proxiesQuery),
+    edges,
+    bundles: bundlesQuery.data ?? [],
+    secrets: secretsQuery.data ?? [],
+    trustStores: trustStoresQuery.data ?? [],
+    pluginLink,
+  };
+  const { view: copyView, problem: duplicateProblem } = copySource(resolvedQuery);
+  const copy = useCopySeed(
+    routeTab === "Duplicate",
+    provider && copyView && !choicesPending ? () => copyOfLookup(provider, copyView, providersQuery.data ?? []) : undefined,
+  );
+  if (copy) {
+    return (
+      <CopyPanel title="Duplicate lookup provider" onClose={() => setTab("Settings")}>
+        {(close) => (
+          <LookupSettingsForm
+            {...choices}
+            provider={copy.provider}
+            resolved={copy.resolved}
+            onReloadResolved={() => {}}
+            requireEdges={false}
+            copy={{ providers: providersQuery.data ?? [], missing: copy.missing, onCreated: (id) => go("lookups", id), cancel: close }}
+          />
+        )}
+      </CopyPanel>
+    );
   }
 
   function renderBody() {
@@ -1788,12 +1880,6 @@ export function LiveLookupInspector({
     );
 
     let settings: ReactNode;
-    // Until the groups and what they use are read, the saved one would look missing.
-    const choicesPending =
-      groupsQuery.isPending ||
-      upstreamsQuery.isPending ||
-      proxiesQuery.isPending ||
-      (modulesQuery.isPending && !hasOwnLookupForm(provider.module));
     if (resolvedQuery.data && !choicesPending) {
       settings = (
         <LookupSettingsForm
@@ -1803,19 +1889,10 @@ export function LiveLookupInspector({
             void resolvedQuery.refetch();
             void providersQuery.refetch();
           }}
-          modules={modulesQuery.data ?? []}
-          modulesState={toChoiceState(modulesQuery)}
-          groups={groupsQuery.data ?? []}
-          groupsState={toChoiceState(groupsQuery)}
-          upstreams={upstreamsQuery.data ?? []}
-          proxies={proxiesQuery.data ?? []}
-          proxiesState={toChoiceState(proxiesQuery)}
-          edges={edges}
+          {...choices}
           requireEdges={requireEdges}
-          bundles={bundlesQuery.data ?? []}
-          secrets={secretsQuery.data ?? []}
-          trustStores={trustStoresQuery.data ?? []}
-          pluginLink={pluginLink}
+          duplicateProblem={duplicateProblem}
+          onDuplicate={() => setTab("Duplicate")}
         />
       );
     } else if (resolvedQuery.error) {
