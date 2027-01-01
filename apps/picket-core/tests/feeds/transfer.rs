@@ -746,7 +746,8 @@ async fn conditional_browser_rules_stay_out_of_both_exports_imports() {
     let options = json!({"all_as_dns": true});
     create_feed(
         &c,
-        json!({"id": "names", "name": "names", "format": "adblock", "format_options": options}),
+        json!({"id": "names", "name": "names", "format": "adblock", "format_options": options,
+               "modes": {"browser": {"mode": "drop"}}}),
     )
     .await;
     save(&c, "names", "@@||both.example/\n||all.example^$all\n").await;

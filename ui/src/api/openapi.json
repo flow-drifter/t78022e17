@@ -15522,7 +15522,8 @@
             "$ref": "#/components/schemas/ModeSpec",
             "default": {
               "mode": "drop"
-            }
+            },
+            "description": "Defaults to `drop`; a manual feed's to `replace`."
           },
           "dns": {
             "$ref": "#/components/schemas/ModeSpec",

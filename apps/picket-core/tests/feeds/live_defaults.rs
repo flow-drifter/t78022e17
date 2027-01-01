@@ -346,7 +346,7 @@ async fn a_release_update_reaches_inherited_values_with_an_edits_effects() {
     sql(&c, "UPDATE feeds SET update_gates_json = '{\"max_change_ratio\": 0.2, \"min_entries\": 7}' WHERE id = 'm'").await;
     sql(
         &c,
-        "UPDATE feed_runs SET params_json = json_set(params_json, '$.modes.browser.mode', 'replace') WHERE feed_id = 'm'",
+        "UPDATE feed_runs SET params_json = json_set(params_json, '$.modes.browser.mode', 'drop') WHERE feed_id = 'm'",
     )
     .await;
     let c = restarted(c).await;
@@ -397,6 +397,49 @@ async fn a_release_update_reaches_inherited_values_with_an_edits_effects() {
         v["effective"]["config"]["url"], "https://iplists.firehol.org/files/firehol_level1.netset",
         "{v}"
     );
+}
+
+/// A manual list stores its browser rules. Up to 1.0.5 it did only if it was set to: with the update it reads its
+/// file again and has them, beside the DNS and IP rules it had. One that is set not to store them doesn't.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_manual_list_stores_its_browser_rules_from_an_earlier_release_too() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    let drops = json!({"browser": {"mode": "drop"}});
+    for (id, modes) in [("fresh", json!({})), ("inherits", drops.clone()), ("set", drops)] {
+        let def = json!({"id": id, "name": id, "format": "adblock", "modes": modes});
+        ok(&c, Method::POST, "/feeds", def).await;
+        let r = ui(&c, Method::PUT, &format!("/feeds/{id}/file"))
+            .header("content-type", "text/plain")
+            .body("||a.example^\n||192.0.2.1^\nexample.com##.ad\n")
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    }
+    let has = async |c: &common::Core, id: &str, totals: Value| {
+        wait_until("the feed's rules", || async {
+            let (_, s) = get(c, &format!("/feeds/{id}/status")).await;
+            s["totals"] == totals && s["busy"] == false
+        })
+        .await;
+    };
+    let before = json!({"dns": 1, "ip": 1, "browser": 0});
+    let all = json!({"dns": 1, "ip": 1, "browser": 1});
+    has(&c, "fresh", all.clone()).await;
+    has(&c, "inherits", before.clone()).await;
+    has(&c, "set", before.clone()).await;
+    // As the earlier release left a list that sets nothing: its definition drops them, its intent doesn't say so.
+    sql(
+        &c,
+        "UPDATE feeds SET intent_json = json_remove(intent_json, '$.modes') WHERE id = 'inherits'",
+    )
+    .await;
+    let c = restarted(c).await;
+    has(&c, "inherits", all).await;
+    has(&c, "set", before).await;
+    let (_, v) = get(&c, "/feeds/set/resolved").await;
+    assert_eq!(v["provenance"]["modes.browser"]["source"], "override", "{v}");
+    assert_eq!(v["inherited"]["modes"]["browser"]["mode"], "replace", "{v}");
 }
 
 /// At start, an inherited change of a provider's source stops a waiting preset install as an edit

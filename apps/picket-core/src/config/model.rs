@@ -1141,6 +1141,7 @@ pub struct ModeSpec {
 pub struct Modes {
     pub dns: ModeSpec,
     pub ip: ModeSpec,
+    /// Defaults to `drop`; a manual feed's to `replace`.
     pub browser: ModeSpec,
     /// Original Suricata signatures kept for `/lists/<bundle>.rules` (`suricata` feeds only).
     /// Defaults to `replace`; `drop` (ignore) omits original signatures while still keeping
@@ -1159,6 +1160,18 @@ impl Default for Modes {
             },
             suricata: ModeSpec::default(),
         }
+    }
+}
+
+impl Modes {
+    /// The defaults of a manual or downloaded feed. Somebody wrote the rules of a manual one, so it
+    /// stores them all.
+    pub fn defaults(manual: bool) -> Modes {
+        let mut modes = Modes::default();
+        if manual {
+            modes.browser.mode = Mode::Replace;
+        }
+        modes
     }
 }
 

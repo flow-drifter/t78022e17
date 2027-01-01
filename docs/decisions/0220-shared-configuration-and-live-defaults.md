@@ -367,7 +367,12 @@ provenance entry. An override therefore never keeps a field of another variant (
 - **Own fields:** `id`, `name`, `category`, `safety_check_against`, `enabled`, `provider`, `file`,
   `system`, and `format`, which says how the file is read and never inherits.
 - **Code defaults:** they follow the format and the kind, so a format change brings its own.
-  - `update_gates` and `modes`: the code's defaults.
+  - `update_gates`: the code's defaults.
+  - `modes`: every rule type is replaced by the latest file, but a downloaded feed stores no browser
+    rules. A manual list stores them: somebody wrote each of its rules. Up to 1.0.5 it didn't. With
+    the update such a list reads its file again, and its browser rules join the browser lists of its
+    bundles and profiles. Its DNS and IP rules stay as they are. A `modes.browser` set on the list
+    stays in force.
   - `format_options`: strict hostnames off and, where the format has the option,
     `domains_as: exact`, `bare_ips: keep`, and `literal_punycode`, `all_as_dns` and
     `important_all_as_dns` off. A new feed stores the ones it starts with, which for a downloaded one

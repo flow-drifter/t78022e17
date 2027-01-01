@@ -1177,8 +1177,15 @@ async fn applicability_is_served() {
     manual_feed(&c, "ab", json!({"format": "adblock"})).await;
     let (_, s) = get(&c, "/feeds/ab/status").await;
     assert_eq!(
+        s["applicable"]["rule_policy.browser_changes"]["applies"], true,
+        "a manual feed stores browser rules by default: {s}"
+    );
+    let drops = json!({"format": "adblock", "modes": {"browser": {"mode": "drop"}}});
+    manual_feed(&c, "no-browser", drops).await;
+    let (_, s) = get(&c, "/feeds/no-browser/status").await;
+    assert_eq!(
         s["applicable"]["rule_policy.browser_changes"]["applies"], false,
-        "browser rules are dropped by default: {s}"
+        "{s}"
     );
     assert_eq!(s["applicable"]["rule_policy.redirects"]["applies"], true);
     let (_, doc) = get(&c, "/openapi.json").await;
