@@ -850,6 +850,7 @@ pub fn totals_with_bg(
     let over_time = by
         .keys()
         .map(|d| crate::metrics::query::Line {
+            overall: None,
             name: "decisions".into(),
             labels: crate::metrics::labels("", &[("decision", d)]),
             edge: q.edge.clone().filter(|e| e != "all"),
@@ -2873,6 +2874,7 @@ pub fn summary(
     let decisions = per
         .into_iter()
         .map(|(d, pts)| crate::metrics::query::Line {
+            overall: None,
             name: "decisions".into(),
             labels: crate::metrics::labels("", &[("decision", &d)]),
             edge: scope.edge.clone(),

@@ -5933,6 +5933,11 @@ export type Line = {
     };
     name: string;
     /**
+     * A percentile over all steps that lie in the range as a whole, which the percentiles of the steps don't give.
+     * Null for other series.
+     */
+    overall?: number | null;
+    /**
      * `[step start (Unix s), value or null]`.
      */
     points: Array<[

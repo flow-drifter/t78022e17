@@ -2730,7 +2730,7 @@ test("a lookup provider's two charts come before its actions and fit narrow scre
   const series = [
     ["core_rss", {}, 1], ["lookup_calls", { provider: "lp-1" }, 12], ["lookup_call_ms.p50", { provider: "lp-1" }, 12.5],
     ["lookups.lp-1.call_ms.count", { provider: "lp-1" }, 1_200_000], ["lookups.lp-1.call_ms.p50", { provider: "lp-1" }, 1015.3],
-  ].map(([name, labels, value]) => ({ name, labels, edge: null, points: [[at, value]] }));
+  ].map(([name, labels, value]) => ({ name, labels, edge: null, points: [[at, value]], ...(name.endsWith(".p50") && { overall: value }) }));
   await Promise.all([[1280, "dark"], [390, "light"], [320, "dark"]].map(async ([width, colorScheme]) => {
     const page = await browser.newPage({ viewport: { width, height: 1400 }, colorScheme, reducedMotion: "reduce" });
     t.after(() => page.close());

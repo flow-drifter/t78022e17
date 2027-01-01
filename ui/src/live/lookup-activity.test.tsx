@@ -15,19 +15,20 @@ const EMPTY = { items: [], next_cursor: null };
 
 type Readings = Record<string, readonly (number | null)[]>;
 
-/** One reading for each 5 minutes, and for those left out the last one. Core ran all the time. */
-function chartOf(readings: Readings, provider = "p1"): Pick<Chart, "step_s" | "series"> {
+/** One reading for each 5 minutes, and for those left out the last one. Core ran all the time. `overall`: percentiles of all of it. */
+function chartOf(readings: Readings, provider = "p1", overall: Record<string, number> = {}): Pick<Chart, "step_s" | "series"> {
   return {
     step_s: STEP,
     series: Object.entries({ core_rss: [1], ...readings }).map(([name, values]): Chart["series"][number] => ({
       name,
       labels: name === "core_rss" ? {} : { provider },
       edge: null,
+      overall: overall[name],
       points: Array.from({ length: 12 }, (_, i) => [START + i * STEP, values[Math.min(i, values.length - 1)] ?? null]),
     })),
   };
 }
-const healthOf = (readings: Readings) => buildLookupHealth(chartOf(readings), "p1", RANGE);
+const healthOf = (readings: Readings, overall?: Record<string, number>) => buildLookupHealth(chartOf(readings, "p1", overall), "p1", RANGE);
 const zeros = (...values: (number | null)[]) => [...values, 0];
 const gaps = (...values: (number | null)[]) => [...values, null];
 
@@ -75,7 +76,7 @@ describe("the calls to a lookup provider", () => {
     expect(buildLookupHealth(other, "p1", RANGE)).toMatchObject({ answered: 0, failed: 0 });
   });
 
-  it("have a cache hit rate and the median of most calls for the gateways and for Core", () => {
+  it("have a cache hit rate and the median call time of the gateways and of Core", () => {
     const health = healthOf({
       "lookups.p1.call_ms.count": zeros(90, 5, 5),
       "lookups.p1.call_ms.p50": gaps(12, 80, 300),
@@ -85,8 +86,11 @@ describe("the calls to a lookup provider", () => {
       lookup_cache_misses: zeros(7),
       // The self-test alone: a time, and no call of a lookup.
       "lookup_call_ms.p50": gaps(40),
-    });
-    expect(health.gateways).toEqual({ hitRate: 80, ms: 12 });
+    }, { "lookups.p1.call_ms.p50": 14, "lookup_call_ms.p50": 40 });
+    // One lookup among the self-tests, which are most of what Core timed.
+    const asked = healthOf({ lookup_calls: zeros(0, 1), "lookup_call_ms.p50": [40, 400, 40] }, { "lookup_call_ms.p50": 40 });
+    expect(asked.core.ms).toBe(400);
+    expect(health.gateways).toEqual({ hitRate: 80, ms: 14 });
     expect(health.core).toEqual({ hitRate: 0, ms: null });
     expect(healthOf({}).gateways).toEqual({ hitRate: null, ms: null });
   });
@@ -99,12 +103,12 @@ describe("the calls to a lookup provider", () => {
 
 const attached = (timing: "before_answer" | "after_answer") => [{ provider: "p1", timing, include_bundles: [], exclude_bundles: [] }];
 
-function open(routes: Route[] = [], { readings = {}, oldest = "2026-11-20T00:00:00Z" }: { readings?: Readings; oldest?: string } = {}) {
+function open(routes: Route[] = [], { readings = {}, overall, oldest = "2026-11-20T00:00:00Z" }: { readings?: Readings; overall?: Record<string, number>; oldest?: string } = {}) {
   const provider = { id: "p1", name: "Sample check", module: "dns", preset: null, config: {} };
   const api = mockApi([
     ...routes,
     { path: "/logs/totals", body: { ...makeTotals(FROM, TO, { allow: 20, block: 9, refused: 0, servfail: 1 }), blocked_by_lookup: 7 } },
-    { path: "/metrics", body: { ...chartOf(readings), boundaries: [], scopes: {}, stale_after_s: {}, range: { from: FROM, to: TO, step_s: STEP, retained_from: null, clipped: false, complete: true, incomplete_reason: null } } },
+    { path: "/metrics", body: { ...chartOf(readings, "p1", overall), boundaries: [], scopes: {}, stale_after_s: {}, range: { from: FROM, to: TO, step_s: STEP, retained_from: null, clipped: false, complete: true, incomplete_reason: null } } },
     { path: "/coverage", body: { query_logs: { retained_from: oldest, retention_s: 259_200 }, metrics: { retained_from: oldest, retention_s: 259_200 }, logs_began: oldest } },
     { path: "/lookup-modules", body: [] },
     { path: "/lookup-providers", body: { items: [provider], next_cursor: null } },

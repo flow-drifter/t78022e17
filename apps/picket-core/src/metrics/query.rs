@@ -77,6 +77,10 @@ pub struct Line {
     pub edge: Option<String>,
     /// `[step start (Unix s), value or null]`.
     pub points: Vec<(i64, Option<f64>)>,
+    /// A percentile over all steps that lie in the range as a whole, which the percentiles of the steps don't give.
+    /// Null for other series.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overall: Option<f64>,
 }
 
 /// The reply of `GET metrics`.
@@ -251,6 +255,18 @@ impl Grid {
 
     fn end_ms(&self) -> i64 {
         self.start_ms + crate::util::sat_i64(self.n) * self.step_ms
+    }
+
+    /// The steps that lie in the range as a whole: they are aligned, so the first and the last can reach past it.
+    /// Retention may cut into the first.
+    fn whole_steps(&self, used: &crate::web::range::RangeUsed) -> Vec<usize> {
+        let [from, to] = [&used.from, &used.to].map(|t| crate::util::parse_ts(t).map(|t| t.as_millisecond()));
+        let whole = |i: &usize| {
+            let start = self.start_ms + crate::util::sat_i64(*i) * self.step_ms;
+            (used.clipped || from.is_none_or(|from| start >= from))
+                && to.is_none_or(|to| start + self.step_ms <= to)
+        };
+        (0..self.n).filter(whole).collect()
     }
 
     /// `(step index, overlap fraction of the span)` for each step `(from, to]` overlaps.
@@ -660,6 +676,15 @@ fn quantile(buckets: &[f64], q: f64) -> Option<f64> {
     Some(BOUNDS_US[BUCKETS - 2] as f64)
 }
 
+/// The bucket counts of `steps` together.
+fn sum_of(hists: &[Option<Vec<f64>>], steps: &[usize]) -> Vec<f64> {
+    let mut all = vec![0.0; picket_api::histogram::BUCKETS];
+    for h in steps.iter().filter_map(|i| hists.get(*i)?.as_ref()) {
+        all.iter_mut().zip(h).for_each(|(a, b)| *a += b);
+    }
+    all
+}
+
 fn sum_into(total: &mut [Option<f64>], add: &[Option<f64>]) {
     for (t, a) in total.iter_mut().zip(add) {
         if let Some(a) = a {
@@ -721,6 +746,7 @@ pub fn chart_span(
         return Err(CoreError::Invalid("at most 32 series per chart".into()));
     }
     let grid = Grid::of(span);
+    let whole = grid.whole_steps(&used);
     let mut lines = Vec::new();
     let mut scopes = BTreeMap::new();
     let mut stale_after_s = BTreeMap::new();
@@ -841,6 +867,7 @@ pub fn chart_span(
                     }
                 }
             }
+            let mut overall = None;
             if let Some(of) = req.of_hist {
                 let unit = if req.name.ends_with("_ms") { 1000.0 } else { 1.0 };
                 let value = |h: &Vec<f64>| match of {
@@ -848,11 +875,15 @@ pub fn chart_span(
                     HistValue::Count => Some(h.iter().sum()),
                 };
                 values = hist_total.iter().map(|h| h.as_ref().and_then(value)).collect();
+                if matches!(of, HistValue::Percentile(_)) {
+                    overall = value(&sum_of(&hist_total, &whole));
+                }
             }
             let edge = key.get("edge").cloned();
             let mut labels = key.clone();
             labels.remove("edge");
             lines.push(Line {
+                overall,
                 name: req.requested.clone(),
                 labels,
                 edge,
@@ -1244,6 +1275,61 @@ mod tests {
         let window = Window::parse("1h").unwrap();
         let chart = super::chart(&c, &series, window, &EdgeSel::All, now, 72 * 3600).unwrap();
         assert!((total(&chart) - 70.0).abs() < 1e-6, "{}", total(&chart));
+    }
+
+    /// Most calls were fast, and for half of the time there were only a few slow ones.
+    #[test]
+    fn a_percentile_is_also_given_over_the_whole_range() {
+        let (_d, c) = metrics_db();
+        let now: i64 = 1_800_000_000_000;
+        let grid = Grid::new(Window::parse("1h").unwrap(), now);
+        let labels = json!({"edge": "e1", "provider": "q9"}).to_string();
+        let sql = "INSERT INTO series(name, labels_json) VALUES ('lookups.call_ms', ?1)";
+        c.execute(sql, [labels]).unwrap();
+        let id = c.last_insert_rowid();
+        for n in 0..=100u64 {
+            let ts = grid.start_ms + 30_000 * crate::util::sat_i64(n);
+            let sql = "INSERT INTO samples(edge_id, ts, boot, up_ms) VALUES ('e1', ?1, 'b1', ?2)";
+            c.execute(sql, params![ts, 600_000 + ts - grid.start_ms]).unwrap();
+            let mut buckets = vec![0u64; picket_api::histogram::BUCKETS];
+            (buckets[3], buckets[9]) = (n.min(50) * 10, n.saturating_sub(50));
+            let count = crate::util::sat_i64(buckets.iter().sum::<u64>());
+            let sql = "INSERT INTO histograms(series_id, ts, buckets, sum, count) VALUES (?1, ?2, ?3, 0, ?4)";
+            c.execute(
+                sql,
+                params![id, ts, serde_json::to_string(&buckets).unwrap(), count],
+            )
+            .unwrap();
+        }
+        let window = Window::parse("1h").unwrap();
+        let line = |series: &str| {
+            let chart = super::chart(&c, &[series.into()], window, &EdgeSel::All, now, 72 * 3600).unwrap();
+            chart.series[0].clone()
+        };
+        let p50 = line("lookups.q9.call_ms.p50");
+        let steps: Vec<f64> = p50.points.iter().filter_map(|p| p.1).collect();
+        let (fast, slow) = (steps[0], *steps.last().unwrap());
+        assert!(fast < slow);
+        assert!((p50.overall.unwrap() - fast).abs() < fast, "{p50:?}");
+        assert_eq!(line("lookups.q9.call_ms.count").overall, None);
+
+        // A range from the middle of the fast calls that ends within its second step.
+        let at = |s: i64| jiff::Timestamp::from_millisecond(grid.start_ms + s * 1000).unwrap();
+        let step = grid.step_ms / 1000;
+        let overall = |from: i64, to: i64| {
+            let range = crate::web::range::Range {
+                from: at(from),
+                to: at(to),
+            };
+            let span = ChartSpan::range(at(from).as_millisecond(), at(to).as_millisecond(), step);
+            let used = crate::web::range::RangeUsed::new(range, None, false).step(step);
+            let series = ["lookups.q9.call_ms.p50".to_string()];
+            chart_span(&c, &series, span, &EdgeSel::All, used).unwrap().series[0].overall
+        };
+        // Fast until 1500 s, slow after it.
+        assert_eq!(overall(1200, 1501), overall(1200, 1500));
+        assert!(overall(1200, 1500).unwrap() < slow && overall(1500, 1800).unwrap() > fast);
+        assert_eq!(overall(1201, 1200 + step), None);
     }
 
     /// A chart of a past range counts up to its end: the value covering the end is in a heartbeat
