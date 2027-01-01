@@ -517,8 +517,8 @@ export function FeedDetails({ f, ctx }: Readonly<{ f: Feed; ctx: DetailProps }>)
               <Section title="Query matches" action={<small>{rangeLabel(preset(24))}</small>}>
                 <FactList
                   rows={[
-                    { label: "Decided the reply", value: fmt(s.hits_24h.decisive) },
-                    { label: "Also matched", value: fmt(s.hits_24h.also_matched) },
+                    { label: "Decided the reply", value: s.hits_24h ? fmt(s.hits_24h.decisive) : "—" },
+                    { label: "Also matched", value: s.hits_24h ? fmt(s.hits_24h.also_matched) : "—" },
                   ]}
                 />
               </Section>

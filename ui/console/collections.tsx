@@ -498,7 +498,7 @@ function feedsTable(data: Data): Table {
           cell(feedSource(f)),
           cell(f.category ?? "mixed", categoryName(f.category)),
           cell(count, fmt(count)),
-          cell(f.status.hits_24h.decisive),
+          cell(f.status.hits_24h?.decisive ?? "—"),
           timeCell(updated ?? "", relativeTime(updated, undefined, { inline: true })),
         ],
       };

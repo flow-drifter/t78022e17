@@ -4618,7 +4618,10 @@ export type FeedStatus = {
      * The provider's file it reads (null for a manual feed).
      */
     file?: string | null;
-    hits_24h: Hits;
+    /**
+     * Null while core can't read its metrics.
+     */
+    hits_24h?: Hits | null;
     /**
      * The files its list includes (`!#include`), which are not fetched: the feed lacks their rules.
      */

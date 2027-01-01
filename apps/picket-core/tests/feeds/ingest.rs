@@ -1887,6 +1887,27 @@ async fn appends_to_hosts_and_adblock_manual_feeds() {
     .await;
 }
 
+/// Without the metrics, a feed's decisions are unknown, not 0, and the rest of its status stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_without_the_metrics_says_that_the_decisions_are_unknown() {
+    let c = core_with(None, None).await;
+    let metrics = async |sql: &'static str| {
+        let run = move |db: &mut rusqlite::Connection| Ok::<_, anyhow::Error>(db.execute_batch(sql)?);
+        c.state.metrics_db.write(run).await.unwrap();
+    };
+    let status = async || get_json(&c, "/feeds/manual-block/status").await;
+    let none = json!({"decisive": 0.0, "also_matched": 0.0});
+    assert_eq!(status().await["hits_24h"], none);
+
+    metrics("ALTER TABLE points RENAME TO away").await;
+    let unknown = status().await;
+    assert_eq!(unknown["hits_24h"], Value::Null);
+    assert_eq!(unknown["name"], "Manual block", "{unknown}");
+
+    metrics("ALTER TABLE away RENAME TO points").await;
+    assert_eq!(status().await["hits_24h"], none);
+}
+
 /// A list that blocks a name that Picket allows says so at each save, also when nothing changes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_save_without_a_change_still_warns_of_a_name_that_picket_allows() {

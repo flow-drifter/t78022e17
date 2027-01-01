@@ -9095,7 +9095,15 @@
             ]
           },
           "hits_24h": {
-            "$ref": "#/components/schemas/Hits"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Hits"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null while core can't read its metrics."
           },
           "includes": {
             "$ref": "#/components/schemas/Includes",
@@ -9274,7 +9282,6 @@
           "nothing_for_dns",
           "includes",
           "delay",
-          "hits_24h",
           "applicable"
         ],
         "type": "object"
