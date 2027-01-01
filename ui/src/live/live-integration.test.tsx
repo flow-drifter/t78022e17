@@ -399,10 +399,7 @@ describe("live in-flight Load more guard and API error isolation", () => {
       {
         method: "GET",
         path: "/alerts",
-        body: (c: Call) => {
-          if (c.query.get("state") === "open") {
-            return { items: [makeAlert(1, "Gateway offline")], next_cursor: null };
-          }
+        body: () => {
           listRequests += 1;
           if (listRequests === 1) {
             return { items: [makeAlert(1, "Gateway offline")], next_cursor: "cursor-page-2" };

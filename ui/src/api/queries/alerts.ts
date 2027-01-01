@@ -34,12 +34,13 @@ export type AlertFilter = Omit<QueryParams<"listAlerts">, "cursor" | "limit">;
 export const ALERT_PAGES_GAP_MS = 15_000;
 
 /**
- * Core's list of alerts, a page at a time (newest seen first). With one page loaded an `alert`
+ * Core's list of alerts, a page at a time: open before resolved, then critical, warning and info,
+ * the newest seen first within each. With one page loaded an `alert`
  * event reads it again at once, as every alert view (api/events.ts). With more, the event only
  * marks the list changed, and the list reads every loaded page again at most once per
  * ALERT_PAGES_GAP_MS: during a storm of alerts each event would otherwise send a request for
  * every page. All pages are read, not the first alone (`usePagedList`): an alert raised again
- * moves to the top and one resolved or deleted leaves its place, anywhere in the list.
+ * moves up and one resolved or deleted leaves its place, anywhere in the list.
  */
 export function useAlerts(filter: AlertFilter, opts: { enabled?: boolean } = {}) {
   const queryKey = qk.alerts(filter);
