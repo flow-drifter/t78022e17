@@ -53,10 +53,10 @@ far as it can and warns: Core raises `edge_firmware_unsupported` or `unifi_versi
    A view-only key is refused like a wrong one: the edge reports the condition
    `unifi_controller` (`forbidden`) and reads nothing until the key's account can
    administer Network, or you save another key.
-4. Verify the console certificate. Use a trust store for a private CA or a
-   SHA-256 fingerprint for a specific certificate. Check the fingerprint
-   independently. After certificate replacement, verify the new fingerprint
-   before updating it.
+4. Verify the console certificate. Under **Console certificate**, leave **PEM** selected and
+   paste the console's certificate or its SHA-256 fingerprint. For a private CA, select **CA**
+   and choose its trust store. Check the fingerprint independently. After certificate
+   replacement, verify the new fingerprint before updating it.
 5. Under **UniFi controller** on the **Overview** tab of the gateway's page, check the site and the
    last complete read, and that there is no warning about a failed read or unavailable capabilities.
    Expect DNS to be refused until a valid assignment grants access. Plan this change with local

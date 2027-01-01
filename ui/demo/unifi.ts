@@ -54,7 +54,7 @@ export function seedUniFi(devices: SeenDevice[], now: number) {
   const seen = Math.floor(now / 1000) - 30;
   const controller = (edge: string, url: string, api_key_secret: string): ControllerView => ({
     generation: random(`generation:${edge}`, 16), edge, url, api_key_secret,
-    api_key_set: true, refresh_s: 300, max_age_s: 86400, updated_at: iso(now),
+    api_key_set: true, pin_sha256: random(`certificate:${edge}`, 64), refresh_s: 300, max_age_s: 86400, updated_at: iso(now),
   });
   const controllers: Record<string, ControllerView> = {
     [home]: controller(home, "https://console.example", "home-gateway-unifi-api-key"),

@@ -1,3 +1,7 @@
+/** Whether text pasted as a certificate has a private key in it. A form doesn't keep such text, not even until it is saved. */
+export const holdsPrivateKey = (text: string): boolean => text.includes("PRIVATE KEY");
+export const PRIVATE_KEY_DISCARDED = "That text holds a private key, so it was discarded. Paste only the certificate.";
+
 /** Most PEM text one store holds (picket_api::edge_limits::TRUST_STORE_BYTES). */
 export const MAX_PEM_BYTES = 64 * 1024;
 

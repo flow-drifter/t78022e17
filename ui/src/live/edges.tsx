@@ -92,6 +92,7 @@ import { filterEdgeDeviceWrites } from "@/features/unifi/writes";
 import { wholeFailures } from "@/lib/guard-failures";
 import { deepEqual, isPlainObject } from "@/lib/merge";
 import { NEW_GATEWAY_NOTE, NO_CONTROLLER_NOTE } from "@/lib/terms";
+import { holdsPrivateKey, PRIVATE_KEY_DISCARDED } from "@/lib/pem";
 import { escapeControl } from "@/lib/text";
 import { DeviceArt, deviceKind } from "../../console/art";
 import { StateRow, StateRows } from "../../console/status-parts";
@@ -128,7 +129,6 @@ import {
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import type { TimeSpan } from "../../console/time-span";
-import { FIELD_HELP } from "./field-help";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { InspectorShell } from "./inspector-shell";
@@ -2168,15 +2168,21 @@ function EdgeSettingsForm({
 }
 
 /**
- * Only the fields edited here; the others follow the saved controller. The trust store and the pin exclude each
- * other, so an edit of one keeps both.
+ * How a gateway recognises its console: by the console's own certificate (pasted, or its fingerprint), or by the
+ * trust store that holds its authority. "ca" without a store means the public authorities: nobody chooses that here
+ * any more, but a controller saved so keeps it.
  */
+interface ControllerTrust {
+  by: "pem" | "ca";
+  value: string;
+}
+
+/** Only the fields edited here; the others follow the saved controller. */
 interface ControllerDraft {
   baseRevision: string;
   url?: string;
   secretName?: string;
-  trustStore?: string;
-  pinInput?: string;
+  trust?: ControllerTrust;
 }
 
 interface ControllerWrite {
@@ -2213,13 +2219,32 @@ function applyControllerEdits(current: ControllerView, edits: Partial<Controller
   };
 }
 
+const PUBLIC_AUTHORITIES = "Public certificate authorities";
+
+const sameTrust = (a: ControllerTrust, b: ControllerTrust) => a.by === b.by && a.value === b.value;
+
+/** Core takes a trust store or a pin, never both. */
+const controllerTrustBody = (by: ControllerTrust["by"], value: string | null) => ({
+  trust_store: by === "ca" ? value || null : null,
+  pin_sha256: by === "pem" ? value : null,
+});
+
+/** Core names the field it refuses at the start of its message. */
+function refusedControllerField(e: unknown): Record<string, string> {
+  const named =
+    e instanceof ApiError && e.status === 422
+      ? /^(url|api_key_secret|trust_store|pin_sha256): (.+)$/s.exec(e.message)
+      : null;
+  return named?.[1] && named[2] ? { [named[1]]: named[2] } : {};
+}
+
 function formatControllerTrustLabel(
   trustStore: string | null | undefined,
   pinSha256: string | null | undefined,
 ): string {
   if (trustStore) return trustStore;
-  if (pinSha256) return `SHA-256 pin (${pinSha256.slice(0, 12)}…)`;
-  return "Public roots";
+  if (pinSha256) return `Certificate ${pinSha256.slice(0, 12)}…`;
+  return PUBLIC_AUTHORITIES;
 }
 
 function parseControllerOrigin(raw: string): string | null {
@@ -2270,6 +2295,7 @@ function buildControllerTrustOptions(
   stores: ReadonlyArray<{ id: string; name?: string | null }> | undefined,
   storesLoaded: boolean,
   trustStore: string,
+  savedWithPublic: boolean,
 ): { options: Array<{ value: string; label: string }>; savedStoreMissing: boolean } {
   const loaded = (stores ?? []).map((s) => ({
     value: s.id,
@@ -2277,7 +2303,7 @@ function buildControllerTrustOptions(
   }));
   const isCustomOrMissing = Boolean(trustStore && !loaded.some((o) => o.value === trustStore));
   const savedStoreMissing = storesLoaded && isCustomOrMissing;
-  const options = [{ value: "", label: "Public roots / leaf pin" }];
+  const options = [{ value: "", label: savedWithPublic ? PUBLIC_AUTHORITIES : "Select a trust store" }];
   if (isCustomOrMissing) {
     options.push({
       value: trustStore,
@@ -2378,7 +2404,7 @@ function ControllerReplaceDialog({
                     value: `${escapeControl(replaceConfirm.baseline.api_key_secret)} → ${escapeControl(replaceConfirm.body.api_key_secret)}`,
                   },
                   {
-                    label: "Certificate trust",
+                    label: "Console certificate",
                     value: `${escapeControl(formatControllerTrustLabel(replaceConfirm.baseline.trust_store, replaceConfirm.baseline.pin_sha256))} → ${escapeControl(formatControllerTrustLabel(replaceConfirm.body.trust_store, replaceConfirm.body.pin_sha256))}`,
                   },
                 ]}
@@ -2396,6 +2422,141 @@ function ControllerReplaceDialog({
         </Dialog.Popup>
       </Dialog.Portal>
     </Dialog.Root>
+  );
+}
+
+/** What a gateway recognises the saved console by. Nothing saved counts as a certificate that is still to be entered. */
+function savedControllerTrust(controller: ControllerView | undefined): ControllerTrust {
+  const pin = controller?.pin_sha256 ?? "";
+  return controller && !pin ? { by: "ca", value: controller.trust_store ?? "" } : { by: "pem", value: pin };
+}
+
+/** The pin that is entered: a certificate, which takes a moment to read, or its fingerprint. None where a CA is chosen. */
+function useConsolePin(trust: ControllerTrust): {
+  /** The text holds a certificate that isn't read yet. */
+  pending: boolean;
+  /** Of the certificate in the text. */
+  fingerprint?: string | null;
+  error?: string | null;
+  pin: string | null;
+} {
+  const text = trust.by === "pem" ? trust.value : "";
+  const [preview, setPreview] = useState<{ raw: string; pin: string | null; error: string | null } | null>(null);
+
+  useEffect(() => {
+    const trimmed = text.trim();
+    if (!trimmed.includes("-----BEGIN")) return;
+    let cancelled = false;
+    void resolveControllerPin(trimmed).then((result) => {
+      if (cancelled) return;
+      if (result.ok) {
+        setPreview({ raw: text, pin: result.pin, error: null });
+      } else {
+        setPreview({ raw: text, pin: null, error: result.error });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [text]);
+
+  const trimmed = text.trim();
+  if (!trimmed.includes("-----BEGIN")) return { pending: false, pin: normalizeSha256Pin(trimmed) ?? (trimmed.toLowerCase() || null) };
+  if (preview?.raw !== text) return { pending: true, pin: null };
+  return { pending: false, fingerprint: preview.pin, error: preview.error, pin: preview.pin };
+}
+
+/** How the gateway recognises its console: by the certificate itself, or by an authority. */
+function ConsoleCertificateField({
+  trust,
+  savedPin,
+  savedWithPublic,
+  fingerprint,
+  error,
+  onSwitch,
+  onEditPem,
+  onChooseStore,
+  onCreateStore,
+}: Readonly<{
+  trust: ControllerTrust;
+  savedPin: string;
+  savedWithPublic: boolean;
+  /** Of the certificate that is pasted. */
+  fingerprint: string | null | undefined;
+  error: string | null | undefined;
+  onSwitch: (by: ControllerTrust["by"]) => void;
+  onEditPem: (text: string) => void;
+  onChooseStore: (id: string) => void;
+  onCreateStore: (request: Dependency) => void;
+}>) {
+  const storesQuery = useEntities("trust-stores");
+  const { options: storeOptions, savedStoreMissing } = buildControllerTrustOptions(
+    storesQuery.data,
+    storesQuery.isSuccess,
+    trust.by === "ca" ? trust.value : "",
+    savedWithPublic,
+  );
+  return (
+    <Field
+      label="Console certificate"
+      help="How the gateway recognises the console. PEM accepts exactly this certificate, whatever its name and dates. CA accepts a valid certificate for the console URL from an authority in the trust store."
+      error={error}
+      action={
+        <fieldset className="segments" aria-label="Certificate type">
+          <button type="button" aria-pressed={trust.by === "pem"} onClick={() => onSwitch("pem")}>
+            PEM
+          </button>
+          <button type="button" aria-pressed={trust.by === "ca"} onClick={() => onSwitch("ca")}>
+            CA
+          </button>
+        </fieldset>
+      }
+    >
+      {trust.by === "pem" ? (
+        <>
+          <textarea
+            aria-label="Console certificate"
+            rows={3}
+            value={trust.value}
+            placeholder="Paste the console’s certificate (PEM) or its SHA-256 fingerprint"
+            onChange={(e) => onEditPem(e.target.value)}
+          />
+          {fingerprint && (
+            <small style={{ overflowWrap: "anywhere" }}>
+              Saved as its SHA-256 fingerprint: <code>{fingerprint}</code>
+            </small>
+          )}
+          {savedPin && trust.value === savedPin && <small>The saved certificate, as its SHA-256 fingerprint.</small>}
+        </>
+      ) : (
+        <>
+          <Choice
+            label="Console certificate"
+            value={trust.value}
+            options={storeOptions}
+            create={{ page: "stores", open: onCreateStore }}
+            onChange={onChooseStore}
+          />
+          {storesQuery.error && (
+            <ReadErrorNote
+              title="Could not load trust stores"
+              error={storesQuery.error}
+              retrying={storesQuery.isFetching}
+              onRetry={() => void storesQuery.refetch()}
+            />
+          )}
+          {savedStoreMissing && (
+            <Note severity="warning" title="Saved trust store unavailable">
+              <p>
+                Trust store <code>{escapeControl(trust.value)}</code> is not in the current trust store list. It stays
+                visible here; saving changes to this controller requires selecting an available trust store or the
+                console’s own certificate.
+              </p>
+            </Note>
+          )}
+        </>
+      )}
+    </Field>
   );
 }
 
@@ -2419,16 +2580,18 @@ function ControllerSettingsForm({
   go: Go;
 }>) {
   const secretsQuery = useSecrets();
-  const storesQuery = useEntities("trust-stores");
   const saveController = useSaveController();
 
   const savedUrl = controller?.url ?? "";
   const savedSecretName = controller?.api_key_secret ?? "";
-  const savedTrustStore = controller?.trust_store ?? "";
-  const savedPinSha256 = controller?.pin_sha256 ?? "";
+  const savedPin = controller?.pin_sha256 ?? "";
+  const savedTrust = savedControllerTrust(controller);
+  const savedWithPublic = savedTrust.by === "ca" && !savedTrust.value;
   const currentRevision = controller ? `${controller.generation}@${controller.updated_at}` : "new";
 
   const [draft, setDraft] = useState<ControllerDraft | null>(null);
+  // What was entered on the side that isn't chosen now. It is never saved, only shown again on switching back.
+  const [otherTrust, setOtherTrust] = useState<ControllerTrust | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [conflict, setConflict] = useState<string | null>(null);
   const [conflictLatest, setConflictLatest] = useState<ControllerView | null>(null);
@@ -2440,9 +2603,6 @@ function ControllerSettingsForm({
   // While the sign-in screen shows, drop the confirmation, including one a save still in flight asks for.
   const active = useShellOverlay();
   if (!active && replaceConfirm !== null) setReplaceConfirm(null);
-  const [pemPreview, setPemPreview] = useState<
-    { raw: string; pin: string | null; error: string | null } | null
-  >(null);
   const savingRef = useRef(false);
 
   function patchDraft(patch: Partial<Omit<ControllerDraft, "baseRevision">>) {
@@ -2451,7 +2611,7 @@ function ControllerSettingsForm({
       const next = { ...prev };
       if (patch.url !== undefined) Reflect.deleteProperty(next, "url");
       if (patch.secretName !== undefined) Reflect.deleteProperty(next, "api_key_secret");
-      if (patch.trustStore !== undefined || patch.pinInput !== undefined) {
+      if (patch.trust !== undefined) {
         Reflect.deleteProperty(next, "pin_sha256");
         Reflect.deleteProperty(next, "trust_store");
       }
@@ -2459,56 +2619,39 @@ function ControllerSettingsForm({
     });
     setDraft((prev) => {
       const next = { ...prev, ...patch };
-      const nextTrustStore = next.trustStore ?? savedTrustStore;
-      const nextPinInput = next.pinInput ?? savedPinSha256;
-      const trustEdited = nextTrustStore !== savedTrustStore || nextPinInput !== savedPinSha256;
       // A field typed back to what is saved is not an edit.
       return {
         baseRevision: prev?.baseRevision ?? currentRevision,
         url: next.url === savedUrl ? undefined : next.url,
         secretName: next.secretName === savedSecretName ? undefined : next.secretName,
-        trustStore: trustEdited ? nextTrustStore : undefined,
-        pinInput: trustEdited ? nextPinInput : undefined,
+        trust: next.trust && sameTrust(next.trust, savedTrust) ? undefined : next.trust,
       };
     });
   }
 
+  function switchTrust(by: ControllerTrust["by"]) {
+    if (by === trust.by) return;
+    setOtherTrust(draft?.trust ?? null);
+    const unedited = savedTrust.by === by ? savedTrust : { by, value: "" };
+    patchDraft({ trust: otherTrust?.by === by ? otherTrust : unedited });
+  }
+
+  function editPem(value: string) {
+    if (holdsPrivateKey(value)) {
+      setFieldErrors((prev) => ({ ...prev, pin_sha256: PRIVATE_KEY_DISCARDED }));
+      return;
+    }
+    patchDraft({ trust: { by: "pem", value } });
+  }
+
   const url = draft?.url ?? savedUrl;
   const secretName = draft?.secretName ?? savedSecretName;
-  const trustStore = draft?.trustStore ?? savedTrustStore;
-  const pinInput = draft?.pinInput ?? savedPinSha256;
+  const trust = draft?.trust ?? savedTrust;
 
-  useEffect(() => {
-    const trimmed = pinInput.trim();
-    if (!trimmed.includes("-----BEGIN")) return;
-    let cancelled = false;
-    void resolveControllerPin(trimmed).then((result) => {
-      if (cancelled) return;
-      if (result.ok) {
-        setPemPreview({ raw: pinInput, pin: result.pin, error: null });
-      } else {
-        setPemPreview({ raw: pinInput, pin: null, error: result.error });
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [pinInput]);
-
-  const activePemPreview = pemPreview?.raw === pinInput ? pemPreview : null;
-  const trimmedPin = pinInput.trim();
-  const isPemInput = trimmedPin.includes("-----BEGIN");
-  const pemDigestPending = isPemInput && activePemPreview === null;
-  const normalizedPreviewPin = isPemInput
-    ? (activePemPreview?.pin ?? null)
-    : (normalizeSha256Pin(trimmedPin) ?? (trimmedPin.toLowerCase() || null));
+  const entered = useConsolePin(trust);
 
   const dirty =
-    draft !== null &&
-    (url !== savedUrl ||
-      secretName !== savedSecretName ||
-      trustStore !== savedTrustStore ||
-      pinInput !== savedPinSha256);
+    draft !== null && (url !== savedUrl || secretName !== savedSecretName || !sameTrust(trust, savedTrust));
   // Without a difference from what is loaded there is no draft: the next edit starts from there, not from an
   // older revision.
   if (draft !== null && !dirty) setDraft(null);
@@ -2516,16 +2659,16 @@ function ControllerSettingsForm({
   const edited = {
     url: parseControllerOrigin(url) ?? url.trim(),
     api_key_secret: secretName.trim(),
-    trust_store: trustStore.trim() || null,
-    pin_sha256: normalizedPreviewPin,
+    ...controllerTrustBody(trust.by, trust.by === "ca" ? trust.value : entered.pin),
   };
   const isGenerationEdit = Boolean(
-    controller && !pemDigestPending && isControllerGenerationChange(edited, controller),
+    controller && !entered.pending && isControllerGenerationChange(edited, controller),
   );
   const isAddressEdit = Boolean(isGenerationEdit && controller && !isControllerTrustChange(edited, controller));
 
   function resetDraft() {
     setDraft(null);
+    setOtherTrust(null);
     setFieldErrors({});
     setConflict(null);
     setConflictLatest(null);
@@ -2545,22 +2688,20 @@ function ControllerSettingsForm({
       errs.url = "Console URL must be https://host[:port] with no path, query, or credentials.";
     }
     if (!secretName.trim()) errs.api_key_secret = "Select or create the stored API key secret.";
-    const pinResult = await resolveControllerPin(pinInput);
-    let resolvedPin: string | null = null;
-    if (!pinResult.ok) {
-      errs.pin_sha256 = pinResult.error;
-    } else {
-      resolvedPin = pinResult.pin;
-      if (resolvedPin && trustStore.trim()) {
-        errs.pin_sha256 = "Choose either a trust store or a pinned SHA-256 certificate, not both.";
-      }
+    let trustValue: string | null = trust.value || null;
+    if (trust.by === "pem") {
+      const pinResult = await resolveControllerPin(trust.value);
+      if (!pinResult.ok) errs.pin_sha256 = pinResult.error;
+      else if (!pinResult.pin) errs.pin_sha256 = "Paste the console's certificate or its SHA-256 fingerprint, or choose CA.";
+      else trustValue = pinResult.pin;
+    } else if (!trustValue && !savedWithPublic) {
+      errs.trust_store = "Select a trust store.";
     }
     if (Object.keys(errs).length > 0 || !parsedUrl) return { ok: false, errs };
     const body: ControllerBody = {
       url: parsedUrl,
       api_key_secret: secretName.trim(),
-      trust_store: trustStore.trim() || null,
-      pin_sha256: resolvedPin,
+      ...controllerTrustBody(trust.by, trustValue),
       // Follow Core's system timing defaults for new controllers while preserving saved timings on edits.
       ...(controller
         ? {
@@ -2572,7 +2713,7 @@ function ControllerSettingsForm({
     const edits: Partial<ControllerBody> = {};
     if (draft?.url !== undefined) edits.url = body.url;
     if (draft?.secretName !== undefined) edits.api_key_secret = body.api_key_secret;
-    if (draft?.trustStore !== undefined) {
+    if (draft?.trust !== undefined) {
       edits.trust_store = body.trust_store;
       edits.pin_sha256 = body.pin_sha256;
     }
@@ -2594,7 +2735,7 @@ function ControllerSettingsForm({
     }
     const fb = mapWriteError(e);
     if (fb.datasetReplaced) setConflict(null);
-    if (Object.keys(fb.fields).length > 0) setFieldErrors(fb.fields);
+    setFieldErrors({ ...refusedControllerField(e), ...fb.fields });
     setSaveError(fb.message);
   }
 
@@ -2676,18 +2817,13 @@ function ControllerSettingsForm({
   }
 
   const choiceSecretOptions = buildControllerSecretOptions(secretsQuery.data, secretName);
-  const { options: storeOptions, savedStoreMissing } = buildControllerTrustOptions(
-    storesQuery.data,
-    storesQuery.isSuccess,
-    trustStore,
-  );
   const busy = saving || reloading;
   const hasCustomTimings = Boolean(controller && (controller.refresh_s !== 300 || controller.max_age_s !== 86400));
 
   return (
     <Section title="UniFi controller">
       <p>
-        Controller credentials stay in Secrets; enter only the secret reference, origin URL and certificate trust fields
+        Controller credentials stay in Secrets; enter only the secret reference, the console’s URL and its certificate
         here. Single-site controllers only.
       </p>
       <p>
@@ -2760,48 +2896,17 @@ function ControllerSettingsForm({
             />
           )}
         </Field>
-        <Field label="Trust store" help={FIELD_HELP.trustStore}>
-          <Choice
-            label="Trust store"
-            value={trustStore}
-            options={storeOptions}
-            create={{ page: "stores", open: setNestedReq }}
-            onChange={(v) => patchDraft({ trustStore: v })}
-          />
-          {storesQuery.error && (
-            <ReadErrorNote
-              title="Could not load trust stores"
-              error={storesQuery.error}
-              retrying={storesQuery.isFetching}
-              onRetry={() => void storesQuery.refetch()}
-            />
-          )}
-          {savedStoreMissing && (
-            <Note severity="warning" title="Saved trust store unavailable">
-              <p>
-                Trust store <code>{escapeControl(trustStore)}</code> is not in the current trust store list. It stays
-                visible here; saving changes to this controller requires selecting an available trust store or switching
-                to Public roots / leaf pin.
-              </p>
-            </Note>
-          )}
-        </Field>
-        <label className="field">
-          <span>Certificate SHA-256 pin</span>
-          <textarea
-            aria-label="Certificate SHA-256 pin"
-            rows={3}
-            value={pinInput}
-            placeholder="64 hex SHA-256 digits or a single PEM certificate (optional)"
-            onChange={(e) => patchDraft({ pinInput: e.target.value })}
-          />
-          {activePemPreview?.pin && (
-            <small>
-              Computed SHA-256 pin: <code>{activePemPreview.pin}</code>
-            </small>
-          )}
-          <FieldError message={fieldErrors.pin_sha256 || activePemPreview?.error || undefined} />
-        </label>
+        <ConsoleCertificateField
+          trust={trust}
+          savedPin={savedPin}
+          savedWithPublic={savedWithPublic}
+          fingerprint={entered.fingerprint}
+          error={fieldErrors.pin_sha256 || fieldErrors.trust_store || entered.error}
+          onSwitch={switchTrust}
+          onEditPem={editPem}
+          onChooseStore={(value) => patchDraft({ trust: { by: "ca", value } })}
+          onCreateStore={setNestedReq}
+        />
         <p className="muted">
           {hasCustomTimings && controller
             ? `Saved timings: refresh every ${fmt(controller.refresh_s)} s · assignment max age ${fmt(controller.max_age_s)} s (preserved on save).`

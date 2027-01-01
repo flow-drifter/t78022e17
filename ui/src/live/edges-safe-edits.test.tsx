@@ -5,7 +5,9 @@ import { makeQueryClient } from "@/lib/query-client";
 import { expirableSession } from "@/test/helpers";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { hasDraft } from "../../console/drafts";
+import { revealSetting } from "../../console/setting-focus";
 import { LiveApp } from "./app";
+import { resolveLiveSettingTarget } from "./finder-index";
 
 const T0 = "2026-12-19T10:00:00Z";
 const T1 = "2026-12-19T10:05:00Z";
@@ -920,9 +922,12 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     expect(controllerPutCount).toBe(3);
   });
 
-  /** Gateway e1's controller, which refuses a write made from an older revision, with every accepted body. */
-  function controllerSettings() {
-    const state = { controller: makeController(), puts: [] as unknown[] };
+  /**
+   * Gateway e1's controller (null before the first save), which refuses a write made from an older revision or
+   * one that `refusal` forbids, with every accepted body.
+   */
+  function controllerSettings(controller: ControllerView | null = makeController()) {
+    const state = { controller, puts: [] as unknown[], refusal: "", held: undefined as Promise<void> | undefined };
     const stored = { id: "e1", name: "Home gateway", key: FP_A };
     mockApi([
       ...gatewayReadRoutes(() => stored),
@@ -937,15 +942,18 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
           revision: "rev-1",
         },
       },
-      { method: "GET", path: "/unifi/controllers", pure: true, body: () => [state.controller] },
+      { method: "GET", path: "/unifi/controllers", pure: true, body: () => (state.controller ? [state.controller] : []) },
       {
         method: "PUT",
         path: "/unifi/controllers/e1",
         refuses: true,
-        body: (c: Call) => {
-          if (c.query.get("revision") !== `${state.controller.generation}@${state.controller.updated_at}`) {
+        body: async (c: Call) => {
+          await state.held;
+          const now = state.controller;
+          if (c.query.get("revision") !== (now ? `${now.generation}@${now.updated_at}` : "new")) {
             return reply(409, { error: { code: "controller_changed", message: "The controller settings changed." } });
           }
+          if (state.refusal) return reply(422, { error: { code: "invalid", message: state.refusal } });
           const body = c.body as Partial<ControllerView>;
           state.puts.push(body);
           state.controller = makeController({ ...body, generation: `gen-saved-${state.puts.length}` });
@@ -966,7 +974,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     renderLive("/unifi-devices/e1/settings");
     const urlInput = await screen.findByLabelText("Console URL");
     const section = within(urlInput.closest("section") as HTMLElement);
-    const pinInput = section.getByLabelText("Certificate SHA-256 pin");
+    const pinInput = () => section.getByRole("textbox", { name: "Console certificate" });
     const saveOver = async (name: string) => {
       fireEvent.click(section.getByRole("button", { name: "Save mine over it" }));
       const dialog = within(await screen.findByRole("dialog"));
@@ -986,7 +994,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     fireEvent.click(await screen.findByRole("button", { name: "Change address" }));
     expect(await section.findByText("Controller changed elsewhere")).toBeInTheDocument();
     // The fields not edited here follow the controller as it is now.
-    await waitFor(() => expect(pinInput).toHaveValue(pinB));
+    await waitFor(() => expect(pinInput()).toHaveValue(pinB));
     expect(urlInput).toHaveValue("https://198.51.100.3");
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
 
@@ -1004,10 +1012,10 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       max_age_s: 86400,
     });
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-    await waitFor(() => expect(pinInput).toBeEnabled());
+    await waitFor(() => expect(pinInput()).toBeEnabled());
 
     // Only the pin is edited here; elsewhere the URL changes and a trust store replaces the pin.
-    fireEvent.change(pinInput, { target: { value: pinA } });
+    fireEvent.change(pinInput(), { target: { value: pinA } });
     core.controller = makeController({ url: "https://198.51.100.9", generation: "gen-4", updated_at: T1 });
     fireEvent.click(section.getByRole("button", { name: "Save controller" }));
     fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
@@ -1039,6 +1047,249 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     fireEvent.click(await screen.findByRole("button", { name: "Change address" }));
     await waitFor(() => expect(core.puts).toHaveLength(1));
     expect(core.puts[0]).toMatchObject({ url: "https://198.51.100.4", trust_store: "ca-1" });
+  });
+
+  async function pick(trigger: HTMLElement, name: string) {
+    fireEvent.click(trigger);
+    const option = await screen.findByRole("option", { name });
+    fireEvent.pointerDown(option);
+    fireEvent.mouseDown(option);
+    fireEvent.click(option);
+    await waitFor(() => expect(trigger).toHaveTextContent(name));
+    await waitFor(() => expect(trigger).toHaveAttribute("aria-expanded", "false"));
+  }
+
+  /** The console certificate's field, on a page that shows the settings of gateway e1. */
+  async function certificateField() {
+    renderLive("/unifi-devices/e1/settings");
+    const urlInput = await screen.findByLabelText("Console URL");
+    const section = within(urlInput.closest("section") as HTMLElement);
+    return {
+      section,
+      urlInput,
+      pem: () => section.getByRole("textbox", { name: "Console certificate" }),
+      store: () => section.getByRole("combobox", { name: "Console certificate" }),
+      side: (name: "PEM" | "CA") => section.getByRole("button", { name }),
+      paste: (value: string) =>
+        fireEvent.change(section.getByRole("textbox", { name: "Console certificate" }), { target: { value } }),
+      choose: (name: string) => pick(section.getByRole("combobox", { name: "Console certificate" }), name),
+      offered: async () => {
+        const trigger = section.getByRole("combobox", { name: "Console certificate" });
+        fireEvent.click(trigger);
+        const last = await screen.findByRole("option", { name: "+ Create trust store" });
+        const list = last.closest('[role="listbox"]') as HTMLElement;
+        const names = within(list).getAllByRole("option").map((o) => o.textContent);
+        fireEvent.keyDown(last, { key: "Escape" });
+        await waitFor(() => expect(trigger).toHaveAttribute("aria-expanded", "false"));
+        return names;
+      },
+      save: () => fireEvent.click(section.getByRole("button", { name: "Save controller" })),
+      confirm: async (name = "Replace controller") => fireEvent.click(await screen.findByRole("button", { name })),
+    };
+  }
+
+  const PIN = "ab".repeat(32);
+  const CERT_DER = new Uint8Array([0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02]);
+  const CERT_PEM = `-----BEGIN CERTIFICATE-----\n${btoa(String.fromCharCode(...CERT_DER))}\n-----END CERTIFICATE-----\n`;
+
+  it("asks a new controller for a certificate first, and saves neither side empty", async () => {
+    const core = controllerSettings(null);
+    const field = await certificateField();
+    expect(field.side("PEM")).toHaveAttribute("aria-pressed", "true");
+    expect(field.pem()).toHaveValue("");
+    fireEvent.change(field.urlInput, { target: { value: "https://198.51.100.2" } });
+    await pick(field.section.getByRole("combobox", { name: "API key secret name" }), "unifi-key");
+
+    field.save();
+    expect(await field.section.findByText(/Paste the console's certificate or its SHA-256 fingerprint/)).toBeInTheDocument();
+    fireEvent.click(field.side("CA"));
+    expect(field.section.queryByText(/Paste the console's certificate or its/)).not.toBeInTheDocument();
+    expect(await field.offered()).toEqual(["Select a trust store", "Private CA", "+ Create trust store"]);
+    field.save();
+    expect(await field.section.findByText("Select a trust store.")).toBeInTheDocument();
+    expect(core.puts).toEqual([]);
+
+    await field.choose("Private CA");
+    field.save();
+    await waitFor(() => expect(core.puts).toHaveLength(1));
+    expect(core.puts[0]).toMatchObject({ trust_store: "ca-1", pin_sha256: null });
+  });
+
+  it("takes a fingerprint with colons or a certificate, shows what it will save, and refuses anything else", async () => {
+    const core = controllerSettings(makeController({ trust_store: null, pin_sha256: PIN }));
+    const field = await certificateField();
+    expect(field.pem()).toHaveValue(PIN);
+    expect(field.section.getByText("The saved certificate, as its SHA-256 fingerprint.")).toBeInTheDocument();
+
+    field.paste("ab:cd");
+    field.save();
+    expect(await field.section.findByText(/Enter a 64-character hexadecimal SHA-256 fingerprint/)).toBeInTheDocument();
+    field.paste("-----BEGIN CERTIFICATE-----\nnot base64!\n-----END CERTIFICATE-----");
+    expect(await field.section.findByText(/Paste a single PEM certificate/)).toBeInTheDocument();
+    expect(core.puts).toEqual([]);
+
+    field.paste(Array(32).fill("CD").join(":"));
+    field.save();
+    await field.confirm();
+    await waitFor(() => expect(core.puts).toHaveLength(1));
+    expect(core.puts[0]).toMatchObject({ trust_store: null, pin_sha256: "cd".repeat(32) });
+    await waitFor(() => expect(field.pem()).toHaveValue("cd".repeat(32)));
+    await waitFor(() => expect(field.pem()).toBeEnabled());
+
+    field.paste(CERT_PEM);
+    const shown = (await field.section.findByText(/^Saved as its SHA-256 fingerprint:/)).querySelector("code")?.textContent;
+    expect(shown).toMatch(/^[0-9a-f]{64}$/);
+    field.save();
+    await field.confirm();
+    await waitFor(() => expect(core.puts).toHaveLength(2));
+    expect(core.puts[1]).toMatchObject({ trust_store: null, pin_sha256: shown });
+  });
+
+  it("drops a paste with a private key at once and keeps what was there", async () => {
+    const core = controllerSettings(makeController({ trust_store: null, pin_sha256: PIN }));
+    const field = await certificateField();
+    field.paste(`${CERT_PEM}-----BEGIN PRIVATE KEY-----\nbm90IGEga2V5\n-----END PRIVATE KEY-----\n`);
+    expect(field.section.getByText(/holds a private key, so it was discarded/)).toBeInTheDocument();
+    expect(field.pem()).toHaveValue(PIN);
+    expect(field.section.queryByRole("button", { name: "Save controller" })).not.toBeInTheDocument();
+    field.paste(CERT_PEM);
+    expect(field.section.queryByText(/holds a private key/)).not.toBeInTheDocument();
+    expect(core.puts).toEqual([]);
+  });
+
+  it("brings back what was entered on the other side, and saves only the chosen one", async () => {
+    const core = controllerSettings(makeController({ trust_store: null, pin_sha256: PIN }));
+    const field = await certificateField();
+    const other = "ef".repeat(32);
+    field.paste(other);
+    fireEvent.click(field.side("CA"));
+    // Switching alone saves nothing: without a store Core would fall back to the public authorities.
+    field.save();
+    expect(await field.section.findByText("Select a trust store.")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await field.choose("Private CA");
+    fireEvent.click(field.side("PEM"));
+    expect(field.pem()).toHaveValue(other);
+    fireEvent.click(field.side("CA"));
+    expect(field.store()).toHaveTextContent("Private CA");
+
+    field.save();
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getByText(`Certificate ${PIN.slice(0, 12)}… → ca-1`)).toBeInTheDocument();
+    await field.confirm();
+    await waitFor(() => expect(core.puts).toHaveLength(1));
+    expect(core.puts[0]).toMatchObject({ trust_store: "ca-1", pin_sha256: null });
+  });
+
+  it("goes back to the saved certificate on Cancel, and on switching there and back without an entry", async () => {
+    controllerSettings(makeController({ trust_store: null, pin_sha256: PIN }));
+    const field = await certificateField();
+    fireEvent.click(field.side("CA"));
+    fireEvent.click(field.side("PEM"));
+    expect(field.pem()).toHaveValue(PIN);
+    expect(field.section.queryByRole("button", { name: "Save controller" })).not.toBeInTheDocument();
+
+    fireEvent.click(field.side("CA"));
+    await field.choose("Private CA");
+    fireEvent.click(field.section.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(field.pem()).toHaveValue(PIN));
+    fireEvent.click(field.side("CA"));
+    expect(field.store()).toHaveTextContent("Select a trust store");
+  });
+
+  it("keeps a controller saved with the public authorities, and offers them to no other", async () => {
+    const core = controllerSettings(makeController({ trust_store: null, pin_sha256: null }));
+    const field = await certificateField();
+    expect(field.side("CA")).toHaveAttribute("aria-pressed", "true");
+    expect(field.store()).toHaveTextContent("Public certificate authorities");
+    expect(field.section.queryByRole("button", { name: "Save controller" })).not.toBeInTheDocument();
+    await field.choose("Private CA");
+    expect(await field.offered()).toContain("Public certificate authorities");
+    fireEvent.click(field.side("PEM"));
+    fireEvent.change(field.urlInput, { target: { value: "https://198.51.100.3" } });
+    field.save();
+    expect(await field.section.findByText(/Paste the console's certificate or its SHA-256 fingerprint/)).toBeInTheDocument();
+    fireEvent.click(field.side("CA"));
+    await field.choose("Public certificate authorities");
+    field.save();
+    await field.confirm("Change address");
+    await waitFor(() => expect(core.puts).toHaveLength(1));
+    expect(core.puts[0]).toMatchObject({ url: "https://198.51.100.3", trust_store: null, pin_sha256: null });
+
+    await waitFor(() => expect(field.store()).toBeEnabled());
+    await field.choose("Private CA");
+    field.save();
+    await field.confirm();
+    await waitFor(() => expect(core.puts).toHaveLength(2));
+    await waitFor(() => expect(field.store()).toBeEnabled());
+    expect(await field.offered()).not.toContain("Public certificate authorities");
+  });
+
+  it("leaves a certificate changed elsewhere alone when only the other side was tried here", async () => {
+    const core = controllerSettings(makeController({ trust_store: null, pin_sha256: PIN }));
+    const field = await certificateField();
+    fireEvent.click(field.side("CA"));
+    await field.choose("Private CA");
+    fireEvent.click(field.side("PEM"));
+    fireEvent.change(field.urlInput, { target: { value: "https://198.51.100.3" } });
+    const elsewhere = "12".repeat(32);
+    core.controller = makeController({ trust_store: null, pin_sha256: elsewhere, generation: "gen-2", updated_at: T1 });
+    field.save();
+    await field.confirm("Change address");
+    expect(await field.section.findByText("Controller changed elsewhere")).toBeInTheDocument();
+    await waitFor(() => expect(field.pem()).toHaveValue(elsewhere));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    fireEvent.click(field.section.getByRole("button", { name: "Save mine over it" }));
+    await field.confirm("Change address");
+    await waitFor(() => expect(core.puts).toHaveLength(1));
+    expect(core.puts[0]).toMatchObject({ url: "https://198.51.100.3", trust_store: null, pin_sha256: elsewhere });
+  });
+
+  it("shows Core's refusal at the certificate on either side", async () => {
+    const core = controllerSettings();
+    const field = await certificateField();
+    core.refusal = 'trust_store: no trust store "ca-1"';
+    fireEvent.change(field.urlInput, { target: { value: "https://198.51.100.3" } });
+    field.save();
+    await field.confirm("Change address");
+    expect(await field.section.findByText('no trust store "ca-1"')).toHaveClass("field-error");
+    await waitFor(() => expect(field.side("PEM")).toBeEnabled());
+
+    fireEvent.click(field.side("PEM"));
+    expect(field.section.queryByText('no trust store "ca-1"')).not.toBeInTheDocument();
+    field.paste(PIN);
+    core.refusal = "pin_sha256: 64 lowercase hex digits";
+    field.save();
+    await field.confirm();
+    expect(await field.section.findByText("64 lowercase hex digits")).toHaveClass("field-error");
+    expect(core.puts).toEqual([]);
+  });
+
+  it("locks the certificate while a save runs, and setting search finds it on either side", async () => {
+    const core = controllerSettings();
+    let release = () => {};
+    core.held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const field = await certificateField();
+    const form = field.urlInput.closest("section") as HTMLElement;
+    const { field: name } = resolveLiveSettingTarget("unifi", "e1", "console-certificate")!;
+    expect(revealSetting(form, name)).toBe(true);
+    expect(field.store()).toHaveFocus();
+    fireEvent.click(field.side("PEM"));
+    expect(revealSetting(form, name)).toBe(true);
+    expect(field.pem()).toHaveFocus();
+
+    field.paste(PIN);
+    // The confirmation stays open over the form until Core has answered.
+    const [pem, ca] = [field.pem(), field.side("CA")];
+    field.save();
+    await field.confirm();
+    await waitFor(() => expect(pem).toBeDisabled());
+    expect(ca).toBeDisabled();
+    release();
+    await waitFor(() => expect(field.pem()).toBeEnabled());
+    expect(core.puts).toHaveLength(1);
   });
 
   it("handles gateway and controller conflict retries, validation errors, failed reloads, and prevents unhandled rejections or duplicate writes (#1220)", async () => {
@@ -1610,6 +1861,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       .getByRole("heading", { name: "UniFi controller" })
       .closest("section") as HTMLElement;
     expect(await within(ctlSection).findByText("Could not load secrets")).toBeInTheDocument();
+    fireEvent.click(within(ctlSection).getByRole("button", { name: "CA" }));
     expect(await within(ctlSection).findByText("Could not load trust stores")).toBeInTheDocument();
     expect(gwName).toHaveValue("Draft kept");
 

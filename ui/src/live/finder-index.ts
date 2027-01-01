@@ -330,8 +330,7 @@ const EDGE_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "unifi", field: "Lookup verdicts (MiB)", aliases: "edge memory verdict budget mib" },
   { page: "unifi", field: "Console URL", aliases: "unifi controller url" },
   { page: "unifi", field: "API key secret name", aliases: "unifi controller api key secret" },
-  { page: "unifi", field: "Trust store", aliases: "unifi controller tls ca" },
-  { page: "unifi", field: "Certificate SHA-256 pin", aliases: "unifi controller tls pin pem certificate" },
+  { page: "unifi", field: "Console certificate", aliases: "unifi controller tls pem sha-256 fingerprint pin ca trust store" },
 ];
 
 const DEVICE_ASSIGNMENT_SETTINGS: readonly ResourceSettingSpec[] = [

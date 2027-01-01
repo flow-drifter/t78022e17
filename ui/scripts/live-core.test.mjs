@@ -2706,7 +2706,7 @@ async function exerciseControllerAndSafeDelete(page, adminUrl, edgePort, approve
   await page.getByRole("textbox", { name: "Console URL", exact: true }).fill("https://198.51.100.20");
   await page.getByRole("combobox", { name: "API key secret name" }).click();
   await page.getByRole("option", { name: /e2e-unifi-key/ }).click();
-  await page.getByRole("textbox", { name: "Certificate SHA-256 pin" }).fill(pinA);
+  await page.getByRole("textbox", { name: "Console certificate" }).fill(pinA);
   const ctlSection = page.locator("section", { has: page.getByRole("heading", { name: "UniFi controller" }) });
   await ctlSection.getByRole("button", { name: "Save controller" }).click();
   await page.getByText("UniFi controller saved").waitFor();
@@ -2714,7 +2714,7 @@ async function exerciseControllerAndSafeDelete(page, adminUrl, edgePort, approve
   assert.equal(await page.getByRole("textbox", { name: "Console URL", exact: true }).inputValue(), "https://198.51.100.20");
 
   await page.getByRole("textbox", { name: "Console URL", exact: true }).fill("https://198.51.100.21");
-  await page.getByRole("textbox", { name: "Certificate SHA-256 pin" }).fill(pinB);
+  await page.getByRole("textbox", { name: "Console certificate" }).fill(pinB);
   await ctlSection.getByRole("button", { name: "Save controller" }).click();
   const ctlDialog = page.getByRole("dialog");
   await ctlDialog.getByText(/Replace UniFi controller/i).waitFor();
@@ -5942,7 +5942,7 @@ test("dataset recovery takes precedence over stale gateway, controller, lookup a
   await page.reload();
   await page.getByLabel("Console URL", { exact: true }).fill("https://127.0.0.1:1");
   await pickChoice(page, "API key secret name", /probe-key/);
-  await page.getByLabel("Certificate SHA-256 pin", { exact: true }).fill("a".repeat(64));
+  await page.getByRole("textbox", { name: "Console certificate" }).fill("a".repeat(64));
   await expectReload(button("Save controller"));
 
   await page.goto(core.adminUrl + "/lookup-providers/probe");

@@ -335,21 +335,21 @@ function ControllerConnectionFields({
         <>
           <div className="field">
             <div className="source-heading">
-              <span>Certificate trust</span>
-              <fieldset className="segments" aria-label="Certificate trust mode">
+              <span>Console certificate</span>
+              <fieldset className="segments" aria-label="Certificate type">
                 <button
                   type="button"
                   aria-pressed={ctl.trustMode === "pin"}
                   onClick={() => setCtl((cur) => ({ ...cur, trustMode: "pin" }))}
                 >
-                  Fingerprint
+                  PEM
                 </button>
                 <button
                   type="button"
                   aria-pressed={ctl.trustMode === "store"}
                   onClick={() => setCtl((cur) => ({ ...cur, trustMode: "store" }))}
                 >
-                  Trust store
+                  CA
                 </button>
               </fieldset>
             </div>

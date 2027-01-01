@@ -18,7 +18,6 @@ const FP_A = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const T0 = "2026-12-19T10:00:00Z";
 const T1 = "2026-12-19T10:05:00Z";
 const T2 = "2026-12-19T10:30:00Z";
-const PIN_A = "a".repeat(64);
 
 const SYNTHETIC_DER = new Uint8Array([0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02]);
 const SYNTHETIC_PEM = `-----BEGIN CERTIFICATE-----\n${btoa(String.fromCharCode(...SYNTHETIC_DER))}\n-----END CERTIFICATE-----\n`;
@@ -523,9 +522,9 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
     fireEvent.mouseDown(secretOpt);
     fireEvent.click(secretOpt);
 
-    // Reject malformed PEM / private key and never send raw PEM.
-    const pinArea = within(ctlSection).getByLabelText("Certificate SHA-256 pin");
-    fireEvent.change(pinArea, { target: { value: "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----" } });
+    // Reject another PEM block and never send raw PEM.
+    const pinArea = within(ctlSection).getByLabelText("Console certificate");
+    fireEvent.change(pinArea, { target: { value: "-----BEGIN PUBLIC KEY-----\nabc\n-----END PUBLIC KEY-----" } });
     fireEvent.click(within(ctlSection).getByRole("button", { name: "Save controller" }));
     expect((await within(ctlSection).findAllByText(/not a certificate/i)).length).toBeGreaterThanOrEqual(1);
     expect(putControllers).toHaveLength(0);
@@ -538,7 +537,7 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
 
     // Valid single PEM derives 64-hex pin and submits ONLY hex (no raw PEM, no refresh_s/max_age_s).
     fireEvent.change(pinArea, { target: { value: SYNTHETIC_PEM } });
-    expect(await within(ctlSection).findByText(/Computed SHA-256 pin:/i)).toBeInTheDocument();
+    expect(await within(ctlSection).findByText(/Saved as its SHA-256 fingerprint:/i)).toBeInTheDocument();
     fireEvent.click(within(ctlSection).getByRole("button", { name: "Save controller" }));
     expect(await screen.findByText("UniFi controller saved")).toBeInTheDocument();
     expect(putControllers).toHaveLength(1);
@@ -571,16 +570,7 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
     await waitFor(() => expect(within(ctlSection).queryByText("Could not load trust stores")).not.toBeInTheDocument());
     expect(within(ctlSection).getByLabelText("Console URL")).toHaveValue("https://198.51.100.5");
 
-    // Trust-store exclusion rejects setting pin while trust store is set.
-    fireEvent.change(pinArea, { target: { value: PIN_A } });
-    fireEvent.click(within(ctlSection).getByRole("button", { name: "Save controller" }));
-    expect(
-      await within(ctlSection).findByText(/Choose either a trust store or a pinned SHA-256 certificate/i),
-    ).toBeInTheDocument();
-    expect(screen.queryByText("Replace UniFi controller?")).not.toBeInTheDocument();
-
-    // Clear pin and change Console URL -> shows inline warning, prompts confirmation, Cancel keeps draft, Confirm preserves ca-missing & timings!
-    fireEvent.change(pinArea, { target: { value: "" } });
+    // Change Console URL -> shows inline warning, prompts confirmation, Cancel keeps draft, Confirm preserves ca-missing & timings!
     fireEvent.change(within(ctlSection).getByLabelText("Console URL"), { target: { value: "https://198.51.100.2" } });
     expect(within(ctlSection).getByText("The same console must answer there")).toBeInTheDocument();
 
