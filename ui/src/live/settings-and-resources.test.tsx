@@ -7,7 +7,7 @@ import { rootCertificate } from "@/lib/pem";
 import { makeQueryClient } from "@/lib/query-client";
 import { saveBar, saveEnded } from "@/test/save-bar";
 import { mockApi, reply, type Call } from "@/test/mock-api";
-import { HOME_CA_PEM } from "../../demo/home-ca";
+import { HOME_CA_PEM } from "@/test/home-ca";
 import { LiveApp } from "./app";
 import { SETTING_DEFAULTS, corePortDefaults } from "./defaults";
 

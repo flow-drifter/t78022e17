@@ -1,28 +1,26 @@
 // Browser layout, CSP, demo isolation, route coverage, stubbed Core HTTP/WS integration, navigation,
-// theme, responsive, keyboard, touch, and overlay checks against both the embedded live build
-// (ui/dist) and the standalone demo build (ui/dist-old-demo) served with Core's Content-Security-Policy.
+// theme, responsive, keyboard, touch, and overlay checks against the embedded live build (ui/dist)
+// served with Core's Content-Security-Policy. demo.test.mjs checks the demo.
 import assert from "node:assert/strict";
-import { readdir, readFile, rm, stat } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import { chromium } from "playwright-core";
-import { build, preview } from "vite";
+import { preview } from "vite";
 import { coreExtensionPage, parseEdgeUrl } from "../../browser-extension/src/shared/settings.ts";
 
 const FORBIDDEN_DEMO_MARKERS = [
-  "demo-notice",
-  "Demo only · Changes do not affect Core",
-  "Reset demo data",
-  "Full demo data",
-  "Supplementary manual feed",
-  "Log back in as Admin",
-  "Family tablet",
-  "garage-gateway",
-  "EXAMPLEPARTNERKEY01",
   "Picket · Demo",
+  "picket.demo",
+  "Reset demo data",
+  "What goes wrong",
+  "The demo has no",
+  "Family tablet",
+  "long descriptive name",
+  "EXAMPLEPARTNERKEY01",
 ];
 
-// The path of each page, in the demo too, and its title.
+// The path of each page and its title.
 const ALL_PAGES = [
   ["overview", "Overview"],
   ["queries", "Queries"],
@@ -72,11 +70,8 @@ const BUSY_PLUGIN = {
 };
 
 let liveServer;
-let demoServer;
 let liveURL;
-let demoURL;
 let browser;
-const distDemo = path.resolve("dist-old-demo");
 
 before(async () => {
   const source = await readFile("../apps/picket-core/src/web/protect.rs", "utf8");
@@ -88,21 +83,12 @@ before(async () => {
   });
   liveURL = liveServer.resolvedUrls.local[0].replace(/\/$/, "");
 
-  await build({ mode: "old-demo", logLevel: "silent" });
-  demoServer = await preview({
-    mode: "old-demo",
-    preview: { host: "127.0.0.1", port: 0, headers: { "Content-Security-Policy": policy } },
-  });
-  demoURL = demoServer.resolvedUrls.local[0];
-
   browser = await chromium.launch();
 });
 
 after(async () => {
   await browser?.close();
   await liveServer?.close();
-  await demoServer?.close();
-  await rm(distDemo, { recursive: true, force: true });
 });
 
 function attachPageErrorListeners(page) {
@@ -111,15 +97,6 @@ function attachPageErrorListeners(page) {
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(`console: ${message.text()}`);
   });
-  return errors;
-}
-
-function attachDemoErrorListeners(page) {
-  const errors = attachPageErrorListeners(page);
-  page.on("request", (request) => {
-    if (["fetch", "xhr"].includes(request.resourceType())) errors.push(`unexpected request: ${request.url()}`);
-  });
-  page.on("websocket", (socket) => errors.push(`unexpected websocket: ${socket.url()}`));
   return errors;
 }
 
@@ -270,39 +247,6 @@ async function layoutBoundsViolations(page, { checkTableHorizontalFit = false } 
     }
     return issues;
   }, checkTableHorizontalFit);
-}
-
-/** Samples layout coordinates across requestAnimationFrame while `action` runs. */
-async function stableBackground(page, action) {
-  const finish = await page.evaluateHandle(() => {
-    const elements = [...document.querySelectorAll("header.top, nav.sidebar, main.workspace")];
-    const measure = () => [
-      window.scrollY,
-      ...elements.flatMap((el) => {
-        const { left, right, top } = el.getBoundingClientRect();
-        return [left, right, top];
-      }),
-    ];
-    const start = measure();
-    let worst = 0;
-    let frame;
-    function sample() {
-      measure().forEach((value, i) => {
-        worst = Math.max(worst, Math.abs(value - start[i]));
-      });
-      frame = requestAnimationFrame(sample);
-    }
-    sample();
-    return () => {
-      cancelAnimationFrame(frame);
-      return worst;
-    };
-  });
-  await action();
-  await page.waitForTimeout(250);
-  const shift = await finish.evaluate((stop) => stop());
-  await finish.dispose();
-  assert.ok(shift <= 0.5, `Background shifted by ${shift}px`);
 }
 
 function relativeIso(offsetMinutes) {
@@ -1716,10 +1660,6 @@ async function installLiveCoreStub(
   return state;
 }
 
-// ============================================================================
-// Part A: Embedded live Core build (ui/dist) under Core's real CSP
-// ============================================================================
-
 test("live ui/dist excludes demo markers, preserves external assets and licences, and fits signed-out viewports under Core CSP", async (t) => {
   const distDir = path.resolve("dist");
   const indexHtml = await readFile(path.join(distDir, "index.html"), "utf8");
@@ -1755,8 +1695,6 @@ test("live ui/dist excludes demo markers, preserves external assets and licences
     await page.setViewportSize({ width, height: 800 });
     await page.goto(liveURL + "/");
     await page.getByRole("heading", { name: "Sign in to Picket" }).waitFor();
-    assert.equal(await page.locator("#demo-notice").count(), 0);
-    assert.equal(await page.locator(".demo").count(), 0);
     await page.evaluate(() => document.fonts.ready);
     assert.deepEqual(await layoutBoundsViolations(page), [], `Signed-out bounds at ${width}px`);
   }
@@ -1790,13 +1728,11 @@ test("live ui/dist checks 27 routes, unavailable pages, prototype safety, stubbe
   assert.ok(live.requests.includes("GET /identity"), "expected GET /identity");
   assert.ok(live.sockets.length >= 1, "expected live /api/ui/v1/events WebSocket");
 
-  // Verify every registered route renders with the right heading, no demo markers, and clean bounds.
+  // Verify every registered route renders with the right heading and clean bounds.
   for (const [slug, heading] of ALL_PAGES) {
     const routePath = `/${slug}`;
     await page.goto(liveURL + routePath);
     await page.getByRole("heading", { name: heading, level: 1 }).waitFor();
-    assert.equal(await page.locator("#demo-notice").count(), 0);
-    assert.equal(await page.locator(".demo").count(), 0);
     assert.equal(await page.locator(".unavailable-page").count(), 0, routePath);
     assert.deepEqual(await layoutBoundsViolations(page), [], `live ${routePath} at 1280px`);
     assert.deepEqual(await controlsWithoutPointer(page), [], `live pointer cursors on ${routePath}`);
@@ -2524,21 +2460,6 @@ test("long names are whole in link rows and on phones, and desktop rows keep one
     await members.nth(names.length - 1).waitFor();
     assert.deepEqual(await cut(members), []);
     assert.deepEqual(await layoutBoundsViolations(page, { checkTableHorizontalFit: true }), []);
-  }
-
-  const demo = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 320, height: 844 } });
-  t.after(() => demo.close());
-  await demo.addInitScript(() => localStorage.setItem("picket.demo.data-set", "full"));
-  for (const [list, name] of [
-    ["networks", "td:first-child .name > span:last-child"],
-    ["profiles", "td:first-child .profile"],
-    ["forward-zones", "td:nth-child(2) > .record-name"],
-  ]) {
-    await demo.goto(demoURL + "#" + list);
-    const listed = demo.locator("main.workspace tbody " + name);
-    await listed.filter({ hasText: "long descriptive name" }).first().waitFor();
-    assert.deepEqual(await cut(listed), [], list);
-    assert.deepEqual(await layoutBoundsViolations(demo), [], list);
   }
 });
 
@@ -3745,360 +3666,84 @@ test("live ui/dist handles stubbed Core writes, 422 inline errors, theme saves, 
   assert.deepEqual(realErrors, []);
 });
 
-// ============================================================================
-// Part B: Standalone Demo build (ui/dist-old-demo, mode: "old-demo") under Core CSP
-// ============================================================================
-
-test("the demo preview build selects the demo entry, serves external hashed assets under Core CSP, and makes no API or WebSocket requests", async (t) => {
-  const page = await browser.newPage();
-  t.after(() => page.close());
-  const errors = attachDemoErrorListeners(page);
-  const assets = [];
-  page.on("response", (response) => {
-    const pathname = new URL(response.url()).pathname;
-    if (pathname.startsWith("/assets/")) assets.push([pathname, response.status()]);
-  });
-  page.setDefaultTimeout(10_000);
-
-  for (const width of [1280, 390, 320]) {
-    await page.setViewportSize({ width, height: 800 });
-    await page.goto(demoURL + "#profiles/default/settings");
-    await page.locator(".inspector").getByText("Profile settings", { exact: true }).first().waitFor();
-    assert.equal(await page.locator(".demo").textContent(), "Demo");
-    await page.evaluate(() => document.fonts.ready);
-    const size = await page.evaluate(() => [document.documentElement.scrollWidth, document.documentElement.scrollHeight]);
-    assert.deepEqual(size, [width, 800], `Demo preview overflow at width ${width}`);
-  }
-
-  assert.ok(assets.some(([p, s]) => p.endsWith(".js") && s === 200), "external JS asset loaded");
-  assert.ok(assets.some(([p, s]) => p.endsWith(".css") && s === 200), "external CSS asset loaded");
-  assert.ok(assets.some(([p, s]) => p.endsWith(".woff2") && s === 200), "external Inter font asset loaded");
-  assert.deepEqual(errors, []);
-});
-
-test("all registered demo console destinations render cleanly with consistent titles, headings, and pointer cursors", async (t) => {
-  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-  t.after(() => page.close());
-  const errors = attachDemoErrorListeners(page);
-  page.setDefaultTimeout(10_000);
-
-  await page.goto(demoURL + "#overview");
-  await page.locator("main.workspace h1").waitFor();
-
-  for (const [slug, title] of ALL_PAGES) {
-    await page.evaluate((hash) => {
-      window.location.hash = hash;
-    }, `#${slug}`);
-    await page.waitForFunction((expected) => document.title === `${expected} · Picket`, title);
-    await page.locator("main.workspace h1").waitFor();
-
-    const metrics = await page.evaluate(() => {
-      const h1 = document.querySelector("main.workspace h1");
-      const style = getComputedStyle(h1);
-      return {
-        heading: h1.textContent.trim(),
-        fontSize: style.fontSize,
-        overflow: document.documentElement.scrollWidth - window.innerWidth,
-      };
-    });
-    assert.equal(metrics.heading, title, slug);
-    assert.equal(metrics.fontSize, "21px", slug);
-    assert.ok(metrics.overflow <= 0, `${slug} overflowed horizontally by ${metrics.overflow}px`);
-    assert.deepEqual(await controlsWithoutPointer(page), [], `controls without pointer cursor on #${slug}`);
-  }
-  assert.deepEqual(errors, []);
-});
-
-test("demo invalid links, prototype keys, missing record IDs, and unavailable setting targets degrade safely", async (t) => {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
-  t.after(() => page.close());
-  const errors = attachDemoErrorListeners(page);
-  page.setDefaultTimeout(10_000);
-
-  for (const [badHash, expectedHash, expectedHeading, expectInspector] of [
-    ["#no-such-page", "#no-such-page", "Page not found", false],
-    ["#__proto__", "#__proto__", "Page not found", false],
-    ["#constructor", "#constructor", "Page not found", false],
-    ["#toString", "#toString", "Page not found", false],
-    ["#profiles/no-such-profile", "#profiles/no-such-profile", "Profiles", false],
-    ["#profiles/default/nonexistent-tab", "#profiles/default", "Profiles", true],
-    ["#profiles/default/__proto__", "#profiles/default", "Profiles", true],
-    ["#profiles/default/constructor", "#profiles/default", "Profiles", true],
-    ["#feeds/no-such-feed/settings", "#feeds/no-such-feed/settings", "Feeds", false],
-  ]) {
-    // Reset to #overview first so same-heading routes always trigger a fresh route transition.
-    await page.goto(demoURL + "#overview");
-    await page.locator("main.workspace h1", { hasText: "Overview" }).waitFor();
-    await page.goto(demoURL + badHash);
-    await page.waitForFunction((expected) => location.hash === expected, expectedHash);
-    await page.locator("main.workspace h1", { hasText: expectedHeading }).waitFor();
-    await page.locator("aside.inspector").waitFor({ state: expectInspector ? "visible" : "detached" });
-    if (expectInspector) {
-      await page.locator('aside.inspector [role="tab"][aria-selected="true"]', { hasText: "Overview" }).waitFor();
-    }
-    assert.deepEqual(await layoutBoundsViolations(page), [], badHash);
-  }
-
-  // An unavailable deep-linked setting notifies via toast instead of throwing.
-  await page.goto(demoURL + "#settings/retention/nonexistent-field");
-  await page.getByRole("status").filter({ hasText: /unavailable/i }).waitFor();
-  assert.deepEqual(errors, []);
-});
-
 // The row opens from anywhere, and still its text can be selected.
-for (const mode of ["live", "demo"]) {
-  test(`${mode} lets the text of a list be selected, and opens a row by a plain click`, async (t) => {
-    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-    t.after(() => context.close());
-    const page = await context.newPage();
-    page.setDefaultTimeout(10_000);
-    if (mode === "live") await installLiveCoreStub(page, { startSignedIn: true });
-    await page.goto(mode === "live" ? liveURL + "/client-devices" : demoURL + "#profiles");
-    const list = page.url();
-    const row = page.locator("main.workspace .grid tbody tr").first();
-    const name = row.locator("td:first-child a span").last();
-    const selection = () => page.evaluate(() => window.getSelection().toString().trim());
-    // The text itself, as a cell can be wider.
-    const drag = async (cell) => {
-      const box = await cell.evaluate((el) => {
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        const { x, y, width, height } = range.getBoundingClientRect();
-        return { x, y: y + height / 2, end: x + width };
-      });
-      await page.mouse.move(box.x + 1, box.y);
-      await page.mouse.down();
-      await page.mouse.move(box.end - 1, box.y, { steps: 5 });
-      await page.mouse.up();
-    };
-    for (const cell of [name, row.locator("td").last()]) {
-      const text = (await cell.innerText()).trim();
-      await drag(cell);
-      assert.ok((await selection()).length >= text.length - 1, `${await selection()} of ${text}`);
-      assert.equal(page.url(), list);
-    }
-    for (const how of [{ button: "middle" }, { modifiers: ["ControlOrMeta"] }]) {
-      const [tab] = await Promise.all([context.waitForEvent("page"), row.locator("td").last().click(how)]);
-      await tab.close();
-      assert.equal(page.url(), list);
-    }
-    // Text that is selected already stops no click: not one on another page's link, nor one on a row.
-    await drag(row.locator("td").last());
-    await page.getByRole("link", { name: "Networks" }).first().click();
-    await page.getByRole("heading", { name: "Networks", level: 1 }).waitFor();
-    await page.goBack();
-    // Nor does text selected in the search of the open Filter panel.
-    if (mode === "live") {
-      await page.getByRole("button", { name: "Filter", exact: true }).click();
-      await page.getByRole("searchbox").first().fill("architecture");
-      await page.getByRole("searchbox").first().selectText();
-    }
-    for (const cell of [row.locator("a").first(), row.locator("td").last()]) {
-      await cell.click();
-      await page.locator("aside.inspector").waitFor();
-      await page.goBack();
-      await page.locator("aside.inspector").waitFor({ state: "detached" });
-    }
-    await row.locator("a").first().press("Enter");
-    await page.locator("aside.inspector").waitFor();
-  });
-}
-
-for (const mode of ["live", "demo"]) {
-  test(`${mode} keeps Manage collapsed across Back and Forward within Manage`, async (t) => {
-    const page = await browser.newPage({ viewport: { width: 800, height: 800 } });
-    t.after(() => page.close());
-    page.setDefaultTimeout(10_000);
-    if (mode === "live") await installLiveCoreStub(page, { startSignedIn: true });
-    await page.goto(mode === "live" ? liveURL + "/feed-providers" : demoURL + "#feed-providers");
-    const manage = page.getByRole("navigation", { name: "Manage" });
-    await manage.getByRole("button", { name: "Collapse Manage" }).click();
-    await manage.getByRole("link", { name: "Upstreams" }).click();
-    const expand = manage.getByRole("button", { name: "Expand Manage" });
-    const upstreams = page.getByRole("heading", { name: "Upstreams", level: 1 });
-    await upstreams.waitFor();
-    assert.ok(await expand.isVisible());
-    await page.goBack();
-    await page.getByRole("heading", { name: "Feed providers", level: 1 }).waitFor();
-    assert.ok(await expand.isVisible());
-    await page.goForward();
-    await upstreams.waitFor();
-    assert.ok(await expand.isVisible());
-  });
-}
-
-test("demo navigation preserves retained time windows, list scroll position beside details, and reload state", async (t) => {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 700 } });
-  t.after(() => page.close());
-  const errors = attachDemoErrorListeners(page);
+test("live lets the text of a list be selected, and opens a row by a plain click", async (t) => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  t.after(() => context.close());
+  const page = await context.newPage();
   page.setDefaultTimeout(10_000);
-
-  // Retain selected 1h window from Overview into Queries and across reload.
-  await page.goto(demoURL + "#overview");
-  await page.getByRole("button", { name: "Time range" }).click();
-  await page.getByRole("button", { name: "Last hour", exact: true }).click();
-  await page.waitForFunction(() => location.hash.includes("from=") && location.hash.includes("to="));
-  await page.locator("nav.sidebar a", { hasText: "Queries" }).click();
-  await page.waitForFunction(() => location.hash.startsWith("#queries?"));
-  assert.match(await page.getByRole("button", { name: "Time range" }).innerText(), /Last hour|1h/);
-
-  const urlWithWindow = page.url();
-  await page.reload();
-  await page.locator("main.workspace h1", { hasText: "Queries" }).waitFor();
-  assert.equal(page.url(), urlWithWindow);
-  assert.match(await page.getByRole("button", { name: "Time range" }).innerText(), /Last hour|1h/);
-
-  // Opening and closing a visible row's inspector preserves table scroll position.
-  const frame = page.locator(".grid-scroll").first();
-  await frame.waitFor();
-  await frame.evaluate((el) => {
-    el.scrollTop = Math.min(200, el.scrollHeight);
-  });
-  const scrollBefore = await frame.evaluate((el) => Math.round(el.scrollTop));
-  assert.ok(scrollBefore > 0, "query list should be scrollable");
-  const visibleRowIndex = await frame.evaluate((el) => {
-    const view = el.getBoundingClientRect();
-    const headHeight = el.querySelector("thead")?.getBoundingClientRect().height ?? 0;
-    return [...el.querySelectorAll("tbody tr")].findIndex((row) => {
-      const r = row.getBoundingClientRect();
-      return r.top >= view.top + headHeight && r.bottom <= view.bottom;
+  await installLiveCoreStub(page, { startSignedIn: true });
+  await page.goto(liveURL + "/client-devices");
+  const list = page.url();
+  const row = page.locator("main.workspace .grid tbody tr").first();
+  const name = row.locator("td:first-child a span").last();
+  const selection = () => page.evaluate(() => window.getSelection().toString().trim());
+  // The text itself, as a cell can be wider.
+  const drag = async (cell) => {
+    const box = await cell.evaluate((el) => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const { x, y, width, height } = range.getBoundingClientRect();
+      return { x, y: y + height / 2, end: x + width };
     });
-  });
-  assert.ok(visibleRowIndex > 0, `expected a visible row below the fold, got ${visibleRowIndex}`);
-  await page.locator("main.workspace tbody tr").nth(visibleRowIndex).locator("a").first().click();
-  await page.locator("aside.inspector").waitFor();
-  assert.equal(await frame.evaluate((el) => Math.round(el.scrollTop)), scrollBefore);
-  await page.keyboard.press("Escape");
-  await page.locator("aside.inspector").waitFor({ state: "detached" });
-  assert.equal(await frame.evaluate((el) => Math.round(el.scrollTop)), scrollBefore);
-
-  assert.deepEqual(errors, []);
-});
-
-test("demo feed search and provider filters update counts, Back/Forward preserves selection, and clearing restores all rows", async (t) => {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
-  t.after(() => page.close());
-  const errors = attachDemoErrorListeners(page);
-  page.setDefaultTimeout(10_000);
-
-  await page.goto(demoURL + "#feeds");
-  await page.locator("main.workspace h1", { hasText: "Feeds" }).waitFor();
-  const rows = page.locator("main.workspace tbody tr");
-  await rows.first().waitFor();
-  const totalCount = await rows.count();
-  assert.ok(totalCount >= 5, `expected seeded feeds, got ${totalCount}`);
-
-  // Provider quick-filter narrows the list and excludes manual feeds.
-  const providerQuick = page.getByRole("button", { name: /^Provider/ }).first();
-  await providerQuick.click();
-  await page.waitForFunction(() => new URLSearchParams(location.hash.split("?")[1]).getAll("quick").includes("Provider"));
-  const providerCount = await rows.count();
-  assert.ok(providerCount > 0 && providerCount < totalCount, `provider filter count ${providerCount} vs total ${totalCount}`);
-
-  // Open text filter popover and verify IME pre-edit text is deferred until compositionend.
-  await page.getByRole("button", { name: "Filter", exact: true }).click();
-  const input = page.getByLabel("Search feeds");
-  await input.focus();
-
-  const ime = await page.context().newCDPSession(page);
-  for (const text of ["に", "にほ"]) {
-    await ime.send("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });
+    await page.mouse.move(box.x + 1, box.y);
+    await page.mouse.down();
+    await page.mouse.move(box.end - 1, box.y, { steps: 5 });
+    await page.mouse.up();
+  };
+  for (const cell of [name, row.locator("td").last()]) {
+    const text = (await cell.innerText()).trim();
+    await drag(cell);
+    assert.ok((await selection()).length >= text.length - 1, `${await selection()} of ${text}`);
+    assert.equal(page.url(), list);
   }
-  await page.waitForTimeout(250);
-  assert.equal(await input.inputValue(), "にほ");
-  assert.equal(new URLSearchParams(new URL(page.url()).hash.split("?")[1]).has("q"), false);
-  assert.equal(await rows.count(), providerCount);
-
-  await ime.send("Input.insertText", { text: "日本" });
-  assert.equal(await input.inputValue(), "日本");
-  await page.waitForFunction(() => new URLSearchParams(location.hash.split("?")[1]).get("q") === "日本");
-
-  // Search for hagezi, verify narrowed count, open inspector, and verify Back + Forward + reload preserve filter and selection.
-  await input.fill("hagezi");
-  await page.waitForFunction(() => new URLSearchParams(location.hash.split("?")[1]).get("q") === "hagezi");
-  await page.keyboard.press("Escape");
-  const filteredCount = await rows.count();
-  assert.ok(filteredCount > 0 && filteredCount <= providerCount, `filtered count ${filteredCount} vs provider ${providerCount}`);
-
-  await page.locator("main.workspace tbody tr a", { hasText: /HaGeZi/ }).first().click();
-  await page.locator("aside.inspector").waitFor();
-  const selectedHash = await page.evaluate(() => location.hash);
-
+  for (const how of [{ button: "middle" }, { modifiers: ["ControlOrMeta"] }]) {
+    const [tab] = await Promise.all([context.waitForEvent("page"), row.locator("td").last().click(how)]);
+    await tab.close();
+    assert.equal(page.url(), list);
+  }
+  // Text that is selected already stops no click: not one on another page's link, nor one on a row.
+  await drag(row.locator("td").last());
+  await page.getByRole("link", { name: "Networks" }).first().click();
+  await page.getByRole("heading", { name: "Networks", level: 1 }).waitFor();
   await page.goBack();
-  await page.locator("aside.inspector").waitFor({ state: "detached" });
-  await page.waitForFunction(() => new URLSearchParams(location.hash.split("?")[1]).get("q") === "hagezi");
-  assert.equal(await rows.count(), filteredCount);
-
-  // Forward restores the previously opened feed inspector and selected row.
-  await page.goForward();
+  // Nor does text selected in the search of the open Filter panel.
+  await page.getByRole("button", { name: "Filter", exact: true }).click();
+  await page.getByRole("searchbox").first().fill("architecture");
+  await page.getByRole("searchbox").first().selectText();
+  for (const cell of [row.locator("a").first(), row.locator("td").last()]) {
+    await cell.click();
+    await page.locator("aside.inspector").waitFor();
+    await page.goBack();
+    await page.locator("aside.inspector").waitFor({ state: "detached" });
+  }
+  await row.locator("a").first().press("Enter");
   await page.locator("aside.inspector").waitFor();
-  await page.waitForFunction((expected) => location.hash === expected, selectedHash);
-  assert.equal(await page.locator('main.workspace tbody tr[aria-selected="true"]').count(), 1);
-
-  await page.goBack();
-  await page.locator("aside.inspector").waitFor({ state: "detached" });
-  await page.reload();
-  await page.locator("main.workspace h1", { hasText: "Feeds" }).waitFor();
-  assert.equal(new URLSearchParams(new URL(page.url()).hash.split("?")[1]).get("q"), "hagezi");
-  assert.equal(await rows.count(), filteredCount);
-
-  // Clearing both text and provider filters restores the unfiltered state and full row count.
-  await page.getByRole("button", { name: "Clear filter hagezi" }).click();
-  await page.waitForFunction(() => !new URLSearchParams(location.hash.split("?")[1]).has("q"));
-  await page.getByRole("button", { name: /^Provider/ }).first().click();
-  await page.waitForFunction(() => new URLSearchParams(location.hash.split("?")[1]).get("quick") === "All");
-  assert.equal(await rows.count(), totalCount);
-  assert.deepEqual(errors, []);
 });
 
-test("Back abandons an active IME composition in demo and live search filters and restores the previous URL filter", async (t) => {
-  // 1. Demo console: Back from a second history entry with the same q=manual and from an unfiltered #feeds view.
-  const demoPage = await browser.newPage({ viewport: { width: 1280, height: 800 } });
-  t.after(() => demoPage.close());
-  const demoErrors = attachDemoErrorListeners(demoPage);
-  demoPage.setDefaultTimeout(10_000);
+test("live keeps Manage collapsed across Back and Forward within Manage", async (t) => {
+  const page = await browser.newPage({ viewport: { width: 800, height: 800 } });
+  t.after(() => page.close());
+  page.setDefaultTimeout(10_000);
+  await installLiveCoreStub(page, { startSignedIn: true });
+  await page.goto(liveURL + "/feed-providers");
+  const manage = page.getByRole("navigation", { name: "Manage" });
+  await manage.getByRole("button", { name: "Collapse Manage" }).click();
+  await manage.getByRole("link", { name: "Upstreams" }).click();
+  const expand = manage.getByRole("button", { name: "Expand Manage" });
+  const upstreams = page.getByRole("heading", { name: "Upstreams", level: 1 });
+  await upstreams.waitFor();
+  assert.ok(await expand.isVisible());
+  await page.goBack();
+  await page.getByRole("heading", { name: "Feed providers", level: 1 }).waitFor();
+  assert.ok(await expand.isVisible());
+  await page.goForward();
+  await upstreams.waitFor();
+  assert.ok(await expand.isVisible());
+});
 
-  await demoPage.goto(demoURL + "#feeds?q=manual");
-  await demoPage.locator("main.workspace h1", { hasText: "Feeds" }).waitFor();
-  // Push a second history entry on #feeds that keeps q=manual (e.g. a linked filtered view).
-  await demoPage.goto(demoURL + "#feeds?q=manual&quick=Provider");
-  await demoPage.waitForFunction(() => new URLSearchParams(location.hash.split("?")[1]).get("quick") === "Provider");
-
-  await demoPage.getByRole("button", { name: "Filter", exact: true }).click();
-  const demoInput = demoPage.getByLabel("Search feeds");
-  await demoInput.focus();
-  await demoInput.evaluate((el) => el.select());
-  const demoIme = await demoPage.context().newCDPSession(demoPage);
-  await demoIme.send("Input.imeSetComposition", { text: "に", selectionStart: 1, selectionEnd: 1 });
-  assert.equal(await demoInput.inputValue(), "に");
-  assert.equal(new URLSearchParams(new URL(demoPage.url()).hash.split("?")[1]).get("q"), "manual");
-
-  await demoPage.goBack();
-  await demoPage.waitForFunction(() => location.hash === "#feeds?q=manual");
-  await demoIme.send("Input.insertText", { text: "日本" });
-  assert.equal(await demoInput.inputValue(), "manual");
-  assert.equal(new URL(demoPage.url()).hash, "#feeds?q=manual");
-
-  await demoInput.fill("hagezi");
-  await demoPage.waitForFunction(() => new URLSearchParams(location.hash.split("?")[1]).get("q") === "hagezi");
-
-  // Navigating to unfiltered #feeds and going Back during IME composition restores q=hagezi cleanly.
-  await demoPage.locator("nav.sidebar").getByRole("link", { name: "Feeds" }).click();
-  await demoPage.waitForFunction(() => location.hash === "#feeds");
-  await demoPage.getByRole("button", { name: "Filter", exact: true }).click();
-  await demoInput.focus();
-  await demoIme.send("Input.imeSetComposition", { text: "にほ", selectionStart: 2, selectionEnd: 2 });
-  assert.equal(await demoInput.inputValue(), "にほ");
-  assert.equal(new URL(demoPage.url()).hash, "#feeds");
-
-  await demoPage.goBack();
-  await demoPage.waitForFunction(() => location.hash === "#feeds?q=hagezi");
-  await demoIme.send("Input.insertText", { text: "日本" });
-  assert.equal(await demoInput.inputValue(), "hagezi");
-  assert.equal(new URL(demoPage.url()).hash, "#feeds?q=hagezi");
-  assert.deepEqual(demoErrors, []);
-
-  // 2. Live console: Diagnostics search defers URL & API fetches until compositionend, and Back abandons pre-edit.
+test("Back abandons an active IME composition in the search of Diagnostics and restores the previous URL filter", async (t) => {
+  // Diagnostics search defers URL & API fetches until compositionend, and Back abandons pre-edit.
   const livePage = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   t.after(() => livePage.close());
   livePage.setDefaultTimeout(10_000);
@@ -4168,273 +3813,49 @@ test("Back abandons an active IME composition in demo and live search filters an
   assert.deepEqual(liveErrors, []);
 });
 
-test("demo global search (Ctrl+K) focuses linked settings, excludes manual feeds from download gates, and fits 320px", async (t) => {
-  const page = await browser.newPage({ viewport: { width: 320, height: 700 } });
+test("live shortcuts resume after selection and stay suppressed under open overlays", async (t) => {
+  const page = await browser.newPage();
   t.after(() => page.close());
-  const errors = attachDemoErrorListeners(page);
   page.setDefaultTimeout(10_000);
+  await installLiveCoreStub(page, { startSignedIn: true });
+  await page.goto(liveURL + "/upstreams");
+  const rows = page.locator("main.workspace tbody tr");
+  await rows.first().locator("a").first().click();
+  const inspector = page.locator("aside.inspector");
 
-  await page.goto(demoURL + "#profiles");
-  await page.locator("main.workspace h1", { hasText: "Profiles" }).waitFor();
-  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "top bar fits 320px");
-
-  await page.setViewportSize({ width: 1280, height: 800 });
-  await page.keyboard.press("Control+k");
-  const search = page.getByLabel("Search everywhere");
-  await search.fill("long-term storage");
-  await page.keyboard.press("Enter");
-  await page.waitForFunction(() => location.hash === "#settings/retention/long-term-storage-days");
-  await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Long-term storage (days)");
-
-  // Manual feeds have no download change limit and must be excluded from the chooser.
-  await page.keyboard.press("Control+k");
-  await search.fill("change limit");
-  await page.locator(".matches button", { hasText: "Change limit" }).first().click();
-  assert.equal(await page.locator(".matches a", { hasText: "Manual" }).count(), 0);
-  await page.locator(".matches a", { hasText: "HaGeZi Pro" }).first().click();
-  await page.waitForFunction(() => location.hash === "#feeds/hagezi-adblock-pro/settings/change-limit");
-  await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Change limit (%)");
-
-  assert.deepEqual(errors, []);
-});
-
-test("demo theme switching applies Light, Dark, and Auto palettes and persists across reload", async (t) => {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
-  t.after(() => page.close());
-  const errors = attachDemoErrorListeners(page);
-  page.setDefaultTimeout(10_000);
-
-  await page.emulateMedia({ colorScheme: "dark" });
-  await page.goto(demoURL + "#overview");
-  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "dark");
-
-  await page.getByRole("button", { name: "Switch theme" }).click();
-  await page.getByRole("menuitemradio", { name: "Light" }).click();
-  await page.waitForFunction(() => document.documentElement.dataset.theme === "light");
-  assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--canvas").trim()), "#fff");
-
-  await page.reload();
-  await page.locator("main.workspace h1").waitFor();
-  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "light");
-
-  await page.getByRole("button", { name: "Switch theme" }).click();
-  await page.getByRole("menuitemradio", { name: "Auto" }).click();
-  await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
-  await page.emulateMedia({ colorScheme: "light" });
-  await page.waitForFunction(() => document.documentElement.dataset.theme === "light");
-  assert.deepEqual(errors, []);
-});
-
-test("demo phone layouts, mobile navigation, dense tables, and touch interactions fit narrow viewports", async (t) => {
-  const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 320, height: 800 } });
-  t.after(() => page.close());
-  const errors = attachDemoErrorListeners(page);
-  page.setDefaultTimeout(10_000);
-
-  const phonePages = [
-    ["overview", "Overview"],
-    ["queries", "Queries"],
-    ["alerts", "Alerts"],
-    ["client-devices", "Client Devices"],
-    ["unifi-devices", "UniFi Devices"],
-    ["networks", "Networks"],
-    ["profiles", "Profiles"],
-    ["feeds", "Feeds"],
-    ["upstreams", "Upstreams"],
-    ["settings", "Settings"],
-  ];
-
-  for (const width of [320, 390]) {
-    await page.setViewportSize({ width, height: 800 });
-    for (const [slug, title] of phonePages) {
-      await page.goto(demoURL + "#" + slug);
-      await page.locator("main.workspace h1", { hasText: title }).waitFor();
-      assert.deepEqual(await layoutBoundsViolations(page), [], `#${slug} at ${width}px`);
-    }
+  // Dispatch outside the overlay to exercise the document-wide check. Finder
+  // prevents the default action when it handles Ctrl+K.
+  const ctrlKHandled = () => page.evaluate(() =>
+    !document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true, cancelable: true })),
+  );
+  async function chooseHealthSource() {
+    await inspector.getByLabel("Health source").click();
+    await page.getByRole("listbox").waitFor();
+    assert.equal(await ctrlKHandled(), false);
+    await page.getByRole("option").nth(1).click();
+    await page.locator(".floating[hidden]").waitFor({ state: "attached" });
   }
+  await chooseHealthSource();
 
-  // Open mobile More menu and navigate to Profiles, then open an inspector Settings tab.
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto(demoURL + "#overview");
-  await page.locator("main.workspace h1", { hasText: "Overview" }).waitFor();
-  await page.getByRole("button", { name: /More/ }).click();
-  await page.getByRole("dialog", { name: "Navigation" }).waitFor();
-  await page.getByRole("dialog", { name: "Navigation" }).getByRole("link", { name: "Profiles" }).click();
-  await page.locator("main.workspace h1", { hasText: "Profiles" }).waitFor();
-  await page.locator("main.workspace tbody tr a", { hasText: "Default" }).first().click();
-  await page.locator("aside.inspector").waitFor();
-  await page.locator("aside.inspector").getByRole("tab", { name: "Settings" }).click();
-  assert.deepEqual(await layoutBoundsViolations(page), [], "inspector settings fit phone");
+  // A hidden Select must not mask a second, open positioner.
+  await page.getByRole("button", { name: "Switch theme" }).click();
+  await page.locator(".theme-menu").waitFor();
+  assert.equal(await ctrlKHandled(), false);
+  await page.keyboard.press("Escape");
+  await page.locator(".theme-menu").waitFor({ state: "hidden" });
+  assert.ok(await inspector.isVisible());
 
-  // Touch interaction on Overview chart selects the tapped interval without zooming.
-  await page.goto(demoURL + "#overview");
-  await page.locator("main.workspace h1", { hasText: "Overview" }).waitFor();
-  const chart = page.locator('[role="slider"][aria-valuemax]').first();
-  await chart.waitFor();
-  const box = await chart.boundingBox();
-  const buckets = Number(await chart.getAttribute("aria-valuemax"));
-  const target = Math.min(buckets - 1, 8);
-  await page.touchscreen.tap(box.x + (box.width * (target + 0.5)) / buckets, box.y + 16);
-  assert.equal(await chart.getAttribute("aria-valuenow"), String(target + 1));
-
-  // Dense tables fit across tablet and small-desktop breakpoints without clipping containers or cells.
-  const desktop = await browser.newPage({ viewport: { width: 640, height: 900 } });
-  t.after(() => desktop.close());
-  const desktopErrors = attachDemoErrorListeners(desktop);
-  desktop.setDefaultTimeout(10_000);
-  for (const [slug, title, width] of [
-    ["upstreams", "Upstreams", 640],
-    ["queries", "Queries", 768],
-    ["client-devices", "Client Devices", 1024],
-    ["feeds", "Feeds", 1024],
-  ]) {
-    await desktop.setViewportSize({ width, height: 900 });
-    await desktop.goto(demoURL + "#" + slug);
-    await desktop.locator("main.workspace h1", { hasText: title }).waitFor();
-    await desktop.locator("main.workspace table").first().waitFor();
-    assert.deepEqual(await layoutBoundsViolations(desktop), [], `#${slug} at ${width}px`);
-  }
-  assert.deepEqual(desktopErrors, []);
-  assert.deepEqual(errors, []);
-});
-
-for (const app of ["live", "demo"]) {
-  test(`${app} shortcuts resume after selection and stay suppressed under open overlays`, async (t) => {
-    const page = await browser.newPage();
-    t.after(() => page.close());
-    page.setDefaultTimeout(10_000);
-    if (app === "live") await installLiveCoreStub(page, { startSignedIn: true });
-    await page.goto(app === "live" ? liveURL + "/upstreams" : demoURL + "#upstreams");
-    const rows = page.locator("main.workspace tbody tr");
-    await rows.first().locator("a").first().click();
-    const inspector = page.locator("aside.inspector");
-
-    // Dispatch outside the overlay to exercise the document-wide check. Finder
-    // prevents the default action when it handles Ctrl+K.
-    const ctrlKHandled = () => page.evaluate(() =>
-      !document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true, cancelable: true })),
-    );
-    async function chooseHealthSource() {
-      await inspector.getByLabel("Health source").click();
-      await page.getByRole("listbox").waitFor();
-      assert.equal(await ctrlKHandled(), false);
-      await page.getByRole("option").nth(1).click();
-      await page.locator(".floating[hidden]").waitFor({ state: "attached" });
-    }
-    await chooseHealthSource();
-
-    // A hidden Select must not mask a second, open positioner.
-    await page.getByRole("button", { name: "Switch theme" }).click();
-    await page.locator(".theme-menu").waitFor();
+  const finder = page.getByLabel("Search everywhere");
+  for (const key of ["Control+k", "Meta+k", "/"]) {
+    await page.keyboard.press(key);
+    await finder.waitFor();
     assert.equal(await ctrlKHandled(), false);
     await page.keyboard.press("Escape");
-    await page.locator(".theme-menu").waitFor({ state: "hidden" });
+    await finder.waitFor({ state: "hidden" });
     assert.ok(await inspector.isVisible());
-
-    const finder = page.getByLabel("Search everywhere");
-    for (const key of ["Control+k", "Meta+k", "/"]) {
-      await page.keyboard.press(key);
-      await finder.waitFor();
-      assert.equal(await ctrlKHandled(), false);
-      await page.keyboard.press("Escape");
-      await finder.waitFor({ state: "hidden" });
-      assert.ok(await inspector.isVisible());
-    }
-
-    if (app === "demo") {
-      for (const [key, index] of [["ArrowDown", 1], ["ArrowUp", 0]]) {
-        await inspector.getByRole("button", { name: "Close details" }).focus();
-        await page.keyboard.press(key);
-        await rows.nth(index).and(page.locator('[aria-selected="true"]')).waitFor();
-        // Each row mounts a new inspector, so close its Select before the next shortcut.
-        await chooseHealthSource();
-      }
-    }
-    await page.keyboard.press("Escape");
-    await inspector.waitFor({ state: "detached" });
-  });
-}
-
-test("demo keyboard focus enters the inspector, cycles rows with arrows, and returns to the opener on Escape", async (t) => {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
-  t.after(() => page.close());
-  const errors = attachDemoErrorListeners(page);
-  page.setDefaultTimeout(10_000);
-
-  await page.goto(demoURL + "#queries");
-  const rows = page.locator("main.workspace tbody tr");
-  await rows.nth(1).waitFor();
-
-  const firstLink = rows.nth(0).locator("a").first();
-  await firstLink.focus();
-  await page.keyboard.press("Enter");
-  await page.locator("aside.inspector").waitFor();
-  await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Close details");
-
-  // ArrowDown moves selection to the second query row while keeping focus safe.
-  await page.keyboard.press("ArrowDown");
-  await page.waitForFunction(() => document.querySelectorAll("main.workspace tbody tr")[1]?.getAttribute("aria-selected") === "true");
-
-  // Escape closes the inspector and restores focus to the selected row link.
-  await page.keyboard.press("Escape");
-  await page.locator("aside.inspector").waitFor({ state: "detached" });
-  await page.waitForFunction(() => document.activeElement === document.querySelectorAll("main.workspace tbody tr")[1]?.querySelector("a"));
-  assert.deepEqual(errors, []);
-});
-
-test("demo classic scrollbars and floating menus preserve background layout stability and scrollability", async (t) => {
-  const classic = await chromium.launch({ ignoreDefaultArgs: ["--hide-scrollbars"] });
-  t.after(() => classic.close());
-  const page = await classic.newPage({ viewport: { width: 1150, height: 626 } });
-  t.after(() => page.close());
-  const errors = attachDemoErrorListeners(page);
-  page.setDefaultTimeout(10_000);
-
-  await page.goto(demoURL + "#settings");
-  await page.locator("main.workspace h1", { hasText: "Settings" }).waitFor();
-  const widthBefore = await page.evaluate(() => document.documentElement.clientWidth);
-
-  // Locate a demonstrably scrollable container on Settings and verify wheel scrolling works.
-  const scrollTarget = await page.evaluate(() => {
-    const candidates = [...document.querySelectorAll("main.workspace, main.workspace *")];
-    const scrollable = candidates.find((el) => {
-      const oy = getComputedStyle(el).overflowY;
-      return (oy === "auto" || oy === "scroll") && el.scrollHeight > el.clientHeight + 50;
-    });
-    if (!scrollable) return null;
-    scrollable.setAttribute("data-test-scroller", "1");
-    const r = scrollable.getBoundingClientRect();
-    return { x: r.left + r.width / 2, y: r.top + r.height / 2, overflow: scrollable.scrollHeight - scrollable.clientHeight };
-  });
-  assert.ok(scrollTarget && scrollTarget.overflow > 240, "Settings must expose a container scrollable past two wheel steps");
-
-  const scroller = page.locator('[data-test-scroller="1"]');
-  await page.mouse.move(scrollTarget.x, scrollTarget.y);
-  await page.mouse.wheel(0, 120);
-  await page.waitForFunction(() => (document.querySelector('[data-test-scroller="1"]')?.scrollTop ?? 0) > 0);
-
-  for (const [triggerName, popupSelector] of [
-    ["Switch theme", ".theme-menu"],
-    ["Account menu", ".account-menu"],
-  ]) {
-    const trigger = page.getByRole("button", { name: triggerName });
-    const popup = page.locator(popupSelector);
-    await stableBackground(page, async () => {
-      await trigger.click();
-      await popup.waitFor();
-      assert.equal(await page.evaluate(() => document.documentElement.clientWidth), widthBefore);
-      assert.deepEqual(await controlsWithoutPointer(page, popupSelector), [], `${triggerName} menu items show pointer`);
-      await page.keyboard.press("Escape");
-      await popup.waitFor({ state: "hidden" });
-    });
   }
-
-  // Wheel scrolling continues working after closing floating menus.
-  const scrollAfterMenus = await scroller.evaluate((el) => el.scrollTop);
-  await page.mouse.move(scrollTarget.x, scrollTarget.y);
-  await page.mouse.wheel(0, 120);
-  await page.waitForFunction((prev) => (document.querySelector('[data-test-scroller="1"]')?.scrollTop ?? 0) > prev, scrollAfterMenus);
-  assert.deepEqual(errors, []);
+  await page.keyboard.press("Escape");
+  await inspector.waitFor({ state: "detached" });
 });
 
 test("extension update link survives sign-in and offers an Edge origin separately from the DNS URL", async (t) => {
@@ -4692,133 +4113,115 @@ test("provider Files keeps selections across pages and tabs after a failed save"
   assert.ok(await last.isChecked());
 });
 
-test("demo direct creation links focus the first form input", async (t) => {
+test("live keyboard users can skip navigation without changing the route", async (t) => {
+  for (const width of [1280, 320]) {
+    const page = await browser.newPage({ viewport: { width, height: 720 } });
+    t.after(() => page.close());
+    page.setDefaultTimeout(5_000);
+    await installLiveCoreStub(page, { startSignedIn: true });
+    await page.goto(liveURL + "/profiles?q=work");
+    await page.locator("main.workspace h1").waitFor();
+    const before = page.url();
+    const entries = await page.evaluate(() => history.length);
+    await page.keyboard.press("Tab");
+    const skip = page.getByRole("button", { name: "Skip to content" });
+    assert.ok(await skip.count(), "Skip to content is available");
+    assert.ok(await skip.evaluate((el) => el === document.activeElement && el.getBoundingClientRect().top >= 0));
+    await page.keyboard.press("Enter");
+    assert.ok(await page.locator("main.workspace:focus").count());
+    await page.keyboard.press("Tab");
+    assert.ok(await page.locator("main.workspace :focus").count());
+    assert.equal(page.url(), before);
+    assert.equal(await page.evaluate(() => history.length), entries);
+  }
+});
+
+test("live Skip to content on a detail link reaches the visible pane", async (t) => {
+  for (const width of [1280, 320]) {
+    const page = await browser.newPage({ viewport: { width, height: 720 } });
+    t.after(() => page.close());
+    page.setDefaultTimeout(5_000);
+    await installLiveCoreStub(page, { startSignedIn: true });
+    const url = liveURL + "/profiles/default/settings";
+    await page.goto(url);
+    const panel = page.locator("aside.inspector");
+    const name = panel.getByLabel("Profile name", { exact: true });
+    await name.waitFor();
+    await page.keyboard.press("Tab");
+    const skip = page.getByRole("button", { name: "Skip to content" });
+    assert.ok(await skip.evaluate((el) => el === document.activeElement), "first Tab reaches Skip to content");
+    await page.keyboard.press("Enter");
+    const pane = width === 320 ? panel : page.locator("main.workspace");
+    assert.ok(await pane.evaluate((el) => el === document.activeElement), "skip focuses the visible pane");
+    await page.keyboard.press("Tab");
+    assert.ok(await page.locator("main.workspace :focus, aside.inspector :focus").count());
+    if (width === 320) {
+      await name.fill("Unsaved profile name");
+      await skip.press("Enter");
+      assert.ok(await panel.evaluate((el) => el === document.activeElement));
+      assert.equal(await name.inputValue(), "Unsaved profile name");
+    }
+    assert.equal(page.url(), url);
+  }
+});
+
+test("live Finder keeps candidate keys in the search input", async (t) => {
   const page = await browser.newPage();
   t.after(() => page.close());
   page.setDefaultTimeout(5_000);
-  await page.goto(demoURL + "#profiles/new");
-  await page.waitForFunction(() => document.querySelector("aside.inspector input")?.matches(":focus"));
-  await page.keyboard.type("Work");
-  assert.equal(await page.locator("aside.inspector input").first().inputValue(), "Work");
+  await installLiveCoreStub(page, { startSignedIn: true });
+  await page.goto(liveURL + "/overview");
+  await page.getByRole("button", { name: "Search Picket" }).click();
+  const input = page.getByLabel("Search everywhere");
+  await input.fill("Profiles");
+  const first = page.locator(".matches a, .matches button").first();
+  await first.waitFor();
+  const before = page.url();
+  for (const key of ["Enter", "ArrowDown"]) {
+    for (const ime of [{ isComposing: true }, { isComposing: false, keyCode: 229 }]) {
+      const allowed = await input.evaluate((el, init) =>
+        el.dispatchEvent(new KeyboardEvent("keydown", { ...init, bubbles: true, cancelable: true })), { key, ...ime });
+      assert.ok(allowed);
+      assert.ok(await input.evaluate((el) => el === document.activeElement));
+      assert.equal(page.url(), before);
+    }
+  }
+  await page.keyboard.press("ArrowDown");
+  assert.ok(await first.evaluate((el) => el === document.activeElement));
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("Enter");
+  await page.waitForURL(liveURL + "/profiles");
 });
 
-for (const app of ["live", "demo"]) {
-  test(`${app} keyboard users can skip navigation without changing the route`, async (t) => {
-    for (const width of [1280, 320]) {
-      const page = await browser.newPage({ viewport: { width, height: 720 } });
-      t.after(() => page.close());
-      page.setDefaultTimeout(5_000);
-      if (app === "live") await installLiveCoreStub(page, { startSignedIn: true });
-      await page.goto(app === "live" ? liveURL + "/profiles?q=work" : demoURL + "#profiles?q=work");
-      await page.locator("main.workspace h1").waitFor();
-      const before = page.url();
-      const entries = await page.evaluate(() => history.length);
-      await page.keyboard.press("Tab");
-      const skip = page.getByRole("button", { name: "Skip to content" });
-      assert.ok(await skip.count(), "Skip to content is available");
-      assert.ok(await skip.evaluate((el) => el === document.activeElement && el.getBoundingClientRect().top >= 0));
-      await page.keyboard.press("Enter");
-      assert.ok(await page.locator("main.workspace:focus").count());
-      await page.keyboard.press("Tab");
-      assert.ok(await page.locator("main.workspace :focus").count());
-      assert.equal(page.url(), before);
-      assert.equal(await page.evaluate(() => history.length), entries);
-    }
+test("live query filter ignores IME Enter even after compositionend", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(5_000);
+  const fixtures = buildDefaultLiveFixtures(true);
+  const profiles = Array.from({ length: 8 }, (_, i) => ({
+    ...fixtures.profiles[1], id: `test-${i}`, name: `Profile ${i}`,
+  }));
+  await installLiveCoreStub(page, { startSignedIn: true, fixtures: { profiles } });
+  await page.goto(liveURL + "/queries");
+  await page.getByRole("button", { name: "Filter", exact: true }).click();
+  await page.getByRole("group", { name: "Filter type" }).getByRole("button", { name: "Profiles" }).click();
+  const input = page.locator(".filter-list input");
+  await input.fill("Profile 7");
+  const match = page.locator(".filter-results button");
+  await match.waitFor();
+  const before = page.url();
+  const allowed = await input.evaluate((el) => {
+    el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    return el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true, cancelable: true }));
   });
-
-  test(`${app} Skip to content on a detail link reaches the visible pane`, async (t) => {
-    for (const width of [1280, 320]) {
-      const page = await browser.newPage({ viewport: { width, height: 720 } });
-      t.after(() => page.close());
-      page.setDefaultTimeout(5_000);
-      if (app === "live") await installLiveCoreStub(page, { startSignedIn: true });
-      const url = app === "live" ? liveURL + "/profiles/default/settings" : demoURL + "#profiles/default/settings";
-      await page.goto(url);
-      const panel = page.locator("aside.inspector");
-      const name = panel.getByLabel("Profile name", { exact: true });
-      if (app === "live") await name.waitFor();
-      else await panel.getByText("Profile settings", { exact: true }).first().waitFor();
-      await page.keyboard.press("Tab");
-      const skip = page.getByRole("button", { name: "Skip to content" });
-      assert.ok(await skip.evaluate((el) => el === document.activeElement), "first Tab reaches Skip to content");
-      await page.keyboard.press("Enter");
-      const pane = width === 320 ? panel : page.locator("main.workspace");
-      assert.ok(await pane.evaluate((el) => el === document.activeElement), "skip focuses the visible pane");
-      await page.keyboard.press("Tab");
-      assert.ok(await page.locator("main.workspace :focus, aside.inspector :focus").count());
-      if (app === "live" && width === 320) {
-        await name.fill("Unsaved profile name");
-        await skip.press("Enter");
-        assert.ok(await panel.evaluate((el) => el === document.activeElement));
-        assert.equal(await name.inputValue(), "Unsaved profile name");
-      }
-      assert.equal(page.url(), url);
-    }
-  });
-
-  test(`${app} Finder keeps candidate keys in the search input`, async (t) => {
-    const page = await browser.newPage();
-    t.after(() => page.close());
-    page.setDefaultTimeout(5_000);
-    if (app === "live") await installLiveCoreStub(page, { startSignedIn: true });
-    await page.goto(app === "live" ? liveURL + "/overview" : demoURL + "#overview");
-    await page.getByRole("button", { name: "Search Picket" }).click();
-    const input = page.getByLabel("Search everywhere");
-    await input.fill("Profiles");
-    const first = page.locator(".matches a, .matches button").first();
-    await first.waitFor();
-    const before = page.url();
-    for (const key of ["Enter", "ArrowDown"]) {
-      for (const ime of [{ isComposing: true }, { isComposing: false, keyCode: 229 }]) {
-        const allowed = await input.evaluate((el, init) =>
-          el.dispatchEvent(new KeyboardEvent("keydown", { ...init, bubbles: true, cancelable: true })), { key, ...ime });
-        assert.ok(allowed);
-        assert.ok(await input.evaluate((el) => el === document.activeElement));
-        assert.equal(page.url(), before);
-      }
-    }
-    await page.keyboard.press("ArrowDown");
-    assert.ok(await first.evaluate((el) => el === document.activeElement));
-    await page.keyboard.press("ArrowUp");
-    await page.keyboard.press("Enter");
-    await page.waitForURL(app === "live" ? liveURL + "/profiles" : demoURL + "#profiles");
-  });
-}
-
-for (const app of ["live", "demo"]) {
-  test(`${app} query filter ignores IME Enter even after compositionend`, async (t) => {
-    const page = await browser.newPage();
-    t.after(() => page.close());
-    page.setDefaultTimeout(5_000);
-    if (app === "live") {
-      const fixtures = buildDefaultLiveFixtures(true);
-      const profiles = Array.from({ length: 8 }, (_, i) => ({
-        ...fixtures.profiles[1], id: `test-${i}`, name: `Profile ${i}`,
-      }));
-      await installLiveCoreStub(page, { startSignedIn: true, fixtures: { profiles } });
-    }
-    await page.goto(app === "live" ? liveURL + "/queries" : demoURL + "#queries");
-    await page.getByRole("button", { name: "Filter", exact: true }).click();
-    const facet = app === "live" ? "Profiles" : "Devices";
-    await page.getByRole("group", { name: "Filter type" }).getByRole("button", { name: facet }).click();
-    const input = page.locator(".filter-list input");
-    await input.fill(app === "live" ? "Profile 7" : "Family laptop");
-    const match = page.locator(".filter-results button");
-    await match.waitFor();
-    const before = page.url();
-    const allowed = await input.evaluate((el) => {
-      el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
-      el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
-      return el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true, cancelable: true }));
-    });
-    assert.ok(allowed);
-    assert.equal(page.url(), before);
-    assert.equal(await match.getAttribute("aria-pressed"), "false");
-    await input.press("Enter");
-    await page.waitForURL((url) => url.href !== before);
-    assert.equal(await match.getAttribute("aria-pressed"), "true");
-  });
-}
+  assert.ok(allowed);
+  assert.equal(page.url(), before);
+  assert.equal(await match.getAttribute("aria-pressed"), "false");
+  await input.press("Enter");
+  await page.waitForURL((url) => url.href !== before);
+  assert.equal(await match.getAttribute("aria-pressed"), "true");
+});
 
 test("touch sign-in restores the provider draft without restoring the nested secret", async (t) => {
   for (const width of [320, 390]) {
@@ -5422,52 +4825,7 @@ test("feed relationships use aligned, navigable rows only on Overview", async (t
   assert.equal(await heading.count(), 0);
 });
 
-test("demo record tables and independent scroll containers keep sticky headers aligned", async (t) => {
-  for (const cfg of [
-    { name: "desktop-1280", viewport: { width: 1280, height: 800 }, touch: false },
-    { name: "phone-320", viewport: { width: 320, height: 844 }, touch: true },
-  ]) {
-    const page = await browser.newPage({
-      isMobile: cfg.touch,
-      hasTouch: cfg.touch,
-      viewport: cfg.viewport,
-    });
-    t.after(() => page.close());
-    page.setDefaultTimeout(5_000);
-    const errors = attachDemoErrorListeners(page);
-    const press = (locator) => (cfg.touch ? locator.tap() : locator.click());
-
-    for (const theme of ["light", "dark"]) {
-      await page.emulateMedia({ colorScheme: theme });
-      const tag = `demo/${cfg.name}/${theme}`;
-
-      await page.goto(demoURL + "#feeds/hagezi-adblock-light/records");
-      await page.locator(`html[data-theme="${theme}"]`).waitFor();
-      await assertRecordTableHeaderAndScroll(page, { tableName: "Feed records", expectTools: true, label: `${tag} Feed records` });
-
-      await page.goto(demoURL + "#feeds/manual-block/records");
-      await assertRecordTableHeaderAndScroll(page, {
-        tableName: "Feed records",
-        expectTools: true,
-        expectScroll: false,
-        label: `${tag} Manual records`,
-      });
-      const firstManualBox = page.getByRole("table", { name: "Feed records" }).locator('tbody input[type="checkbox"]').first();
-      await press(firstManualBox);
-      assert.equal(await firstManualBox.isChecked(), true, `${tag}: demo manual row-1 checkbox toggled`);
-      await press(firstManualBox);
-
-      await page.goto(demoURL + "#feed-providers/hagezi/files");
-      await assertRecordTableHeaderAndScroll(page, { tableName: "Provider files", expectTools: true, label: `${tag} Provider files` });
-      const firstProviderBox = page.getByRole("table", { name: "Provider files" }).locator('tbody input[type="checkbox"]').first();
-      await press(firstProviderBox);
-      assert.equal(await firstProviderBox.isChecked(), true, `${tag}: demo provider row-1 checkbox toggled`);
-      await press(firstProviderBox);
-    }
-
-    assert.deepEqual(errors, [], `demo ${cfg.name} errors`);
-  }
-
+test("tables of a page and of a scroll container outside the panel keep their sticky headers aligned", async (t) => {
   // Verify standard workspace .grid-scroll tables and standalone .grid-scroll > .grid.records
   // outside .tab-body preserve top: 0 sticky headers with no row-1 overlap.
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });

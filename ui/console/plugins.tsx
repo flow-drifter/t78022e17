@@ -1,4 +1,4 @@
-// What both consoles show of plugins: the upload in its steps and a plugin's panel.
+// What the console shows of plugins: the upload in its steps and a plugin's panel.
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Power, Puzzle, RefreshCw, ScrollText, Trash2, Undo2 } from "lucide-react";
 import type { PluginGoBack, PluginSwitchOn, PluginSummary, PluginView } from "../src/api/types";

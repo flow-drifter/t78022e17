@@ -57,7 +57,7 @@ RUST_PACKAGES = ("apps/*", "crates/*", "providers/*/*")
 UI_UNIT = tuple(
     f"{d}/**/*.test.{ext}" for d in ("ui", "browser-extension/test") for ext in ("ts", "tsx")
 )
-UI_BROWSER = ("browser-extension/test/**/*.spec.ts", "ui/**/*.test.mjs", "ui/console/verify*.mjs")
+UI_BROWSER = ("browser-extension/test/**/*.spec.ts", "ui/**/*.test.mjs")
 
 PATTERNS = {
     "released-port": Pattern(

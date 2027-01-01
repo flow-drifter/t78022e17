@@ -1,41 +1,40 @@
-// Console navigation registry, static link validation, retained time windows, and global setting search index.
+// The console's pages and addresses, and the links between them.
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { icons } from "./icons";
-import { pages, preset, session } from "./model";
-import { readQueryWindow, writeQueryWindow } from "./period";
 import {
   SEARCH_PAGES,
   CREATE_ID,
   LIVE_CREATE_PAGES,
   TIME_SCOPED_PAGES,
+  age,
   currentAddress,
   decodeSegment,
   diagEdgeRouteId,
   livePathOf,
+  pages,
   parseDiagSourceId,
   readLiveRoute,
   routeModes,
 } from "./routes";
 import { parseRangeSearchOptional, presetRange } from "./time-span";
-import { fieldPath, settingIndex } from "./setting-search";
-import { settingsSections } from "./settings";
 
 /** What is left of a search in the address of a page. */
 const keptSearch = (page: keyof typeof pages) => (SEARCH_PAGES.has(page) ? "filter term" : "");
 
 describe("console routes, links, and icon registry", () => {
-  it("registers a unique title and icon for every page", () => {
+  it("registers a title and an icon of its own for every page", () => {
     const keys = Object.keys(pages);
     expect(keys.length).toBeGreaterThanOrEqual(20);
     expect(new Set(Object.values(pages)).size).toBe(keys.length);
     for (const key of keys) {
       expect(icons[key as keyof typeof icons], key).toBeDefined();
     }
+    expect(new Set(keys.map((key) => icons[key as keyof typeof icons])).size).toBe(keys.length);
   });
 
-  it("every literal go/go.link navigation target in console and live sources and settingIndex targets a known page", () => {
+  it("every literal go/go.link navigation target in console and live sources targets a known page", () => {
     const dirs = [import.meta.dirname, path.resolve(import.meta.dirname, "../src/live")];
     const unknown: string[] = [];
     const literalNewSentinel: string[] = [];
@@ -64,13 +63,6 @@ describe("console routes, links, and icon registry", () => {
     expect(liveChecked).toBeGreaterThanOrEqual(10);
     expect(unknown).toEqual([]);
     expect(literalNewSentinel).toEqual([]);
-
-    const data = session().read();
-    const index = settingIndex(data);
-    expect(index.length).toBeGreaterThan(20);
-    for (const entry of index) {
-      expect(Object.hasOwn(pages, entry.page), `settingIndex page ${entry.page}`).toBe(true);
-    }
   });
 
   it("distinguishes implicit, closed and selected evidence copies and prefers the path", () => {
@@ -313,12 +305,7 @@ describe("the paths that Core keeps for itself", () => {
   });
 });
 
-describe("retained time windows in URL hash", () => {
-  afterEach(() => {
-    vi.useRealTimers();
-    window.location.hash = "";
-  });
-
+describe("the time window of an address", () => {
   it("reads bounds written with an offset as the instants they are", () => {
     const params = new URLSearchParams({ from: "2026-11-29T07:36:52+01:00", to: "2026-11-29T01:41:10-05:00" });
     expect(parseRangeSearchOptional(params, Date.parse("2026-11-29T10:00:00Z"))).toEqual({
@@ -326,189 +313,27 @@ describe("retained time windows in URL hash", () => {
       to: Date.parse("2026-11-29T06:41:10Z"),
     });
   });
-
-  it("round-trips preset windows, custom ranges, and zoomed parent intervals", () => {
-    const now = Date.now();
-    const period = preset(6, now);
-    const params = new URLSearchParams();
-    writeQueryWindow(params, period);
-    window.location.hash = "#queries?" + params.toString();
-    const read = readQueryWindow();
-    expect(read.zoom).toBeUndefined();
-    expect("hours" in read.period ? read.period.hours : undefined).toBe(6);
-
-    // Custom non-preset range (2.5 hours ending 30 minutes ago) round-trips without collapsing to a preset.
-    const custom = { from: now - 3 * 3600_000, to: now - 30 * 60_000 };
-    const customParams = new URLSearchParams();
-    writeQueryWindow(customParams, custom);
-    window.location.hash = "#queries?" + customParams.toString();
-    const readCustom = readQueryWindow();
-    expect(readCustom.zoom).toBeUndefined();
-    expect(readCustom.period).toEqual(custom);
-    expect("hours" in readCustom.period ? readCustom.period.hours : undefined).toBeUndefined();
-
-    const zoom = { from: period.from + 60_000, to: period.to - 60_000 };
-    const zoomParams = new URLSearchParams();
-    writeQueryWindow(zoomParams, period, zoom);
-    window.location.hash = "#queries?" + zoomParams.toString();
-    const readZoom = readQueryWindow();
-    expect(readZoom.zoom).toEqual(zoom);
-    expect("hours" in readZoom.period ? readZoom.period.hours : undefined).toBe(6);
-  });
-
-  it("restores explicit preset vs custom mode past one minute, including zoomed parents and custom 1-hour spans", () => {
-    vi.useFakeTimers();
-    const t0 = Date.parse("2026-12-19T12:00:00.000Z");
-    vi.setSystemTime(t0);
-
-    // A Last hour link opened 5 minutes later must still restore preset 1h mode.
-    const lastHour = preset(1, t0);
-    const lastHourParams = new URLSearchParams();
-    writeQueryWindow(lastHourParams, lastHour);
-    expect(lastHourParams.get("window")).toBe("1h");
-
-    // A zoomed Last hour link opened 5 minutes later must restore the 1h preset on its parent.
-    const zoomedFromPreset = { from: t0 - 30 * 60_000, to: t0 - 10 * 60_000 };
-    const zoomedPresetParams = new URLSearchParams();
-    writeQueryWindow(zoomedPresetParams, lastHour, zoomedFromPreset);
-    expect(zoomedPresetParams.get("window")).toBe("1h");
-
-    // Advance well past 1 minute.
-    vi.setSystemTime(t0 + 5 * 60_000);
-
-    window.location.hash = "#queries?" + lastHourParams.toString();
-    const restoredLastHour = readQueryWindow();
-    expect(restoredLastHour.zoom).toBeUndefined();
-    expect(restoredLastHour.period).toEqual(lastHour);
-    expect(restoredLastHour.period.hours).toBe(1);
-
-    window.location.hash = "#queries?" + zoomedPresetParams.toString();
-    const restoredZoomedPreset = readQueryWindow();
-    expect(restoredZoomedPreset.zoom).toEqual(zoomedFromPreset);
-    expect(restoredZoomedPreset.period).toEqual(lastHour);
-    expect(restoredZoomedPreset.period.hours).toBe(1);
-
-    // An explicit custom interval of exactly 1 hour (even ending right now) must remain custom.
-    const now = Date.now();
-    const customOneHour = { from: now - 3600_000, to: now };
-    const customOneHourParams = new URLSearchParams();
-    writeQueryWindow(customOneHourParams, customOneHour);
-    expect(customOneHourParams.has("window")).toBe(false);
-    window.location.hash = "#queries?" + customOneHourParams.toString();
-    const restoredCustom = readQueryWindow();
-    expect(restoredCustom.zoom).toBeUndefined();
-    expect(restoredCustom.period).toEqual(customOneHour);
-    expect(restoredCustom.period.hours).toBeUndefined();
-
-    // A zoomed view whose parent is an explicit 1-hour custom range keeps its parent custom too.
-    const zoomInsideCustom = { from: customOneHour.from + 60_000, to: customOneHour.to - 60_000 };
-    const zoomedCustomParams = new URLSearchParams();
-    writeQueryWindow(zoomedCustomParams, customOneHour, zoomInsideCustom);
-    expect(zoomedCustomParams.has("window")).toBe(false);
-    window.location.hash = "#queries?" + zoomedCustomParams.toString();
-    const restoredZoomedCustom = readQueryWindow();
-    expect(restoredZoomedCustom.zoom).toEqual(zoomInsideCustom);
-    expect(restoredZoomedCustom.period).toEqual(customOneHour);
-    expect(restoredZoomedCustom.period.hours).toBeUndefined();
-
-    // Mismatched or invalid preset markers are rejected instead of corrupting custom bounds.
-    const mismatched = new URLSearchParams({
-      from: new Date(now - 2 * 3600_000).toISOString(),
-      to: new Date(now).toISOString(),
-      window: "6h",
-    });
-    window.location.hash = "#queries?" + mismatched.toString();
-    const readMismatched = readQueryWindow();
-    expect(readMismatched.period.hours).toBeUndefined();
-
-    const mismatchedZoom = new URLSearchParams({
-      from: new Date(now - 30 * 60_000).toISOString(),
-      to: new Date(now - 10 * 60_000).toISOString(),
-      parent_from: new Date(now - 2 * 3600_000).toISOString(),
-      parent_to: new Date(now).toISOString(),
-      window: "1h",
-    });
-    window.location.hash = "#queries?" + mismatchedZoom.toString();
-    const readMismatchedZoom = readQueryWindow();
-    expect(readMismatchedZoom.zoom).toBeDefined();
-    expect(readMismatchedZoom.period.hours).toBeUndefined();
-
-    // Invalid parent bounds must not let a parent's window= marker reclassify the zoom range as a preset.
-    const invalidParent = new URLSearchParams({
-      from: new Date(now - 3600_000).toISOString(),
-      to: new Date(now).toISOString(),
-      parent_from: "invalid",
-      parent_to: "invalid",
-      window: "1h",
-    });
-    window.location.hash = "#queries?" + invalidParent.toString();
-    const readInvalidParent = readQueryWindow();
-    expect(readInvalidParent.zoom).toBeUndefined();
-    expect(readInvalidParent.period.hours).toBeUndefined();
-  });
-
-  it("falls back to 24h on invalid, future, sub-minute, or over-72h URL windows", () => {
-    const now = Date.now();
-    const badQueries = [
-      "from=not-a-date&to=nope",
-      `from=${new Date(now - 30_000).toISOString()}&to=${new Date(now).toISOString()}`,
-      `from=${new Date(now - 96 * 3600_000).toISOString()}&to=${new Date(now).toISOString()}`,
-      `from=${new Date(now + 10_000).toISOString()}&to=${new Date(now + 120_000).toISOString()}`,
-    ];
-    for (const q of badQueries) {
-      window.location.hash = "#queries?" + q;
-      const got = readQueryWindow();
-      expect("hours" in got.period ? got.period.hours : undefined, q).toBe(24);
-      expect(got.zoom, q).toBeUndefined();
-    }
-  });
 });
 
-describe("global setting search index", () => {
-  it("indexes global settings sections, administration, LAN CA, and applicable resource settings", () => {
-    const data = session().read();
-    const index = settingIndex(data);
+describe("ages", () => {
+  it("has one unit for each, ahead too", () => {
+    const now = Date.parse("2026-12-19T12:00:00Z");
+    expect(age(null, now)).toBe("—");
+    expect(age(now / 1000 - 15, now)).toBe("Just now");
+    expect(age(now / 1000 - 300, now)).toBe("5m ago");
+    expect(age(now / 1000 - 7200, now)).toBe("2h ago");
+    expect(age(now / 1000 - 172800, now)).toBe("2d ago");
 
-    for (const section of settingsSections) {
-      for (const field of section.fields) {
-        const hit = index.find((h) => h.page === "settings" && h.id === section.id && fieldPath(h.name) === fieldPath(field.label.replace(/\s*\([^)]+\)$/, "")));
-        expect(hit, `settings/${section.id}/${field.label}`).toBeDefined();
-      }
+    // A time ahead, as Unix seconds and as ISO text; one less than a minute away has no unit to show.
+    for (const at of [(s: number) => now / 1000 + s, (s: number) => new Date(now + s * 1000).toISOString()]) {
+      expect(age(at(59), now)).toBe("Just now");
+      expect(age(at(60), now)).toBe("in 1m");
+      expect(age(at(600), now)).toBe("in 10m");
+      expect(age(at(7200), now)).toBe("in 2h");
+      expect(age(at(259_200), now)).toBe("in 3d");
+      expect(age(at(-59), now)).toBe("Just now");
+      expect(age(at(-60), now)).toBe("1m ago");
+      expect(age(at(-7200), now)).toBe("2h ago");
     }
-
-    expect(index.find((h) => h.page === "ca" && h.name === "Permitted zones")).toBeDefined();
-    expect(index.find((h) => h.page === "admin" && h.name === "New password")).toBeDefined();
-
-    // Download-only feed gates exclude manual feeds so search only lists downloaded feeds.
-    const changeLimit = index.find((h) => h.page === "feeds" && h.name === "Change limit");
-    expect(changeLimit?.targets?.length).toBeGreaterThan(0);
-    const manualIds = new Set(data.feeds.filter((f) => !f.provider).map((f) => f.id));
-    for (const target of changeLimit?.targets ?? []) {
-      expect(manualIds.has(target.id), `manual feed ${target.id} should not appear for Change limit`).toBe(false);
-    }
-
-    // When independent cross-checks are off, keep the group's URL slug stable and target the enable toggle for focus.
-    const ccGroup = index.find((h) => h.page === "settings" && h.id === "crosscheck" && h.name === "Independent upstream group");
-    expect(ccGroup?.field).toBe("Independent upstream group");
-    expect(fieldPath(ccGroup!.field)).toBe("independent-upstream-group");
-    expect(ccGroup?.focus).toBe("Cross-check unsigned answers");
-
-    // Once independent cross-checks are enabled, the URL slug stays identical and the toggle fallback remains available if hidden in a draft.
-    const enabledData = {
-      ...data,
-      settings: {
-        ...data.settings,
-        settings: {
-          ...data.settings.settings,
-          crosscheck: { ...data.settings.settings.crosscheck, enabled: true },
-        },
-      },
-    };
-    const enabledGroup = settingIndex(enabledData).find(
-      (h) => h.page === "settings" && h.id === "crosscheck" && h.name === "Independent upstream group",
-    );
-    expect(enabledGroup?.field).toBe("Independent upstream group");
-    expect(fieldPath(enabledGroup!.field)).toBe("independent-upstream-group");
-    expect(enabledGroup?.focus).toBe("Cross-check unsigned answers");
   });
 });

@@ -2,8 +2,7 @@
 // cores of the tests and the demo: code defaults ← the preset ← the entity's overrides, with each
 // leaf's provenance as core reports it, `inherited_from` and `inherited_path` included, so the UI
 // takes the same branch against the mocks as against core.
-// Self-contained (no `@/` paths): the demo's server loads it with vite's config. Its JSON helpers
-// are features/lists/inherit.ts's, by the same rules.
+// Its JSON helpers are features/lists/inherit.ts's, by the same rules.
 
 type Rec = Record<string, unknown>;
 

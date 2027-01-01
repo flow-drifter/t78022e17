@@ -97,7 +97,7 @@ class CiTestReportTests(unittest.TestCase):
       <failure message="no"/>
     </testcase>
   </testsuite>
-  <testcase name="/w/ui/console/verify.mjs" classname="test" file="/w/ui/console/verify.mjs">
+  <testcase name="/w/ui/scripts/demo.test.mjs" classname="test" file="/w/ui/scripts/demo.test.mjs">
     <failure message="test failed"/>
   </testcase>
 </testsuites>
@@ -109,7 +109,7 @@ class CiTestReportTests(unittest.TestCase):
             self.assertEqual(
                 [i.key for i in report.issues],
                 [
-                    "console/verify.mjs::exits cleanly",
+                    "scripts/demo.test.mjs::exits cleanly",
                     "scripts/layout.test.mjs::fits",
                     "scripts/layout.test.mjs::group > inner",
                 ],

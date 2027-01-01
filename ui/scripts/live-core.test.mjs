@@ -510,7 +510,7 @@ test("embedded live UI completes first login, short password setup, theme save, 
     }
   });
 
-  // 1. Embedded index serves the freshly built ui/dist with Core's real CSP, external assets, no demo notice, and 404 on missing asset.
+  // 1. Embedded index serves the freshly built ui/dist with Core's real CSP, external assets, and 404 on missing asset.
   const indexRes = await page.goto(core.adminUrl + "/");
   assert.ok(indexRes);
   assert.equal(indexRes.status(), 200);
@@ -523,7 +523,6 @@ test("embedded live UI completes first login, short password setup, theme save, 
   assert.equal(missingAssetRes.status(), 404);
 
   await page.getByRole("heading", { name: "Sign in to Picket" }).waitFor();
-  assert.equal(await page.locator("#demo-notice").count(), 0);
   assert.equal(await page.locator('html[data-theme="light"]').count(), 1);
 
   // 2. First login with generated initial-password -> FirstRunSetup -> set short password (no 12-char floor).

@@ -4,7 +4,7 @@ import openapi from "@/api/openapi.json";
 import { makeQueryClient } from "@/lib/query-client";
 import { saveBar } from "@/test/save-bar";
 import { mockApi, reply, type Call } from "@/test/mock-api";
-import { HOME_CA_PEM } from "../../demo/home-ca";
+import { HOME_CA_PEM } from "@/test/home-ca";
 import { LiveApp } from "./app";
 import { edgeDnsPortDefaults } from "./defaults";
 import { RESTART_SETTING_PATHS, settingRequiresRestart } from "./restart-guidance";

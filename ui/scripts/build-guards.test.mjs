@@ -10,9 +10,9 @@ function buildLive(input) {
   return build({ logLevel: "silent", build: { write: false, rolldownOptions: { input } } });
 }
 
-test("the live graph accepts shared components and rejects test and development helpers and the whole OpenAPI document", async () => {
+test("the live graph accepts shared components and rejects the simulator, test and development helpers and the whole OpenAPI document", async () => {
   await buildLive("console/primitives.tsx");
-  for (const input of ["src/test/events.ts", "dev/core-proxy.ts"]) {
+  for (const input of ["simulator/areas/lists/glob.ts", "src/test/events.ts", "dev/core-proxy.ts"]) {
     await assert.rejects(buildLive(input), (error) =>
       error.message.includes("Non-production module leaked") && error.message.includes(input),
     );
@@ -29,7 +29,7 @@ test("the live graph accepts shared components and rejects test and development 
 test("coverage must include the console, live entry point, shared modules and screens", (t) => {
   const cwd = mkdtempSync(path.join(tmpdir(), "ui-coverage-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  const required = ["console/app.tsx", "src/main.tsx", "src/api/http.ts", "src/live/app.tsx"];
+  const required = ["console/primitives.tsx", "src/main.tsx", "src/api/http.ts", "src/live/app.tsx"];
   const excluded = ["src/live/app.test.tsx", "src/live/types.d.ts", "src/test/events.ts", "src/api/testing.ts"];
   mkdirSync(path.join(cwd, "coverage"));
   for (const file of [...required, ...excluded]) {
