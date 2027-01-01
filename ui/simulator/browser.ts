@@ -17,8 +17,8 @@ interface Network {
   report: (error: unknown) => void;
 }
 
-/** Where a request goes. Windows puts the drive before the paths that a page from disk asks for: "file:///C:/api/…". */
-const addressOf = (request: Request) => new URL(request.url.replace(/^file:\/\/\/[a-z]:\//i, "file:///"));
+/** Where a request or a link goes. Windows puts the drive before the paths that a page from disk asks for: "file:///C:/api/…". */
+const addressOf = ({ url }: { url: string }) => new URL(url.replace(/^file:\/\/\/[a-z]:\//i, "file:///"));
 
 async function send({ core, dispatcher, report }: Network, request: Request): Promise<Response> {
   const body = await bodyOf(request);
@@ -153,7 +153,7 @@ function keepLinksHere(event: MouseEvent) {
 function downloadOf(network: Network) {
   return (event: MouseEvent) => {
     const link = event.target instanceof Element ? event.target.closest("a") : null;
-    if (!link?.download || !link.pathname.startsWith(`${API_BASE}/`)) return;
+    if (!link?.download || !addressOf({ url: link.href }).pathname.startsWith(`${API_BASE}/`)) return;
     event.preventDefault();
     void send(network, new Request(link.href)).then(async (answer) => {
       if (answer.ok) saveBlob(await answer.blob(), link.download);
