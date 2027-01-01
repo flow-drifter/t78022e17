@@ -4,7 +4,7 @@ import { retainedFromOf } from "@/api/errors";
 import { useAlertKinds, useAttention } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
-import { useMetricsRange } from "@/api/queries/metrics";
+import { useFirstReading, useMetricsRange } from "@/api/queries/metrics";
 import { useLogTotals, useSeenDevices } from "@/api/queries/telemetry";
 import { useUnifiClients } from "@/api/queries/unifi";
 import type { AlertGroup, TopItem, UnifiClientView, Waiting, WatchedCondition } from "@/api/types";
@@ -21,7 +21,7 @@ import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { humanize } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
-import { ChangeChart, ChartBars, expiredChartPoints, type ChartPart, type ChartPoint } from "../../console/charts";
+import { ChangeChart, ChartBars, expiredChartPoints, type ChangeSeriesPoint, type ChartPart, type ChartPoint } from "../../console/charts";
 import { DeviceArt } from "../../console/art";
 import { DECISIONS } from "../../console/decisions";
 import { useDecisions } from "../../console/view-state";
@@ -91,12 +91,32 @@ function visibleDnsTotal(summary: OverviewDnsSummary, selected: readonly string[
   );
 }
 
+/** A card's metrics, with the steps of its range that have expired. */
+function useOverviewMetrics(series: readonly string[], range: TimeSpan) {
+  const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
+  const metricsQuery = useMetricsRange(series, rangeParams, "all", { keepPrevious: Boolean(range.hours) });
+  const { data, error } = useLastRead(metricsQuery, range);
+  // A previous clipped response belongs to the old window, including its cutoff.
+  const chart = metricsQuery.isPlaceholderData && data?.range.clipped ? undefined : data;
+  const clippedFrom = chart?.range.clipped ? chart.range.retained_from : null;
+  const cutoff = error ? retainedFromOf(error) : clippedFrom;
+  const expired = useMemo(() => expiredChartPoints(range, cutoff, chart?.step_s), [range, cutoff, chart?.step_s]);
+  return { metricsQuery, chart, error, expired };
+}
+
 function DnsActivityPlot({ points, range, filtered = false }: Readonly<{ points: ChartPoint[]; range: TimeSpan; filtered?: boolean }>) {
+  const firstReading = useFirstReading();
   const start = points[0]?.time ?? range.from;
   const end = points.at(-1)?.end ?? range.to;
   return (
     <div className="large">
-      <ChartBars unit="Queries" summary={`DNS activity (${rangeLabel(range)})`} points={points} empty={filtered ? "No matching queries" : undefined} />
+      <ChartBars
+        unit="Queries"
+        summary={`DNS activity (${rangeLabel(range)})`}
+        points={points}
+        firstReading={firstReading}
+        empty={filtered ? "No matching queries" : undefined}
+      />
       <div className={range.hours ? "ticks" : "ticks zoomed"}>
         <span>{timestamp(start, formatChartTick(start, range), { inline: true })}</span>
         <span>{timestamp(end, formatChartTick(end, range), { inline: true })}</span>
@@ -115,17 +135,8 @@ function DnsActivityCard({
   go: Go;
 }>) {
   const [selected, setSelected] = useDecisions();
-  const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
   const queriesFilters = useMemo(() => scopedQueriesFilters(range, selected), [range, selected]);
-  const metricsQuery = useMetricsRange(OVERVIEW_DNS_SERIES, rangeParams, "all", {
-    keepPrevious: Boolean(range.hours),
-  });
-  const { data, error } = useLastRead(metricsQuery, range);
-  // A previous clipped response belongs to the old window, including its cutoff.
-  const chart = metricsQuery.isPlaceholderData && data?.range.clipped ? undefined : data;
-  const clippedFrom = chart?.range.clipped ? chart.range.retained_from : null;
-  const cutoff = error ? retainedFromOf(error) : clippedFrom;
-  const expired = useMemo(() => expiredChartPoints(range, cutoff, chart?.step_s), [range, cutoff, chart?.step_s]);
+  const { metricsQuery, chart, error, expired } = useOverviewMetrics(OVERVIEW_DNS_SERIES, range);
 
   const summary = useMemo(
     () => (chart ? buildOverviewDnsMetrics(chart, range, { completedOnly: true, now: range.to }) : null),
@@ -450,18 +461,20 @@ function RecordChangesCard({
   onRangeChange: (next: TimeSpan) => void;
   go: Go;
 }>) {
-  const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
-  const metricsQuery = useMetricsRange(OVERVIEW_FEED_CHANGE_SERIES, rangeParams, "all", {
-    keepPrevious: Boolean(range.hours),
-  });
-  const { data: chart, error } = useLastRead(metricsQuery, range);
+  const firstReading = useFirstReading();
+  const { metricsQuery, chart, error, expired } = useOverviewMetrics(OVERVIEW_FEED_CHANGE_SERIES, range);
   const summary = useMemo(
     () => (chart ? buildOverviewRecordChangesSummary(chart, range, { completedOnly: true, now: range.to }) : null),
     [chart, range],
   );
-  const changes = summary?.points ?? [];
+  const changes = useMemo(() => {
+    const retained: ChangeSeriesPoint[] = summary?.points.map((p) => ({ ...p })) ?? [];
+    const latest = retained.at(-1);
+    if (summary?.stale && latest) latest.note = "Stale data";
+    return [...expired.map((p) => ({ ...p, added: null, removed: null })), ...retained];
+  }, [expired, summary]);
   const first = changes[0];
-  const last = changes.at(-1);
+  const end = changes.at(-1)?.end ?? range.to;
 
   let body: ReactNode;
   if (error) {
@@ -476,7 +489,7 @@ function RecordChangesCard({
     );
   } else if (metricsQuery.isPending || !summary) {
     body = <ChartLoading layout="change" message="Loading record changes…" />;
-  } else if (!first || !last) {
+  } else if (!first || !summary.points.length) {
     body = (
       <>
         <PartialResultsNote range={chart?.range} />
@@ -494,20 +507,16 @@ function RecordChangesCard({
     body = (
       <div className="large">
         <PartialResultsNote range={chart?.range} />
-        {summary.hasGaps && (
-          <p className="amber">
-            {summary.stale ? "Stale data" : "Incomplete data"} · Stripes mark missing readings.
-          </p>
-        )}
         <ChangeChart
           key={`${range.from}-${range.to}`}
           series={changes}
           label="Record changes across all feeds"
           range={range}
+          firstReading={firstReading}
         />
         <div className={range.hours ? "ticks" : "ticks zoomed"}>
           <span>{timestamp(first.time, formatChartTick(first.time, range), { inline: true })}</span>
-          <span>{timestamp(last.end, formatChartTick(last.end, range), { inline: true })}</span>
+          <span>{timestamp(end, formatChartTick(end, range), { inline: true })}</span>
         </div>
       </div>
     );

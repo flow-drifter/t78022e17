@@ -203,7 +203,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     // DNS totals sum raw floats once (100.4 + 50.4 = 150.8 -> 151), surface stale gap, and show real record changes.
     expect(await screen.findByRole("heading", { name: /DNS activity.*151 queries/ })).toBeInTheDocument();
     const dns = screen.getByRole("slider", { name: /DNS activity/ });
-    expect(screen.queryByText(/Incomplete data/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/(?:^Stale data)|Incomplete data/)).not.toBeInTheDocument();
     fireEvent.keyDown(dns, { key: "End" });
     expect(dns.getAttribute("aria-valuetext")).toContain("Stale data");
     expect(dns.querySelector(".chart-tip")).toHaveTextContent("Data unavailable · Stale data");
@@ -274,6 +274,116 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
       fireEvent.keyDown(chart, { key: "ArrowRight" });
       expect(chart.getAttribute("aria-valuetext")).toContain(expected);
     }
+  });
+
+  describe("Record changes without data for a part of the range", () => {
+    const from = "2026-11-24T00:00:00Z";
+    const to = "2026-11-24T01:00:00Z";
+    const start = Date.parse(from) / 1000;
+
+    /** One reading for each 5 minutes from 00:00, `null` for none. Each has as many added records. */
+    function renderChanges(
+      readings: readonly (number | null)[],
+      { oldest = null, expiredBefore }: { oldest?: string | null; expiredBefore?: string } = {},
+    ) {
+      const line = (name: string, value: (added: number) => number) => ({
+        name, labels: {}, edge: null,
+        points: readings.flatMap((added, i): [number, number | null][] => {
+          const time = start + i * 300;
+          if (expiredBefore && (time + 300) * 1000 <= Date.parse(expiredBefore)) return [];
+          return [[time, added === null ? null : value(added)]];
+        }),
+      });
+      mockApi(makeOverviewRoutes({
+        from, to,
+        metrics: () => ({
+          step_s: 300,
+          range: expiredBefore
+            ? { ...makeChartRange(expiredBefore, to, 300), retained_from: expiredBefore, clipped: true }
+            : makeChartRange(from, to, 300),
+          series: [line("core_disk_used", () => 4096), line("feed_records_added", (added) => added)],
+        }),
+        extra: [{ path: "/coverage", body: { query_logs: {}, metrics: { retained_from: oldest, retention_s: 86_400 } } }],
+      }));
+      renderLive(`/overview?from=${from}&to=${to}`);
+    }
+    const findChart = () => screen.findByRole("slider", { name: /Record changes/ });
+
+    /** The areas without data, each with its label and how many steps it covers. */
+    const areas = (chart: HTMLElement) =>
+      Array.from(chart.querySelectorAll(".missing"), (area) => [
+        area.querySelector(".missing-label")?.textContent ?? null,
+        area.querySelectorAll(".bucket").length,
+      ]);
+    /** What the keyboard reaches, step by step. */
+    function steps(chart: HTMLElement) {
+      fireEvent.focus(chart);
+      return Array.from({ length: Number(chart.getAttribute("aria-valuemax")) }, () => {
+        const text = chart.getAttribute("aria-valuetext") ?? "";
+        fireEvent.keyDown(chart, { key: "ArrowRight" });
+        return /No data yet|Expired before|Data unavailable|Changes \d+/.exec(text)?.[0];
+      });
+    }
+    const times = <T,>(value: T, count: number) => Array.from({ length: count }, () => value);
+    const noNotice = () => expect(screen.queryByText(/(?:^Stale data)|Incomplete data|Partial/)).not.toBeInTheDocument();
+
+    it("has one area up to the first reading of a Core that started a few minutes ago", async () => {
+      renderChanges([...times(null, 11), 8], { oldest: "2026-11-24T00:55:30Z" });
+      const chart = await findChart();
+      await waitFor(() => expect(areas(chart)).toEqual([["No data yet", 11]]));
+      expect(steps(chart)).toEqual([...times("No data yet", 11), "Changes 8"]);
+      expect(chart.querySelectorAll(".bar-stack")).toHaveLength(1);
+      noNotice();
+    });
+
+    it("tells a gap in the middle from a quiet time, and names no gap that Core had readings before", async () => {
+      renderChanges([null, 3, 0, null, null, 0, 5, 0, null, 0, 1, null], { oldest: "2026-11-20T00:00:00Z" });
+      const chart = await findChart();
+      expect(areas(chart)).toEqual([[null, 1], [null, 2], [null, 1], [null, 1]]);
+      expect(steps(chart)).toEqual([
+        "Data unavailable", "Changes 3", "Changes 0", "Data unavailable", "Data unavailable", "Changes 0",
+        "Changes 5", "Changes 0", "Data unavailable", "Changes 0", "Changes 1", "Data unavailable",
+      ]);
+      // The end of the chart is the one time that stale data is told from any other gap.
+      expect(chart).toHaveAttribute("aria-valuetext", expect.stringContaining("Stale data"));
+      expect(chart.querySelector(".chart-tip")).toHaveTextContent("Data unavailable · Stale data");
+      noNotice();
+    });
+
+    it("has one area for what is past retention, and draws only the retained part of the step it cuts", async () => {
+      renderChanges([9, 9, 7, 0, 1, 0, 2, 0, 0, 0, 0, 4], {
+        oldest: "2026-11-24T00:12:00Z",
+        expiredBefore: "2026-11-24T00:12:00Z",
+      });
+      const chart = await findChart();
+      expect(areas(chart)).toEqual([["Expired", 3]]);
+      expect(steps(chart).slice(0, 5)).toEqual([...times("Expired before", 3), "Changes 7", "Changes 0"]);
+      fireEvent.keyDown(chart, { key: "Home" });
+      for (let i = 0; i < 3; i++) fireEvent.keyDown(chart, { key: "ArrowRight" });
+      expect(chart.getAttribute("aria-valuetext")).toContain("00:12 – 00:15");
+      expect(screen.getByText("+14")).toBeInTheDocument();
+      noNotice();
+    });
+
+    it("has an area for each when the range reaches past retention and the first reading came later", async () => {
+      renderChanges([null, null, null, null, null, null, 6, 0, null, 0, 0, 2], {
+        oldest: "2026-11-24T00:31:00Z",
+        expiredBefore: "2026-11-24T00:10:00Z",
+      });
+      const chart = await findChart();
+      await waitFor(() => expect(areas(chart)).toEqual([["Expired", 2], ["No data yet", 4], [null, 1]]));
+      expect(steps(chart)).toEqual([
+        ...times("Expired before", 2), ...times("No data yet", 4),
+        "Changes 6", "Changes 0", "Data unavailable", "Changes 0", "Changes 0", "Changes 2",
+      ]);
+      noNotice();
+    });
+
+    it("says so in words when there is no data at all", async () => {
+      renderChanges(times(null, 12));
+      expect(await screen.findByText("No feed update telemetry in this time range.")).toBeInTheDocument();
+      expect(screen.queryByRole("slider", { name: /Record changes/ })).not.toBeInTheDocument();
+    });
   });
 
   it("offers reset with a fully expired DNS plot when Core rejects only the metrics window", async () => {
