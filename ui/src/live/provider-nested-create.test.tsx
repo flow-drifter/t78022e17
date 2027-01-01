@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { describe, expect, it } from "vitest";
 import type { FeedProviderDef, ProxyDef, SecretView, SqsQueueDef, TrustStoreDef } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
-import { GENERATED_ID } from "@/test/generated-id";
+import { createdId } from "@/test/generated-id";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
 import { makeProviderStatus, makeSecret } from "./provider-test-helpers";
@@ -193,9 +193,9 @@ describe("nested SQS queue, secret, header secret, proxy, and trust store creati
     await waitFor(() => expect(providers).toHaveLength(1));
     expect(providers[0]).toMatchObject({
       name: "Nested HTTP Source",
-      proxy: GENERATED_ID,
-      trust_store: GENERATED_ID,
-      trigger: { kind: "sqs", queue: GENERATED_ID },
+      proxy: createdId(api.calls, "/proxies"),
+      trust_store: createdId(api.calls, "/trust-stores"),
+      trigger: { kind: "sqs", queue: createdId(api.calls, "/sqs-queues") },
       config: {
         url: "https://lists.example/nested.txt",
         headers: {

@@ -12,7 +12,7 @@ import type {
 } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { typeChoice } from "@/test/choices";
-import { GENERATED_ID } from "@/test/generated-id";
+import { createdId, GENERATED_ID } from "@/test/generated-id";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { NetStore } from "@/test/net-model";
 import { LiveApp } from "./app";
@@ -736,7 +736,7 @@ describe("live #1067 shared DNS group eligibility and inline creation", () => {
     await waitFor(() => expect(savedSettingsPatch).toBeDefined());
     expect(savedSettingsPatch).toEqual({
       retention: { short_term: "5d" },
-      crosscheck: { enabled: true, group: GENERATED_ID },
+      crosscheck: { enabled: true, group: createdId(api.calls, "/upstream-groups") },
     });
   });
 
