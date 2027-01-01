@@ -166,7 +166,7 @@ function SafetyFindings({ bundleId, names, go }: Readonly<{ bundleId: string; na
       )}
       <div className="grid-scroll">
         {items.length > 0 && (
-          <RecordTable label="Safety findings" heading="Blocked name · Finding">
+          <RecordTable label="Safety findings" columns={["Blocked name", "Finding"]} expandable>
             {items.map((finding) => (
               <RecordEntry
                 key={finding.id}

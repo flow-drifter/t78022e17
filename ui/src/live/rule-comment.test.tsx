@@ -1,5 +1,5 @@
 // The comment of a permanent rule, and how many profiles the card names.
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { BundleDef, EntryView, FeedDef, ProfileDef } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
@@ -112,8 +112,10 @@ describe("a rule with a comment in a feed's records", () => {
     ]);
     window.history.replaceState(null, "", "/feeds/manual-allow/records");
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
-    fireEvent.click(await screen.findByRole("button", { name: /^@@\|\|github\.com\^allow/ }));
-    expect(screen.getByText("Comment").closest("div")).toHaveTextContent("False positive");
+    const row = await screen.findByRole("button", { name: /^@@\|\|github\.com\^/ });
+    expect(within(row).getByText("@@||github.com^")).toBeInTheDocument();
+    expect(within(row).getByText("False positive")).toBeInTheDocument();
+    fireEvent.click(row);
     fireEvent.click(screen.getByRole("button", { name: "Remove" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Remove rule" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Remove rule" }));

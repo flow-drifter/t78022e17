@@ -218,9 +218,10 @@ describe("a feed's records", () => {
       entry({ raw: "github.com  # Breaks git", source: "manual", ignores: true }),
       entry({ id: 2, key: "com.example", raw: "||example.com^$dnstype=A", source: "manual", ignores: false }),
     ]);
-    expect(await screen.findByRole("button", { name: /^\|\|example\.com\^\$dnstype=A\s*no effect/ })).toBeInTheDocument();
-    fireEvent.click(await screen.findByRole("button", { name: /^github\.comignore/ }));
-    expect(screen.getByText("Type · Effect").closest("div")).toHaveTextContent("dns · ignore");
+    expect(await screen.findByRole("button", { name: "||example.com^$dnstype=A" })).toBeInTheDocument();
+    expect(screen.getByRole("cell", { name: "no effect" })).toBeInTheDocument();
+    expect(screen.getByRole("cell", { name: "ignore" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^github\.com/ }));
     expect(screen.getByText("Breaks git")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Ignore this rule…" })).toBeNull();
   });
