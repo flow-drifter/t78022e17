@@ -671,7 +671,7 @@ function triggerSummary(provider: FeedProviderDef, queues: readonly SqsQueueDef[
   return CHECK_TRIGGER.dynamic?.label ?? "Automatic";
 }
 
-function hasUnescapedStar(match: string): boolean {
+export function hasUnescapedStar(match: string): boolean {
   let escaped = false;
   for (const ch of match) {
     if (escaped) {

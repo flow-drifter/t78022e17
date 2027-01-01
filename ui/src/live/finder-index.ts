@@ -48,6 +48,7 @@ import {
   type CombinedClientRow,
 } from "./client-model";
 import { adoptionWords, findGatewayDevice, isPrimaryGatewayDevice } from "./edges";
+import { hasUnescapedStar } from "./providers";
 import {
   buildUnifiedNetworkRows,
   encodeNetworkKey,
@@ -71,7 +72,7 @@ export interface LiveSettingHit {
   id?: string;
   name: string;
   field: string;
-  tab?: ResourceSettingSpec["tab"];
+  tab?: "Feeds";
   fallback?: string;
   aliases: string;
   detail: string;
@@ -421,7 +422,7 @@ const LOOKUP_ROUTE_SETTINGS: readonly ResourceSettingSpec[] = [
 const decides = ({ purpose }: BundleDef) => purpose !== "ids" && purpose !== "ignore";
 const blocks = ({ purpose = "block" }: BundleDef) => purpose === "block";
 const BUNDLE_SETTINGS: readonly RecordSettingSpec<BundleDef>[] = [
-  { page: "bundles", field: "Feeds", name: "Source feeds", tab: "Feeds", aliases: "bundle members lists rule types storage tier" },
+  { page: "bundles", field: "Feeds", name: "Source feeds", tab: "Feeds", aliases: "bundle members lists" },
   ...settingsOf<BundleDef>(
     "bundles",
     ["Memory cap (MiB)", "bundle memory limit", blocks],
@@ -431,8 +432,10 @@ const BUNDLE_SETTINGS: readonly RecordSettingSpec<BundleDef>[] = [
 ];
 
 const fromModule = (...modules: string[]) => ({ module }: FeedProviderDef) => modules.includes(module ?? "");
-const addsFiles = ({ module, files }: FeedProviderDef, { downloadModules }: FinderData) =>
-  Boolean(files?.length || downloadModules?.find(({ id }) => id === module)?.lists_files);
+const readsTar = ({ module, config }: FeedProviderDef) => module === "http" && (config as { archive?: unknown } | undefined)?.archive === "tar";
+const addsFiles = (provider: FeedProviderDef, { downloadModules }: FinderData) =>
+  Boolean(provider.files?.some(({ match }) => hasUnescapedStar(match))) || readsTar(provider) ||
+  Boolean(downloadModules?.find(({ id }) => id === provider.module)?.lists_files);
 const PROVIDER_SETTINGS = settingsOf<FeedProviderDef>(
   "providers",
   ["Enabled", "feed provider active status"],
@@ -456,6 +459,7 @@ const PROVIDER_SETTINGS = settingsOf<FeedProviderDef>(
   ["Proxy", "feed provider egress route"],
   ["Trust store", "feed provider tls ca"],
   ["Check schedule", "feed provider trigger dynamic cron how often jitter sqs queue backstop interval"],
+  ["Minimum interval", "feed provider check schedule limit"],
   ["Files to add", "feed provider add feeds automatically patterns", addsFiles],
 );
 
@@ -475,7 +479,12 @@ const UPSTREAM_SETTINGS = settingsOf<UpstreamDef>(
 const GROUP_SETTINGS = settingsOf<UpstreamGroupDef>(
   "groups",
   ["Preset", "upstream group preset"],
-  ["Add upstream", "upstream group extra upstreams members servers"],
+  [
+    "Add upstream",
+    "upstream group extra upstreams members servers",
+    // Only upstreams of no other group, and those not in this one yet.
+    ({ upstreams = [] }, data) => data.upstreams?.some(({ id, owner }) => id && !owner && !upstreams.includes(id)) ?? false,
+  ],
   ["Selection strategy", "upstream group failover fastest"],
   ["Optimistic mode", "upstream group expired answers"],
   ["Outbound proxy", "upstream group route egress"],
@@ -504,6 +513,8 @@ const PROXY_SETTINGS = settingsOf<ProxyDef>(
   ["Reachable from Core", "proxy route"],
   ["Gateway access", "proxy route gateways edges"],
   ["Authentication", "proxy username password login", (proxy) => !byCertificate(proxy)],
+  ["Username", "proxy login", ({ authentication }) => Boolean(authentication && "username" in authentication && authentication.username)],
+  ["Username secret", "proxy login", ({ authentication }) => Boolean(authentication && "username_secret" in authentication && authentication.username_secret)],
   ["Password secret", "proxy login", byPassword],
   ["Client certificate (PEM)", "proxy mtls", byCertificate],
   ["Client private key", "proxy mtls secret", byCertificate],
@@ -715,6 +726,7 @@ function addNetworkSettingHits(
 ): void {
   const policyByNet = new Map(networkPolicies.map((p) => [encodeNetworkKey(p.edge, p.network), p]));
   const boundNetworks = new Set(networkBindings.map((b) => encodeNetworkKey(b.edge, b.object)));
+  const withDefault = new Set(networkBindings.filter((b) => !b.additional).map((b) => encodeNetworkKey(b.edge, b.object)));
   for (const network of networks) {
     if (!network.id) continue;
     const key = encodeNetworkKey(network.edge, network.id);
@@ -723,7 +735,8 @@ function addNetworkSettingHits(
     const hasBindings = boundNetworks.has(key);
     const specs = NETWORK_SETTINGS.filter((spec) => {
       if (spec.field === "Default profile") return assignable || hasBindings;
-      return spec.field === "Additional profiles" ? hasBindings : networkSettingVisible(spec.field, policyRow);
+      if (spec.field === "Additional profiles") return assignable && withDefault.has(key);
+      return networkSettingVisible(spec.field, policyRow);
     });
     addResourceSpecs(map, specs, {
       id: key,
@@ -855,11 +868,15 @@ function buildResourceSettingHits(data: FinderData): LiveSettingHit[] {
   addRecordSettingHits(map, data, SECRET_SETTINGS, data.secrets, (secret) => ({ id: secret.name, name: secretDisplayName(secret) }));
   addRecordSettingHits(map, data, QUEUE_SETTINGS, data.queues, itself);
 
-  // Without another profile, or a zone, there is nothing to choose.
+  // Where there is nothing to choose, the form has no such field.
   if ((data.profiles?.length ?? 0) < 2) {
     for (const page of ["clients", "unifi", "networks"]) map.delete(`${page}:Additional profiles`);
   }
   if (!data.zones?.length) map.delete("profiles:Forward zones");
+  if (!data.lookups?.length) map.delete("profiles:Lookup providers");
+  const purposes = new Set(data.bundles?.map(({ purpose }) => purpose ?? "block"));
+  if (!purposes.has("allow")) map.delete("profiles:Allow bundles");
+  if (!purposes.has("block")) for (const field of ["Block bundles", "Trial bundles"]) map.delete(`profiles:${field}`);
 
   return [...map.values()];
 }

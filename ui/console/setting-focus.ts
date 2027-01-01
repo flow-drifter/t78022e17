@@ -21,9 +21,10 @@ export function revealSetting(root: Element, field: string, fallback?: string): 
   const name = CSS.escape(field);
   const group = root.querySelector<HTMLElement>(`[aria-label="${name}"], [aria-label="${name} (optional)"], fieldset[aria-label^="${name} · "]`);
   const label = [...root.querySelectorAll("label")].find((l) => l.firstChild?.textContent?.trim() === field);
+  // A list's first control can be off, as "Move up" is in its first row.
   const control = group?.matches(REVEAL_CONTROLS)
     ? group
-    : group?.querySelector<HTMLElement>(REVEAL_CONTROLS) ?? label?.control;
+    : [...(group?.querySelectorAll<HTMLElement>(REVEAL_CONTROLS) ?? [])].find((c) => !c.matches(":disabled")) ?? label?.control;
   if (!control || control.matches(":disabled")) {
     return fallback && fallback !== field ? revealSetting(root, fallback) : false;
   }

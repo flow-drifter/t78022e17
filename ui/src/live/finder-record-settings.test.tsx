@@ -32,6 +32,7 @@ const DATA = {
   stores: [{ id: "ca", name: "Lab CA", mozilla_roots: true, pem: "", certificates: [] }],
   proxies: [
     makeProxy({ id: "relay", name: "Relay", protocol: "mtls_tunnel" }),
+    makeProxy({ id: "hidden", name: "Hidden login", protocol: "https", authentication: { username_secret: "${secret:key}", password_secret: "${secret:key}" } }),
     makeProxy({ id: "login", name: "Login", protocol: "https", authentication: { username: "picket", password_secret: "${secret:key}" } }),
   ],
   secrets: [makeSecret({ name: "key" }), makeSecret({ name: "vault", source: "file" })],
@@ -103,6 +104,40 @@ it("offers additional profiles once there are some", () => {
     buildFinderResults("Additional profiles", { unifiClients, profiles }).find((r) => r.page === "clients")?.setting?.targets;
   expect(clients({ id: "default", name: "Default" })).toBeUndefined();
   expect(clients({ id: "default", name: "Default" }, { id: "kids", name: "Kids" })?.map((t) => t.name)).toEqual(["Tablet"]);
+});
+
+it("offers the file patterns where a provider has or can have them", () => {
+  const found = (provider: object) =>
+    buildFinderResults("files to add", { providers: [{ id: "p", name: "P", ...provider }], downloadModules: DATA.downloadModules }).some((r) => r.setting?.field === "Files to add");
+  expect(found({ module: "github" })).toBe(true);
+  expect(found({ module: "http", config: { archive: "tar" } })).toBe(true);
+  expect(found({ module: "http", files: [{ match: "lists/*.txt" }] })).toBe(true);
+  expect(found({ module: "http", files: [{ match: "response" }] })).toBe(false);
+});
+
+it("opens a list at its first control that works", () => {
+  render(<fieldset aria-label="Verdict rules"><button type="button" disabled>Move up</button><select aria-label="Verdict" /></fieldset>);
+  expect(revealSetting(document.body, "Verdict rules")).toBe(true);
+  expect(screen.getByRole("combobox", { name: "Verdict" })).toHaveFocus();
+});
+
+it("leaves out a field that the form doesn't have, as there is nothing to choose", () => {
+  const fields = (data: Partial<FinderData>, term: string) => buildFinderResults(term, data).filter((r) => r.setting).map((r) => r.setting?.field);
+  const profiles = [{ id: "default", name: "Default" }] as FinderData["profiles"];
+  const bare = { profiles };
+  expect(fields(bare, "bundles")).toEqual([]);
+  expect(fields(bare, "lookup providers")).toEqual([]);
+  const full = { profiles, bundles: DATA.bundles, lookups: [{ id: "l", name: "Lookup", module: "dns" }] as FinderData["lookups"] };
+  expect(fields(full, "bundles")).toEqual(expect.arrayContaining(["Allow bundles", "Block bundles", "Trial bundles"]));
+  expect(fields(full, "lookup providers")).toContain("Lookup providers");
+  // The group has the only upstream that it could take.
+  expect(fields({ upstreams: DATA.upstreams?.filter(({ id }) => id !== "q9"), groups: DATA.groups }, "add upstream")).toEqual([]);
+  expect(fields({ upstreams: DATA.upstreams, groups: DATA.groups }, "add upstream")).toEqual(["Add upstream"]);
+  const networks = [{ id: "n", edge: "gw", name: "Home", enabled: true, purpose: "corporate" }] as unknown as FinderData["networks"];
+  const binding = (additional: boolean) => [{ id: "b", edge: "gw", object: "n", profile: "default", additional }] as unknown as FinderData["networkBindings"];
+  const two = [...(profiles ?? []), { id: "kids", name: "Kids" }] as FinderData["profiles"];
+  expect(fields({ networks, profiles: two, networkBindings: binding(true) }, "additional profiles")).toEqual([]);
+  expect(fields({ networks, profiles: two, networkBindings: binding(false) }, "additional profiles")).toEqual(["Additional profiles"]);
 });
 
 it.each(Object.keys(PATHS) as Page[])("finds only settings that the forms have: %s", async (of) => {
