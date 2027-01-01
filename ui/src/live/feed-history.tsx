@@ -1,6 +1,7 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { Check, ChevronDown, Clock3 } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
+import { useSettings } from "@/api/queries/core";
 import {
   useAcceptFeedRun,
   useDiscardFeedRun,
@@ -11,6 +12,7 @@ import {
 } from "@/api/queries/lists";
 import type {
   ErrorSample,
+  FeedDailySummary,
   FeedStatus,
   ParseSummary,
   PolicyDrop,
@@ -21,14 +23,17 @@ import type {
 } from "@/api/types";
 import { sum } from "@/features/feeds/state";
 import { allRulesOf, type AllOptions } from "@/lib/feed-formats";
+import { formatExactDuration, parseCoreDuration } from "@/lib/duration";
 import { formatSeconds } from "@/lib/format";
 import { RULE_TYPE, UPDATE_GATE, UPDATE_KIND, UPDATE_STATUS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
+import { ChangeChart, interval, type ChangeSeriesPoint } from "../../console/charts";
 import { Action, Choice, FactList, HeaderLink, Note, Section, State, type FactRow } from "../../console/primitives";
-import { fmt, type Go } from "../../console/routes";
+import { countLabel, fmt, type Go } from "../../console/routes";
 import { CursorPagination, useListPage } from "../../console/table";
 import { fieldPath } from "../../console/setting-focus";
-import { relativeTime, timestamp } from "../../console/time";
+import { dayText, relativeTime, timestamp } from "../../console/time";
+import { ChartLoading } from "./chart-loading";
 import { describeConflictField } from "./intent-conflict";
 import { Loading } from "./loading";
 import { useLiveSession } from "./provider";
@@ -43,8 +48,8 @@ const POLICY_OPTION_LABELS: Record<string, string> = {
   browser_changes: "Browser changes",
 };
 
-function isoDayDaysAgo(days: number): string {
-  return new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
+function isoDayDaysAgo(days: number, now: number): string {
+  return new Date(now - days * 86_400_000).toISOString().slice(0, 10);
 }
 
 export function runStatusTone(statusKey: string): string {
@@ -103,7 +108,7 @@ export function resolutionSummary(res: Resolution): ReactNode {
 function runCountsLine(row: RunRow): string {
   const added = sum(row.added);
   const removed = sum(row.removed);
-  const parts = [`+${fmt(added)} / -${fmt(removed)}`];
+  const parts = [`+${fmt(added)} / −${fmt(removed)}`];
   const parseErrors = row.parse?.errors ?? 0;
   if (parseErrors > 0) parts.push(`${fmt(parseErrors)} unreadable`);
   const dropped = Object.values(row.policy_dropped).reduce((a, b) => a + b, 0);
@@ -111,7 +116,7 @@ function runCountsLine(row: RunRow): string {
   const sigAdded = row.sig_added ?? 0;
   const sigRemoved = row.sig_removed ?? 0;
   if (sigAdded > 0 || sigRemoved > 0) {
-    parts.push(`IDS +${fmt(sigAdded)}/-${fmt(sigRemoved)}`);
+    parts.push(`IDS +${fmt(sigAdded)} / −${fmt(sigRemoved)}`);
   }
   return parts.join(" · ");
 }
@@ -387,8 +392,8 @@ export function FeedParserNote({
         >
           <p>{escapeControl(run.error || UPDATE_GATE[run.gate ?? ""]?.help || "")}</p>
           <p className="under">
-            The feed keeps its entries as {parser.settings ? "its earlier settings" : "an earlier version"} read them. DNS +{fmt(run.added.dns ?? 0)} / -
-            {fmt(run.removed.dns ?? 0)} · IP +{fmt(run.added.ip ?? 0)} / -{fmt(run.removed.ip ?? 0)}
+            The feed keeps its entries as {parser.settings ? "its earlier settings" : "an earlier version"} read them. DNS +{fmt(run.added.dns ?? 0)} / −
+            {fmt(run.removed.dns ?? 0)} · IP +{fmt(run.added.ip ?? 0)} / −{fmt(run.removed.ip ?? 0)}
           </p>
           {run.parse?.replay && <ReplayChanges replay={run.parse.replay} />}
         </Note>
@@ -537,7 +542,7 @@ export function TypeChangeSummaryList({ changes }: Readonly<{ changes: readonly 
         return (
           <li key={c.rule_type}>
             <span>
-              <strong>{ruleTypeLabel(c.rule_type)}</strong>: +{fmt(c.added)} / -{fmt(c.removed)} ({fmt(delta)} changes
+              <strong>{ruleTypeLabel(c.rule_type)}</strong>: +{fmt(c.added)} / −{fmt(c.removed)} ({fmt(delta)} changes
               vs limit {fmt(c.limit)}, previous {fmt(c.previous)})
             </span>
           </li>
@@ -650,25 +655,87 @@ export function FeedPendingUpdateBanner({
   );
 }
 
-function DailySummariesSection({ feedId }: Readonly<{ feedId: string }>) {
+/**
+ * Each day of the range that Core still keeps, oldest first. Core writes a summary with every update, so a day
+ * without one had no change.
+ */
+function dailyChanges(days: number, keptS: number | null, now: number, summaries: readonly FeedDailySummary[]): ChangeSeriesPoint[] {
+  const byDay = new Map(summaries.map((row) => [row.day, row]));
+  // Core deletes the days before the one that the retention reaches back to.
+  const oldest = keptS === null ? "" : isoDayDaysAgo(keptS / 86_400, now);
+  const range = Array.from({ length: days }, (_, i) => isoDayDaysAgo(days - 1 - i, now)).filter((day) => day >= oldest);
+  return range.map((day) => {
+    const row = byDay.get(day);
+    return {
+      // Core's days are UTC days. Read as a local one, the chart names the same date everywhere.
+      time: Date.parse(`${day}T00:00:00`),
+      added: row?.added ?? 0,
+      removed: row?.removed ?? 0,
+      total: row && row.active_total + row.active_signatures,
+    };
+  });
+}
+
+function DailyList({ summaries }: Readonly<{ summaries: readonly FeedDailySummary[] }>) {
+  const { items, pager } = useListPage(summaries, "days", 14);
+  return (
+    <details className="record-counts">
+      <summary>
+        Day by day <ChevronDown size={14} aria-hidden />
+      </summary>
+      <div className="check-history">
+        <ol>
+          {items.map((row) => (
+            <li key={row.day}>
+              <div className="row">
+                <strong>{escapeControl(dayText(row.day))}</strong>
+                <span>
+                  {fmt(row.active_total)} active
+                  {row.active_signatures > 0 ? ` · ${fmt(row.active_signatures)} IDS` : ""}
+                </span>
+              </div>
+              <div className="under">
+                +{fmt(row.added)} / −{fmt(row.removed)} · {fmt(row.applied_runs)} applied
+                {row.held_runs > 0 ? ` · ${fmt(row.held_runs)} held` : ""}
+                {row.rejected_runs > 0 ? ` · ${fmt(row.rejected_runs)} rejected` : ""}
+                {row.parse_errors > 0 ? ` · ${fmt(row.parse_errors)} parse errors` : ""}
+              </div>
+            </li>
+          ))}
+        </ol>
+      </div>
+      {pager}
+    </details>
+  );
+}
+
+function RecordChangesSection({ feedId }: Readonly<{ feedId: string }>) {
   const [days, setDays] = useState(30);
+  const [now] = useState(() => Date.now());
   // Core's `from` is inclusive and summary days are UTC days, so N days end with today.
-  const from = useMemo(() => isoDayDaysAgo(days - 1), [days]);
+  const from = isoDayDaysAgo(days - 1, now);
   const summariesQuery = useFeedSummaries(feedId, { from });
   const sorted = useMemo(
     () => [...(summariesQuery.data ?? [])].sort((a, b) => b.day.localeCompare(a.day)),
     [summariesQuery.data],
   );
-  const { items, pager } = useListPage(sorted, "days", 14);
+  const keptS = parseCoreDuration(useSettings().data?.settings.retention?.long_term ?? "");
+  // A summary of a day that began since the tab was opened moves the chart on.
+  const newest = sorted[0] ? Date.parse(sorted[0].day) : 0;
+  const series = dailyChanges(days, keptS, Math.max(newest, now), sorted);
+  const shown = series.length;
+  const last = series.at(-1);
+  const hasSignatures = sorted.some((row) => row.active_signatures > 0);
+  const hasRecords = sorted.some((row) => row.active_total + row.added + row.removed > 0) || (sorted.length > 0 && !hasSignatures);
 
   return (
     <Section
-      title="Daily change summaries"
+      title="Record changes"
       action={
         <Choice
           small
           icon={Clock3}
-          label="Summary range"
+          label="Record changes range"
           value={String(days)}
           onChange={(v) => setDays(Number(v))}
           options={[
@@ -679,47 +746,29 @@ function DailySummariesSection({ feedId }: Readonly<{ feedId: string }>) {
         />
       }
     >
-      <p className="under">
-        Daily summaries stay on long-term retention after short-term run details expire.
-      </p>
-      {summariesQuery.isPending && <Loading rows={6}>Loading daily summaries…</Loading>}
+      {summariesQuery.isPending && <ChartLoading layout="change" message="Loading record changes…" />}
       {summariesQuery.error && (
         <ReadErrorNote
-          title="Could not load daily summaries"
+          title="Could not load record changes"
           error={summariesQuery.error}
           inCard={!summariesQuery.data}
           onRetry={() => void summariesQuery.refetch()}
         />
       )}
-      {!summariesQuery.isPending && !summariesQuery.error && sorted.length === 0 && (
-        <p className="muted">No daily summaries recorded in this window yet.</p>
-      )}
-      {items.length > 0 && (
+      {summariesQuery.data && sorted.length === 0 && <p className="muted">No update in the last {countLabel(shown, "day")}.</p>}
+      {hasRecords && (
         <>
-          <div className="check-history">
-            <ol>
-              {items.map((row) => (
-                <li key={row.day}>
-                  <div className="row">
-                    <strong>{escapeControl(row.day)}</strong>
-                    <span>
-                      {fmt(row.active_total)} active
-                      {row.active_signatures > 0 ? ` · ${fmt(row.active_signatures)} IDS` : ""}
-                    </span>
-                  </div>
-                  <div className="under">
-                    +{fmt(row.added)} / -{fmt(row.removed)} · {fmt(row.applied_runs)} applied
-                    {row.held_runs > 0 ? ` · ${fmt(row.held_runs)} held` : ""}
-                    {row.rejected_runs > 0 ? ` · ${fmt(row.rejected_runs)} rejected` : ""}
-                    {row.parse_errors > 0 ? ` · ${fmt(row.parse_errors)} parse errors` : ""}
-                  </div>
-                </li>
-              ))}
-            </ol>
+          <ChangeChart key={days} series={series} label={`Record changes in the last ${shown} days`} />
+          <div className="ticks">
+            {/* Core's day can be another than the browser's, so the last one isn't called today. */}
+            <span>{series[0] && interval(series[0])}</span>
+            <span>{last && interval(last)}</span>
           </div>
-          {pager}
         </>
       )}
+      {hasSignatures && <p className="muted">Changes of Suricata signatures aren’t counted by day. Each update below says them.</p>}
+      {summariesQuery.data && keptS !== null && shown < days && <p className="muted">Changes are kept for {formatExactDuration(keptS)}.</p>}
+      {sorted.length > 0 && <DailyList summaries={sorted} />}
     </Section>
   );
 }
@@ -747,7 +796,7 @@ function runMetaRows(run: RunRow): FactRow[] {
 
 function runCountRows(run: RunRow): FactRow[] {
   const formatDelta = (added: number, removed: number, total: number) =>
-    `+${fmt(added)} / -${fmt(removed)} (${fmt(total)} total)`;
+    `+${fmt(added)} / −${fmt(removed)} (${fmt(total)} total)`;
   const rows: FactRow[] = [
     { label: RULE_TYPE.dns?.label ?? "DNS", value: formatDelta(run.added.dns ?? 0, run.removed.dns ?? 0, run.total.dns ?? 0) },
     { label: RULE_TYPE.ip?.label ?? "IP", value: formatDelta(run.added.ip ?? 0, run.removed.ip ?? 0, run.total.ip ?? 0) },
@@ -765,13 +814,18 @@ function runCountRows(run: RunRow): FactRow[] {
   return rows;
 }
 
+const intoView = (el: HTMLElement | null) => el?.scrollIntoView({ block: "nearest" });
+
 function FeedRunDetailPanel({
   feedId,
   runId,
+  reveal,
   onClose,
 }: Readonly<{
   feedId: string;
   runId: number;
+  /** Scrolls to it, as it was asked for on another tab. */
+  reveal: boolean;
   onClose: () => void;
 }>) {
   const detailQuery = useFeedRun(feedId, runId);
@@ -800,7 +854,7 @@ function FeedRunDetailPanel({
         >
           <p>
             {expired
-              ? "Short-term run details are no longer kept for this run. Retained daily totals remain in Daily change summaries below."
+              ? "Short-term run details are no longer kept for this run. The daily totals stay under Record changes."
               : errorMessage(detailQuery.error)}
           </p>
         </Note>
@@ -815,7 +869,7 @@ function FeedRunDetailPanel({
   const policyCounts = Object.entries(run.policy_dropped).filter(([, count]) => count > 0);
 
   return (
-    <section className="run-detail" aria-label={`Run #${run.id} details`}>
+    <section ref={reveal ? intoView : undefined} className="run-detail" aria-label={`Run #${run.id} details`}>
       <div className="row run-detail-head">
         <strong>Run #{run.id} details</strong>
         <button type="button" className="text-link" onClick={onClose}>
@@ -862,6 +916,7 @@ export function FeedHistoryTab({
   onSelectRun: (runId: number | null) => void;
 }>) {
   const [cursorStack, setCursorStack] = useState<string[]>([]);
+  const [askedFor] = useState(selectedRunId);
   const cursor = cursorStack.at(-1);
   const runsQuery = useFeedRuns(feedId, {
     limit: RUNS_PAGE_LIMIT,
@@ -873,6 +928,7 @@ export function FeedHistoryTab({
 
   return (
     <>
+      <RecordChangesSection feedId={feedId} />
       <Section title="Update history">
         {runsQuery.isPending && <Loading rows={6}>Loading update history…</Loading>}
         {runsQuery.error && (
@@ -884,12 +940,11 @@ export function FeedHistoryTab({
           />
         )}
         {selectedRunId !== null && !selectedInPage && !runsQuery.isPending && (
-          <FeedRunDetailPanel feedId={feedId} runId={selectedRunId} onClose={() => onSelectRun(null)} />
+          <FeedRunDetailPanel feedId={feedId} runId={selectedRunId} reveal={askedFor === selectedRunId} onClose={() => onSelectRun(null)} />
         )}
         {!runsQuery.isPending && !runsQuery.error && runs.length === 0 && (
           <p className="muted">
-            No short-term run details are available for this feed. Any retained daily totals appear in Daily change
-            summaries below.
+            No details of updates are kept for this feed. Any daily totals are under Record changes.
           </p>
         )}
         {runs.length > 0 && (
@@ -934,6 +989,7 @@ export function FeedHistoryTab({
                       <FeedRunDetailPanel
                         feedId={feedId}
                         runId={row.id}
+                        reveal={askedFor === row.id}
                         onClose={() => onSelectRun(null)}
                       />
                     )}
@@ -951,7 +1007,6 @@ export function FeedHistoryTab({
         )}
       </Section>
 
-      <DailySummariesSection feedId={feedId} />
     </>
   );
 }
