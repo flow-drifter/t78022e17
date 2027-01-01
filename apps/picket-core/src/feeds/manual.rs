@@ -890,10 +890,24 @@ fn validate_appended_rule_line(
 const MAX_DEDUP_CANDIDATES: usize = 65_536;
 /// Maximum normalized byte length of a line considered for deduplication.
 const MAX_DEDUP_LINE_BYTES: usize = 64 * 1024;
+/// The longest comment at the end of a line under which its rule is still recognised.
+const MAX_END_COMMENT: usize = 1024;
+
+/// The rule of a trimmed line, without a comment at its end: the same rule with another comment is the same.
+fn rule_of_line(line: &[u8], blocks: Blocks) -> &[u8] {
+    // A first `#` right after rule text starts something else, such as `##` of a cosmetic rule.
+    let comment = line.iter().position(|b| *b == b'#');
+    let may_end = comment.and_then(|at| line.get(at.checked_sub(1)?));
+    // A signature has none, and its texts may hold a `#`.
+    if blocks == Blocks::Gives || !may_end.is_some_and(u8::is_ascii_whitespace) {
+        return line;
+    }
+    std::str::from_utf8(line).map_or(line, |l| picket_rules::classify::strip_end_comment(l).as_bytes())
+}
 
 /// Returns a deduplication digest and trimmed byte length for a non-empty, non-comment rule line.
 /// Blank lines, comments/directives (`!`, `#`), and oversized lines return `None` and are preserved.
-fn line_dedup_key(line: &[u8]) -> Option<(blake3::Hash, usize)> {
+fn line_dedup_key(line: &[u8], blocks: Blocks) -> Option<(blake3::Hash, usize)> {
     let trimmed = line.trim_ascii();
     if trimmed.is_empty()
         || trimmed.starts_with(b"!")
@@ -902,6 +916,7 @@ fn line_dedup_key(line: &[u8]) -> Option<(blake3::Hash, usize)> {
     {
         return None;
     }
+    let trimmed = rule_of_line(trimmed, blocks);
     let case_insensitive = !trimmed.contains(&b'$')
         && !trimmed.contains(&b'#')
         && !trimmed.starts_with(b"/")
@@ -974,6 +989,8 @@ const DIRECTIVE_HEAD: usize = 64;
 struct ExistingLineScanner<'a> {
     candidates: &'a std::collections::HashSet<blake3::Hash>,
     max_candidate_len: usize,
+    /// The bytes of a line that are kept: a candidate's, and a comment after it.
+    max_line: usize,
     blocks: Blocks,
     hits: std::collections::HashSet<blake3::Hash>,
     line_buf: Vec<u8>,
@@ -999,6 +1016,9 @@ impl<'a> ExistingLineScanner<'a> {
         Self {
             candidates,
             max_candidate_len,
+            max_line: max_candidate_len
+                .saturating_add(MAX_END_COMMENT)
+                .min(MAX_DEDUP_LINE_BYTES),
             blocks,
             hits: std::collections::HashSet::new(),
             line_buf: Vec::new(),
@@ -1022,7 +1042,8 @@ impl<'a> ExistingLineScanner<'a> {
         } else if self.depth == 0
             && !self.overflowed
             && !self.line_buf.is_empty()
-            && let Some((key, _)) = line_dedup_key(&self.line_buf)
+            && rule_of_line(&self.line_buf, self.blocks).len() <= self.max_candidate_len
+            && let Some((key, _)) = line_dedup_key(&self.line_buf, self.blocks)
             && self.candidates.contains(&key)
         {
             self.hits.insert(key);
@@ -1059,7 +1080,7 @@ impl<'a> ExistingLineScanner<'a> {
             .saturating_add(1);
         if b.is_ascii_whitespace() {
             if !self.pending_ws_overflowed {
-                if next_len <= self.max_candidate_len {
+                if next_len <= self.max_line {
                     self.pending_ws.push(b);
                 } else {
                     self.pending_ws_overflowed = true;
@@ -1067,7 +1088,7 @@ impl<'a> ExistingLineScanner<'a> {
             }
             return;
         }
-        if self.pending_ws_overflowed || next_len > self.max_candidate_len {
+        if self.pending_ws_overflowed || next_len > self.max_line {
             self.overflowed = true;
             self.line_buf.clear();
             self.pending_ws.clear();
@@ -1191,7 +1212,7 @@ fn stage_deduped_batch(
         }
         // A line in a block may give less than the same line outside.
         if depth == 0
-            && let Some((key, len)) = line_dedup_key(l)
+            && let Some((key, len)) = line_dedup_key(l, blocks)
         {
             if candidate_hashes.contains(&key) {
                 return Ok(());
@@ -1240,6 +1261,7 @@ fn copy_filtered_lines(
     max: u64,
     cur_last: Option<u8>,
     existing_hits: &std::collections::HashSet<blake3::Hash>,
+    blocks: Blocks,
 ) -> Result<u64, SaveError> {
     use std::io::BufRead;
 
@@ -1255,7 +1277,7 @@ fn copy_filtered_lines(
             return Ok(wrote_added);
         }
         let raw = line_buf.strip_suffix(b"\n").unwrap_or(&line_buf);
-        if line_dedup_key(raw).is_some_and(|(key, _)| existing_hits.contains(&key)) {
+        if line_dedup_key(raw, blocks).is_some_and(|(key, _)| existing_hits.contains(&key)) {
             continue;
         }
         if wrote_added == 0 && cur_last.is_some_and(|b| b != b'\n') {
@@ -1321,7 +1343,7 @@ fn stage_append_file(p: AppendStageParams) -> Result<Option<StagedFile>, SaveErr
         copy_file_bytes(&mut added, &mut out, p.max)?;
         return Ok(Some(out.finish().map_err(anyhow::Error::from)?));
     }
-    if copy_filtered_lines(added, &mut out, p.max, cur_last, &existing_hits)? == 0 {
+    if copy_filtered_lines(added, &mut out, p.max, cur_last, &existing_hits, p.blocks)? == 0 {
         return Ok(None);
     }
     Ok(Some(out.finish().map_err(anyhow::Error::from)?))
@@ -1909,7 +1931,8 @@ mod saved_at_tests {
 
     #[test]
     fn dedup_keys_normalize_plain_rules_and_preserve_comments_and_modifiers() {
-        use super::{copy_and_scan_existing, line_dedup_key, stage_sync_in};
+        use super::{Blocks, copy_and_scan_existing, stage_sync_in};
+        let line_dedup_key = |line: &[u8]| super::line_dedup_key(line, Blocks::Conditions);
 
         assert!(line_dedup_key(b"").is_none());
         assert!(line_dedup_key(b"   \t  ").is_none());
@@ -1920,6 +1943,27 @@ mod saved_at_tests {
         let (k_upper, len_upper) = line_dedup_key(b"  ||ADS.EXAMPLE^ \r").unwrap();
         assert_eq!(k_lower, k_upper);
         assert_eq!(len_lower, len_upper);
+
+        // A comment at the end doesn't make another rule.
+        for line in [
+            "||ads.example^  # why",
+            "||ads.example^\t#",
+            "||ADS.example^ # a # b",
+        ] {
+            assert_eq!(
+                line_dedup_key(line.as_bytes()).unwrap(),
+                (k_lower, len_lower),
+                "{line}"
+            );
+        }
+        for line in ["example.org##div #id", "||ads.example^#y # z", "/[ #a]+x/"] {
+            let whole = blake3::hash(line.as_bytes());
+            assert_eq!(line_dedup_key(line.as_bytes()).unwrap().0, whole, "{line}");
+        }
+
+        let signature = |sid| format!("alert http any any -> any any (msg:\"a # {sid}\"; sid:{sid};)");
+        let key = |sid| super::line_dedup_key(signature(sid).as_bytes(), Blocks::Gives);
+        assert_ne!(key(1), key(2));
 
         // Modifiers, cosmetic/browser rules (`#`), and regex rules stay case-sensitive and distinct from plain domain rules.
         let (k_mod_a, _) = line_dedup_key(b"||ads.example^$ctag=Kids").unwrap();
@@ -1943,7 +1987,7 @@ mod saved_at_tests {
         let max_len = len_lower.max(len_second).max(len_cos);
         let long_line = "x".repeat(max_len + 128);
         let existing = format!(
-            "! header\n!#if env_mobile_and_tablet_long_condition\nexample.org##.ad\n!#endif\n{long_line}\n  ||ADS.EXAMPLE^  \r\n0.0.0.0\tsecond.example"
+            "! header\n!#if env_mobile_and_tablet_long_condition\nexample.org##.ad\n!#endif\n{long_line}\n  ||ADS.EXAMPLE^    # a comment longer than every candidate is\r\n0.0.0.0\tsecond.example"
         );
         let mut cursor = std::io::Cursor::new(existing.as_bytes());
         let (last, hits) = copy_and_scan_existing(

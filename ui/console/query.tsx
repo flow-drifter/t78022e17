@@ -5,10 +5,12 @@ import { saveFile } from "./recovery";
 import { traceOf } from "../demo/trace";
 import { rowOutcome, words, type Span } from "../src/features/queries/waterfall-outcomes";
 import { ruleSafe, ruleFor, ruleReach, type RuleReach } from "../src/features/bundles/rule";
+import { splitRule, withComment } from "../src/features/bundles/rule-comment";
 import { outcomeName } from "../src/features/check/preview";
 import { ActionHint, PanelAction, QuickActions, UnavailableAction } from "./actions";
 import { Choice, DeviceLabel, FactList, ProfileList, Section, ProfileLabel, decisionTone, withUniqueKeys } from "./shared";
 import type { DetailProps } from "./inventory";
+import { RuleComment } from "./rule-comment";
 import { lookupId, names, MAX_ALLOW_HOURS, type Log } from "./model";
 
 const time = (us: number) =>
@@ -426,18 +428,23 @@ export function RuleReachDetails({
   );
 }
 
+/** Whether a feed has the rule, whatever comment it ends with. */
+const hasRule = (data: Pick<DetailProps["data"], "rules">, feed: string, line: string) =>
+  data.rules.some((r) => r.feed === feed && splitRule(r.text).rule === line);
+
 function applyPermanentRule(params: {
   demo: DetailProps["demo"];
   changed: DetailProps["changed"];
   action: "block" | "allow";
   name: string;
   line: string;
+  comment: string;
   feedId: string;
   feedName: string;
   log?: Log;
   blockingReach?: RuleReach;
 }) {
-  const { demo, changed, action, name, line, feedId, feedName, log, blockingReach } = params;
+  const { demo, changed, action, name, line, comment, feedId, feedName, log, blockingReach } = params;
   const latest = demo.read();
   const fresh = resolvePermanentRuleDestinations(demo, latest, action, name, log, blockingReach);
   const current = fresh.choices.find((c) => c.feed.id === feedId);
@@ -449,10 +456,10 @@ function applyPermanentRule(params: {
         : `${feedName} is no longer eligible for this rule.`,
     );
   }
-  if (latest.rules.some((r) => r.feed === feedId && r.text === line)) {
+  if (hasRule(latest, feedId, line)) {
     throw new Error(`This rule is already in ${current.feed.name}.`);
   }
-  const warnings = demo.addRule(feedId, line);
+const warnings = demo.addRule(feedId, withComment(line, comment));
   changed([`Rule added to ${current.feed.name}`, ...warnings].join(". "), warnings.length > 0);
 }
 
@@ -498,10 +505,11 @@ export function PermanentRule({ ctx, action, name, log, blockingReach }: Readonl
 }>) {
   const { demo, changed, data } = ctx;
   const [target, setTarget] = useState<string>();
+  const [comment, setComment] = useState("");
   const line = ruleFor(action, name);
   const { choices, overridden, rewrite } = resolvePermanentRuleDestinations(demo, data, action, name, log, blockingReach);
   const selected = choices.find((choice) => choice.feed.id === target) ?? choices[0];
-  const saved = !!selected && data.rules.some((r) => r.feed === selected.feed.id && r.text === line);
+  const saved = !!selected && hasRule(data, selected.feed.id, line);
   const block = action === "block";
   const icon = block ? <ShieldBan /> : <ShieldCheck />;
   const label = permanentRuleLabel(log, block);
@@ -524,8 +532,11 @@ export function PermanentRule({ ctx, action, name, log, blockingReach }: Readonl
       title={block ? "New block rule" : "New allow rule"}
       submit={block ? "Add block rule" : "Add allow rule"}
       submitDisabled={saved}
-      onOpen={() => setTarget(undefined)}
-      apply={() => applyPermanentRule({ demo, changed, action, name, line, feedId: feed.id, feedName: feed.name, log, blockingReach })}
+      onOpen={() => {
+        setTarget(undefined);
+        setComment("");
+      }}
+      apply={() => applyPermanentRule({ demo, changed, action, name, line, comment, feedId: feed.id, feedName: feed.name, log, blockingReach })}
     >
       <div className="rule-summary">
         <strong>{data.display(name)}</strong>
@@ -541,6 +552,7 @@ export function PermanentRule({ ctx, action, name, log, blockingReach }: Readonl
         </p>
       )}
       {saved && <p>This rule is already in {feed.name}.</p>}
+      <RuleComment value={comment} onChange={setComment} />
     </PanelAction>
   );
 }

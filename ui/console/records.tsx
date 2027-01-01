@@ -13,6 +13,7 @@ import { countLabel, feedCount, fmt, isDnsLabel, type Feed } from "./model";
 import { PermanentRule } from "./query";
 import { isIpAddress } from "../src/lib/ip";
 import { ruleFor, ruleReach, type RuleReach } from "../src/features/bundles/rule";
+import { splitRecord, splitRule } from "../src/features/bundles/rule-comment";
 import { relativeTime } from "./time";
 import { FactList, ListSearch, Pop, Toggle } from "./shared";
 import { DataTable, FilterPanel, SelectPage, limit, toggle } from "./table";
@@ -183,7 +184,7 @@ function canAllowRecord(
     domain.includes(".") &&
     domain.split(".").every(isDnsLabel) &&
     !isIpAddress(domain) &&
-    rule.text.toLowerCase() === ruleFor("block", domain)
+    splitRule(rule.text).rule.toLowerCase() === ruleFor("block", domain)
   );
 }
 
@@ -284,11 +285,12 @@ function RecordRow({
   onUpdate: (patch: Partial<SourceRow>) => void;
   onInsertAbove: () => void;
 }>) {
-  const display = escapeControl(text);
+  const { rule: ruleText, comment } = splitRecord(text, feed.format);
+  const display = escapeControl(ruleText);
   const firstSeen = rule && ctx.demo.firstSeen(rule);
   const domain = rule?.name.replace(/\.$/, "");
   const allow = canAllowRecord(blocking, hasDraft, type, rule, domain);
-  const effect = recordEffect(feed, type, text, rule?.does, blocking);
+  const effect = recordEffect(feed, type, ruleText, rule?.does, blocking);
   const commentPrefix = line?.marker ?? (feed.format === "adblock" ? "! " : "# ");
   const retained = feed.retainedRule === text ? feed.modes?.dns?.expire_after || "never" : undefined;
   const editButton = useRef<HTMLButtonElement>(null);
@@ -314,7 +316,7 @@ function RecordRow({
     cell = (
       <button className="rule-text muted" type="button" onClick={() => onEdit(i)}>
         {commentPrefix}
-        {display}
+        {escapeControl(text)}
       </button>
     );
   } else {
@@ -322,6 +324,7 @@ function RecordRow({
       <RecordInfo
         key={text}
         text={display}
+        comment={escapeControl(comment)}
         source={feed.file || feed.providerName || "Manual list"}
         type={type}
         firstSeen={firstSeen}
@@ -633,8 +636,8 @@ export function FeedRecords({ feed, ctx, children }: Readonly<{ feed: Feed; ctx:
   );
 }
 
-function RecordInfo({ text, source, type, firstSeen, effect, action, retained }: Readonly<{
-  effect: string; action: ReactNode; retained?: string;
+function RecordInfo({ text, comment, source, type, firstSeen, effect, action, retained }: Readonly<{
+  comment: string; effect: string; action: ReactNode; retained?: string;
   text: string; source: string; type: string; firstSeen?: string;
 }>) {
   return (
@@ -648,6 +651,7 @@ function RecordInfo({ text, source, type, firstSeen, effect, action, retained }:
           <Popover.Positioner className="rule-positioner" sideOffset={5} collisionPadding={10}>
             <Popover.Popup className="popup record-info" aria-label="Rule details" initialFocus={false}>
               <FactList rows={[
+                ...(comment ? [{ label: "Comment", value: comment }] : []),
                 { label: "Source", value: escapeControl(source) },
                 { label: "Type", value: type },
                 { label: "Effect", value: effect },
