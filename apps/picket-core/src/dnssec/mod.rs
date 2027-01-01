@@ -784,24 +784,20 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
     };
     let now_s = state.clock.now_ts();
     let limit = turn_items(settings.dnssec.max_per_minute);
+    // Items that wait for a member already stay as they are until one may be reachable: to put each off again
+    // would write a long queue over and over.
+    let reachable = shared.resolver.available().await;
     let items = state
         .db
-        .read(move |c| Ok::<_, anyhow::Error>(queue::due(c, &now_s, limit)?))
+        .read(move |c| Ok::<_, anyhow::Error>(queue::due(c, &now_s, limit, reachable)?))
         .await?;
     if items.is_empty() {
         return Ok(0);
     }
     // A logged answer can still validate from the memo or cached chain while no member of the
-    // audit's group is reachable. Fall-backs and rows already waiting for one need a reachable
-    // member.
-    let items = if items
-        .iter()
-        .any(|it| it.waiting_upstream || it.kind != Kind::Answer)
-        && !shared.resolver.available().await
-    {
-        let (held, ready): (Vec<_>, Vec<_>) = items
-            .into_iter()
-            .partition(|it| it.waiting_upstream || it.kind != Kind::Answer);
+    // audit's group is reachable. Fall-backs need a reachable member.
+    let items = if !reachable && items.iter().any(|it| it.kind != Kind::Answer) {
+        let (held, ready): (Vec<_>, Vec<_>) = items.into_iter().partition(|it| it.kind != Kind::Answer);
         let held = held
             .into_iter()
             .map(|it| {
