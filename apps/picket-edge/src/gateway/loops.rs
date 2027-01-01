@@ -227,7 +227,9 @@ pub fn find(cfg: &EdgeConfig, ctx: &Context) -> Vec<Reason> {
         .filter(|g| !g.is_empty())
         .collect();
     for p in cfg.lookup_providers.values() {
-        if p.proxy.is_none()
+        // A `dns` provider asks the servers in its own config and resolves no host name.
+        if p.module != picket_lookup_dns::ID
+            && p.proxy.is_none()
             && let Some(g) = p.dns_group.as_deref().or(default_lookup_group)
         {
             general_groups.insert(g);
@@ -981,12 +983,23 @@ mod tests {
             find(&c, &x).is_empty(),
             "without lookup providers, `only_zone` is exempt from unrelated domain forwarders"
         );
+        let mut with = |module: &str| {
+            let provider = LookupProviderConfig {
+                module: module.into(),
+                ..Default::default()
+            };
+            c.lookup_providers.insert("lp".into(), provider);
+            find(&c, &x)
+        };
+        // A `dns` provider asks its own servers, so the group stays zone-only.
+        assert!(with("dns").is_empty());
         // Adding a direct HTTP lookup provider inherits the first group (`only_zone`) for
-        // provider hostname resolution, so it is no longer zone-only.
-        c.lookup_providers
-            .insert("lp".into(), LookupProviderConfig::default());
-        let f = find(&c, &x);
-        assert_eq!(f.len(), 1, "{f:?}");
-        assert!(f[0].contains("forwards to this edge"), "{f:?}");
+        // provider hostname resolution, so it is no longer zone-only. Nor is it with a module that
+        // this edge doesn't know.
+        for module in ["http_json", "newer_module"] {
+            let f = with(module);
+            assert_eq!(f.len(), 1, "{module}: {f:?}");
+            assert!(f[0].contains("forwards to this edge"), "{module}: {f:?}");
+        }
     }
 }
