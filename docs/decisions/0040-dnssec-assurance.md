@@ -125,6 +125,13 @@ unsigned answer from a validating upstream is Insecure, never a failure; the cro
   SERVFAIL, but not over DoT or DoH; it takes the answer away and never gives a false one.
   The edge logs it as it does any answer: decision `allow`, `rcode` SERVFAIL. The decision `servfail`
   is the edge's own SERVFAIL, also when no upstream answered; it isn't checked either.
+- **An upstream's block isn't checked** (#3050). A filtering upstream's answer for a name it blocks has no
+  signature, so in a signed zone it would count as Bogus. While the audit is on, one from an encrypted
+  upstream group counts in `dnssec_coverage` as `upstream_blocked`. An answer is such a block when it carries
+  Extended DNS Error 15, 16 or 17, or when its addresses are only `0.0.0.0` or `::`, unsigned: they lead the
+  client nowhere. An unsigned NXDOMAIN or an empty answer without a code is checked, since it can be a forged
+  denial. The code is taken as the upstream's word, as all else it answers over DoT or DoH. Where the
+  cross-check is on, it still asks another resolver about such an NXDOMAIN or empty A answer.
 - **RSA keys below 1024 bits** (#2633): the crypto library doesn't check them, so a zone that relies on such
   keys raises `dnssec_bogus`, often with EDE 9 (DNSKEY Missing), though its keys are there. Its owner should
   replace them, as keys that short protect hardly anything.

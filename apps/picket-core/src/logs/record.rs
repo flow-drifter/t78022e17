@@ -8,9 +8,14 @@ use std::collections::HashSet;
 use std::net::IpAddr;
 use std::time::{Instant, SystemTime};
 
+use hickory_net::proto::dnssec::rdata::DNSSECRData;
+use hickory_net::proto::op::Message;
+use hickory_net::proto::rr::rdata::opt::{EdnsCode, EdnsOption};
+use hickory_net::proto::rr::{RData, Record};
 use jiff::Timestamp;
 use picket_api::logs::{Decision, MatchKind, Reason, Stage};
-use picket_wire::{AddrSource, types::rtype};
+use picket_wire::AddrSource;
+use picket_wire::types::{ede_code, edns_code, rtype};
 use rusqlite::Connection;
 use serde::Serialize;
 
@@ -376,6 +381,31 @@ fn facts_of(wire: &[u8]) -> Option<AnswerValues> {
         }
     }
     Some(out)
+}
+
+/// Whether an upstream's answer blocks the name instead of answering for it: it says so with an Extended
+/// DNS Error ([`ede_code::is_filtered`]), or its addresses are only `0.0.0.0` or `::`, unsigned. Nothing
+/// else unsigned counts: a denial without such a code may be forged.
+pub fn upstream_blocked(wire: &[u8]) -> bool {
+    let Ok(m) = Message::from_vec(wire) else {
+        return false;
+    };
+    let filtered =
+        |d: &[u8]| matches!(d, [hi, lo, ..] if ede_code::is_filtered(u16::from_be_bytes([*hi, *lo])));
+    let errors = m
+        .edns
+        .as_ref()
+        .map(|e| e.options().get_all(EdnsCode::from(edns_code::EDE)));
+    if errors
+        .into_iter()
+        .flatten()
+        .any(|o| matches!(o, EdnsOption::Unknown(_, d) if filtered(d)))
+    {
+        return true;
+    }
+    let mut addrs = m.answers.iter().filter_map(|r| r.data.ip_addr()).peekable();
+    let signed = |r: &Record| matches!(&r.data, RData::DNSSEC(DNSSECRData::RRSIG(g)) if g.input().type_covered.is_ip_addr());
+    addrs.peek().is_some() && addrs.all(picket_api::is_unspecified) && !m.answers.iter().any(signed)
 }
 
 impl Rec {

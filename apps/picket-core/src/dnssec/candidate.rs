@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 
 use crate::config::model::Model;
-use crate::logs::record::Rec;
+use crate::logs::record::{Rec, upstream_blocked};
 
 /// The parts of a published config the candidate rules read.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -233,7 +233,7 @@ pub enum Class {
     /// Not an answer a client got (decision `block`, `rewrite`, `refused`): not counted.
     NotAnswer,
     /// Counted at once under this coverage class: `edge`, `forward_zone`, `plain_upstream`, `off`,
-    /// `upstream_servfail`.
+    /// `upstream_servfail`, `upstream_blocked`.
     Unchecked(&'static str),
     /// Validated: the logged answer (`answer_id` with its wire held in the partition).
     Answer,
@@ -241,9 +241,13 @@ pub enum Class {
     Fallback,
 }
 
+/// The coverage class of an answer by which the upstream blocks the name.
+pub const UPSTREAM_BLOCKED: &str = "upstream_blocked";
+
 /// Classifies `r`: the first class that fits. The edge records an upstream's SERVFAIL as it does any
 /// answer, with the decision `allow`; the decision `servfail` is a SERVFAIL of its own (no upstream
-/// answered, or its firewall refused the answer). Neither is checked: the client got no answer.
+/// answered, or its firewall refused the answer). Neither is checked: the client got no answer. Nor is an
+/// answer by which the upstream blocks the name ([`upstream_blocked`]): it is never signed.
 pub fn classify(r: &Rec, parts: &ConfigParts, enabled: bool) -> Class {
     let own = r.decision == "servfail";
     if r.decision != "allow" && !own {
@@ -260,6 +264,9 @@ pub fn classify(r: &Rec, parts: &ConfigParts, enabled: bool) -> Class {
     }
     if !enabled {
         return Class::Unchecked("off");
+    }
+    if r.answer_wire.as_deref().is_some_and(upstream_blocked) {
+        return Class::Unchecked(UPSTREAM_BLOCKED);
     }
     if r.rcode == "SERVFAIL" {
         return Class::Unchecked("upstream_servfail");
@@ -421,6 +428,38 @@ mod tests {
             r.rcode = "SERVFAIL".into();
             assert_eq!(classify(&r, &p, true), Class::Unchecked("edge"));
         }
+    }
+
+    /// An answer by which the upstream blocks the name is a class of its own, where it would be checked.
+    #[test]
+    fn an_upstreams_block_is_not_checked() {
+        use hickory_net::proto::op::{Edns, Message, MessageType, OpCode};
+        use hickory_net::proto::rr::rdata::opt::EdnsOption;
+        let p = parts();
+        let mut m = Message::new(1, MessageType::Response, OpCode::Query);
+        let mut r = rec("allow", Some(r#"{"group":"cloudflare","upstream":"cf"}"#));
+        r.answer_id = Some("0123456789abcdef".into());
+        for (code, class) in [
+            (14u16, Class::Answer),
+            (15, Class::Unchecked("upstream_blocked")),
+            (17, Class::Unchecked("upstream_blocked")),
+            (18, Class::Answer),
+        ] {
+            let mut edns = Edns::new();
+            edns.options_mut()
+                .insert(EdnsOption::Unknown(15, code.to_be_bytes().to_vec()));
+            m.edns = Some(edns);
+            r.answer_wire = Some(m.to_vec().unwrap());
+            assert_eq!(classify(&r, &p, true), class, "{code}");
+            assert_eq!(classify(&r, &p, false), Class::Unchecked("off"));
+        }
+        // Also when the upstream blocks with a SERVFAIL.
+        let mut edns = Edns::new();
+        edns.options_mut().insert(EdnsOption::Unknown(15, vec![0, 15]));
+        m.edns = Some(edns);
+        r.answer_wire = Some(m.to_vec().unwrap());
+        r.rcode = "SERVFAIL".into();
+        assert_eq!(classify(&r, &p, true), Class::Unchecked("upstream_blocked"));
     }
 
     #[test]

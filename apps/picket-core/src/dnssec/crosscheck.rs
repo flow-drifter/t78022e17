@@ -5,7 +5,7 @@
 //!
 //! - **Negative check** (`crosscheck.negative`): a DNSSEC candidate whose upstream answered
 //!   NXDOMAIN (any type), or NODATA to an A query, and whose outcome is Insecure
-//!   ([`admit_negative_in`], from the DNSSEC results). The resolver disagrees only when it returns
+//!   ([`admit_negative_in`], from the DNSSEC results), or which says that it blocked the name. The resolver disagrees only when it returns
 //!   data: a usable RRset of the requested type at the question name or at the end of its CNAME
 //!   chain ([`has_data`]).
 //! - **Sinkhole check** (`crosscheck.sinkhole`): an allowed A or AAAA answer for a public name (a
@@ -56,7 +56,7 @@ use hickory_net::proto::rr::{RData, RecordType};
 use picket_lookup::{DnsClientError, DnsServer, DnsServerClient};
 use picket_wire::answer::SentQuery;
 use picket_wire::name::QName;
-use picket_wire::types::class;
+use picket_wire::types::{class, ede_code};
 use picket_wire::upstream::{QueryParams, random_query_id, write_query};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -560,7 +560,7 @@ pub async fn ask(client: &dyn DnsServerClient, s: &DnsServer, qname: &str, qtype
         data: false,
         wire: wire.clone(),
     };
-    if ans.ede.iter().any(|c| matches!(c, 15..=17)) {
+    if ans.ede.iter().any(|c| ede_code::is_filtered(*c)) {
         return Asked::NoAnswer("a filtering answer".into(), Some(ans));
     }
     // The members are asked over TLS, where nothing needs cutting: what is missing isn't "no data".
