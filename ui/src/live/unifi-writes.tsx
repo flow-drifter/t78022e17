@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useQueryClient, type Query, type QueryClient } from "@tanstack/react-query";
 import {
   isUnifiInventoryQueryKey,
@@ -1100,6 +1100,7 @@ function UnifiProfileAssignmentSection({
   inventoryRefreshing = false,
   edgeOnline,
   networkContext,
+  note,
   shownReason,
 }: Readonly<{
   kind: "client" | "device";
@@ -1125,6 +1126,8 @@ function UnifiProfileAssignmentSection({
   inventoryRefreshing?: boolean;
   edgeOnline?: boolean;
   networkContext?: ClientNetworkInheritanceContext;
+  /** Above the profiles. */
+  note?: ReactNode;
   /** Why nothing can be changed, when the name’s section above already says so. */
   shownReason?: string | null;
 }>) {
@@ -1268,6 +1271,7 @@ function UnifiProfileAssignmentSection({
 
   return (
     <Section title={isGateway ? "Gateway’s own profiles" : "Profiles"}>
+      {note}
       <ConflictingDefaultProfilesNote
         savedProfiles={savedProfiles}
         profiles={profiles}

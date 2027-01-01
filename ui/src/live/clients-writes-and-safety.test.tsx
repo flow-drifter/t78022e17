@@ -520,3 +520,25 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     inheritView.unmount();
   });
 });
+
+it.each([
+  ["its network has no profile", "network_unassigned", [], ["Picket doesn’t answer this device"]],
+  ["it may only name a profile over encrypted DNS", "network_unassigned", ["kids"], ["Picket doesn’t answer this device’s ordinary DNS"]],
+  ["it has a profile of its own there, which it does answer", null, [], []],
+])("warns in a client's settings that Picket doesn't answer it when %s", async (_, refusal, named, warnings) => {
+  const ordinary = refusal ? { profile: null, selected: null, refusal } : { profile: "kids", selected: "group_profile", refusal };
+  const client = makeClient({
+    effective: [{ edge: "e1", assignment: "a1", ordinary, named: { profiles: named, refusal: null } }],
+  });
+  mockApi(
+    makeClientRoutes({
+      clients: () => [client],
+      networks: [{ edge: "e1", generation: "g1", id: "net-lan", name: "Lab", bindings: [] }],
+    }),
+  );
+  renderLive("/client-devices/e1%7Cc1/settings");
+  const settings = within(await findPanel("Settings"));
+  await settings.findByRole("combobox", { name: "Default profile" });
+  expect(settings.queryAllByText(/^Picket doesn’t answer/).map((title) => title.textContent)).toEqual(warnings);
+  if (warnings.length) expect(await settings.findByRole("link", { name: "Lab" })).toHaveAttribute("href", "/networks/net-lan");
+});
