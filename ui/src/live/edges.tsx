@@ -119,6 +119,7 @@ import {
   type FactRow,
 } from "../../console/primitives";
 import {
+  countLabel,
   CREATE_ID,
   diagEdgeRouteId,
   fmt,
@@ -133,6 +134,7 @@ import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { InspectorShell } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
+import { sortedList, stateValue, timeValue, type ListRoute, type SortableColumn } from "./sorting";
 import { Loading, LoadingCards, loadingFacts, loadingPanels } from "./loading";
 import { corePortDefaults } from "./defaults";
 import { ConnectionNamesSection } from "./connection-names";
@@ -305,15 +307,132 @@ function DevicePicture({
   );
 }
 
+function gatewayUrgency({ status }: EdgeView) {
+  const { tone, word } = connectionWords(status?.online, status?.last_seen);
+  return stateValue({ tone: connectionBadgeTone(tone), label: word });
+}
+
+/** In step with the gateways' words. */
+function deviceUrgency({ connected, adoption }: UnifiDeviceView) {
+  if (!connected) return stateValue({ tone: "red", label: "Offline" });
+  return stateValue({ tone: adoption === "pending" || adoption === "unknown" ? "amber" : "green", label: "Online" });
+}
+
+type UnifiRow = { id: string } & ({ edge: EdgeView; device?: undefined } | { edge?: undefined; device: UnifiDeviceView });
+
+const UNIFI_COLUMNS: readonly [SortableColumn<UnifiRow>, ...SortableColumn<UnifiRow>[]] = [
+  {
+    column: "name",
+    name: "Device",
+    value: ({ edge, device }) => (edge ? edge.name || edge.id : device.name || device.model || device.mac),
+  },
+  {
+    column: "type",
+    name: "Type",
+    className: "col-secondary",
+    // Gateways come first, as they run Picket.
+    value: ({ device: d }) => (d ? `1 ${deviceKind({ name: d.name ?? "", model: d.model, is_gateway: Boolean(d.is_gateway) })}` : "0"),
+  },
+  {
+    column: "status",
+    name: "Status",
+    className: "col-status",
+    value: ({ edge, device }) => (edge ? gatewayUrgency(edge) : deviceUrgency(device)),
+  },
+  { column: "guard", name: "Guard", className: "col-secondary", value: ({ edge }) => edge && stateValue(guardDisplay(edge.status?.guard)) },
+  {
+    column: "seen",
+    name: "Last seen",
+    className: "col-time",
+    value: ({ edge, device }) => timeValue(edge ? edge.status?.last_seen : device.last_seen),
+    desc: true,
+  },
+];
+
+function UnifiGatewayRow({
+  edge: e,
+  thumbnail,
+  selected,
+  link,
+}: Readonly<{ edge: EdgeView; thumbnail?: string | null; selected: boolean; link: LinkProps }>) {
+  const id = e.id ?? "";
+  const conn = connectionWords(e.status?.online, e.status?.last_seen);
+  const guard = guardDisplay(e.status?.guard);
+  return (
+    <ListRow
+      selected={selected}
+      link={link}
+      icon={
+        <DevicePicture
+          device={{ name: e.name || id, is_gateway: true }}
+          thumbnail={thumbnail}
+          drawing={<Router size={16} />}
+        />
+      }
+      name={escapeControl(e.name || id)}
+    >
+      <td className="col-secondary">Gateway</td>
+      <td>
+        <State tone={connectionBadgeTone(conn.tone)}>{conn.word}</State>
+      </td>
+      <td className="col-secondary">
+        <State tone={guard.tone} attention={guard.attention}>
+          {guard.label}
+        </State>
+      </td>
+      <td>{relativeTime(e.status?.last_seen, undefined, { inline: true })}</td>
+    </ListRow>
+  );
+}
+
+function UnifiDeviceRow({ device: d, selected, link }: Readonly<{ device: UnifiDeviceView; selected: boolean; link: LinkProps }>) {
+  const label = escapeControl(d.name || d.model || d.mac || unifiDeviceKey(d));
+  return (
+    <ListRow
+      selected={selected}
+      link={link}
+      icon={
+        <DevicePicture
+          device={{ name: label, model: d.model, type: d.type, is_gateway: Boolean(d.is_gateway) }}
+          thumbnail={d.icon}
+        />
+      }
+      name={label}
+    >
+      <td className="col-secondary">
+        {escapeControl(deviceKind({ name: label, model: d.model, is_gateway: Boolean(d.is_gateway) }))}
+      </td>
+      <td>
+        <State tone={d.connected ? "green" : "gray"}>{d.connected ? "Online" : "Offline"}</State>
+        {d.adoption === "pending" && (
+          <>
+            {" "}
+            <State tone="amber">Pending adoption</State>
+          </>
+        )}
+        {d.adoption === "unknown" && (
+          <>
+            {" "}
+            <State tone="amber">Adoption unverified</State>
+          </>
+        )}
+      </td>
+      <td className="col-secondary">—</td>
+      <td>{relativeTime(d.last_seen, undefined, { inline: true })}</td>
+    </ListRow>
+  );
+}
+
 export function LiveUnifiPage({
   selectedId,
   rowLink,
   go,
+  ...route
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
   go: Go;
-}>) {
+} & ListRoute>) {
   const edgesQuery = useEdges();
   const pendingQuery = usePendingEdges(30_000);
   const devicesQuery = useUnifiDevices();
@@ -336,7 +455,6 @@ export function LiveUnifiPage({
     [allDevices, edges],
   );
 
-  const gatewayNoun = edges.length === 1 ? "gateway" : "gateways";
   const deviceNoun = nonGatewayDevices.length === 1 ? "device" : "devices";
   const deviceSummary = nonGatewayDevices.length > 0 ? ` and ${fmt(nonGatewayDevices.length)} UniFi ${deviceNoun}` : "";
   const listLoading =
@@ -346,6 +464,12 @@ export function LiveUnifiPage({
     !edgesQuery.isPending && !devicesQuery.isPending && !edgesQuery.error && !devicesQuery.error;
   const emptyText =
     readsComplete && edges.length + nonGatewayDevices.length === 0 ? "No gateways or UniFi devices registered." : undefined;
+
+  const rows: UnifiRow[] = [
+    ...edges.map((edge) => ({ id: edge.id ?? "", edge })),
+    ...(edgesQuery.isPending ? [] : nonGatewayDevices).map((device) => ({ id: unifiDeviceRowId(device), device })),
+  ];
+  const list = sortedList(rows, UNIFI_COLUMNS, route, { column: "type", desc: false });
 
   return (
     <ListPage
@@ -383,88 +507,19 @@ export function LiveUnifiPage({
           />
         </>
       }
-      columns={[
-        "Device",
-        { name: "Type", className: "col-secondary" },
-        { name: "Status", className: "col-status" },
-        { name: "Guard", className: "col-secondary" },
-        { name: "Last seen", className: "col-time" },
-      ]}
+      columns={list.columns}
       query={{ isPending: listLoading, error: emptyText ? null : (edgesQuery.error ?? devicesQuery.error) }}
       loading="Loading UniFi devices…"
       countPending={edgesQuery.isPending || devicesQuery.isPending}
       empty={emptyText}
-      count={`Showing ${fmt(edges.length)} ${gatewayNoun}${deviceSummary}`}
+      count={`Showing ${countLabel(edges.length, "gateway")}${deviceSummary}`}
     >
-      {edges.map((e) => {
-        const id = e.id ?? "";
-        const conn = connectionWords(e.status?.online, e.status?.last_seen);
-        const guard = guardDisplay(e.status?.guard);
-        return (
-          <ListRow
-            key={id}
-            selected={selectedId === id}
-            link={rowLink(id)}
-            icon={
-              <DevicePicture
-                device={{ name: e.name || id, is_gateway: true }}
-                thumbnail={findGatewayDevice(allDevices, id, e.gateway_id)?.icon}
-                drawing={<Router size={16} />}
-              />
-            }
-            name={escapeControl(e.name || id)}
-          >
-            <td className="col-secondary">Gateway</td>
-            <td>
-              <State tone={connectionBadgeTone(conn.tone)}>{conn.word}</State>
-            </td>
-            <td className="col-secondary">
-              <State tone={guard.tone} attention={guard.attention}>
-                {guard.label}
-              </State>
-            </td>
-            <td>{relativeTime(e.status?.last_seen, undefined, { inline: true })}</td>
-          </ListRow>
-        );
-      })}
-      {!edgesQuery.isPending && nonGatewayDevices.map((d) => {
-        const devKey = unifiDeviceKey(d);
-        const rowId = unifiDeviceRowId(d);
-        const label = escapeControl(d.name || d.model || d.mac || devKey);
-        return (
-          <ListRow
-            key={rowId}
-            selected={selectedId === rowId}
-            link={rowLink(rowId)}
-            icon={
-              <DevicePicture
-                device={{ name: label, model: d.model, type: d.type, is_gateway: Boolean(d.is_gateway) }}
-                thumbnail={d.icon}
-              />
-            }
-            name={label}
-          >
-            <td className="col-secondary">
-              {escapeControl(deviceKind({ name: label, model: d.model, is_gateway: Boolean(d.is_gateway) }))}
-            </td>
-            <td>
-              <State tone={d.connected ? "green" : "gray"}>{d.connected ? "Online" : "Offline"}</State>
-              {d.adoption === "pending" && (
-                <>
-                  {" "}
-                  <State tone="amber">Pending adoption</State>
-                </>
-              )}
-              {d.adoption === "unknown" && (
-                <>
-                  {" "}
-                  <State tone="amber">Adoption unverified</State>
-                </>
-              )}
-            </td>
-            <td className="col-secondary">—</td>
-            <td>{relativeTime(d.last_seen, undefined, { inline: true })}</td>
-          </ListRow>
+      {list.rows.map(({ id, edge, device }) => {
+        const shared = { selected: selectedId === id, link: rowLink(id) };
+        return edge ? (
+          <UnifiGatewayRow key={id} {...shared} edge={edge} thumbnail={findGatewayDevice(allDevices, id, edge.gateway_id)?.icon} />
+        ) : (
+          <UnifiDeviceRow key={id} {...shared} device={device} />
         );
       })}
     </ListPage>

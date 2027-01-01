@@ -2,6 +2,7 @@ import { Children, isValidElement, useContext, type ReactElement, type ReactNode
 import { createPortal } from "react-dom";
 import type { LucideIcon } from "lucide-react";
 import { HeadingActions } from "../../console/overlay-context";
+import { SettingHelp } from "../../console/primitives";
 import type { LinkProps } from "../../console/routes";
 import { ListCount, Loading } from "./loading";
 import { sortAriaValue, SortIcon } from "./sorting";
@@ -11,16 +12,19 @@ export type ListColumn =
   | {
       name: string;
       label?: ReactNode;
+      /** What a (?) beside the heading says. */
+      help?: string;
       className?: string;
       /** For a column that sorts the list. */
       sort?: { active: boolean; desc: boolean; toggle: () => void };
     };
 
 function ColumnHeader({ column }: Readonly<{ column: Exclude<ListColumn, string> }>) {
-  const { sort } = column;
-  const label = column.label ?? column.name;
+  const { sort, help, name } = column;
+  const label = column.label ?? name;
   return (
-    <th className={column.className} aria-sort={sort && sortAriaValue(sort.active, sort.desc)}>
+    // The (?) is not part of the heading's name.
+    <th className={column.className} aria-label={help && name} aria-sort={sort && sortAriaValue(sort.active, sort.desc)}>
       {sort ? (
         <button type="button" onClick={sort.toggle}>
           {label}
@@ -29,6 +33,7 @@ function ColumnHeader({ column }: Readonly<{ column: Exclude<ListColumn, string>
       ) : (
         label
       )}
+      {help && <SettingHelp label={name} help={help} />}
     </th>
   );
 }

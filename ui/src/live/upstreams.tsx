@@ -70,6 +70,7 @@ import { CopyPanel, copyName, copyNameProblem, copySource, DuplicateSection, fre
 import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { ListPage, ListRow } from "./list-page";
+import { sortedList, type ListRoute } from "./sorting";
 import { Loading, LoadingCards, loadingPanels } from "./loading";
 import { NestedCreateDialog } from "./nested-create";
 import { OrderedRow, useOrderedRows } from "./ordered-row";
@@ -1399,11 +1400,12 @@ export function LiveUpstreamsPage({
   selectedId,
   rowLink,
   go,
+  ...route
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
   go: Go;
-}>) {
+} & ListRoute>) {
   const upstreamsQuery = useEntities("upstreams");
   const groups = useEntities("upstream-groups").data;
   const presetsQuery = useUpstreamPresets();
@@ -1411,6 +1413,22 @@ export function LiveUpstreamsPage({
   const create = useCreateRoute();
 
   const upstreams = upstreamsQuery.data ?? [];
+
+  const sourceOf = (u: (typeof upstreams)[number]) => {
+    const preset = parsePresetRef(u.preset);
+    if (u.owner) return `Group · ${escapeControl(nameIn(groups, u.owner))}`;
+    return preset ? `Preset · ${escapeControl(preset.id)}` : "Custom";
+  };
+  const list = sortedList(
+    upstreams,
+    [
+      { column: "name", name: "Upstream", value: (u) => u.name || u.id },
+      { column: "endpoint", name: "Endpoint", value: (u) => formatEndpoint(u.protocol, u.ip, u.port) },
+      { column: "provider", name: "Provider", className: "col-secondary", value: (u) => u.operator },
+      { column: "source", name: "Source", className: "col-secondary", value: (u) => sourceOf(u) },
+    ],
+    route,
+  );
 
   return (
     <>
@@ -1423,23 +1441,14 @@ export function LiveUpstreamsPage({
           </a>
         }
         notes={<PageReadNote query={upstreamsQuery} severity="critical" title="Could not load upstreams" />}
-        columns={[
-          "Upstream",
-          "Endpoint",
-          { name: "Provider", className: "col-secondary" },
-          { name: "Source", className: "col-secondary" },
-        ]}
+        columns={list.columns}
         query={upstreamsQuery}
         loading="Loading upstreams…"
         empty={upstreams.length === 0 && "No upstreams configured."}
         count={liveCountText(upstreams.length, "upstream", "upstreams")}
       >
-        {upstreams.map((u) => {
+        {list.rows.map((u) => {
           const id = u.id ?? "";
-          const preset = parsePresetRef(u.preset);
-          let sourceText = "Custom";
-          if (u.owner) sourceText = `Group · ${escapeControl(nameIn(groups, u.owner))}`;
-          else if (preset) sourceText = `Preset · ${escapeControl(preset.id)}`;
           return (
             <ListRow
               key={id}
@@ -1450,7 +1459,7 @@ export function LiveUpstreamsPage({
             >
               <td>{formatEndpoint(u.protocol, u.ip, u.port)}</td>
               <td className="col-secondary">{u.operator ? escapeControl(u.operator) : "—"}</td>
-              <td className="col-secondary">{sourceText}</td>
+              <td className="col-secondary">{sourceOf(u)}</td>
             </ListRow>
           );
         })}
@@ -2955,11 +2964,12 @@ export function LiveUpstreamGroupsPage({
   selectedId,
   rowLink,
   go,
+  ...route
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
   go: Go;
-}>) {
+} & ListRoute>) {
   const groupsQuery = useEntities("upstream-groups");
   const upstreamsQuery = useEntities("upstreams");
   const proxiesQuery = useEntities("proxies");
@@ -2968,6 +2978,17 @@ export function LiveUpstreamGroupsPage({
   const groups = groupsQuery.data ?? [];
   const upstreams = upstreamsQuery.data ?? [];
   const proxies = proxiesQuery.data ?? [];
+
+  const list = sortedList(
+    groups,
+    [
+      { column: "name", name: "Group", value: (g) => g.name || g.id },
+      { column: "members", name: "Members", value: (g) => g.upstreams?.length ?? 0, desc: true },
+      { column: "strategy", name: "Strategy", className: "col-secondary", value: (g) => strategyLabel(g.strategy) },
+      { column: "route", name: "Route", className: "col-secondary", value: (g) => (g.proxy ? `Via ${proxies.find((p) => p.id === g.proxy)?.name || g.proxy}` : "Direct") },
+    ],
+    route,
+  );
 
   return (
     <>
@@ -2980,18 +3001,13 @@ export function LiveUpstreamGroupsPage({
           </a>
         }
         notes={<PageReadNote query={groupsQuery} severity="critical" title="Could not load upstream groups" />}
-        columns={[
-          "Group",
-          "Members",
-          { name: "Strategy", className: "col-secondary" },
-          { name: "Route", className: "col-secondary" },
-        ]}
+        columns={list.columns}
         query={groupsQuery}
         loading="Loading upstream groups…"
         empty={groups.length === 0 && "No upstream groups configured."}
         count={liveCountText(groups.length, "group", "groups")}
       >
-        {groups.map((g) => {
+        {list.rows.map((g) => {
           const id = g.id ?? "";
           const proxy = proxies.find((p) => p.id === g.proxy);
           const kind = groupTransport(g.upstreams ?? [], upstreams);

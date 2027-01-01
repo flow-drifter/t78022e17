@@ -81,6 +81,7 @@ import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
+import { sortedList, type ListRoute } from "./sorting";
 import { Loading, LoadingCards, loadingPanels } from "./loading";
 import { DecisionSection, LiveTopDomainsSection } from "./edge-telemetry";
 import { NestedCreateDialog } from "./nested-create";
@@ -370,13 +371,14 @@ export function LiveProfilesPage({
   range,
   onRangeChange,
   go,
+  ...route
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
   range: TimeSpan;
   onRangeChange: (next: TimeSpan) => void;
   go: Go;
-}>) {
+} & ListRoute>) {
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
   const profilesQuery = useEntities("profiles");
   const groupsQuery = useEntities("upstream-groups");
@@ -403,6 +405,43 @@ export function LiveProfilesPage({
   }, [topProfiles]);
 
   const activeCount = profiles.filter((p) => (countsByProfile.get(p.id ?? "") ?? 0) > 0).length;
+
+  const list = sortedList(
+    profiles,
+    [
+      { column: "name", name: "Profile", value: (p) => p.name || p.id },
+      { column: "id", name: "ID", className: "col-secondary", value: (p) => p.id },
+      {
+        column: "queries",
+        name: "Queries",
+        label: `Queries (${rangeLabel(range)})`,
+        value: (p) => countsByProfile.get(p.id ?? "") ?? (totals && !truncatedTopProfiles ? 0 : null),
+        desc: true,
+      },
+      { column: "group", name: "Upstream group", className: "col-secondary", value: (p) => p.upstream_group && (groupNames.get(p.upstream_group) ?? p.upstream_group) },
+      {
+        column: "allows",
+        name: "Temporary allows",
+        className: "col-secondary",
+        value: (p) => {
+          const { enabled, maxDurationS } = parseProfileTemporaryAllowPolicy(p.temporary_allows);
+          return enabled ? maxDurationS : 0;
+        },
+        desc: true,
+      },
+      {
+        column: "assignments",
+        name: "Assignments",
+        className: "col-secondary",
+        value: (p) => {
+          const usage = usageByProfile.get(p.id ?? "");
+          return usageQuery.data && (usage?.bindings.length ?? 0) + (usage?.members.length ?? 0);
+        },
+        desc: true,
+      },
+    ],
+    route,
+  );
 
   return (
     <ListPage
@@ -459,14 +498,7 @@ export function LiveProfilesPage({
           )}
         </>
       }
-      columns={[
-        "Profile",
-        { name: "ID", className: "col-secondary" },
-        { name: "Queries", label: `Queries (${rangeLabel(range)})` },
-        { name: "Upstream group", className: "col-secondary" },
-        { name: "Temporary allows", className: "col-secondary" },
-        { name: "Assignments", className: "col-secondary" },
-      ]}
+      columns={list.columns}
       query={profilesQuery}
       loading="Loading profiles…"
       empty={profiles.length === 0 && "No profiles configured."}
@@ -478,7 +510,7 @@ export function LiveProfilesPage({
       )}
       countPending={profilesQuery.isPending || (profiles.length > 0 && totalsQuery.isPending)}
     >
-      {profiles.map((p) => {
+      {list.rows.map((p) => {
         const id = p.id ?? "";
         const groupLabel = p.upstream_group ? (groupNames.get(p.upstream_group) ?? p.upstream_group) : "—";
         return (

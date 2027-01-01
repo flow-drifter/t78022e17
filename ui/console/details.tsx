@@ -1,5 +1,7 @@
 import { RelatedList } from "./table";
 import { escapeControl } from "../src/lib/text";
+import { BUNDLE_RECORDS_HELP } from "../src/lib/terms";
+import { SettingLabel } from "./primitives";
 import { required } from "../demo/required";
 import { timestamp, relativeTime } from "./time";
 import { FeedHistory } from "./checks";
@@ -645,7 +647,7 @@ function BundleBuildSummary({ b, feeds }: Readonly<{ b: Bundle; feeds: readonly 
         )}
         <div className="figures">
           <div>
-            <small>Compiled records</small>
+            <small><SettingLabel label="Records" help={BUNDLE_RECORDS_HELP} /></small>
             <strong>{fmt(b.keys)}</strong>
           </div>
           <div>

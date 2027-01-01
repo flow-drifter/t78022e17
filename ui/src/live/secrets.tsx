@@ -33,6 +33,7 @@ import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell } from "./inspector-shell";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";
+import { sortedList, stateValue, timeValue, type ListRoute } from "./sorting";
 import { loadingPanels } from "./loading";
 import { useLiveSession } from "./provider";
 import { PageReadNote, ReadErrorNote } from "./read-note";
@@ -100,13 +101,25 @@ export function LiveSecretsPage({
   selectedId,
   rowLink,
   go,
+  ...route
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
   go: Go;
-}>) {
+} & ListRoute>) {
   const secretsQuery = useSecrets();
   const secrets = secretsQuery.data ?? [];
+
+  const list = sortedList(
+    secrets,
+    [
+      { column: "name", name: "Secret", value: (s) => secretDisplayName(s) },
+      { column: "source", name: "Source", className: "col-secondary", value: (s) => secretSourceBadge(s).label },
+      { column: "delivery", name: "Delivery", value: (s) => stateValue(edgeDeliverySummary(s)) },
+      { column: "updated", name: "Updated", className: "col-secondary", value: (s) => timeValue(s.updated_at), desc: true },
+    ],
+    route,
+  );
 
   return (
     <ListPage
@@ -118,18 +131,13 @@ export function LiveSecretsPage({
         </a>
       }
       notes={<PageReadNote query={secretsQuery} severity="critical" title="Could not load secrets" />}
-      columns={[
-        "Secret",
-        { name: "Source", className: "col-secondary" },
-        "Delivery",
-        { name: "Updated", className: "col-secondary" },
-      ]}
+      columns={list.columns}
       query={secretsQuery}
       loading="Loading secrets…"
       empty={secrets.length === 0 && "No secrets stored in Core yet."}
       count={liveCountText(secrets.length, "secret", "secrets")}
     >
-      {secrets.map((s) => {
+      {list.rows.map((s) => {
         const delivery = edgeDeliverySummary(s);
         const label = secretDisplayName(s);
         return (

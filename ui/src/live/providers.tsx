@@ -150,6 +150,7 @@ import {
 import { asRecord } from "./helpers";
 import { ListFilters } from "./filter-menu";
 import { ListPage, ListRow } from "./list-page";
+import { sortedList, stateValue, timeValue } from "./sorting";
 import { describeQueueActivity } from "./queue-activity";
 import { PageReadNote, ReadErrorNote } from "./read-note";
 import { EntityConflictBanner, LiveDeleteSection } from "./references";
@@ -1047,6 +1048,19 @@ export function LiveProvidersPage({
     ? "Provider statuses could not be loaded. Retry above to filter by review state."
     : "No feed providers configured.";
 
+  const list = sortedList(
+    visible,
+    [
+      { column: "name", name: "Provider", value: (p) => p.name || p.id },
+      { column: "module", name: "Module", className: "col-secondary", value: (p) => moduleLabel(p.module ?? "", modules.get(p.module ?? "")?.plugin, modules.get(p.module ?? "")?.name) },
+      { column: "status", name: "Status", className: "col-status", value: (p) => stateValue(providerStatusBadge(p, statuses.get(p.id ?? ""), listStatusState, undefined, modules.get(p.module ?? "")?.off)) },
+      { column: "schedule", name: "Schedule", className: "col-secondary", value: (p) => triggerSummary(p) },
+      { column: "feeds", name: "Feeds", className: "col-secondary", value: (p) => statuses.get(p.id ?? "")?.feeds.length, desc: true },
+      { column: "check", name: "Last check", className: "col-time", value: (p) => timeValue(statuses.get(p.id ?? "")?.last_check), desc: true },
+    ],
+    { filters, onRouteChange },
+  );
+
   return (
     <ListPage
       label="Feed providers"
@@ -1099,14 +1113,7 @@ export function LiveProvidersPage({
           )}
         </>
       }
-      columns={[
-        "Provider",
-        { name: "Module", className: "col-secondary" },
-        { name: "Status", className: "col-status" },
-        { name: "Schedule", className: "col-secondary" },
-        { name: "Feeds", className: "col-secondary" },
-        { name: "Last check", className: "col-time" },
-      ]}
+      columns={list.columns}
       query={{
         isPending: providersQuery.isPending || (!providersQuery.error && awaitingStatuses),
         error: providersQuery.error,
@@ -1115,7 +1122,7 @@ export function LiveProvidersPage({
       empty={visible.length === 0 && emptyMessage}
       count={`Showing ${fmt(visible.length)} of ${fmt(providers.length)} ${providers.length === 1 ? "provider" : "providers"}`}
     >
-      {visible.map((p) => {
+      {list.rows.map((p) => {
         const id = p.id ?? "";
         const st = statuses.get(id);
         const badge = providerStatusBadge(p, st, listStatusState, undefined, modules.get(p.module ?? "")?.off);

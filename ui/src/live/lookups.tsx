@@ -79,6 +79,7 @@ import {
 } from "./duplicate";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";
+import { sortedList, stateValue, type ListRoute } from "./sorting";
 import { Loading, LoadingCards, loadingPanels } from "./loading";
 import { isLookupProviderSync } from "./dns-groups";
 import {
@@ -1369,47 +1370,43 @@ function collectProviderHealthMeta(summary: LookupProviderStatusSummary): { key:
   return metaParts;
 }
 
-const WaitingState = ({ off }: Readonly<{ off: boolean }>) =>
-  off ? <State>Plugin switched off</State> : <State tone="amber">Waiting for plugin</State>;
+const waitingBadge = (off: boolean) =>
+  off ? { tone: undefined, label: "Plugin switched off" } : { tone: "amber", label: "Waiting for plugin" };
+
+const WaitingState = ({ off }: Readonly<{ off: boolean }>) => {
+  const { tone, label } = waitingBadge(off);
+  return <State tone={tone}>{label}</State>;
+};
+
+function providerHealthBadge(
+  summary: LookupProviderStatusSummary | undefined,
+  module: LookupModuleInfo | undefined,
+): { tone?: string; label: string } {
+  if (module?.waiting) return waitingBadge(module.off);
+  if (!summary) return { tone: "gray", label: "Unknown" };
+  const { state, core_active, online_edges, offline_edges, sync_attached } = summary;
+  if (state !== "active") return { tone: lookupStateTone(state), label: lookupStateLabel(state) };
+  if (offline_edges > 0 && online_edges === 0 && (sync_attached || !core_active)) return { tone: "amber", label: "Gateways offline" };
+  if (!core_active && online_edges === 0 && offline_edges === 0) return { tone: "gray", label: "Reloading" };
+  return { tone: "green", label: "Active" };
+}
 
 function renderProviderHealthCell(
   summary: LookupProviderStatusSummary | undefined,
   statusPending: boolean,
   module: LookupModuleInfo | undefined,
 ): ReactNode {
-  if (module?.waiting) return <WaitingState off={module.off} />;
-  if (!summary) {
-    return statusPending ? <Loading layout="text">Checking…</Loading> : <State tone="gray">Unknown</State>;
-  }
+  if (!summary && statusPending && !module?.waiting) return <Loading layout="text">Checking…</Loading>;
+  const { tone, label } = providerHealthBadge(summary, module);
+  const state = <State tone={tone}>{label}</State>;
+  if (!summary || module?.waiting || label === "Reloading") return state;
   const metaParts = collectProviderHealthMeta(summary);
-
-  if (summary.state !== "active") {
-    return (
-      <span>
-        <State tone={lookupStateTone(summary.state)}>{lookupStateLabel(summary.state)}</State>
-        {joinMetaNodes(metaParts)}
-      </span>
-    );
-  }
-  const gatewaysOffline =
-    summary.offline_edges > 0 && summary.online_edges === 0 && (summary.sync_attached || !summary.core_active);
-  if (gatewaysOffline) {
-    return (
-      <span>
-        <State tone="amber">Gateways offline</State>
-        {joinMetaNodes(metaParts)}
-      </span>
-    );
-  }
-  if (!summary.core_active && summary.online_edges === 0 && summary.offline_edges === 0) {
-    return <State tone="gray">Reloading</State>;
-  }
-  if (summary.offline_edges > 0) {
+  if (label === "Active" && summary.offline_edges > 0) {
     metaParts.unshift({ key: "offline", node: `${fmt(summary.offline_edges)} offline` });
   }
   return (
     <span>
-      <State tone="green">Active</State>
+      {state}
       {joinMetaNodes(metaParts)}
     </span>
   );
@@ -1446,11 +1443,12 @@ export function LiveLookupsPage({
   selectedId,
   rowLink,
   go,
+  ...route
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
   go: Go;
-}>) {
+} & ListRoute>) {
   const providersQuery = useEntities("lookup-providers");
   const statusesQuery = useLookupProvidersStatus();
   const modulesQuery = useLookupModules();
@@ -1466,6 +1464,50 @@ export function LiveLookupsPage({
   const statusByProvider = useMemo(
     () => new Map((statusesQuery.data ?? []).map((s) => [s.provider, s])),
     [statusesQuery.data],
+  );
+
+  const statusOf = (p: LookupProviderDef) => statusByProvider.get(p.id ?? "");
+  const list = sortedList(
+    providers,
+    [
+      { column: "name", name: "Provider", value: (p) => p.name || p.id },
+      {
+        column: "health",
+        name: "Health",
+        value: (p) => stateValue(providerHealthBadge(statusOf(p), moduleOf(modulesQuery.data, p.module))),
+      },
+      {
+        column: "selftest",
+        name: "Self-test",
+        className: "col-secondary",
+        value: (p) => {
+          const result = asString(asRecord(statusOf(p)?.last_self_test).result);
+          return result ? stateValue({ tone: selfTestResultTone(result), label: label(SELF_TEST_RESULT, result) }) : null;
+        },
+      },
+      {
+        column: "activity",
+        name: "Activity",
+        className: "col-secondary",
+        value: (p) => {
+          const st = statusOf(p);
+          return st && st.calls + st.edge_calls;
+        },
+        desc: true,
+      },
+      {
+        column: "module",
+        name: "Module",
+        className: "col-secondary",
+        value: (p) => {
+          const module = moduleOf(modulesQuery.data, p.module);
+          return moduleLabel(p.module ?? "—", module?.plugin, module?.name);
+        },
+      },
+      { column: "category", name: "Category", className: "col-secondary", value: (p) => p.category },
+      { column: "preset", name: "Preset", className: "col-secondary", value: (p) => asString(asRecord(p.preset).id) || "Custom" },
+    ],
+    route,
   );
 
   return (
@@ -1486,21 +1528,13 @@ export function LiveLookupsPage({
             )}
           </>
         }
-        columns={[
-          "Provider",
-          "Health",
-          { name: "Self-test", className: "col-secondary" },
-          { name: "Activity", className: "col-secondary" },
-          { name: "Module", className: "col-secondary" },
-          { name: "Category", className: "col-secondary" },
-          { name: "Preset", className: "col-secondary" },
-        ]}
+        columns={list.columns}
         query={providersQuery}
         loading="Loading lookup providers…"
         empty={providers.length === 0 && "No lookup providers configured."}
         count={liveCountText(providers.length, "provider", "providers")}
       >
-        {providers.map((p) => {
+        {list.rows.map((p) => {
           const id = p.id ?? "";
           const presetId = asString(asRecord(p.preset).id);
           const summary = statusByProvider.get(id);

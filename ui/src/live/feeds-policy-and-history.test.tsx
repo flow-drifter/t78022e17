@@ -1431,7 +1431,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     const row = (await screen.findByText("Manual Check")).closest("tr")!;
     const cells = within(row).getAllByRole("cell");
     expect(cells[4]).toHaveTextContent("0");
-    expect(cells[5]).toHaveTextContent("—");
+    expect(cells[6]).toHaveTextContent("—");
     tableRender.unmount();
   });
 

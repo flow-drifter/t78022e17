@@ -13,6 +13,7 @@ import { assignmentReason } from "@/features/unifi/reasons";
 import { escapeControl } from "@/lib/text";
 import { fmt, type LiveFilters } from "../../console/routes";
 import { encodeNetworkKey } from "./network-model";
+import type { SortableColumn } from "./sorting";
 import { describeGrantState } from "./temporary-allow";
 import {
   formatVerifiedDeviceTarget,
@@ -482,21 +483,6 @@ export function buildClientInspectorNotices(
   return notices;
 }
 
-export type ClientSortColumn =
-  | "name"
-  | "state"
-  | "connection"
-  | "edge"
-  | "network"
-  | "protection"
-  | "queries"
-  | "allows";
-
-export interface ClientSortState {
-  column: ClientSortColumn;
-  desc: boolean;
-}
-
 export interface ClientFilterState {
   state: "all" | "online" | "offline";
   connection: "all" | "wired" | "wireless";
@@ -608,40 +594,21 @@ export function matchesClientFilters(ctx: ClientRowContext, filters: ClientFilte
 
 const PRESENCE_RANK: Record<ClientPresence, number> = { online: 0, offline: 1 };
 
-export function compareClientRows(a: ClientRowContext, b: ClientRowContext, sort: ClientSortState): number {
-  let cmp = 0;
-  switch (sort.column) {
-    case "name":
-      cmp = a.row.name.localeCompare(b.row.name);
-      break;
-    case "state":
-      cmp = PRESENCE_RANK[a.connection.presence] - PRESENCE_RANK[b.connection.presence];
-      break;
-    case "connection":
-      cmp = `${a.connection.connectionLabel} ${a.connection.connectionDetail ?? ""}`.localeCompare(
-        `${b.connection.connectionLabel} ${b.connection.connectionDetail ?? ""}`,
-      );
-      break;
-    case "edge":
-      cmp = a.edgeName.localeCompare(b.edgeName);
-      break;
-    case "network":
-      cmp = a.netName.localeCompare(b.netName);
-      break;
-    case "protection":
-      cmp = a.effective.tableText.localeCompare(b.effective.tableText);
-      break;
-    case "queries":
-      cmp = (a.row.seen?.queries ?? -1) - (b.row.seen?.queries ?? -1);
-      break;
-    case "allows":
-      cmp = a.allows.total - b.allows.total;
-      break;
-  }
-  if (cmp === 0) cmp = a.row.name.localeCompare(b.row.name);
-  if (cmp === 0) cmp = a.row.rowId.localeCompare(b.row.rowId);
-  return sort.desc ? -cmp : cmp;
-}
+export const CLIENT_COLUMNS: readonly [SortableColumn<ClientRowContext>, ...SortableColumn<ClientRowContext>[]] = [
+  { column: "name", name: "Client", value: ({ row }) => row.name },
+  { column: "state", name: "State", className: "col-status", value: ({ connection }) => PRESENCE_RANK[connection.presence] },
+  {
+    column: "connection",
+    name: "Connection",
+    className: "col-secondary",
+    value: ({ connection }) => `${connection.connectionLabel} ${connection.connectionDetail ?? ""}`.trim(),
+  },
+  { column: "edge", name: "Gateway", className: "col-secondary", value: ({ edgeName }) => edgeName },
+  { column: "network", name: "Network", className: "col-secondary", value: ({ netName }) => netName },
+  { column: "protection", name: "Effective protection", className: "col-secondary", value: ({ effective }) => effective.tableText },
+  { column: "queries", name: "Queries", className: "col-secondary", value: ({ row }) => row.seen?.queries, desc: true },
+  { column: "allows", name: "Temporary access", className: "col-secondary", value: ({ allows }) => allows.total || null, desc: true },
+];
 
 export function formatClientsFooter(opts: {
   shown: number;

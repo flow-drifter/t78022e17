@@ -64,12 +64,12 @@ import {
   State,
   type FactRow,
 } from "../../console/primitives";
-import { cleanLiveFilters, fmt, lowerLabel, pages, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
+import { fmt, lowerLabel, pages, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, windowTime, type RangeAnswered, type TimeSpan } from "../../console/time-span";
 import { useDecisions } from "../../console/view-state";
-import { readSort, writeSort } from "./sorting";
+import { sortedList } from "./sorting";
 import { InspectorShell } from "./inspector-shell";
 import { ListFilters } from "./filter-menu";
 import { ListPage, ListRow } from "./list-page";
@@ -78,7 +78,7 @@ import { ChartLoading } from "./chart-loading";
 import {
   buildClientInspectorNotices,
   combineClients,
-  compareClientRows,
+  CLIENT_COLUMNS,
   countClientTemporaryAccess,
   clientFiltersOf,
   NONE_PROFILE,
@@ -95,8 +95,6 @@ import {
   type ClientEffectiveSummary,
   type ClientFilterState,
   type ClientRowContext,
-  type ClientSortColumn,
-  type ClientSortState,
   type CombinedClientRow,
 } from "./client-model";
 import {
@@ -123,17 +121,6 @@ import {
   type ClientNetworkInheritanceContext,
 } from "./unifi-writes";
 import { mapWriteError } from "./write-feedback";
-
-const CLIENT_COLUMNS: readonly { column: ClientSortColumn; name: string; className?: string }[] = [
-  { column: "name", name: "Client" },
-  { column: "state", name: "State", className: "col-status" },
-  { column: "connection", name: "Connection", className: "col-secondary" },
-  { column: "edge", name: "Gateway", className: "col-secondary" },
-  { column: "network", name: "Network", className: "col-secondary" },
-  { column: "protection", name: "Effective protection", className: "col-secondary" },
-  { column: "queries", name: "Queries", className: "col-secondary" },
-  { column: "allows", name: "Temporary access", className: "col-secondary" },
-];
 
 /** Allows in use are routine, so they are plain text. Only a refusal is marked. */
 function formatAllowsSummary(counts: ClientAllowCounts, truncated: boolean, tag: string): ReactNode {
@@ -531,14 +518,6 @@ function useDeviceCounts(range: TimeSpan) {
   };
 }
 
-const CLIENT_ORDER: ClientSortState = { column: "name", desc: false };
-
-/** A second click turns the order round. Counts start with the largest. */
-function nextClientSort(prev: ClientSortState, column: ClientSortColumn): ClientSortState {
-  if (prev.column === column) return { column, desc: !prev.desc };
-  return { column, desc: column === "queries" || column === "allows" };
-}
-
 export function LiveClientsPage({
   selectedId,
   rowLink,
@@ -556,8 +535,6 @@ export function LiveClientsPage({
   range: TimeSpan;
   onRangeChange: (next: TimeSpan) => void;
 }>) {
-  const sortKey = routeFilters?.sort;
-  const sort = useMemo<ClientSortState>(() => readSort(sortKey, CLIENT_COLUMNS, CLIENT_ORDER), [sortKey]);
   const filters = useMemo(() => clientFiltersOf(routeFilters), [routeFilters]);
   const needle = search.trim().toLowerCase();
 
@@ -602,7 +579,7 @@ export function LiveClientsPage({
   );
 
   const visibleContexts = useMemo(() => {
-    const matched = contexts.filter(
+    return contexts.filter(
       (ctx) =>
         matchesClientFilters(ctx, filters) &&
         matchesClientSearch(ctx.row, needle, edgeNames, netNames, {
@@ -611,15 +588,11 @@ export function LiveClientsPage({
           allows: ctx.allows,
         }),
     );
-    return matched.sort((a, b) => compareClientRows(a, b, sort));
-  }, [contexts, filters, needle, edgeNames, netNames, profiles, sort]);
+  }, [contexts, filters, needle, edgeNames, netNames, profiles]);
+  const list = sortedList(visibleContexts, CLIENT_COLUMNS, { filters: routeFilters, onRouteChange });
 
   const emptyText = rows.length > 0 ? "No matching client devices." : "UniFi lists no client devices yet.";
   const active = visibleContexts.filter(({ row }) => (row.seen?.queries ?? 0) > 0).length;
-
-  function toggleSort(column: ClientSortColumn) {
-    onRouteChange({ filters: cleanLiveFilters({ ...routeFilters, sort: writeSort(nextClientSort(sort, column), CLIENT_ORDER) }) });
-  }
 
   return (
     <ListPage
@@ -661,10 +634,7 @@ export function LiveClientsPage({
           countsCut={counts.cut}
         />
       }
-      columns={CLIENT_COLUMNS.map(({ column, ...rest }) => ({
-        ...rest,
-        sort: { active: sort.column === column, desc: sort.desc, toggle: () => toggleSort(column) },
-      }))}
+      columns={list.columns}
       query={clientsQuery}
       loading="Loading client devices…"
       empty={visibleContexts.length === 0 && emptyText}
@@ -677,7 +647,7 @@ export function LiveClientsPage({
       })}
       countPending={clientsQuery.isPending || counts.pending}
     >
-      {visibleContexts.map((ctx) => (
+      {list.rows.map((ctx) => (
         <ClientsTableRow
           key={ctx.row.rowId}
           ctx={ctx}

@@ -28,6 +28,7 @@ import { relativeTime } from "../../console/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";
+import { sortedList, stateValue, type ListRoute } from "./sorting";
 import { Loading, loadingFacts, loadingPanels } from "./loading";
 import { NestedCreateDialog } from "./nested-create";
 import { useLiveSession } from "./provider";
@@ -92,11 +93,12 @@ export function LiveQueuesPage({
   selectedId,
   rowLink,
   go,
+  ...route
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
   go: Go;
-}>) {
+} & ListRoute>) {
   const queuesQuery = useEntities("sqs-queues");
   const statusesQuery = useSqsQueueStatuses();
   const proxiesQuery = useEntities("proxies");
@@ -109,6 +111,16 @@ export function LiveQueuesPage({
     [statusesQuery.data],
   );
   const openAlerts = openAlertsQuery.data ?? [];
+
+  const list = sortedList(
+    queues,
+    [
+      { column: "name", name: "Queue", value: (q) => q.name || q.id },
+      { column: "route", name: "Route", value: (q) => (q.proxy ? (proxyNames.get(q.proxy) ?? q.proxy) : "Direct") },
+      { column: "status", name: "Status", value: (q) => stateValue(listQueueBadge(statusesById.get(q.id), statusesQuery.isError, alertsForQueue(openAlerts, q.id).length > 0)) },
+    ],
+    route,
+  );
 
   return (
     <ListPage
@@ -131,13 +143,13 @@ export function LiveQueuesPage({
           {!queuesQuery.error && <PageReadNote query={openAlertsQuery} title="Could not load SQS alerts" />}
         </>
       }
-      columns={["Queue", "Route", "Status"]}
+      columns={list.columns}
       query={queuesQuery}
       loading="Loading SQS queues…"
       empty={queues.length === 0 && "No SQS queues configured."}
       count={liveCountText(queues.length, "SQS queue", "SQS queues")}
     >
-      {queues.map((q) => {
+      {list.rows.map((q) => {
         const st = statusesById.get(q.id);
         const hasOpenAlert = alertsForQueue(openAlerts, q.id).length > 0;
         const badge = listQueueBadge(st, statusesQuery.isError, hasOpenAlert);

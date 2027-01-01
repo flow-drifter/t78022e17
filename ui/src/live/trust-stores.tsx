@@ -25,6 +25,7 @@ import { timestamp } from "../../console/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";
+import { sortedList, stateValue, type ListRoute } from "./sorting";
 import { loadingPanels } from "./loading";
 import { useLiveSession } from "./provider";
 import { PageReadNote, ReadErrorNote } from "./read-note";
@@ -142,16 +143,27 @@ export function LiveTrustStoresPage({
   selectedId,
   rowLink,
   go,
+  ...route
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
   go: Go;
-}>) {
+} & ListRoute>) {
   const storesQuery = useEntities("trust-stores");
   const openAlertsQuery = useOpenAlerts();
   const [nowMs] = useState(() => Date.now());
   const stores = storesQuery.data ?? [];
   const openAlerts = openAlertsQuery.data ?? [];
+
+  const list = sortedList(
+    stores,
+    [
+      { column: "name", name: "Trust store", value: (s) => s.name || s.id },
+      { column: "roots", name: "Mozilla roots", value: (s) => (s.mozilla_roots !== false ? "Included" : "Custom only") },
+      { column: "certificates", name: "Certificates", value: (s) => stateValue(storeSummaryBadge(s, alertsForTrustStore(openAlerts, s.id), nowMs)) },
+    ],
+    route,
+  );
 
   return (
     <ListPage
@@ -163,13 +175,13 @@ export function LiveTrustStoresPage({
         </a>
       }
       notes={<PageReadNote query={storesQuery} severity="critical" title="Could not load trust stores" />}
-      columns={["Trust store", "Mozilla roots", "Certificates"]}
+      columns={list.columns}
       query={storesQuery}
       loading="Loading trust stores…"
       empty={stores.length === 0 && "No custom trust stores configured."}
       count={liveCountText(stores.length, "trust store", "trust stores")}
     >
-      {stores.map((s) => {
+      {list.rows.map((s) => {
         const matchingAlerts = alertsForTrustStore(openAlerts, s.id);
         const badge = storeSummaryBadge(s, matchingAlerts, nowMs);
         return (

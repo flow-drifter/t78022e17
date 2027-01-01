@@ -873,6 +873,8 @@ function LivePageContent({
         <LiveUnifiPage
           selectedId={id}
           rowLink={rowLink("unifi")}
+          filters={filters}
+          onRouteChange={updateRoute}
           go={go}
         />
       );
@@ -904,6 +906,8 @@ function LivePageContent({
           rowLink={rowLink("profiles")}
           range={range}
           onRangeChange={onRangeChange}
+          filters={filters}
+          onRouteChange={updateRoute}
           go={go}
         />
       );
@@ -942,6 +946,8 @@ function LivePageContent({
         <LiveUpstreamsPage
           selectedId={id}
           rowLink={rowLink("upstreams")}
+          filters={filters}
+          onRouteChange={updateRoute}
           go={go}
         />
       );
@@ -950,6 +956,8 @@ function LivePageContent({
         <LiveUpstreamGroupsPage
           selectedId={id}
           rowLink={rowLink("groups")}
+          filters={filters}
+          onRouteChange={updateRoute}
           go={go}
         />
       );
@@ -958,6 +966,8 @@ function LivePageContent({
         <LiveForwardZonesPage
           selectedId={id}
           rowLink={rowLink("zones")}
+          filters={filters}
+          onRouteChange={updateRoute}
           go={go}
         />
       );
@@ -966,6 +976,8 @@ function LivePageContent({
         <LiveProxiesPage
           selectedId={id}
           rowLink={rowLink("proxies")}
+          filters={filters}
+          onRouteChange={updateRoute}
           go={go}
         />
       );
@@ -974,6 +986,8 @@ function LivePageContent({
         <LiveLookupsPage
           selectedId={id}
           rowLink={rowLink("lookups")}
+          filters={filters}
+          onRouteChange={updateRoute}
           go={go}
         />
       );
@@ -982,6 +996,8 @@ function LivePageContent({
         <LiveSecretsPage
           selectedId={id}
           rowLink={rowLink("secrets")}
+          filters={filters}
+          onRouteChange={updateRoute}
           go={go}
         />
       );
@@ -990,6 +1006,8 @@ function LivePageContent({
         <LiveTrustStoresPage
           selectedId={id}
           rowLink={rowLink("stores")}
+          filters={filters}
+          onRouteChange={updateRoute}
           go={go}
         />
       );
@@ -998,6 +1016,8 @@ function LivePageContent({
         <LiveQueuesPage
           selectedId={id}
           rowLink={rowLink("queues")}
+          filters={filters}
+          onRouteChange={updateRoute}
           go={go}
         />
       );
@@ -1006,6 +1026,8 @@ function LivePageContent({
         <LivePluginsPage
           selectedId={id}
           rowLink={rowLink("plugins")}
+          filters={filters}
+          onRouteChange={updateRoute}
           go={go}
         />
       );

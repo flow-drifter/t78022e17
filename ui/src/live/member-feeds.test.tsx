@@ -114,11 +114,11 @@ describe("the draft that Feeds and Settings share", () => {
   });
 });
 
-it("leads to the feeds without losing the filter of the list", async () => {
+it("leads to the feeds without losing the filter and the order of the list", async () => {
   const notice = { budget_mib: 32, used_percent: 99, dropped: 0, recommended_mib: null };
-  await open("/bundles/main?purpose=block", { status: { pattern_notice: notice } });
+  await open("/bundles/main?purpose=block&sort=-records", { status: { pattern_notice: notice } });
   for (const name of ["1 feed", "bundle’s feeds"]) {
-    expect(await screen.findByRole("link", { name })).toHaveAttribute("href", "/bundles/main/feeds?purpose=block");
+    expect(await screen.findByRole("link", { name })).toHaveAttribute("href", "/bundles/main/feeds?purpose=block&sort=-records");
   }
 });
 
