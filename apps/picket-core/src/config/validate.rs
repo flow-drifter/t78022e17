@@ -963,7 +963,8 @@ pub fn crosscheck_conflicts(m: &Model, group: &str) -> Vec<CrosscheckConflict> {
         for (fid, groups) in &forwarding {
             let Some(f) = m.upstreams.get(fid) else { continue };
             let forwarding_groups: Vec<String> = groups.iter().cloned().collect();
-            let via = forwarding_groups.join(", ");
+            let group_name = |g: &String| m.upstream_groups.get(g).map_or(g.clone(), |g| g.name.clone());
+            let via = groups.iter().map(group_name).collect::<Vec<_>>().join(", ");
             if f.id == c.id {
                 conflicts.push(CrosscheckConflict {
                     code: "crosscheck_forwards".into(),
@@ -973,7 +974,7 @@ pub fn crosscheck_conflicts(m: &Model, group: &str) -> Vec<CrosscheckConflict> {
                     detail: c.id.clone(),
                     message: format!(
                         "upstream {:?} answers the cross-check and also forwards queries (group {via}); the cross-check needs upstreams that don't",
-                        c.id
+                        c.name
                     ),
                 });
                 continue;
@@ -990,7 +991,7 @@ pub fn crosscheck_conflicts(m: &Model, group: &str) -> Vec<CrosscheckConflict> {
                     detail: c_op.clone(),
                     message: format!(
                         "cross-check upstream {:?} is run by {c_op:?}, who also runs forwarding upstream {:?} (group {via}); pick one run by another operator",
-                        c.id, f.id
+                        c.name, f.name
                     ),
                 });
             }
@@ -1003,7 +1004,7 @@ pub fn crosscheck_conflicts(m: &Model, group: &str) -> Vec<CrosscheckConflict> {
                     detail: crate::net::canonical_ip(c.ip).to_string(),
                     message: format!(
                         "cross-check upstream {:?} has the IP {} of forwarding upstream {:?} (group {via})",
-                        c.id, c.ip, f.id
+                        c.name, c.ip, f.name
                     ),
                 });
             }
@@ -1018,7 +1019,7 @@ pub fn crosscheck_conflicts(m: &Model, group: &str) -> Vec<CrosscheckConflict> {
                     detail: cd.clone(),
                     message: format!(
                         "cross-check upstream {:?}'s TLS host shares the registrable domain {cd:?} with forwarding upstream {:?} (group {via})",
-                        c.id, f.id
+                        c.name, f.name
                     ),
                 });
             }
