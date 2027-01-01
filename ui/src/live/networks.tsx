@@ -32,7 +32,7 @@ import type {
   UnifiEdgeStatus,
 } from "@/api/types";
 import { sameJson } from "@/features/lists/inherit";
-import { FW_GRANULARITY, FW_MODE, FW_ON_FULL, label, options, SEVERITY } from "@/lib/terms";
+import { FW_GRANULARITY, FW_MODE, FW_ON_FULL, options } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
   Action,
@@ -68,6 +68,7 @@ import { ListFilters } from "./filter-menu";
 import { InspectorShell } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
 import { Loading, LoadingCards, loadingFacts, loadingPanels } from "./loading";
+import { alertSeverityMeta } from "./edge-status-sections";
 import { asSeverity, liveListCount } from "./helpers";
 import { isIntentChangedError } from "./intent-conflict";
 import {
@@ -1657,6 +1658,27 @@ function NatRuleCard({
   );
 }
 
+function NetworkAlertsSection({ alerts, go }: Readonly<{ alerts: readonly Alert[]; go: Go }>) {
+  const page = useListPage(alerts, "alerts");
+  if (alerts.length === 0) return null;
+  return (
+    <Section title="Open alerts">
+      {page.items.map((a) => (
+        <LinkRow
+          key={a.id}
+          go={go}
+          page="alerts"
+          id={String(a.id)}
+          label={escapeControl(a.title)}
+          meta={alertSeverityMeta(a.severity)}
+          icon={<AlertIcon severity={asSeverity(a.severity)} state={a.state} size={16} />}
+        />
+      ))}
+      {page.pager}
+    </Section>
+  );
+}
+
 function NetworkRelatedSection({
   edge,
   gatewayLabel,
@@ -1666,7 +1688,6 @@ function NetworkRelatedSection({
   profiles,
   profilesStatus,
   clients,
-  alerts,
   go,
 }: Readonly<{
   edge: string;
@@ -1677,11 +1698,9 @@ function NetworkRelatedSection({
   profiles: readonly ProfileDef[];
   profilesStatus: QueryStatus;
   clients: readonly UnifiClientView[];
-  alerts: readonly Alert[];
   go: Go;
 }>) {
   const [showAllClients, setShowAllClients] = useState(false);
-  const alertPage = useListPage(alerts, "alerts");
   const profileIds = useMemo(
     () => new Set(profiles.map((p) => p.id).filter((id): id is string => Boolean(id))),
     [profiles],
@@ -1735,19 +1754,6 @@ function NetworkRelatedSection({
         );
       })}
 
-      {alertPage.items.map((a) => (
-        <LinkRow
-          key={a.id}
-          go={go}
-          page="alerts"
-          id={String(a.id)}
-          label={escapeControl(a.title)}
-          meta={`${label(SEVERITY, asSeverity(a.severity))} · Open alert`}
-          icon={<AlertIcon severity={asSeverity(a.severity)} state={a.state} size={16} />}
-        />
-      ))}
-
-      {alertPage.pager}
       {visibleClients.map((c) => (
         <LinkRow
           key={unifiClientRowId(c)}
@@ -2208,7 +2214,10 @@ function lookupNetworkRecords(
     gatewayRemoved: sources.edges !== undefined && !edgeInfo,
     gatewayLabel: edgeInfo?.name || edgeUnifi?.name || edge,
     networkClients: (sources.clients ?? []).filter((c) => c.edge === edge && c.network_id === networkId),
-    networkAlerts: (sources.alerts ?? []).filter((a) => a.edge === edge && alertNetworkId(a.details) === networkId),
+    // An alert about a device's queries also names the network they came from. That one isn't about the network.
+    networkAlerts: (sources.alerts ?? []).filter(
+      (a) => a.edge === edge && a.area !== "traffic" && alertNetworkId(a.details) === networkId,
+    ),
   };
 }
 
@@ -2407,6 +2416,7 @@ export function LiveNetworkInspector({
           networksPending={networksQuery.isPending}
         />
       </Identity>
+      <NetworkAlertsSection alerts={networkAlerts} go={go} />
       {readErrors}
       <NetworkInspectorNotices
         gatewayRemoved={gatewayRemoved}
@@ -2446,7 +2456,6 @@ export function LiveNetworkInspector({
         profiles={profiles}
         profilesStatus={profilesQuery.status}
         clients={networkClients}
-        alerts={networkAlerts}
         go={go}
       />
     </>

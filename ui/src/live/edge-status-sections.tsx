@@ -515,7 +515,7 @@ function diagLogBadgeTone(tone: "ok" | "neutral" | "attention"): string {
   return "gray";
 }
 
-function alertSeverityMeta(severity: string): string {
+export function alertSeverityMeta(severity: string): string {
   if (severity === "critical") return "Critical alert";
   if (severity === "info") return "Info alert";
   return "Warning alert";
