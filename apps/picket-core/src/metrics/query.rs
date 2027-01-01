@@ -140,31 +140,41 @@ pub struct SeriesReq {
     pub requested: String,
     pub name: String,
     pub filters: Labels,
-    pub pct: Option<f64>,
+    pub of_hist: Option<HistValue>,
+}
+
+/// What a chart shows of a histogram in each step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HistValue {
+    Percentile(f64),
+    /// How many values it has.
+    Count,
 }
 
 /// Parses a series name as api.md §7 writes them: field paths with map keys
 /// (`upstream.<id>.queries`, `logs.dropped.<reason>`, `fw_servfail.<cause>`), or without them
-/// for every key (`upstream.queries`), core series by name, and `.p50`/`.p99` on a histogram.
+/// for every key (`upstream.queries`), core series by name, and `.p50`/`.p99`/`.count` on a
+/// histogram.
 pub fn parse_series(s: &str) -> Option<SeriesReq> {
     if s.is_empty() || s.len() > 256 {
         return None;
     }
-    let (base, pct) = match s.rsplit_once('.') {
-        Some((b, "p50")) => (b, Some(0.5)),
-        Some((b, "p99")) => (b, Some(0.99)),
+    let (base, of_hist) = match s.rsplit_once('.') {
+        Some((b, "p50")) => (b, Some(HistValue::Percentile(0.5))),
+        Some((b, "p99")) => (b, Some(HistValue::Percentile(0.99))),
+        Some((b, "count")) => (b, Some(HistValue::Count)),
         _ => (s, None),
     };
     let done = |name: &str, filters: Labels| -> Option<SeriesReq> {
         let k = kind_of(name)?;
-        if pct.is_some() != matches!(k, Kind::Histogram | Kind::CoreHistogram) {
+        if of_hist.is_some() != matches!(k, Kind::Histogram | Kind::CoreHistogram) {
             return None;
         }
         Some(SeriesReq {
             requested: s.to_string(),
             name: name.to_string(),
             filters,
-            pct,
+            of_hist,
         })
     };
     if kind_of(base).is_some() {
@@ -825,16 +835,13 @@ pub fn chart_span(
                     }
                 }
             }
-            if let Some(p) = req.pct {
-                let ms = req.name.ends_with("_ms");
-                values = hist_total
-                    .iter()
-                    .map(|h| {
-                        h.as_ref()
-                            .and_then(|h| quantile(h, p))
-                            .map(|us| if ms { us / 1000.0 } else { us })
-                    })
-                    .collect();
+            if let Some(of) = req.of_hist {
+                let unit = if req.name.ends_with("_ms") { 1000.0 } else { 1.0 };
+                let value = |h: &Vec<f64>| match of {
+                    HistValue::Percentile(p) => quantile(h, p).map(|us| us / unit),
+                    HistValue::Count => Some(h.iter().sum()),
+                };
+                values = hist_total.iter().map(|h| h.as_ref().and_then(value)).collect();
             }
             let edge = key.get("edge").cloned();
             let mut labels = key.clone();
@@ -1019,13 +1026,16 @@ mod tests {
         let r = parse_series("upstream.cf-dot.queries").unwrap();
         assert_eq!(r.name, "upstream.queries");
         assert_eq!(r.filters.get("upstream").map(String::as_str), Some("cf-dot"));
-        assert_eq!(parse_series("latency_us.p99").unwrap().pct, Some(0.99));
-        assert!(
-            parse_series("latency_us").is_none(),
-            "a histogram is charted by percentile"
+        assert_eq!(
+            parse_series("latency_us.p99").unwrap().of_hist,
+            Some(HistValue::Percentile(0.99))
         );
         assert!(
-            parse_series("queries.p50").is_none(),
+            parse_series("latency_us").is_none(),
+            "a histogram is charted by percentile or count"
+        );
+        assert!(
+            parse_series("queries.p50").is_none() && parse_series("queries.count").is_none(),
             "a counter has no percentile"
         );
         assert_eq!(parse_series("logs.dropped.too_old").unwrap().name, "logs.dropped");
@@ -1163,6 +1173,46 @@ mod tests {
         assert!((1150.0..=1210.0).contains(&queries), "queries {queries}");
         let rejects = total(&chart("fw.rejects"));
         assert!((1150.0..=1210.0).contains(&rejects), "fw.rejects {rejects}");
+    }
+
+    /// How many values a histogram has is charted as the sum of all edges, each value in the step it came in.
+    #[test]
+    fn a_histograms_values_are_counted() {
+        let (_d, c) = metrics_db();
+        let now: i64 = 1_800_000_000_000;
+        let grid = Grid::new(Window::parse("1h").unwrap(), now);
+        for (edge, per_beat) in [("e1", 4u64), ("e2", 1)] {
+            c.execute(
+                "INSERT INTO series(name, labels_json) VALUES ('lookups.call_ms', ?1)",
+                [json!({"edge": edge, "provider": "q9"}).to_string()],
+            )
+            .unwrap();
+            let id = c.last_insert_rowid();
+            for n in 0..=10u64 {
+                let ts = grid.start_ms + 30_000 * crate::util::sat_i64(n);
+                c.execute(
+                    "INSERT INTO samples(edge_id, ts, boot, up_ms) VALUES (?1, ?2, 'b1', ?3)",
+                    params![edge, ts, 600_000 + ts - grid.start_ms],
+                )
+                .unwrap();
+                let mut buckets = vec![0u64; picket_api::histogram::BUCKETS];
+                (buckets[3], buckets[9]) = (n * per_beat, n);
+                c.execute(
+                    "INSERT INTO histograms(series_id, ts, buckets, sum, count) VALUES (?1, ?2, ?3, 0, ?4)",
+                    params![
+                        id,
+                        ts,
+                        serde_json::to_string(&buckets).unwrap(),
+                        crate::util::sat_i64(n * (per_beat + 1))
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        let series = ["lookups.q9.call_ms.count".to_string()];
+        let window = Window::parse("1h").unwrap();
+        let chart = super::chart(&c, &series, window, &EdgeSel::All, now, 72 * 3600).unwrap();
+        assert!((total(&chart) - 70.0).abs() < 1e-6, "{}", total(&chart));
     }
 
     /// A chart of a past range counts up to its end: the value covering the end is in a heartbeat
