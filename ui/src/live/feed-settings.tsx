@@ -832,6 +832,16 @@ function isGatesDirty(
   });
 }
 
+function modeDiffersFromDefault(layers: FeedPolicyLayers, key: FeedModeKey): boolean {
+  const inherited = modeSpecValue(layers.inherited.modes?.[key], "replace");
+  return isModeSpecEdited(modeSpecValue(layers.effective.modes?.[key], inherited.mode), inherited, false);
+}
+
+function policyDiffersFromDefault(layers: FeedPolicyLayers, key: RulePolicyKey): boolean {
+  const inherited = layers.inherited.rule_policy?.[key] ?? "keep";
+  return (layers.effective.rule_policy?.[key] ?? inherited) !== inherited;
+}
+
 function isModesDirty(
   layers: FeedPolicyLayers,
   draft: FeedSettingsDraft,
@@ -958,6 +968,7 @@ function FeedModesGroup({
   onClearField: (path: string) => void;
   onUpdateModes: (updater: (prev: FeedSettingsDraft["modes"]) => FeedSettingsDraft["modes"]) => void;
 }>) {
+  if (applicableModes.length === 0) return null;
   const activeModeSummary = applicableModes
     .filter((key) => {
       const inherited = modeSpecValue(layers.inherited.modes?.[key], key === "browser" ? "drop" : "replace");
@@ -1262,7 +1273,16 @@ function FeedSettingsForm({
     () => policyApplicabilityForFeed(activeFormat, layers, draft, validationOptions),
     [activeFormat, layers, draft, validationOptions],
   );
-  const gates = isManual ? MANUAL_GATE_SPECS : GATE_SPECS;
+  // A manual list takes the rules in it as they are written. One that is set to do otherwise shows what is set.
+  const shownModes = isManual
+    ? applicableModes.filter((key) => fieldErrors[`modes.${key}`] || modeDiffersFromDefault(layers, key))
+    : applicableModes;
+  const shownPolicies = isManual
+    ? policyEntries.filter(({ spec }) => fieldErrors[`rule_policy.${spec.key}`] || policyDiffersFromDefault(layers, spec.key))
+    : policyEntries;
+  const gates = isManual
+    ? MANUAL_GATE_SPECS.filter((spec) => fieldErrors[`update_gates.${spec.key}`] || isStoredOverride(layers.stored, "update_gates", spec.key))
+    : GATE_SPECS;
 
   const name = draft.name ?? activeFeed.name ?? "";
   const enabled = draft.enabled ?? activeFeed.enabled !== false;
@@ -1631,7 +1651,7 @@ function FeedSettingsForm({
       </Section>
 
       <FeedRulePolicyGroup
-        policies={policyEntries}
+        policies={shownPolicies}
         isManual={isManual}
         layers={layers}
         draftPolicy={draft.rulePolicy}
@@ -1641,42 +1661,44 @@ function FeedSettingsForm({
         onUpdatePolicy={(updater) => updateDraft((d) => ({ ...d, rulePolicy: updater(d.rulePolicy) }))}
       />
 
-      <SettingsGroup
-        title="Update thresholds"
-        icon={ShieldCheck}
-        summary={thresholdSummary}
-        open={gateErrorPresent ? true : undefined}
-      >
-        {fieldErrors.update_gates && (
-          <Note severity="warning">
-            <p>{fieldErrors.update_gates}</p>
-          </Note>
-        )}
-        {isManual && (
-          <Note>
-            <p>
-              Manual feeds check unreadable lines on save. Download change, confirmation delay, drop, and
-              entry-count limits apply only to provider feeds.
-            </p>
-          </Note>
-        )}
-        {gates.map((spec) => (
-          <GateInputField
-            key={spec.key}
-            id={`${idPrefix}-${spec.key}`}
-            spec={spec}
-            layers={layers}
-            draftValue={draft.gates?.[spec.key]}
-            error={fieldErrors[`update_gates.${spec.key}`]}
-            onChange={(v) => setGateDraft(spec, v)}
-            onReset={() => resetGateField(spec)}
-          />
-        ))}
-      </SettingsGroup>
+      {gates.length > 0 && (
+        <SettingsGroup
+          title="Update thresholds"
+          icon={ShieldCheck}
+          summary={thresholdSummary}
+          open={gateErrorPresent ? true : undefined}
+        >
+          {fieldErrors.update_gates && (
+            <Note severity="warning">
+              <p>{fieldErrors.update_gates}</p>
+            </Note>
+          )}
+          {isManual && (
+            <Note>
+              <p>
+                Manual feeds check unreadable lines on save. Download change, confirmation delay, drop, and
+                entry-count limits apply only to provider feeds.
+              </p>
+            </Note>
+          )}
+          {gates.map((spec) => (
+            <GateInputField
+              key={spec.key}
+              id={`${idPrefix}-${spec.key}`}
+              spec={spec}
+              layers={layers}
+              draftValue={draft.gates?.[spec.key]}
+              error={fieldErrors[`update_gates.${spec.key}`]}
+              onChange={(v) => setGateDraft(spec, v)}
+              onReset={() => resetGateField(spec)}
+            />
+          ))}
+        </SettingsGroup>
+      )}
 
       <FeedModesGroup
         idPrefix={idPrefix}
-        applicableModes={applicableModes}
+        applicableModes={shownModes}
         layers={layers}
         draftModes={draft.modes}
         fieldErrors={fieldErrors}
@@ -1812,7 +1834,11 @@ export function FeedSettingsTab({
     <>
       {resolvedQuery.isPending && (
         <LoadingCards
-          cards={[["General", 4], ["Format options", 5], ["Rule policy", 0], ["Update thresholds", 0], ["Rule handling", 0]]}
+          cards={[
+            ["General", 4],
+            ["Format options", 5],
+            ...(feed.provider ? ([["Rule policy", 0], ["Update thresholds", 0], ["Rule handling", 0]] as const) : []),
+          ]}
         >
           Loading feed settings…
         </LoadingCards>

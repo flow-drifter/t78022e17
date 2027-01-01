@@ -256,10 +256,10 @@ const FEED_COMMON_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "feeds", field: "Enabled", aliases: "feed active status" },
   { page: "feeds", field: "Category", aliases: "feed category security privacy mixed" },
   { page: "feeds", field: "Strict hostnames", aliases: "idna2008 format options" },
-  { page: "feeds", field: "Unreadable lines (%)", aliases: "update thresholds gates parse errors" },
 ];
 
 const FEED_DOWNLOAD_SETTINGS: readonly ResourceSettingSpec[] = [
+  { page: "feeds", field: "Unreadable lines (%)", aliases: "update thresholds gates parse errors" },
   { page: "feeds", field: "Change limit (%)", aliases: "update thresholds gates change ratio" },
   { page: "feeds", field: "Changes always allowed", aliases: "update thresholds gates change allowance" },
   { page: "feeds", field: "Confirmation delay", aliases: "update thresholds gates confirm after" },
@@ -488,9 +488,12 @@ function addResourceSpecs(
 }
 
 function specsForFeed(feed: FeedDef): ResourceSettingSpec[] {
-  const specs: ResourceSettingSpec[] = [...FEED_COMMON_SETTINGS, ...FEED_MODE_SETTINGS.slice(0, 4)];
+  // Nobody edits Picket's own lists.
+  if (feed.picket) return [];
+  const specs: ResourceSettingSpec[] = [...FEED_COMMON_SETTINGS];
   if (formatOptionKeys(feed.format).includes("domains_as")) specs.push(FEED_DOMAIN_MATCHING_SPEC);
-  if (feed.provider) specs.push(...FEED_DOWNLOAD_SETTINGS);
+  if (!feed.provider) return specs;
+  specs.push(...FEED_MODE_SETTINGS.slice(0, 4), ...FEED_DOWNLOAD_SETTINGS);
   for (const [modeKey, spec] of FEED_EXPIRE_SPECS) {
     if (spec && feed.modes?.[modeKey]?.mode === "aggregate") specs.push(spec);
   }

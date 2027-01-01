@@ -125,6 +125,12 @@ it("offers Domain matching for the feeds whose format has it", () => {
   expect(hit?.setting?.targets?.map((t) => t.id)).toEqual(["f-adblock", "f-hosts", "f-plain"]);
 });
 
+it("finds Picket's own lists, but no setting of theirs", () => {
+  const feeds = [{ id: "picket--allow", name: "Names Picket allows", format: "adblock" as const, picket: true }];
+  expect(buildFinderResults("picket allows", { feeds })).toContainEqual(expect.objectContaining({ page: "feeds", id: "picket--allow" }));
+  expect(buildFinderResults("strict hostnames", { feeds }).filter((r) => r.setting)).toEqual([]);
+});
+
 async function openFinder(query: string) {
   fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
   const input = await screen.findByLabelText("Search everywhere");
@@ -650,6 +656,13 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
 
     fireEvent.click(within(popup).getByRole("button", { name: "Back to search" }));
     expect((searchInput as HTMLInputElement).value).toBe("change limit");
+    for (const [query, name] of [["unreadable lines", /Unreadable lines/i], ["browser rules", /^Browser rules/i]] as const) {
+      fireEvent.change(searchInput, { target: { value: query } });
+      fireEvent.click(await within(popup).findByRole("button", { name }));
+      expect(within(popup).queryByText("Manual list")).not.toBeInTheDocument();
+      fireEvent.click(within(popup).getByRole("button", { name: "Back to search" }));
+    }
+    fireEvent.change(searchInput, { target: { value: "change limit" } });
 
     fireEvent.click(await within(popup).findByRole("button", { name: /Change limit \(%\)/i }));
     fireEvent.change(searchInput, { target: { value: "hagezi" } });
