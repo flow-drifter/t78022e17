@@ -16,11 +16,11 @@
 //!   profile that doesn't set the field; `query_log` among them, so release notes call such a
 //!   change out.
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use super::layers::{self, Resolved, with_managed};
-use super::live::{Layer, View};
-use super::model::ProfileDef;
+use super::live::View;
+use super::model::{EntityKind, Model, ProfileDef};
 
 /// A profile's own fields: identity and relationships, never inherited.
 pub const MANAGED: &[&str] = &[
@@ -48,13 +48,7 @@ fn leaf_paths() -> Vec<&'static str> {
 
 /// The code defaults (layer 1): every inheritable field.
 pub fn defaults() -> Value {
-    let mut v = serde_json::to_value(ProfileDef::default()).unwrap_or_else(|_| json!({}));
-    if let Some(o) = v.as_object_mut() {
-        for k in MANAGED {
-            o.remove(*k);
-        }
-    }
-    v
+    split(&layers::body(&ProfileDef::default())).1
 }
 
 /// A body's managed fields and its overrides (everything else).
@@ -91,16 +85,7 @@ pub fn resolve(managed: &Map<String, Value>, stored: &Value) -> Result<(ProfileD
 
 /// A profile's managed fields, as a body carries them.
 pub fn managed_of(p: &ProfileDef) -> Map<String, Value> {
-    let v = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
-    let mut out = Map::new();
-    if let Some(o) = v.as_object() {
-        for k in MANAGED {
-            if let Some(x) = o.get(*k) {
-                out.insert((*k).to_string(), x.clone());
-            }
-        }
-    }
-    out
+    split(&layers::body(p)).0
 }
 
 /// A profile's stored overrides: its intent, else every inheritable field it holds, set here, so
@@ -110,7 +95,7 @@ pub fn stored_of(p: &ProfileDef) -> Value {
     if let Some(s) = &p.stored {
         return s.clone();
     }
-    split(&serde_json::to_value(p).unwrap_or_else(|_| json!({}))).1
+    split(&layers::body(p)).1
 }
 
 /// The profile resolved from its intent with this release's defaults.
@@ -123,37 +108,25 @@ pub fn resolve_definition(p: &ProfileDef) -> Result<ProfileDef, String> {
     Ok(def)
 }
 
+/// The model that holds only `p`, for its own rules.
+fn model(p: &ProfileDef) -> Model {
+    let mut m = Model::default();
+    m.profiles.insert(p.id.clone(), p.clone());
+    m
+}
+
 /// Why a profile runs its last definition `p` rather than what its intent resolves to now: an
 /// intent this release can't read, or behaviour that would be invalid together (a release's new
 /// default beside a field the profile sets); `Ok` with the definition otherwise.
 pub fn running_definition(p: &ProfileDef) -> Result<ProfileDef, String> {
     let def = resolve_definition(p)?;
     if def != *p
-        && let Some(problem) = new_problem(p, &def)
+        && let Some(problem) =
+            super::validate::new_problem(EntityKind::Profile, &p.id, &model(p), &model(&def))
     {
         return Err(format!("its behaviour would be invalid: {problem}"));
     }
     Ok(def)
-}
-
-/// An error the profile's own rules find in `new` and not in `old`.
-fn new_problem(old: &ProfileDef, new: &ProfileDef) -> Option<String> {
-    let errors = |p: &ProfileDef| -> Vec<super::validate::Issue> {
-        let mut m = super::model::Model::default();
-        m.profiles.insert(p.id.clone(), p.clone());
-        // No rule of this model reads the time.
-        super::validate::validate(&m, jiff::Timestamp::UNIX_EPOCH)
-            .into_iter()
-            .filter(|i| {
-                i.severity == super::validate::Severity::Error && i.entity == "profile" && i.id == p.id
-            })
-            .collect()
-    };
-    let before = errors(old);
-    errors(new)
-        .into_iter()
-        .find(|i| !before.iter().any(|b| b.code == i.code && b.field == i.field))
-        .map(|i| i.message)
 }
 
 /// The revision of a profile's stored intent and definition, as one read gives them: what a save
@@ -193,18 +166,7 @@ pub fn view(managed: &Map<String, Value>, stored: &Value) -> View {
         inherited: r.inherited,
         effective,
         provenance: r.provenance,
-        chain: vec![
-            Layer {
-                layer: "defaults".into(),
-                id: None,
-                title: None,
-            },
-            Layer {
-                layer: "profile".into(),
-                id: managed.get("id").and_then(Value::as_str).map(str::to_string),
-                title: None,
-            },
-        ],
+        chain: layers::chain(None, "profile", managed.get("id")),
         preset_problem: None,
         revision: None,
     }
@@ -214,6 +176,7 @@ pub fn view(managed: &Map<String, Value>, stored: &Value) -> View {
 mod tests {
     use super::*;
     use crate::config::layers::Source;
+    use serde_json::json;
 
     fn managed(id: &str) -> Map<String, Value> {
         let mut m = Map::new();

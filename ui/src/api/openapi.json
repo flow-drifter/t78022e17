@@ -11521,17 +11521,17 @@
         "type": "object"
       },
       "Layer": {
-        "description": "One layer of a provider's chain, first to last.",
+        "description": "One layer of an object's chain, first to last.",
         "properties": {
           "id": {
-            "description": "The preset's or the provider's id.",
+            "description": "The preset's or the object's id.",
             "type": [
               "string",
               "null"
             ]
           },
           "layer": {
-            "description": "`defaults` (the release's code defaults), `preset` or `provider` (its own overrides).",
+            "description": "`defaults` (the release's code defaults), `preset` or the object's own overrides (`provider`, `upstream`, `profile`, …).",
             "type": "string"
           },
           "title": {

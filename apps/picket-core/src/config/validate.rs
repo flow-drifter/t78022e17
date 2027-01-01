@@ -614,6 +614,22 @@ pub fn new_errors(before: &[Issue], after: &[Issue]) -> Vec<Issue> {
         .collect()
 }
 
+/// The first error that the rules of one entity find in `new` and not in `old`, two models that hold
+/// only it. An error that only reads differently (another value in its message) isn't new.
+pub(super) fn new_problem(kind: EntityKind, id: &str, old: &Model, new: &Model) -> Option<String> {
+    let errors = |m: &Model| {
+        // No rule of these models reads the time.
+        let mut issues = validate(m, Timestamp::UNIX_EPOCH);
+        issues.retain(|i| i.severity == Severity::Error && i.entity == kind.as_str() && i.id == id);
+        issues
+    };
+    let before = errors(old);
+    errors(new)
+        .into_iter()
+        .find(|i| !before.iter().any(|b| b.code == i.code && b.field == i.field))
+        .map(|i| i.message)
+}
+
 /// Returns true when editing `before` -> `after` widens which names/qtypes a lookup provider asks.
 fn scope_widened(
     before: &picket_api::edge_config::LookupScope,

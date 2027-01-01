@@ -44,7 +44,7 @@ use serde_json::{Map, Value, json};
 use crate::error::CoreResult;
 
 use super::layers::{self, Resolved, with_managed};
-use super::live::{Layer, View};
+use super::live::View;
 use super::model::{
     FeedDef, FeedFormat, FeedProviderDef, FormatOptions, Modes, RulePolicy, Trigger, UpdateGates,
 };
@@ -73,22 +73,6 @@ pub const FEED_MANAGED: &[&str] = &[
 
 /// The objects of a feed replaced whole: each rule type's mode and its `expire_after`.
 pub const FEED_LEAVES: &[&str] = &["modes.dns", "modes.ip", "modes.browser", "modes.suricata"];
-
-fn managed_of(v: Value, keys: &[&str]) -> Map<String, Value> {
-    let mut out = Map::new();
-    if let Some(o) = v.as_object() {
-        for k in keys {
-            if let Some(x) = o.get(*k) {
-                out.insert((*k).to_string(), x.clone());
-            }
-        }
-    }
-    out
-}
-
-fn unknown_field(stored: &Value, known: &Value, leaves: &[(&str, &[&str])], prefix: &str) -> Option<String> {
-    layers::unknown_path(stored, known, leaves, prefix)
-}
 
 // ---------------------------------------------------------------------------------------------
 // Feed providers
@@ -206,10 +190,7 @@ pub fn resolve_provider(
 
 /// A provider's own fields, as a body carries them.
 pub fn managed_of_provider(p: &FeedProviderDef) -> Map<String, Value> {
-    managed_of(
-        serde_json::to_value(p).unwrap_or_else(|_| json!({})),
-        PROVIDER_MANAGED,
-    )
+    split_provider(&layers::body(p)).0
 }
 
 /// A provider's stored overrides: its intent when it has one, else its `config` and `trigger`,
@@ -512,23 +493,6 @@ pub fn provider_view(
         &stored_masked,
         PROVIDER_LEAVES,
     );
-    let mut chain = vec![Layer {
-        layer: "defaults".into(),
-        id: None,
-        title: None,
-    }];
-    if let Some(p) = &preset {
-        chain.push(Layer {
-            layer: "preset".into(),
-            id: Some(p.id.clone()),
-            title: Some(p.title.clone()),
-        });
-    }
-    chain.push(Layer {
-        layer: "provider".into(),
-        id: managed.get("id").and_then(Value::as_str).map(str::to_string),
-        title: None,
-    });
     let managed_masked = masked_provider(&Value::Object(managed.clone()))
         .as_object()
         .cloned()
@@ -545,7 +509,11 @@ pub fn provider_view(
         inherited: r.inherited.clone(),
         effective: masked_provider(&effective),
         provenance: r.provenance,
-        chain,
+        chain: layers::chain(
+            preset.as_ref().map(|p| (&p.id, &p.title)),
+            "provider",
+            managed.get("id"),
+        ),
         preset_problem,
         revision: None,
     }
@@ -611,7 +579,7 @@ pub fn resolve_feed(managed: &Map<String, Value>, stored: &Value) -> Result<(Fee
         return Err("feed: what it sets must be a JSON object".into());
     }
     let leaves: Vec<(&str, &[&str])> = FEED_LEAVES.iter().map(|p| (*p, MODE_KEYS)).collect();
-    if let Some(k) = unknown_field(stored, &feed_known(), &leaves, "") {
+    if let Some(k) = layers::unknown_path(stored, &feed_known(), &leaves, "") {
         return Err(format!("feed: unknown field {k:?}"));
     }
     if let Some(k) = null_where_a_value_is_needed(stored) {
@@ -639,10 +607,7 @@ pub fn resolve_feed(managed: &Map<String, Value>, stored: &Value) -> Result<(Fee
 
 /// A feed's own fields, as a body carries them.
 pub fn managed_of_feed(f: &FeedDef) -> Map<String, Value> {
-    managed_of(
-        serde_json::to_value(f).unwrap_or_else(|_| json!({})),
-        FEED_MANAGED,
-    )
+    split_feed(&layers::body(f)).0
 }
 
 /// A feed's stored overrides: its intent when it has one, else every setting it holds, set here,
@@ -767,18 +732,7 @@ pub fn feed_view(managed: &Map<String, Value>, stored: &Value) -> View {
         inherited: r.inherited.clone(),
         effective,
         provenance: r.provenance,
-        chain: vec![
-            Layer {
-                layer: "defaults".into(),
-                id: None,
-                title: None,
-            },
-            Layer {
-                layer: "feed".into(),
-                id: managed.get("id").and_then(Value::as_str).map(str::to_string),
-                title: None,
-            },
-        ],
+        chain: layers::chain(None, "feed", managed.get("id")),
         preset_problem: None,
         revision: None,
     }

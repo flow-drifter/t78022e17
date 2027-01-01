@@ -22,7 +22,7 @@
 use serde_json::{Map, Value, json};
 
 use super::layers::{self, Resolved, with_managed};
-use super::live::{Layer, View};
+use super::live::View;
 use super::model::{Model, UpstreamDef, UpstreamGroupDef};
 use super::presets;
 
@@ -59,17 +59,11 @@ impl Kind {
 
 /// The code defaults (layer 1).
 pub fn defaults(kind: Kind) -> Value {
-    let mut v = match kind {
-        Kind::Upstream => serde_json::to_value(UpstreamDef::default()),
-        Kind::Group => serde_json::to_value(UpstreamGroupDef::default()),
-    }
-    .unwrap_or_else(|_| json!({}));
-    if let Some(o) = v.as_object_mut() {
-        for k in kind.managed() {
-            o.remove(*k);
-        }
-    }
-    v
+    let all = match kind {
+        Kind::Upstream => layers::body(&UpstreamDef::default()),
+        Kind::Group => layers::body(&UpstreamGroupDef::default()),
+    };
+    split(kind, &all).1
 }
 
 /// The preset an upstream or a group names, built by this release.
@@ -272,34 +266,14 @@ pub fn add_owned(m: &mut Model) {
     }
 }
 
-fn managed_of(kind: Kind, v: &Value) -> Map<String, Value> {
-    let mut out = Map::new();
-    if let Some(o) = v.as_object() {
-        for k in kind.managed() {
-            if !kind.is_read_only(k)
-                && let Some(x) = o.get(*k)
-            {
-                out.insert((*k).to_string(), x.clone());
-            }
-        }
-    }
-    out
-}
-
 /// An upstream's managed fields, as a body carries them.
 pub fn managed_of_upstream(u: &UpstreamDef) -> Map<String, Value> {
-    managed_of(
-        Kind::Upstream,
-        &serde_json::to_value(u).unwrap_or_else(|_| json!({})),
-    )
+    split(Kind::Upstream, &layers::body(u)).0
 }
 
 /// A group's managed fields, as a body carries them.
 pub fn managed_of_group(g: &UpstreamGroupDef) -> Map<String, Value> {
-    managed_of(
-        Kind::Group,
-        &serde_json::to_value(g).unwrap_or_else(|_| json!({})),
-    )
+    split(Kind::Group, &layers::body(g)).0
 }
 
 /// An upstream's stored overrides: its intent, else every inheritable field it holds.
@@ -307,11 +281,7 @@ pub fn stored_of_upstream(u: &UpstreamDef) -> Value {
     if let Some(s) = &u.stored {
         return normalize_upstream_stored(s);
     }
-    split(
-        Kind::Upstream,
-        &serde_json::to_value(u).unwrap_or_else(|_| json!({})),
-    )
-    .1
+    split(Kind::Upstream, &layers::body(u)).1
 }
 
 /// A group's stored overrides: its intent, else every inheritable field it holds (its own
@@ -320,11 +290,7 @@ pub fn stored_of_group(g: &UpstreamGroupDef) -> Value {
     if let Some(s) = &g.stored {
         return s.clone();
     }
-    let mut v = split(
-        Kind::Group,
-        &serde_json::to_value(g).unwrap_or_else(|_| json!({})),
-    )
-    .1;
+    let mut v = split(Kind::Group, &layers::body(g)).1;
     if let Some(o) = v.as_object_mut() {
         let own: Vec<&String> = g.upstreams.iter().filter(|u| !g.members.contains(u)).collect();
         o.insert("upstreams".into(), json!(own));
@@ -427,29 +393,16 @@ pub fn view(kind: Kind, managed: &Map<String, Value>, stored: &Value) -> View {
             o.insert("preset_members".into(), Value::Array(preset_members));
         }
     }
-    let mut chain = vec![Layer {
-        layer: "defaults".into(),
-        id: None,
-        title: None,
-    }];
-    if let Some(p) = &preset {
-        chain.push(Layer {
-            layer: "preset".into(),
-            id: Some(p.id.clone()),
-            title: Some(p.title.clone()),
-        });
-    }
-    chain.push(Layer {
-        layer: kind.label().into(),
-        id: managed.get("id").and_then(Value::as_str).map(str::to_string),
-        title: None,
-    });
     View {
         stored: with_managed(&stored, managed),
         inherited: r.inherited,
         effective,
         provenance: r.provenance,
-        chain,
+        chain: layers::chain(
+            preset.as_ref().map(|p| (&p.id, &p.title)),
+            kind.label(),
+            managed.get("id"),
+        ),
         preset_problem,
         revision: None,
     }

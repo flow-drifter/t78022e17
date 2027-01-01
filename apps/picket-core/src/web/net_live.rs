@@ -26,6 +26,7 @@ use crate::config::unreadable;
 use crate::metrics::query::UpstreamWindowTotals;
 use crate::state::SharedState;
 use crate::web::error::{ApiError, ApiJson, ApiPath, ApiQuery, ApiResult};
+use crate::web::live_defaults::{check_draft, saved};
 use crate::web::openapi::{Components, Op, Routes};
 
 async fn upstream_presets() -> Json<Vec<UpstreamPresetInfo>> {
@@ -45,12 +46,13 @@ async fn upstream_resolved(
         .upstreams
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such upstream"))?;
-    unreadable::check(u.stored.as_ref(), "upstream")?;
-    let mut v = net_live::view(
-        Kind::Upstream,
-        &net_live::managed_of_upstream(u),
-        &net_live::stored_of_upstream(u),
-    );
+    let mut v = saved(EntityKind::Upstream, u.stored.as_ref(), None, || {
+        net_live::view(
+            Kind::Upstream,
+            &net_live::managed_of_upstream(u),
+            &net_live::stored_of_upstream(u),
+        )
+    })?;
     // A preset that no longer builds, or an intent this release can't resolve, leaves the last
     // definition running: `effective` shows it.
     if v.preset_problem.is_some() || net_live::resolve_upstream_definition(u).is_err() {
@@ -73,12 +75,13 @@ async fn group_resolved(State(s): State<SharedState>, ApiPath(id): ApiPath<Strin
         .upstream_groups
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such upstream group"))?;
-    unreadable::check(g.stored.as_ref(), "upstream group")?;
-    let mut v = net_live::view(
-        Kind::Group,
-        &net_live::managed_of_group(g),
-        &net_live::stored_of_group(g),
-    );
+    let mut v = saved(EntityKind::UpstreamGroup, g.stored.as_ref(), None, || {
+        net_live::view(
+            Kind::Group,
+            &net_live::managed_of_group(g),
+            &net_live::stored_of_group(g),
+        )
+    })?;
     // A preset that no longer builds, or an intent this release can't resolve, leaves the last
     // definition running: `effective` shows it, with the members it keeps serving.
     if v.preset_problem.is_some() || net_live::resolve_group_definition(g).is_err() {
@@ -92,23 +95,14 @@ async fn group_resolved(State(s): State<SharedState>, ApiPath(id): ApiPath<Strin
     Ok(Json(v))
 }
 
-fn draft(body: &Value, what: &str) -> ApiResult<()> {
-    if !body.is_object() || body.to_string().len() > 64 * 1024 {
-        return Err(ApiError::unprocessable(format!(
-            "an {what} draft is a JSON object of at most 64 KiB"
-        )));
-    }
-    Ok(())
-}
-
 async fn upstream_draft(ApiJson(body): ApiJson<Value>) -> ApiResult<Json<View>> {
-    draft(&body, "upstream")?;
+    check_draft(&body, "an upstream", 64)?;
     let (managed, stored) = net_live::split(Kind::Upstream, &body);
     Ok(Json(net_live::view(Kind::Upstream, &managed, &stored)))
 }
 
 async fn group_draft(ApiJson(body): ApiJson<Value>) -> ApiResult<Json<View>> {
-    draft(&body, "upstream group")?;
+    check_draft(&body, "an upstream group", 64)?;
     let (managed, stored) = net_live::split(Kind::Group, &body);
     Ok(Json(net_live::view(Kind::Group, &managed, &stored)))
 }

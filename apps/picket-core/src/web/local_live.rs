@@ -16,6 +16,7 @@ use crate::config::live::View;
 use crate::config::{EntityKind, edge_live, layers, profile_live, unreadable};
 use crate::state::SharedState;
 use crate::web::error::{ApiError, ApiJson, ApiPath, ApiResult};
+use crate::web::live_defaults::{check_draft, saved};
 use crate::web::openapi::{Components, Op, Routes};
 
 async fn profile_resolved(
@@ -27,14 +28,15 @@ async fn profile_resolved(
         .profiles
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such profile"))?;
-    unreadable::check(p.stored.as_ref(), "profile")?;
-    let mut v = profile_live::view(&profile_live::managed_of(p), &profile_live::stored_of(p));
+    let revision = profile_live::revision(p);
+    let mut v = saved(EntityKind::Profile, p.stored.as_ref(), Some(revision), || {
+        profile_live::view(&profile_live::managed_of(p), &profile_live::stored_of(p))
+    })?;
     // An intent this release can't resolve leaves the last definition running: `effective`
     // shows it.
     if profile_live::running_definition(p).is_err() {
         v.effective = serde_json::to_value(p).unwrap_or_default();
     }
-    v.revision = Some(layers::revision_hex(profile_live::revision(p)));
     Ok(Json(v))
 }
 
@@ -44,36 +46,28 @@ async fn edge_resolved(State(s): State<SharedState>, ApiPath(id): ApiPath<String
         .edges
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such edge"))?;
-    unreadable::check(e.stored.as_ref(), "edge")?;
-    let mut v = edge_live::view(&edge_live::managed_of(e), &edge_live::stored_of(e));
+    let revision = edge_live::revision(e);
+    let mut v = saved(EntityKind::Edge, e.stored.as_ref(), Some(revision), || {
+        edge_live::view(&edge_live::managed_of(e), &edge_live::stored_of(e))
+    })?;
     if edge_live::running_definition(e).is_err() {
         v.effective = serde_json::to_value(e).unwrap_or_default();
     }
-    v.revision = Some(layers::revision_hex(edge_live::revision(e)));
     Ok(Json(v))
 }
 
-fn draft(body: &Value, what: &str) -> ApiResult<()> {
-    if !body.is_object() || body.to_string().len() > 64 * 1024 {
-        return Err(ApiError::unprocessable(format!(
-            "a {what} draft is a JSON object of at most 64 KiB"
-        )));
-    }
-    Ok(())
-}
-
 async fn profile_draft(ApiJson(body): ApiJson<Value>) -> ApiResult<Json<View>> {
-    draft(&body, "profile")?;
+    check_draft(&body, "a profile", 64)?;
     let (managed, stored) = profile_live::split(&body);
     Ok(Json(profile_live::view(&managed, &stored)))
 }
 
 async fn edge_draft(State(s): State<SharedState>, ApiJson(body): ApiJson<Value>) -> ApiResult<Json<View>> {
-    draft(&body, "edge")?;
+    check_draft(&body, "an edge", 64)?;
     let (mut managed, stored) = edge_live::split(&body);
     // The log retention is core's, as the renderer sends it (`edges::render`).
     let retention = crate::edges::render::log_retention_h(&s.config.settings());
-    crate::config::layers::put(
+    layers::put(
         &mut managed,
         "logging.retention_h",
         Some(serde_json::json!(retention)),
