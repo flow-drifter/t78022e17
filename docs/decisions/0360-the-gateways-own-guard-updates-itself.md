@@ -51,7 +51,12 @@ address, the guard's own check, a probe as another user that gets out (in monito
 probe as Picket that doesn't, and SNAT rules in UniFi without the exemption for Picket. After the boot it also
 counts if the guard didn't start at the first try, or if its unit doesn't make UniFi's networks wait: without a
 judge they would come up before its rules.
-A missing Internet connection is no fault, and so a TCP connection of Picket's that only times out is none.
+A missing Internet connection is no fault, and so a TCP connection of Picket's that only times out is none. But
+a boot in which no probe had a result isn't a good one either: nobody has seen that the rules work. The trial
+then stays open, with the way back. The guard's check, which runs every ten minutes, starts the judge as soon as it
+passes with a result of its own probes, or finds a leak. The judge tests the traffic and ends the trial. If the gateway
+restarts before that, the boot is judged like the first. A further restart during that boot takes the new guard back
+too, but the edge may offer it again. An open trial holds nothing up: a further update replaces the guard on trial.
 
 **Going back is the proven guard's own `install`**, which writes its units and its entries in the ledger. If it
 can't read `egress.json` or the ledger any more, but can read their copies from before the update, those come

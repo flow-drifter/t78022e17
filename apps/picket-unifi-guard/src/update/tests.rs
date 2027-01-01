@@ -61,7 +61,7 @@ struct Sim {
     rules: RefCell<Option<Guard>>,
     active: RefCell<BTreeSet<String>>,
     lan: Cell<bool>,
-    internet: Cell<bool>,
+    internet: Cell<Tested>,
     /// The judge runs, and the networks wait for it.
     booting: Cell<bool>,
     judge_started: Cell<bool>,
@@ -111,7 +111,7 @@ impl Sim {
             rules: RefCell::new(None),
             active: RefCell::default(),
             lan: Cell::new(true),
-            internet: Cell::new(true),
+            internet: Cell::new(Tested::Fully),
             booting: Cell::new(false),
             judge_started: Cell::new(false),
             busy: Cell::new(0),
@@ -348,6 +348,18 @@ impl Sim {
         Ok(())
     }
 
+    /// The guard's check, which goes on with a trial if its probes have a result.
+    fn self_test(&self) {
+        self.judge_started.set(false);
+        let has_result = self.internet.get() != Tested::Nothing;
+        if has_result {
+            self_test_has_result(self, &self.paths).unwrap();
+        }
+        if self.judge_started.get() || !has_result {
+            self.run_judge();
+        }
+    }
+
     /// Runs `work` until the power fails, and says whether it did.
     fn cut(&self, steps: u32, work: impl FnOnce()) -> bool {
         self.cut_in.set(Some(steps));
@@ -530,7 +542,7 @@ impl Host for Sim {
         Ok(self.lan.get())
     }
 
-    fn traffic_faults(&self, _cfg: &GuardConfig) -> Result<(BTreeSet<String>, bool)> {
+    fn traffic_faults(&self, _cfg: &GuardConfig) -> Result<(BTreeSet<String>, Tested)> {
         self.step();
         let rules = self.rules.borrow();
         let faults = rules
@@ -573,6 +585,189 @@ fn a_good_guard_stays_after_one_good_boot() {
         sim.assert_runs("1.0.4");
         assert!(!sim.called("restart udapi-server.service"));
     }
+}
+
+/// A trial whose boot was good, but without an Internet connection.
+fn untested(guard: &Guard) -> Sim {
+    let sim = Sim::new(&old());
+    sim.internet.set(Tested::Nothing);
+    sim.update(guard).unwrap();
+    sim.reboot();
+    sim.assert_installed("1.0.4");
+    assert_eq!(sim.state(), Some(State::Trial));
+    assert_eq!(sim.paths.trial().unwrap().unwrap().phase, Phase::Untested);
+    sim
+}
+
+/// Without an Internet connection nobody can see whether the rules work. So the way back stays until somebody can.
+#[test]
+fn a_boot_without_internet_does_not_end_the_trial() {
+    // The guard's check has no result, so it doesn't call the judge. Called all the same, that changes nothing.
+    let sim = untested(&new());
+    for _ in 0..2 {
+        sim.self_test();
+        assert_eq!(sim.paths.trial().unwrap().unwrap().phase, Phase::Untested);
+        assert!(there(&sim.paths.proven()));
+        sim.reboot();
+    }
+    sim.internet.set(Tested::Fully);
+    sim.self_test();
+    sim.assert_runs("1.0.4");
+    assert_eq!(sim.state(), Some(State::Ok));
+
+    // Or the next restart comes first.
+    let sim = untested(&new());
+    sim.internet.set(Tested::Fully);
+    sim.reboot();
+    sim.assert_runs("1.0.4");
+    assert_eq!(sim.state(), Some(State::Ok));
+
+    // Somebody switched it off meanwhile.
+    let sim = untested(&new());
+    sim.internet.set(Tested::Fully);
+    sim.switch_off();
+    sim.self_test();
+    assert!(!there(&sim.paths.dir.join(DIR)) && !sim.wants(GUARD_UNIT).is_symlink());
+    assert_eq!(sim.installed().version, "1.0.3");
+}
+
+#[test]
+fn a_leak_that_shows_once_the_internet_is_back_ends_the_trial() {
+    for steps in 0.. {
+        let sim = untested(&new());
+        sim.internet.set(Tested::Fully);
+        sim.rules.borrow_mut().as_mut().unwrap().traffic = Some("nobody isn't blocked".to_string());
+        let cut = sim.cut(steps, || sim.self_test());
+        if cut {
+            // At the boot the rules are good, unless the judge was going back already.
+            sim.reboot();
+            let version = sim.installed().version;
+            sim.assert_runs(&version);
+            continue;
+        }
+        sim.assert_runs("1.0.3");
+        let outcome = sim.paths.outcome().unwrap().unwrap();
+        assert_eq!(outcome.state, State::Failed);
+        assert!(outcome.reason.unwrap().contains("nobody isn't blocked"));
+        break;
+    }
+}
+
+/// Another trial waits for the restart, or for its judge, which runs.
+#[test]
+fn a_self_test_goes_on_only_with_a_trial_that_waits_for_it() {
+    let sim = Sim::new(&old());
+    sim.self_test();
+    sim.update(&new()).unwrap();
+    let trial = fs::read(sim.paths.update("trial.json")).unwrap();
+    sim.self_test();
+    assert!(!sim.judge_started.get());
+    assert_eq!(fs::read(sim.paths.update("trial.json")).unwrap(), trial);
+
+    // A further update is being prepared.
+    let sim = untested(&new());
+    sim.internet.set(Tested::Fully);
+    let preparing = fs::File::open(&sim.paths.dir).unwrap();
+    preparing.try_lock().unwrap();
+    sim.self_test();
+    assert!(!sim.judge_started.get());
+    drop(preparing);
+    sim.self_test();
+    sim.assert_runs("1.0.4");
+}
+
+/// A further update that changes nothing leaves the trial as it was, and its own result stays.
+#[test]
+fn a_further_update_that_fails_early_leaves_the_trial_to_the_self_test() {
+    let sim = untested(&new());
+    sim.stuck.set(true);
+    sim.update(&version("1.0.5")).unwrap();
+    sim.stuck.set(false);
+    sim.assert_installed("1.0.4");
+    let trial = sim.paths.trial().unwrap().unwrap();
+    assert_eq!((trial.version.as_str(), trial.phase), ("1.0.4", Phase::Untested));
+
+    let refuses = Guard {
+        refuses: Some("enforce".to_string()),
+        ..version("1.0.5")
+    };
+    sim.update(&refuses).unwrap_err();
+    sim.internet.set(Tested::Fully);
+    sim.self_test();
+    sim.assert_runs("1.0.4");
+    let outcome = sim.paths.outcome().unwrap().unwrap();
+    assert_eq!(
+        (outcome.version.as_str(), outcome.state),
+        ("1.0.5", State::Failed)
+    );
+
+    // One that hasn't been through a boot still needs it.
+    let sim = Sim::new(&old());
+    sim.update(&new()).unwrap();
+    sim.stuck.set(true);
+    sim.update(&version("1.0.5")).unwrap();
+    assert_eq!(sim.paths.trial().unwrap().unwrap().phase, Phase::Restart);
+}
+
+/// Such as one for IPv6 on a gateway that has only IPv4. Otherwise its trials would never end.
+#[test]
+fn a_probe_that_never_has_a_result_does_not_keep_the_trial_open() {
+    let sim = Sim::new(&old());
+    sim.internet.set(Tested::Partly);
+    sim.update(&new()).unwrap();
+    sim.reboot();
+    sim.assert_runs("1.0.4");
+    assert_eq!(sim.state(), Some(State::Ok));
+
+    let sim = untested(&new());
+    sim.internet.set(Tested::Partly);
+    sim.self_test();
+    sim.assert_runs("1.0.4");
+}
+
+/// As somebody does to get the Internet connection back. The guard came through a boot already, so the edge may offer
+/// it again.
+#[test]
+fn restarts_in_a_row_during_an_outage_are_not_held_against_the_new_guard() {
+    let sim = (0..)
+        .map(|steps| {
+            let sim = untested(&new());
+            assert!(sim.cut(steps, || sim.reboot()));
+            sim
+        })
+        .find(|sim| sim.active.borrow().contains(GUARD_UNIT))
+        .unwrap();
+    sim.reboot();
+    sim.assert_runs("1.0.3");
+    assert_eq!(sim.state(), Some(State::Interrupted));
+}
+
+/// What fails without the Internet too ends the trial all the same.
+#[test]
+fn a_bad_boot_without_internet_ends_the_trial() {
+    let sim = Sim::new(&old());
+    sim.internet.set(Tested::Nothing);
+    sim.update(&Guard {
+        apply_fails_at_boot: true,
+        ..new()
+    })
+    .unwrap();
+    sim.reboot();
+    sim.assert_runs("1.0.3");
+    assert_eq!(sim.state(), Some(State::Failed));
+}
+
+#[test]
+fn a_trial_without_a_result_does_not_hold_up_a_further_update() {
+    let sim = untested(&new());
+    sim.internet.set(Tested::Fully);
+    sim.update(&version("1.0.5")).unwrap();
+    sim.assert_installed("1.0.5");
+    let proven: Guard = serde_json::from_slice(&fs::read(sim.paths.proven()).unwrap()).unwrap();
+    assert_eq!(proven.version, "1.0.3");
+    sim.reboot();
+    sim.assert_runs("1.0.5");
+    assert_eq!(sim.state(), Some(State::Ok));
 }
 
 #[test]
@@ -620,7 +815,9 @@ fn a_bad_guard_is_replaced_at_once() {
         });
         let ledger = serde_json::to_vec(&StateLedger::new(ManagedOwner::Guard)).unwrap();
         fs::write(state_path_for(&sim.paths.config), ledger).unwrap();
-        sim.internet.set(!guard.breaks_ledger);
+        if guard.breaks_ledger {
+            sim.internet.set(Tested::Nothing);
+        }
         let start = sim.uptime();
         sim.update(&guard).unwrap();
         sim.assert_runs("1.0.3");

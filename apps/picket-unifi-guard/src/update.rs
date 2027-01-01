@@ -5,7 +5,8 @@
 //! itself. The judge installs the new guard and compares what is wrong then with what was wrong
 //! before ([`wait_until_good`]). Some faults show only at a boot (#2357), so the trial stays open until the
 //! next one: the judge starts first, loads the proven guard's rules, and lets the new guard start. If
-//! that boot isn't shown to be good, the judge goes back, at the latest before the next boot's network.
+//! that boot isn't shown to be good, the judge goes back, at the latest before the next boot's network. If only the
+//! traffic couldn't be tested then, as without an Internet connection, the trial stays open until it can be.
 //!
 //! The rules stay in the kernel all along: they are only ever replaced, by the `apply` of one of the two
 //! guards. Going back is the proven guard's own `install`, which writes its units and its entries in the
@@ -34,7 +35,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::boots;
-use crate::check::traffic_faults;
+use crate::check::{Tested, traffic_faults};
 use crate::command::system_command;
 use crate::config::{GuardConfig, Role, load_config};
 use crate::csp::{atomic_write_0644, atomic_write_bytes_0644, atomic_write_bytes_with_mode};
@@ -84,8 +85,8 @@ pub trait Host {
     fn uptime(&self) -> Duration;
     fn pause(&self, time: Duration);
     fn lan_has_address(&self, cfg: &GuardConfig) -> Result<bool>;
-    /// What is wrong with the traffic, and whether every probe had a result ([`traffic_faults`]).
-    fn traffic_faults(&self, cfg: &GuardConfig) -> Result<(BTreeSet<String>, bool)>;
+    /// What is wrong with the traffic, and how much of it could be tested ([`traffic_faults`]).
+    fn traffic_faults(&self, cfg: &GuardConfig) -> Result<(BTreeSet<String>, Tested)>;
     /// Lets systemd start what waits for the judge: at boot the guard, and then the networks.
     fn ready(&self);
 }
@@ -102,6 +103,9 @@ enum Phase {
     Restart,
     /// It is in that boot.
     Booted,
+    /// That boot was good, but no probe had a result. The guard's check starts the judge once one has
+    /// ([`self_test_has_result`]). Otherwise the next boot is judged like the first.
+    Untested,
     GoingBack,
 }
 
@@ -119,6 +123,9 @@ struct Trial {
     before: Option<BTreeSet<String>>,
     /// What is wrong with the new guard. Without it, a trial that ends was only cut off.
     reason: Option<String>,
+    /// The installed guard came through a boot, in which only the traffic couldn't be tested.
+    #[serde(default)]
+    booted_once: bool,
 }
 
 impl Trial {
@@ -126,7 +133,7 @@ impl Trial {
     fn is_overtaken(&self, installed: &str) -> bool {
         match self.phase {
             Phase::Prepared => installed != self.replaces,
-            Phase::Restart | Phase::Booted => installed != self.sha256,
+            Phase::Restart | Phase::Booted | Phase::Untested => installed != self.sha256,
             Phase::Switching | Phase::GoingBack => false,
         }
     }
@@ -372,9 +379,7 @@ pub fn prepare(host: &dyn Host, paths: &Paths, from: &Path) -> Result<bool> {
     }
     let before = match &open {
         // The guard installed now is itself on trial, so the way back stays the one before it.
-        Some(trial) if matches!(trial.phase, Phase::Prepared | Phase::Restart | Phase::Booted) => {
-            trial.before.clone()
-        }
+        Some(trial) if !matches!(trial.phase, Phase::Switching | Phase::GoingBack) => trial.before.clone(),
         Some(_) => bail!("the last update hasn't ended; start {UPDATE_UNIT} to finish it"),
         None => {
             let dir = paths.dir.join(DIR);
@@ -393,6 +398,7 @@ pub fn prepare(host: &dyn Host, paths: &Paths, from: &Path) -> Result<bool> {
             None
         }
     };
+    let booted_once = open.is_some_and(|trial| trial.booted_once);
     copy(from, &paths.candidate(), 0o755)?;
     paths.save(&Trial {
         version: new.clone(),
@@ -402,6 +408,7 @@ pub fn prepare(host: &dyn Host, paths: &Paths, from: &Path) -> Result<bool> {
         boot_id: host.boot_id()?,
         before,
         reason: None,
+        booted_once,
     })?;
     let unit = render_unit_update(&paths.dir, &paths.config, &paths.judge())?;
     atomic_write_0644(&paths.systemd.join(UPDATE_UNIT), &unit)?;
@@ -456,6 +463,7 @@ pub fn judge(host: &dyn Host, paths: &Paths) -> Result<()> {
             boot_id: String::new(),
             before: None,
             reason: Some(format!("{err:#}")),
+            booted_once: false,
         },
     };
     // Somebody lifted the guard. That stays.
@@ -498,7 +506,11 @@ pub fn judge(host: &dyn Host, paths: &Paths) -> Result<()> {
             host.ready();
             return Ok(());
         }
-        Phase::Restart => {
+        Phase::Untested if !rebooted => {
+            host.ready();
+            return settle(host, paths, trial);
+        }
+        Phase::Restart | Phase::Untested => {
             trial.phase = Phase::Booted;
             trial.boot_id = boot_id;
             // Unless that is on the disk, a bad boot would be tried for ever.
@@ -515,7 +527,9 @@ pub fn judge(host: &dyn Host, paths: &Paths) -> Result<()> {
             return prove(host, paths, trial);
         }
         // It came up once already, and then it hung, or was cut off. Trying that again takes somebody
-        // who is there: the next version, or `update` by hand.
+        // who is there: the next version, or `update` by hand. Unless it came through a boot before: then somebody
+        // may be restarting the gateway to get its Internet connection back.
+        Phase::Booted if trial.booted_once => {}
         Phase::Booted => {
             trial
                 .reason
@@ -647,9 +661,14 @@ fn switch(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
         // The installed one is still on trial itself.
         trial.version = version(host, &paths.installed())?;
         trial.sha256.clone_from(&trial.replaces);
-        trial.phase = Phase::Restart;
+        trial.phase = if trial.booted_once {
+            Phase::Untested
+        } else {
+            Phase::Restart
+        };
         return paths.save(&trial);
     }
+    trial.booted_once = false;
     // The new guard would make one.
     warn("cannot restore the ledger", restore_ledger(paths, false));
     let before = trial.before.clone().unwrap_or_default();
@@ -657,7 +676,8 @@ fn switch(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
         .and_then(|()| new_traffic_faults(host, paths, &before))
         .map(|_| start_rest(host));
     match started.and_then(|()| wait_until_good(host, paths, &mut trial)) {
-        Ok(()) => {
+        // Tested or not: the next boot decides.
+        Ok(_) => {
             systemctl(host, &["start", CHECK_TIMER])?;
             if !paths.enabled() {
                 return stay_off(host, paths, trial);
@@ -683,21 +703,72 @@ fn prove(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
     let good = watch_boot(host, paths, &trial)
         .and_then(|()| wait_until_good(host, paths, &mut trial))
         // Only then is it clear how often systemd had to start it.
-        .and_then(|()| started_in_time(host));
+        .and_then(|tested| started_in_time(host).map(|()| tested));
     match good {
-        Ok(()) if !paths.enabled() => stay_off(host, paths, trial),
-        Ok(()) => {
+        Ok(_) if !paths.enabled() => stay_off(host, paths, trial),
+        Ok(Tested::Nothing) => {
+            trial.phase = Phase::Untested;
+            trial.booted_once = true;
+            trial.reason = None;
+            paths.save(&trial)?;
+            let why = "or for the first self-test with a result, as there was none after the last restart";
             warn(
-                "the edge won't know",
-                paths.report(&trial.version, State::Ok, None),
+                "nobody will know why",
+                report_boot(paths, &trial, State::Trial, Some(why.to_string())),
             );
-            end(host, paths)
+            Ok(())
         }
+        Ok(_) => accept(host, paths, &trial),
         Err(err) => {
             trial.reason = Some(format!("after a restart: {err:#}"));
             go_back(host, paths, trial)
         }
     }
+}
+
+/// Tests the traffic that couldn't be tested after the boot. All else was good then, and what is wrong with it now
+/// may have another cause.
+fn settle(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
+    let known = trial.before.clone().unwrap_or_default();
+    match lasting_traffic_faults(host, paths, &known) {
+        Ok(_) if !paths.enabled() => stay_off(host, paths, trial),
+        Ok(Tested::Nothing) => Ok(()),
+        Ok(_) => accept(host, paths, &trial),
+        Err(err) => {
+            trial.reason = Some(format!("once the traffic could be tested: {err:#}"));
+            go_back(host, paths, trial)
+        }
+    }
+}
+
+fn accept(host: &dyn Host, paths: &Paths, trial: &Trial) -> Result<()> {
+    warn("the edge won't know", report_boot(paths, trial, State::Ok, None));
+    end(host, paths)
+}
+
+/// Unless a later version failed meanwhile, before it was installed. The edge would offer that one again.
+fn report_boot(paths: &Paths, trial: &Trial, state: State, reason: Option<String>) -> Result<()> {
+    let last = paths.outcome()?;
+    if last.is_some_and(|last| compare_versions(&last.version, &trial.version) == Some(Ordering::Greater)) {
+        return Ok(());
+    }
+    paths.report(&trial.version, state, reason)
+}
+
+/// For the guard's check, once its probes had a result: starts the judge if a trial waits for that. The judge may
+/// be of an earlier version than this, so its file is read for nothing else.
+pub fn self_test_has_result(host: &dyn Host, paths: &Paths) -> Result<()> {
+    // The judge may delete what a further update is just preparing. That one's own trial comes then.
+    let one_at_a_time = fs::File::open(&paths.dir)?;
+    if one_at_a_time.try_lock().is_err() {
+        return Ok(());
+    }
+    let trial: Option<Json> = read_json(&paths.update("trial.json"))?;
+    if trial.is_some_and(|trial| trial.get("phase").is_some_and(|phase| phase == "untested")) {
+        // This returns once the judge runs. It doesn't wait for the end: the judge stops the check if it goes back.
+        systemctl(host, &["start", UPDATE_UNIT])?;
+    }
+    Ok(())
 }
 
 /// Tests the traffic until the gateway has booted.
@@ -993,20 +1064,20 @@ fn join(faults: &BTreeSet<String>) -> String {
     faults.iter().map(String::as_str).collect::<Vec<_>>().join("; ")
 }
 
-/// Waits until nothing is wrong that wasn't before the update.
-fn wait_until_good(host: &dyn Host, paths: &Paths, trial: &mut Trial) -> Result<()> {
+/// Waits until nothing is wrong that wasn't before the update. Says how much of the traffic could be tested then.
+fn wait_until_good(host: &dyn Host, paths: &Paths, trial: &mut Trial) -> Result<Tested> {
     let start = host.uptime();
     let before = trial.before.clone().unwrap_or_default();
     let mut last = BTreeSet::new();
     loop {
         // That comes from the rules, so no wait makes it better, and meanwhile the gateway's traffic gets
         // out, or nobody has DNS.
-        let conclusive = lasting_traffic_faults(host, paths, &before)?;
+        let tested = lasting_traffic_faults(host, paths, &before)?;
         let new = &faults(host, paths, Some(&before)) - &before;
         let late = host.uptime().saturating_sub(start) >= SETTLE;
         // Without a route to the Internet the probes have no result. That is no fault, but worth a wait.
-        if new.is_empty() && (conclusive || late) {
-            return Ok(());
+        if new.is_empty() && (tested == Tested::Fully || late) {
+            return Ok(tested);
         }
         if late {
             bail!("{}", join(&new));
@@ -1023,31 +1094,31 @@ fn wait_until_good(host: &dyn Host, paths: &Paths, trial: &mut Trial) -> Result<
     }
 }
 
-/// Fails if something is wrong with the traffic that isn't `known`. Says whether the probes had a result.
-fn new_traffic_faults(host: &dyn Host, paths: &Paths, known: &BTreeSet<String>) -> Result<bool> {
-    let (faults, conclusive) = traffic(host, paths);
+/// Fails if something is wrong with the traffic that isn't `known`. Says how much of it could be tested.
+fn new_traffic_faults(host: &dyn Host, paths: &Paths, known: &BTreeSet<String>) -> Result<Tested> {
+    let (faults, tested) = traffic(host, paths);
     let new = &faults - known;
     if !new.is_empty() {
         bail!("{}", join(&new));
     }
-    Ok(conclusive)
+    Ok(tested)
 }
 
 /// The same, but it looks again before it fails.
-fn lasting_traffic_faults(host: &dyn Host, paths: &Paths, known: &BTreeSet<String>) -> Result<bool> {
+fn lasting_traffic_faults(host: &dyn Host, paths: &Paths, known: &BTreeSet<String>) -> Result<Tested> {
     new_traffic_faults(host, paths, known).or_else(|_| {
         host.pause(REPAIR);
         new_traffic_faults(host, paths, known)
     })
 }
 
-/// What is wrong with the traffic, and whether the probes had a result.
-fn traffic(host: &dyn Host, paths: &Paths) -> (BTreeSet<String>, bool) {
+/// What is wrong with the traffic, and how much of it could be tested.
+fn traffic(host: &dyn Host, paths: &Paths) -> (BTreeSet<String>, Tested) {
     load_config(&paths.config)
         .and_then(|cfg| host.traffic_faults(&cfg))
         .unwrap_or_else(|err| {
             eprintln!("WARNING: cannot test the traffic: {err:#}");
-            (BTreeSet::new(), false)
+            (BTreeSet::new(), Tested::Nothing)
         })
 }
 
@@ -1113,7 +1184,7 @@ impl Host for Gateway {
         boots::lan_has_address(&cfg.lan_interfaces)
     }
 
-    fn traffic_faults(&self, cfg: &GuardConfig) -> Result<(BTreeSet<String>, bool)> {
+    fn traffic_faults(&self, cfg: &GuardConfig) -> Result<(BTreeSet<String>, Tested)> {
         traffic_faults(cfg)
     }
 

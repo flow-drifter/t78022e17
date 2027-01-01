@@ -223,4 +223,6 @@ at or above the floor:
 - the guard's unit is ordered before UniFi's `udapi-server.service`;
 - the names of the chains. A guard that renames one must take the old one out itself, after its own is loaded.
 
-`guard-update/trial.json` belongs to the judge alone and may change.
+`guard-update/trial.json` belongs to the judge alone and may change, but for one value: while its `phase` is
+`untested`, the `check` of the guard on trial starts `picket-unifi-guard-update.service` once it passes with a result
+of its self-test, or finds a leak.

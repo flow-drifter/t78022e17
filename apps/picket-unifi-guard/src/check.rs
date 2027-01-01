@@ -16,9 +16,9 @@ use serde::{Deserialize, Serialize};
 use crate::boots;
 use crate::command::{SystemCommand, deadline, ensure_time_for_unifi, system_command};
 use crate::config::{
-    DEFAULT_INSTALL_DIR, DEFAULT_PUBLIC_STATUS_FILE, DEFAULT_STATUS_FILE, GuardConfig, HealthReportConfig,
-    Mode, ProbeTarget, Proto, ResolvedUids, Role, iface_pattern_matches, load_config, lookup_system_user,
-    resolve_uids, validate_picket_ui_url,
+    DEFAULT_INSTALL_DIR, DEFAULT_PUBLIC_STATUS_FILE, DEFAULT_STATUS_FILE, DEFAULT_SYSTEMD_DIR, GuardConfig,
+    HealthReportConfig, Mode, ProbeTarget, Proto, ResolvedUids, Role, iface_pattern_matches, load_config,
+    lookup_system_user, resolve_uids, validate_picket_ui_url,
 };
 use crate::csp::atomic_write_bytes_0644;
 use crate::files::{
@@ -38,6 +38,7 @@ use crate::unifi::{
     HttpUnifiClient, ProvisionOptions, UnifiTransport, backstop_wan_count, ensure_ledger_controller_matches,
     gateway_group_problem, provision_unifi, read_api_key, scan_untracked_unifi_resources,
 };
+use crate::update::{Gateway, Paths, self_test_has_result};
 
 pub const HEALTH_STATUS_VERSION: u32 = 1;
 pub const HEALTH_CHECK_NAME: &str = "picket-unifi-guard";
@@ -2323,22 +2324,32 @@ fn check_routes(cfg: &GuardConfig, v4: Result<DefaultRoutes>, v6: Result<Default
     }
 }
 
+/// How much the probes could test, which takes a route to the Internet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tested {
+    /// No probe whose traffic the guard blocks had a result.
+    Nothing,
+    /// One had, but not all. A gateway may have no route for one of the addresses at any time.
+    Partly,
+    Fully,
+}
+
 fn has_result(outcome: &ProbeOutcome) -> bool {
     matches!(outcome, ProbeOutcome::BlockedLocal(_) | ProbeOutcome::Leaked(_))
 }
 
 /// What is wrong with the gateway's traffic, whichever rules are loaded, in words that name no detail
-/// that changes. And whether every probe had a result, which takes a route to the Internet.
+/// that changes. And how much of it could be tested.
 ///
 /// Unlike [`run_check`] it also tries as Picket, whose traffic must pass, and it finds a guard that
 /// blocks in monitor mode.
-pub fn traffic_faults(cfg: &GuardConfig) -> Result<(BTreeSet<String>, bool)> {
+pub fn traffic_faults(cfg: &GuardConfig) -> Result<(BTreeSet<String>, Tested)> {
     let uids = resolve_uids(cfg)?;
     let user = |name: &str| lookup_system_user(name)?.with_context(|| format!("no user {name:?}"));
     let picket = lookup_system_user(&cfg.picket.user)?.unwrap_or((uids.picket_uid, uids.picket_uid));
     let v6 = read_default_routes(true)?.any();
     let mut faults = BTreeSet::new();
-    let mut conclusive = true;
+    let (mut any, mut all) = (false, true);
     for (name, (uid, gid), may_pass) in [
         (
             &cfg.check.probe_user,
@@ -2348,12 +2359,18 @@ pub fn traffic_faults(cfg: &GuardConfig) -> Result<(BTreeSet<String>, bool)> {
         (&cfg.picket.user, picket, true),
     ] {
         let (targets, outcomes) = run_probe_suite(cfg, name, uid, gid, v6);
-        conclusive &= judge_probes(cfg, name, may_pass, targets.iter().zip(&outcomes), &mut faults);
+        any |= *name == cfg.check.probe_user && outcomes.iter().any(has_result);
+        all &= judge_probes(cfg, name, may_pass, targets.iter().zip(&outcomes), &mut faults);
     }
     if picket_is_cut_off(cfg.backstop.blackhole_ipv4, Some(uids.picket_uid)) {
         faults.insert("the SNAT rules in UniFi catch Picket's traffic too".to_string());
     }
-    Ok((faults, conclusive))
+    let tested = match (any, all) {
+        (false, _) => Tested::Nothing,
+        (true, false) => Tested::Partly,
+        (true, true) => Tested::Fully,
+    };
+    Ok((faults, tested))
 }
 
 /// Adds what is wrong with the probes as the user `name`, whose traffic passes if it `may_pass`. Whether every probe
@@ -2632,6 +2649,13 @@ pub fn run_check(
         &warnings,
         Some(probes),
     );
+    // What else fails may come from the update, but shows only with a connection. The next boot judges that.
+    if (leaked || (failures.is_empty() && outcomes.iter().any(has_result)))
+        && let Err(err) = Paths::new(config_path, Path::new(DEFAULT_SYSTEMD_DIR))
+            .and_then(|paths| self_test_has_result(&Gateway, &paths))
+    {
+        eprintln!("WARNING: cannot go on with the trial of an update: {err:#}");
+    }
     // Only now, so that a slow DNS server doesn't hold up the report.
     if cfg.mode == Mode::Enforce && unifi_changes_wait() {
         println!(
