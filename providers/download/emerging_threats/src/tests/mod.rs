@@ -660,3 +660,130 @@ async fn a_stalled_version_ends_when_the_check_is_cancelled() {
         "{out:?}"
     );
 }
+
+/// A 304 counts only from the redirect target that gave the validators, for the version and, where the server
+/// has none, for the archive. The same target stays one cheap 304.
+#[tokio::test]
+async fn validators_belong_to_the_final_redirect_target() {
+    for with_version in [true, false] {
+        let target = Arc::new(Mutex::new("a"));
+        let srv = TestServer::start(&[HOST], {
+            let target = target.clone();
+            move |s| {
+                let now = *target.lock().unwrap();
+                if let Some(file) = s.path.strip_prefix("/open/suricata-8.0.7/") {
+                    return Reply::status(302).header("location", &format!("/{now}/{file}"));
+                }
+                let (dir, file) = s.path.trim_start_matches('/').split_once('/').unwrap();
+                let rule = format!("alert dns any any -> any any (msg:\"{dir}\"; sid:1;)\n");
+                let (archive, md5) = archive_with(&[(b"rules/x.rules", rule.as_bytes())]);
+                let body = match file {
+                    "version.txt" if !with_version => return Reply::status(404),
+                    "version.txt" => format!("{dir}1\n").into_bytes(),
+                    "emerging.rules.tar.gz" => archive,
+                    _ => return Reply::ok(md5),
+                };
+                if s.header("if-modified-since").is_some() {
+                    return Reply::status(304);
+                }
+                Reply::ok(body).header("last-modified", "Fri, 18 Dec 2026 22:14:35 GMT")
+            }
+        })
+        .await;
+        let now: Timestamp = "2026-12-19T08:00:00Z".parse().unwrap();
+        let dir = Staging::new();
+        let c = ctx(srv.client(), dir.path(), now, None);
+        let mut feeds = [FileCheck {
+            file: "rules/x.rules".into(),
+            last: None,
+        }];
+        let mut state = None;
+        for to in ["a", "b"] {
+            *target.lock().unwrap() = to;
+            let out = Module
+                .check(&c, &json!({}), state.as_ref(), &feeds, &[])
+                .await
+                .unwrap();
+            let Ok(CheckOutcome::Changed { file, .. }) = &out.files[0].1 else {
+                panic!("{to}, version {with_version}: {:?}", out.files);
+            };
+            let text = std::fs::read_to_string(file.path()).unwrap();
+            assert!(text.contains(&format!("msg:\"{to}\"")), "{text}");
+            feeds[0].last = Some(last_of(out.files[0].1.as_ref().unwrap()));
+            srv.clear();
+            let same = Module
+                .check(&c, &json!({}), Some(&out.state), &feeds, &[])
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    same.files[0].1,
+                    Ok(CheckOutcome::Unchanged {
+                        method: "conditional",
+                        ..
+                    })
+                ),
+                "{to}, version {with_version}: {:?}",
+                same.files
+            );
+            assert_eq!(srv.seen().len(), if with_version { 2 } else { 4 });
+            state = Some(same.state);
+        }
+        // State from before the target was kept: the version file is read once more, and keeps it.
+        if with_version {
+            let mut old = state.unwrap();
+            old.as_object_mut().unwrap().remove("version_target").unwrap();
+            srv.clear();
+            let out = Module
+                .check(&c, &json!({}), Some(&old), &feeds, &[])
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    out.files[0].1,
+                    Ok(CheckOutcome::Unchanged {
+                        method: "version",
+                        ..
+                    })
+                ),
+                "{:?}",
+                out.files
+            );
+            assert!(out.state["version_target"].is_string());
+            assert!(srv.seen().iter().all(|s| s.path.ends_with("version.txt")));
+        }
+    }
+}
+
+/// A 304 that nothing was asked with confirms nothing.
+#[tokio::test]
+async fn a_304_without_a_validator_confirms_nothing() {
+    let served = std::sync::atomic::AtomicBool::new(false);
+    let (archive, md5) = archive_with(&[(b"rules/x.rules", b"alert dns any any -> any any (sid:1;)\n")]);
+    let srv = TestServer::start(&[HOST], move |s| {
+        if s.path.ends_with(".md5") {
+            return Reply::ok(md5.clone());
+        }
+        if s.path.ends_with(".gz") {
+            return Reply::ok(archive.clone());
+        }
+        if served.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Reply::status(304);
+        }
+        Reply::ok("1\n")
+    })
+    .await;
+    let now: Timestamp = "2026-12-19T08:00:00Z".parse().unwrap();
+    let dir = Staging::new();
+    let c = ctx(srv.client(), dir.path(), now, None);
+    let mut feeds = [FileCheck {
+        file: "rules/x.rules".into(),
+        last: None,
+    }];
+    let first = Module.check(&c, &json!({}), None, &feeds, &[]).await.unwrap();
+    feeds[0].last = Some(last_of(first.files[0].1.as_ref().unwrap()));
+    let second = Module
+        .check(&c, &json!({}), Some(&first.state), &feeds, &[])
+        .await;
+    assert!(second.is_err());
+}

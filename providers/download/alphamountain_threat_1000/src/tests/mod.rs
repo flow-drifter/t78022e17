@@ -133,3 +133,106 @@ async fn a_retry_after_pauses_the_provider() {
         Module.pause_scope(&json!({"url": "https://mirror.example/list.csv"}))
     );
 }
+
+/// A 304 counts only from the redirect target that gave the validators: another file's says nothing about
+/// this list. The same target stays one cheap 304.
+#[tokio::test]
+async fn validators_belong_to_the_final_redirect_target() {
+    let target = std::sync::Arc::new(std::sync::Mutex::new("/a.csv"));
+    let srv = TestServer::start(&[HOST], {
+        let target = target.clone();
+        move |s: &Seen| {
+            if s.path == "/entry.csv" {
+                return Reply::status(302).header("location", *target.lock().unwrap());
+            }
+            if s.header("if-modified-since").is_some() {
+                return Reply::status(304);
+            }
+            let name = s.path.trim_matches('/').replace(".csv", "");
+            Reply::ok(format!("hostname,risk_score,more_info\n{name}.example,9.0,x\n"))
+                .header("last-modified", "Fri, 20 Nov 2026 06:00:00 GMT")
+        }
+    })
+    .await;
+    let d = Staging::new();
+    let ctx = Ctx::new(srv.client(), "am", d.path(), 1 << 20, Default::default());
+    let cfg = json!({"url": format!("https://{HOST}/entry.csv")});
+    let mut last = None;
+    for (to, name) in [("/a.csv", "a.example"), ("/b.csv", "b.example")] {
+        *target.lock().unwrap() = to;
+        let out = check1(&ctx, &cfg, last.as_ref()).await.unwrap();
+        let CheckOutcome::Changed {
+            file,
+            version,
+            state,
+            updated_at,
+            ..
+        } = out
+        else {
+            panic!("{to}: {out:?}");
+        };
+        assert!(
+            std::fs::read_to_string(file.path()).unwrap().contains(name),
+            "{to}"
+        );
+        last = Some(LastRun {
+            updated_at,
+            version,
+            state,
+        });
+        srv.clear();
+        let same = check1(&ctx, &cfg, last.as_ref()).await.unwrap();
+        assert!(
+            matches!(
+                same,
+                CheckOutcome::Unchanged {
+                    method: "conditional",
+                    ..
+                }
+            ),
+            "{to}: {same:?}"
+        );
+        assert_eq!(srv.seen().len(), 2, "the redirect and its 304");
+    }
+    // State from before the target was kept: one plain download of the same list, which keeps it.
+    let mut old = last.unwrap();
+    old.state.as_object_mut().unwrap().remove("target_hash").unwrap();
+    let out = check1(&ctx, &cfg, Some(&old)).await.unwrap();
+    let CheckOutcome::Unchanged {
+        state: Some(state), ..
+    } = out
+    else {
+        panic!("{out:?}");
+    };
+    assert!(state["target_hash"].is_string(), "{state}");
+}
+
+/// A 304 that nothing was asked with confirms nothing: a list without validators is always read whole.
+#[tokio::test]
+async fn a_304_without_a_validator_confirms_nothing() {
+    let served = std::sync::atomic::AtomicBool::new(false);
+    let srv = TestServer::start(&[HOST], move |_: &Seen| {
+        if served.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Reply::status(304);
+        }
+        Reply::ok("hostname,risk_score,more_info\na.example,9.0,x\n")
+    })
+    .await;
+    let d = Staging::new();
+    let ctx = Ctx::new(srv.client(), "am", d.path(), 1 << 20, Default::default());
+    let CheckOutcome::Changed {
+        version,
+        state,
+        updated_at,
+        ..
+    } = check1(&ctx, &json!({}), None).await.unwrap()
+    else {
+        panic!("a first list");
+    };
+    let last = LastRun {
+        updated_at,
+        version,
+        state,
+    };
+    check1(&ctx, &json!({}), Some(&last)).await.unwrap_err();
+}
