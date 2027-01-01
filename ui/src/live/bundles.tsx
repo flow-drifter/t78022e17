@@ -798,8 +798,8 @@ function useBundleDraft({ bundle, bundles, feedsQuery, formats, copy, go }: Read
 
   function patchDraft(update: (prev: BundleSettingsDraft) => BundleSettingsDraft) {
     setSaveError("");
-    setDraft((prev) =>
-      update(
+    setDraft((prev) => {
+      const next = update(
         prev ?? {
           base: bundle,
           rememberedMembers: Object.fromEntries(
@@ -808,8 +808,12 @@ function useBundleDraft({ bundle, bundles, feedsQuery, formats, copy, go }: Read
               .map((m) => [m.feed, { ...m }]),
           ),
         },
-      ),
-    );
+      );
+      // Feeds that were changed back are no draft, so that the tabs show the bundle as it is now again.
+      const { base: from, feeds: members, rememberedMembers: _, ...typed } = next;
+      const others = Object.keys(typed).length > 0;
+      return others || conflict || !sameBundleFeeds(members ?? from.feeds ?? [], from.feeds ?? []) ? next : null;
+    });
   }
 
   function toggleMember(feedId: string) {

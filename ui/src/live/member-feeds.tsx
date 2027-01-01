@@ -142,7 +142,8 @@ function AddFeed({ row: { name, picket, saved }, onAdd }: Readonly<{ row: Row; o
 
 /**
  * The feeds of a bundle, and below them those that it can take. One search finds both. It all edits
- * the bundle's draft, so a feed that is changed, added or removed stays in its place until the save or the next click on a heading.
+ * the bundle's draft, so a feed that is changed, added or removed stays in its place until the save, the next click on a heading or
+ * the undo of the last change.
  */
 export function MemberFeeds({ saved, current, picket, compatible, purpose, formats, edits, go, hidden }: Readonly<{
   saved: readonly BundleFeed[];
