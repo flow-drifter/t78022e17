@@ -38,6 +38,8 @@ import {
   LiveDeleteSection,
   LiveReferences,
   liveCountText,
+  useEntityConflictReload,
+  type ReloadEntity,
 } from "./references";
 import { mapWriteError, type WriteFeedback } from "./write-feedback";
 
@@ -240,6 +242,7 @@ function ForwardZoneForm({
   copy,
   duplicateProblem,
   onDuplicate,
+  onReload,
   onSaved,
   onCancel,
 }: Readonly<{
@@ -248,6 +251,7 @@ function ForwardZoneForm({
   copy?: { source: ForwardZoneDef; zones: readonly ForwardZoneDef[] };
   duplicateProblem?: string;
   onDuplicate?: () => void;
+  onReload?: ReloadEntity;
   onSaved?: (id: string) => void;
   onCancel: () => void;
 }>) {
@@ -266,6 +270,7 @@ function ForwardZoneForm({
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState("");
   const [staleEntity, setStaleEntity] = useState<StaleEntity<ForwardZoneDef> | null>(null);
+  const conflictReload = useEntityConflictReload(onReload, () => resetForm(), staleEntity);
   const [groupCreateReq, setGroupCreateReq] = useState<Dependency | null>(null);
 
   // A copy is for another domain, so that is left to enter.
@@ -396,14 +401,14 @@ function ForwardZoneForm({
     }
   }
 
-  const resetForm = () => {
+  function resetForm() {
     setEdits(null);
     setEditBase(undefined);
     setFieldErrors({});
     setSaveError("");
     setStaleEntity(null);
     setGroupCreateReq(null);
-  };
+  }
 
   return (
     <>
@@ -413,7 +418,7 @@ function ForwardZoneForm({
         error={saveError}
         submit={isNew ? "Create forward zone" : "Apply Changes"}
         cancel={isNew ? onCancel : resetForm}
-        saving={saveZone.isPending}
+        saving={saveZone.isPending || conflictReload.reloading}
         apply={() => applySave(false)}
         footerNote={
           staleEntity && (
@@ -421,7 +426,9 @@ function ForwardZoneForm({
               title="Forward zone changed elsewhere"
               message={staleEntity.message}
               busy={saveZone.isPending}
-              onReload={resetForm}
+              reloading={conflictReload.reloading}
+              reloadError={conflictReload.reloadError}
+              onReload={conflictReload.reload}
               onOverwrite={() => void applySave(true).catch((err: unknown) => setSaveError(errorMessage(err)))}
             />
           )
@@ -662,6 +669,7 @@ export function LiveForwardZoneInspector({
                 <ForwardZoneForm
                   key={id}
                   existing={zone}
+                  onReload={() => zonesQuery.refetch()}
                   duplicateProblem={duplicateProblem}
                   onDuplicate={() => setTab("Duplicate")}
                   onCancel={dismiss}

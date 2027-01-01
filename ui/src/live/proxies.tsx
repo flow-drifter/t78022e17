@@ -51,6 +51,8 @@ import {
   buildSecretOptions,
   buildStoreOptions,
   liveCountText,
+  useEntityConflictReload,
+  type ReloadEntity,
 } from "./references";
 import { mapWriteError, type WriteFeedback } from "./write-feedback";
 
@@ -675,6 +677,7 @@ export function ProxyForm({
   coreRequired = false,
   edgesRequired = false,
   isActive,
+  onReload,
   onSaved,
   onCancel,
 }: Readonly<{
@@ -686,6 +689,7 @@ export function ProxyForm({
   coreRequired?: boolean;
   edgesRequired?: boolean;
   isActive?: () => boolean;
+  onReload?: ReloadEntity;
   onSaved?: (id: string) => void;
   onCancel: () => void;
 }>) {
@@ -708,6 +712,7 @@ export function ProxyForm({
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState("");
   const [staleEntity, setStaleEntity] = useState<StaleEntity<ProxyDef> | null>(null);
+  const conflictReload = useEntityConflictReload(onReload, () => resetForm(), staleEntity);
 
   const draft = editState?.draft ?? savedDraft;
   const baseProxy = editState?.base ?? existing;
@@ -828,12 +833,12 @@ export function ProxyForm({
     }
   }
 
-  const resetForm = () => {
+  function resetForm() {
     setEditState(null);
     setFieldErrors({});
     setSaveError("");
     setStaleEntity(null);
-  };
+  }
 
   const fields = (
     <>
@@ -975,7 +980,7 @@ export function ProxyForm({
         errorTitle={isNew ? "Could not create proxy" : undefined}
         submit={isNew ? "Create proxy" : "Apply Changes"}
         cancel={isNew ? onCancel : resetForm}
-        saving={saveProxy.isPending}
+        saving={saveProxy.isPending || conflictReload.reloading}
         apply={() => applySave(false)}
         footerNote={
           staleEntity && (
@@ -983,7 +988,9 @@ export function ProxyForm({
               title="Proxy changed elsewhere"
               message={staleEntity.message}
               busy={saveProxy.isPending}
-              onReload={resetForm}
+              reloading={conflictReload.reloading}
+              reloadError={conflictReload.reloadError}
+              onReload={conflictReload.reload}
               onOverwrite={() => void applySave(true)}
             />
           )
@@ -1181,6 +1188,7 @@ export function LiveProxyInspector({
                 <ProxyForm
                   key={proxy.id}
                   existing={proxy}
+                  onReload={() => proxiesQuery.refetch()}
                   duplicateProblem={duplicateProblem}
                   onDuplicate={() => setTab("Duplicate")}
                   onCancel={dismiss}

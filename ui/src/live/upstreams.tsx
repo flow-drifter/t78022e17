@@ -100,6 +100,8 @@ import {
   LiveDeleteSection,
   LiveReferences,
   buildStoreOptions,
+  useEntityConflictReload,
+  type ReloadEntity,
 } from "./references";
 import { mapWriteError } from "./write-feedback";
 
@@ -913,7 +915,7 @@ function UpstreamSettingsForm({
   trustStores: TrustStoreDef[];
   duplicateProblem: string | undefined;
   onDuplicate: () => void;
-  onReload: () => void;
+  onReload: ReloadEntity;
 }>) {
   const { notify } = useLiveSession();
   const saveUpstream = useSaveEntity("upstreams");
@@ -931,6 +933,7 @@ function UpstreamSettingsForm({
   const [previewError, setPreviewError] = useState("");
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const { saveError, setSaveError, staleEntity, setStaleEntity, clearSaveNotices } = useSaveNotices();
+  const conflictReload = useEntityConflictReload(onReload, () => resetForm(), staleEntity);
   const operators = useMemo(() => knownOperators(upstreams), [upstreams]);
   const draft = draftOverride ?? initialDraft;
   const preview = previewOverride ?? asRecord(resolved.effective);
@@ -1096,7 +1099,7 @@ function UpstreamSettingsForm({
       dirty={dirty}
       error={saveError}
       cancel={resetForm}
-      saving={saveUpstream.isPending}
+      saving={saveUpstream.isPending || conflictReload.reloading}
       apply={() => applySave(false)}
       footerNote={
         staleEntity && (
@@ -1104,10 +1107,9 @@ function UpstreamSettingsForm({
             title="Upstream changed elsewhere"
             message={staleEntity.message}
             busy={saveUpstream.isPending}
-            onReload={() => {
-              resetForm();
-              onReload();
-            }}
+            reloading={conflictReload.reloading}
+            reloadError={conflictReload.reloadError}
+            onReload={conflictReload.reload}
             onOverwrite={() => void applySave(true).catch((err: unknown) => setSaveError(errorMessage(err)))}
           />
         )
@@ -1590,7 +1592,7 @@ export function LiveUpstreamInspector({
           trustStores={trustStoresQuery.data ?? []}
           duplicateProblem={duplicateProblem}
           onDuplicate={() => setTab("Duplicate")}
-          onReload={() => void resolvedQuery.refetch()}
+          onReload={() => resolvedQuery.refetch()}
         />
       );
     } else if (resolvedQuery.error) {
@@ -2310,7 +2312,7 @@ function GroupSettingsForm({
   maxMembers?: number;
   duplicateProblem: string | undefined;
   onDuplicate: () => void;
-  onReload: () => void;
+  onReload: ReloadEntity;
 }>) {
   const { notify } = useLiveSession();
   const saveGroup = useSaveEntity("upstream-groups");
@@ -2328,6 +2330,7 @@ function GroupSettingsForm({
   const [previewError, setPreviewError] = useState("");
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const { saveError, setSaveError, staleEntity, setStaleEntity, clearSaveNotices } = useSaveNotices();
+  const conflictReload = useEntityConflictReload(onReload, () => resetForm(), staleEntity);
   const standaloneUpstreams = useMemo(() => upstreams.filter((u) => !u.owner), [upstreams]);
   const draft = draftOverride ?? initialDraft;
   const effective = effectiveOverride ?? groupFallback(resolved);
@@ -2524,7 +2527,7 @@ function GroupSettingsForm({
       dirty={dirty}
       error={saveError}
       cancel={resetForm}
-      saving={saveGroup.isPending}
+      saving={saveGroup.isPending || conflictReload.reloading}
       apply={() => applySave(false)}
       footerNote={
         staleEntity && (
@@ -2532,10 +2535,9 @@ function GroupSettingsForm({
             title="Upstream group changed elsewhere"
             message={staleEntity.message}
             busy={saveGroup.isPending}
-            onReload={() => {
-              resetForm();
-              onReload();
-            }}
+            reloading={conflictReload.reloading}
+            reloadError={conflictReload.reloadError}
+            onReload={conflictReload.reload}
             onOverwrite={() => void applySave(true).catch((err: unknown) => setSaveError(errorMessage(err)))}
           />
         )
@@ -3160,7 +3162,7 @@ export function LiveUpstreamGroupInspector({
           maxMembers={consumerReqs.maxMembers}
           duplicateProblem={duplicateProblem}
           onDuplicate={() => setTab("Duplicate")}
-          onReload={() => void resolvedQuery.refetch()}
+          onReload={() => resolvedQuery.refetch()}
         />
       );
     } else if (resolvedQuery.error) {

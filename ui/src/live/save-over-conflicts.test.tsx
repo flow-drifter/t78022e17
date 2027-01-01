@@ -1,19 +1,26 @@
 // "Save mine over it" after a conflict: only the fields edited in the form replace what was saved elsewhere.
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import type { ProxyDef, TrustStoreDef } from "@/api/types";
+import type { ForwardZoneDef, ProxyDef, SqsQueueDef, TrustStoreDef } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
-import { mockApi, type Call } from "@/test/mock-api";
+import { mockApi, reply, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
 
 const LIST = { items: [], next_cursor: null };
 
-/** Core holding one entity of `kind`; `saved` is what it has now. */
-function serve<T extends { id: string }>(kind: "proxies" | "trust-stores", first: T) {
-  const core = { saved: first, puts: 0 };
+/** Core holding one entity of `kind`; `saved` is what it has now, and `down` fails the list's reads. */
+function serve<T extends { id: string }>(kind: string, first: T) {
+  const core = { saved: first, puts: 0, down: false };
+  const list = () => (core.down ? reply(500, { error: { code: "internal", message: "the list is away" } }) : { items: [core.saved], next_cursor: null });
   mockApi([
-    { method: "GET", path: `/${kind}`, pure: true, body: () => ({ items: [core.saved], next_cursor: null }) },
+    { method: "GET", path: `/${kind}`, pure: true, body: list },
     { method: "GET", path: `/${kind}/${first.id}`, pure: true, body: () => core.saved },
+    {
+      method: "GET",
+      path: `/${kind}/${first.id}/resolved`,
+      pure: true,
+      body: () => (core.down ? list() : { stored: core.saved, effective: core.saved, inherited: {}, provenance: {}, chain: [], revision: JSON.stringify(core.saved) }),
+    },
     {
       method: "PUT",
       path: `/${kind}/${first.id}`,
@@ -25,7 +32,13 @@ function serve<T extends { id: string }>(kind: "proxies" | "trust-stores", first
     },
     { method: "GET", path: "/references", pure: true, body: { used_by: [], uses: [] } },
     { method: "GET", path: "/edges", pure: true, body: LIST },
-    ...["/alerts", "/secrets", ...["/proxies", "/trust-stores"].filter((p) => p !== `/${kind}`)].map((path) => ({
+    { method: "GET", path: /^\/sqs-queues\/[^/]+\/status$/, pure: true, body: reply(404, { error: { code: "not_found", message: "no status" } }) },
+    { method: "GET", path: "/upstreams", pure: true, body: () => ({ items: [UPSTREAM], next_cursor: null }) },
+    { method: "GET", path: /\/health$/, pure: true, body: { paths: [], members: [] } },
+    { method: "GET", path: /presets$|^\/lookup-modules$/, pure: true, body: [] },
+    { method: "GET", path: "/upstream-groups", pure: true, body: { items: [{ id: "router", name: "Router", upstreams: ["quad9-1"] }], next_cursor: null } },
+    { method: "GET", path: "/secrets", pure: true, body: { items: [{ id: "aws_secret", name: "aws_secret", display_name: "AWS", set: true }], next_cursor: null } },
+    ...["/alerts", "/feed-providers", "/sqs-queue-status", "/bundles", "/feeds", "/plugins", "/forward-zones", "/lookup-providers", "/profiles", ...["/proxies", "/trust-stores"].filter((p) => p !== `/${kind}`)].map((path) => ({
       method: "GET" as const,
       path,
       pure: true,
@@ -87,5 +100,60 @@ describe("Save mine over it (#2138)", () => {
     const core = serve("trust-stores", store);
     await renameThenSaveOver("/trust-stores/lan-ca/settings", core, { mozilla_roots: false }, "Trust store changed elsewhere");
     expect(core.saved).toEqual({ ...store, mozilla_roots: false, name: "Renamed here" });
+  });
+});
+
+const ZONE: ForwardZoneDef = { id: "lan", zone: "lan.example", group: "router", fallback: "none" };
+const QUEUE: SqsQueueDef = {
+  id: "events", name: "Events", queue_url: "https://sqs.eu-west-1.amazonaws.com/123456789012/events",
+  access_key_id: "AKIAIOSFODNN7EXAMPLE", secret_access_key: "${secret:aws_secret}",
+};
+const UPSTREAM = { id: "quad9-1", name: "Quad9", protocol: "dot", ip: "9.9.9.9", port: 853, tls_host: "dns.quad9.net", operator: "quad9" };
+const GROUP = { id: "resolvers", name: "Resolvers", upstreams: ["quad9-1"] };
+
+describe("Reload after a conflict", () => {
+  it.each([
+    ["Proxy", "proxies", "/proxies/egress/settings", "Name", PROXY, "name"],
+    ["SQS queue", "sqs-queues", "/sqs-queues/events/settings", "Name", QUEUE, "name"],
+    ["Forward zone", "forward-zones", "/forward-zones/lan/settings", "DNS zone", ZONE, "zone"],
+  ] as const)("says for a %s when its values couldn't be read again, and keeps the edit", async (title, kind, path, label, saved, field) => {
+    const core = serve<{ id: string }>(kind, saved as { id: string });
+    window.history.replaceState(null, "", path);
+    render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
+    fireEvent.change(await screen.findByLabelText(label), { target: { value: "here.example" } });
+    core.saved = { ...core.saved, [field]: "elsewhere.example" };
+    core.down = true;
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText(title + " changed elsewhere")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    expect(await screen.findByText(/Could not reload: the list is away/)).toBeInTheDocument();
+    expect(screen.getByLabelText(label)).toHaveValue("here.example");
+    core.down = false;
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    await waitFor(() => expect(screen.getByLabelText(label)).toHaveValue("elsewhere.example"));
+    expect(screen.queryByText(title + " changed elsewhere")).toBeNull();
+    expect(core.puts).toBe(0);
+  });
+
+  it.each([
+    ["Upstream", "upstreams", "/upstreams/quad9-1/settings", UPSTREAM],
+    ["Upstream group", "upstream-groups", "/upstream-groups/resolvers/settings", GROUP],
+  ])("keeps the edit of a %s until its settings were read again", async (title, kind, path, saved) => {
+    const core = serve<{ id: string; name: string }>(kind, saved);
+    window.history.replaceState(null, "", path);
+    render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
+    fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Named here" } });
+    core.saved = { ...core.saved, name: "Named elsewhere" };
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText(title + " changed elsewhere")).toBeInTheDocument();
+    core.down = true;
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    expect(await screen.findByText(/Could not reload: the list is away/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Name")).toHaveValue("Named here");
+    core.down = false;
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    await waitFor(() => expect(screen.getByLabelText("Name")).toHaveValue("Named elsewhere"));
+    expect(screen.queryByText(title + " changed elsewhere")).toBeNull();
+    expect(core.puts).toBe(0);
   });
 });

@@ -46,6 +46,8 @@ import {
   coreProxyUnavailableReason,
   liveCountText,
   secretPresence,
+  useEntityConflictReload,
+  type ReloadEntity,
 } from "./references";
 import { mapWriteError } from "./write-feedback";
 
@@ -418,11 +420,13 @@ const EMPTY_QUEUE_EDIT: QueueEditState = { edits: null, editBase: undefined };
 export function QueueForm({
   existing,
   isActive,
+  onReload,
   onSaved,
   onCancel,
 }: Readonly<{
   existing?: SqsQueueDef;
   isActive?: () => boolean;
+  onReload?: ReloadEntity;
   onSaved: (id: string) => void;
   onCancel: () => void;
 }>) {
@@ -440,6 +444,7 @@ export function QueueForm({
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState("");
   const [staleEntity, setStaleEntity] = useState<StaleEntity<SqsQueueDef> | null>(null);
+  const conflictReload = useEntityConflictReload(onReload, () => resetForm(), staleEntity);
 
   const { edits, editBase } = editState;
   const draft = edits ?? savedDraft;
@@ -541,12 +546,12 @@ export function QueueForm({
     }
   }
 
-  const resetForm = () => {
+  function resetForm() {
     setEditState(EMPTY_QUEUE_EDIT);
     setFieldErrors({});
     setSaveError("");
     setStaleEntity(null);
-  };
+  }
 
   const fields = (
     <>
@@ -642,7 +647,7 @@ export function QueueForm({
       <InlineEdit
         dirty={isNew || dirty}
         unsaved={dirty}
-        saving={saveQueue.isPending}
+        saving={saveQueue.isPending || conflictReload.reloading}
         error={saveError}
         noValidate
         errorTitle={isNew ? "Could not create SQS queue" : undefined}
@@ -655,7 +660,9 @@ export function QueueForm({
               title="SQS queue changed elsewhere"
               message={staleEntity.message}
               busy={saveQueue.isPending}
-              onReload={resetForm}
+              reloading={conflictReload.reloading}
+              reloadError={conflictReload.reloadError}
+              onReload={conflictReload.reload}
               onOverwrite={() => void applySave(true)}
             />
           )
@@ -1010,6 +1017,7 @@ export function LiveQueueInspector({
                 <QueueForm
                   key={queue.id}
                   existing={queue}
+                  onReload={() => queuesQuery.refetch()}
                   onSaved={() => undefined}
                   onCancel={dismiss}
                 />

@@ -279,12 +279,12 @@ describe("a lookup provider of a plugin", () => {
 describe("two people who save the same lookup provider", () => {
   /** Core with the provider: `meanwhile` runs once, between the console's read and its save. */
   function setUpCore(meanwhile: (core: { stored: Provider; revision: string }) => void) {
-    const core = { stored: { ...PROVIDER, after_answer_timeout_ms: 5000 } as Provider, revision: "r1" };
+    const core = { stored: { ...PROVIDER, after_answer_timeout_ms: 5000 } as Provider, revision: "r1", down: false };
     let first = true;
     const revisions: (string | null)[] = [];
     const sent = setUp({
       routes: [
-        { path: "/lookup-providers/rep/resolved", body: () => ({ ...core, effective: { ...DEFAULTS, ...core.stored }, inherited: DEFAULTS, provenance: {}, chain: [] }) },
+        { path: "/lookup-providers/rep/resolved", body: () => core.down ? reply(500, { error: { code: "internal", message: "no settings" } }) : ({ ...core, effective: { ...DEFAULTS, ...core.stored }, inherited: DEFAULTS, provenance: {}, chain: [] }) },
         {
           path: "/lookup-providers/rep",
           method: "PUT",
@@ -311,6 +311,12 @@ describe("two people who save the same lookup provider", () => {
     expect(await screen.findByText("Lookup provider changed elsewhere")).toBeInTheDocument();
     expect(revisions).toEqual(["r1"]);
     expect(core.stored).toMatchObject({ name: "Reputation", after_answer_timeout_ms: 7000 });
+    // The edit stays while the settings can't be read again.
+    core.down = true;
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    expect(await screen.findByText("Could not reload: no settings")).toBeInTheDocument();
+    expect(screen.getByLabelText("Name")).toHaveValue("Mine");
+    core.down = false;
     fireEvent.click(screen.getByRole("button", { name: "Save mine over it" }));
     await waitFor(() => expect(core.stored).toMatchObject({ name: "Mine", after_answer_timeout_ms: 7000 }));
     expect(revisions).toEqual(["r1", "r2"]);
