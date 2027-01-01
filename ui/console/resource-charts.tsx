@@ -159,11 +159,13 @@ function MetricChart({
 }>) {
   const { label, inText, unit } = RESOURCE_META[metric];
   const latest = samples.findLast((sample) => sample.total !== null);
+  // As its limit beside it is given.
+  const reading = (total: number) => (metric === "memory" && total >= 1024 ? formatBytes(total * MIB) : fmt(total) + unit);
   return (
     <div className="edge-metric">
       <div className="section-title">
         <strong>{label}</strong>
-        {latest?.total != null && <strong>{timestamp(latest.time, fmt(latest.total) + unit)}</strong>}
+        {latest?.total != null && <strong>{timestamp(latest.time, reading(latest.total))}</strong>}
       </div>
       {detail && <small className="muted">{detail}</small>}
       {latest ? (

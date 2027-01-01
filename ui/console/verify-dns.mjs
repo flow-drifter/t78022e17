@@ -198,7 +198,11 @@ try {
   await core.locator("summary").click();
   const filter = core.getByRole("group", { name: "Filter resource usage" });
   const values = async () => core.locator(".edge-metric .section-title time").evaluateAll((labels) =>
-    labels.map((label) => Number.parseFloat(label.textContent.replaceAll(",", ""))));
+    labels.map((label) => {
+      const n = Number.parseFloat(label.textContent.replaceAll(",", ""));
+      // Memory is in GiB from 1 GiB on, with one decimal, and in MiB below.
+      return label.textContent.endsWith("MiB") ? n / 1024 : n;
+    }));
   const totals = await values();
   assert.equal(totals.length, 3);
   assert.ok(totals.every((n) => n > 0));
@@ -218,7 +222,8 @@ try {
   const plugins = await values();
   assert.equal(plugins.length, 2);
   await filter.getByRole("button", { name: "Plugins" }).click();
-  totals.forEach((total, i) => assert.ok(Math.abs(total - coreValues[i] - other[i] - (plugins[i] ?? 0)) < 0.011));
+  const rounding = [0.011, 0.2, 0.011];
+  totals.forEach((total, i) => assert.ok(Math.abs(total - coreValues[i] - other[i] - (plugins[i] ?? 0)) < rounding[i]));
   assert.deepEqual(await values(), totals);
   assert.match(await p.locator(".system-status").innerText(), /GiB free/);
   console.log("Core CPU, memory and disk breakdowns passed");
