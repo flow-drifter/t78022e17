@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { hashKey, useInfiniteQuery, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { Download, Funnel, Globe, X } from "lucide-react";
+import { Download, Globe } from "lucide-react";
 import { ApiError, errorMessage, isRangeNotRetained, isUnreachable, retainedFromOf } from "@/api/errors";
 import { client, saveBlob, unwrap } from "@/api/http";
 import { useOpenAlerts } from "@/api/queries/alerts";
@@ -26,9 +26,9 @@ import { escapeControl } from "@/lib/text";
 import { ChartBars, expiredChartPoints, markBeforeLog, type ChartPart, type ChartPoint } from "../../console/charts";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
 import { DECISIONS } from "../../console/decisions";
-import { ListSearch, Note, Pop } from "../../console/primitives";
+import { ListSearch, Note } from "../../console/primitives";
 import { cleanLiveFilters, fmt, names, type LinkProps, type LiveFilters } from "../../console/routes";
-import { FilterPanel, type FilterGroup, type FilterKind, type Selections } from "../../console/table";
+import { type FilterGroup, type FilterKind, type Selections } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import {
   DEFAULT_PRESET_HOURS,
@@ -39,6 +39,7 @@ import {
   tickTime,
   type TimeSpan,
 } from "../../console/time-span";
+import { FilterChips, FilterMenu, type FilterChip } from "./filter-menu";
 import { ListCount, Loading } from "./loading";
 import { ChartLoading } from "./chart-loading";
 import { toQueryInstant } from "./helpers";
@@ -758,18 +759,11 @@ function buildFilterGroups(params: {
   ];
 }
 
-interface FilterChipItem {
-  key: string;
-  label: ReactNode;
-  ariaLabel: string;
-  onClear: () => void;
-}
-
 function makeNamedChip(
   value: string,
   labels: ReadonlyMap<string, string>,
   config: { keyPrefix: string; labelPrefix: string; ariaPrefix: string; clear: () => void },
-): FilterChipItem | null {
+): FilterChip | null {
   if (!value) return null;
   const name = labels.get(value) ?? escapeControl(value);
   return {
@@ -785,7 +779,7 @@ function buildQnameChip(
   match: MatchMode,
   flagged: ReadonlySet<string>,
   onPatch: (patch: Partial<LiveFilters>, clearSearch?: boolean) => void,
-): { chip: FilterChipItem; inPopoverScope: boolean } | null {
+): { chip: FilterChip; inPopoverScope: boolean } | null {
   const trimmed = qname.trim();
   if (!trimmed) return null;
   const shown = displayText(trimmed, flagged);
@@ -841,7 +835,7 @@ function buildActiveChips(params: {
   bundleLabelById: ReadonlyMap<string, string>;
   edgeLabelById: ReadonlyMap<string, string>;
   onPatch: (patch: Partial<LiveFilters>, clearSearch?: boolean) => void;
-}): { popoverScopeChips: FilterChipItem[]; allChips: FilterChipItem[] } {
+}): { popoverScopeChips: FilterChip[]; allChips: FilterChip[] } {
   // One chip for each value, so that each can go on its own.
   const deviceChips = filterValues(params.device).map((id) => {
     const name = resolveDeviceChipLabel(id, params.edge, params.deviceIndex);
@@ -878,7 +872,7 @@ function buildActiveChips(params: {
     }),
   );
 
-  const primaryCandidates: (FilterChipItem | null)[] = [
+  const primaryCandidates: (FilterChip | null)[] = [
     ...deviceChips,
     ...networkChips,
     ...profileChips,
@@ -931,7 +925,7 @@ function buildActiveChips(params: {
   const gatewayTab = params.edgeLabelById.size > 1;
   primaryCandidates.push(gatewayTab ? edgeChip : null, excludeDeviceChip, params.qname.trim() ? null : sourceChip);
 
-  const popoverCandidates: (FilterChipItem | null)[] = [
+  const popoverCandidates: (FilterChip | null)[] = [
     gatewayTab ? null : edgeChip,
     params.qname.trim() ? sourceChip : null,
     makeNamedChip(params.bundle, params.bundleLabelById, {
@@ -942,29 +936,14 @@ function buildActiveChips(params: {
     }),
   ];
 
-  const primaryChips = primaryCandidates.filter((c): c is FilterChipItem => c !== null);
-  const popoverScopeChips = popoverCandidates.filter((c): c is FilterChipItem => c !== null);
+  const primaryChips = primaryCandidates.filter((c): c is FilterChip => c !== null);
+  const popoverScopeChips = popoverCandidates.filter((c): c is FilterChip => c !== null);
   const qnameChip = buildQnameChip(params.qname, params.match, params.flagged, params.onPatch);
   if (qnameChip) {
     (qnameChip.inPopoverScope ? popoverScopeChips : primaryChips).push(qnameChip.chip);
   }
 
   return { popoverScopeChips, allChips: [...primaryChips, ...popoverScopeChips] };
-}
-
-function renderChips(chips: readonly FilterChipItem[]) {
-  return chips.map((chip) => (
-    <button
-      key={chip.key}
-      type="button"
-      className="clear-filter"
-      aria-label={chip.ariaLabel}
-      onClick={chip.onClear}
-    >
-      {chip.label}
-      <X size={13} />
-    </button>
-  ));
 }
 
 function QueriesVolumeChart({
@@ -1485,7 +1464,7 @@ function QueriesToolbar({
   onResetZoom: () => void;
   onChangeDecisions: (next: string[]) => void;
   allChipsCount: number;
-  popoverScopeChips: readonly FilterChipItem[];
+  popoverScopeChips: readonly FilterChip[];
   filterGroups: FilterGroup[];
   popoverSelected: Selections;
   onPopoverChange: (kind: FilterKind, id: string) => void;
@@ -1532,24 +1511,24 @@ function QueriesToolbar({
             )}
           </div>
         )}
-        <Pop label="Filter" active={allChipsCount > 0} trigger={<Funnel size={16} />} buttonClass="tool">
-          {popoverScopeChips.length > 0 && <div className="filter-chips">{renderChips(popoverScopeChips)}</div>}
-          <FilterPanel
-            groups={filterGroups}
-            selected={popoverSelected}
-            onChange={onPopoverChange}
-            clear={onClearPopover}
-            search={
-              <ListSearch
-                className="table-search"
-                label="Filter by domain or client IP"
-                placeholder="Domain or client IP address"
-                value={text}
-                onChange={(e) => onTextChange(e.target.value)}
-              />
-            }
-          />
-        </Pop>
+        <FilterMenu
+          active={allChipsCount > 0}
+          groups={filterGroups}
+          selected={popoverSelected}
+          onChange={onPopoverChange}
+          clear={onClearPopover}
+          search={
+            <ListSearch
+              className="table-search"
+              label="Filter by domain or client IP"
+              placeholder="Domain or client IP address"
+              value={text}
+              onChange={(e) => onTextChange(e.target.value)}
+            />
+          }
+        >
+          {popoverScopeChips.length > 0 && <FilterChips chips={popoverScopeChips} />}
+        </FilterMenu>
         <button
           type="button"
           className="tool"
@@ -2568,7 +2547,7 @@ export function LiveQueriesPage({
         onExport={startExport}
       />
 
-      <div className="filter-chips">{renderChips(allChips)}</div>
+      <FilterChips chips={allChips} />
 
       <QueriesNotices
         validBounds={validBounds}

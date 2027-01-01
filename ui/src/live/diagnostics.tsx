@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Clock3, Download, Funnel, X } from "lucide-react";
+import { Clock3, Download } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { client, download, isDownloadCancelled, unwrap } from "@/api/http";
 import { qk } from "@/api/queries/keys";
@@ -24,7 +24,7 @@ import { LOG_AREAS, componentLabel, componentsIn, pluginComponent } from "@/lib/
 import { moduleChoices, moduleLabel } from "@/lib/plugins";
 import { escapeControl, escapeControlKeepLines } from "@/lib/text";
 import { isComposingKey } from "../../console/keyboard";
-import { Choice, ListSearch, Note, Pop, State, Toggle, alertTone, type ChoiceOption } from "../../console/primitives";
+import { Choice, ListSearch, Note, State, Toggle, alertTone, type ChoiceOption } from "../../console/primitives";
 import {
   diagEdgeRouteId,
   diagSourceRouteId,
@@ -34,8 +34,9 @@ import {
   type Go,
   type LiveFilters,
 } from "../../console/routes";
-import { FilterPanel, capitalise, toggle } from "../../console/table";
+import { capitalise, toggle } from "../../console/table";
 import { nextTimeRowIndex, relativeTime, timestamp } from "../../console/time";
+import { FilterChips, FilterMenu } from "./filter-menu";
 import { ListCount, Loading } from "./loading";
 import { NoteRetry, ReadErrorNote, useAlreadyShown } from "./read-note";
 
@@ -335,23 +336,17 @@ function DiagnosticsToolbar({
         </button>
       </div>
       {sourceRef.kind === "core" && components.length > 0 && (
-        <div className="filter-chips">
-          {components.map((id) => {
+        <FilterChips
+          chips={components.map((id) => {
             const label = componentLabel(id, pluginLabel);
-            return (
-              <button
-                type="button"
-                key={id}
-                className="clear-filter"
-                aria-label={"Clear filter " + label}
-                onClick={() => onComponentsChange(toggle(components, id))}
-              >
-                {label}
-                <X size={13} />
-              </button>
-            );
+            return {
+              key: id,
+              label,
+              ariaLabel: "Clear filter " + label,
+              onClear: () => onComponentsChange(toggle(components, id)),
+            };
           })}
-        </div>
+        />
       )}
     </>
   );
@@ -376,20 +371,14 @@ function ComponentFilter({ chosen, onChange }: Readonly<{ chosen: string[]; onCh
   const ids = new Set([...Object.keys(LOG_AREAS), ...plugins.map((p) => pluginComponent(p.module)), ...chosen]);
   const options = [...ids].map((id) => ({ id, label: shownComponent(id), text: shownComponent(id) }));
   return (
-    <Pop
-      label="Filter"
+    <FilterMenu
       triggerLabel={chosen.length ? "Filter, " + chosen.map(shownComponent).join(", ") : undefined}
       active={chosen.length > 0}
-      buttonClass="tool"
-      trigger={<Funnel size={16} />}
-    >
-      <FilterPanel
-        groups={[{ kind: "component", options }]}
-        selected={{ component: chosen }}
-        onChange={(_, id) => onChange(toggle(chosen, id))}
-        clear={() => onChange([])}
-      />
-    </Pop>
+      groups={[{ kind: "component", options }]}
+      selected={{ component: chosen }}
+      onChange={(_, id) => onChange(toggle(chosen, id))}
+      clear={() => onChange([])}
+    />
   );
 }
 
