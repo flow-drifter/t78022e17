@@ -1378,6 +1378,12 @@ function finishInlineEdit(
   }
 }
 
+/** Where the form for a new record starts. On a touch screen the keyboard would cover the form that was just opened. */
+export function firstField(root: ParentNode | null): HTMLElement | null {
+  if (typeof window.matchMedia === "function" && window.matchMedia("(hover: none)").matches) return null;
+  return root?.querySelector<HTMLElement>('form :is(input, textarea, button:not(.setting-help, .text-link)):not(:disabled, [aria-hidden="true"])') ?? null;
+}
+
 /** What a panel over the page shows: the page's notice and its place for buttons are not the panel's. */
 export function PanelScope({ children }: Readonly<{ children: ReactNode }>) {
   return (
@@ -1673,6 +1679,7 @@ export function PanelAction({
         <Dialog.Popup
           ref={discard.popupRef}
           className="inspector dependency action-panel"
+          initialFocus={(opened) => opened === "touch" || (firstField(discard.bodyRef.current) ?? true)}
           finalFocus={active ? launcher?.returnFocus : false}
           onFocusCapture={discard.onFocusCapture}
         >

@@ -287,7 +287,7 @@ export function SecretCreateForm({
 
 function CreateSecretPanel({ go, dismiss }: Readonly<{ go: Go; dismiss: () => void }>) {
   return (
-    <InspectorShell title="New secret" dismiss={dismiss}>
+    <InspectorShell title="New secret" startsInForm dismiss={dismiss}>
       <div className="tab-body">
         <SecretCreateForm onCreated={(key) => go("secrets", key)} onCancel={dismiss} />
       </div>

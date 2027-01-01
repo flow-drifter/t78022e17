@@ -89,6 +89,7 @@ import { InspectorShell } from "./inspector-shell";
 import { LiveLookupInspector, LiveLookupsPage } from "./lookups";
 import { LiveNetworkInspector, LiveNetworksPage } from "./networks";
 import { LiveOverview } from "./overview";
+import { keepPanelPlace, readPanelPlace, type PanelPlace } from "./panel-place";
 import { LiveProfileInspector, LiveProfilesPage } from "./profiles";
 import { CreateRouteContext, type CreateRoutes } from "./create-route";
 import { PasswordPanel } from "./password-panel";
@@ -1101,8 +1102,9 @@ function handleLiveShortcutKey(
   }
   if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
   if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || hasDraft()) return;
-  // Leave arrows in tabs, editors, pickers and other controls to their owners.
-  if (!e.target.matches('.inspector, .inspector [aria-label="Close details"]')) return;
+  // Leave arrows in tabs, editors, pickers and other controls to their owners. A click on a row leaves the focus on
+  // its link or the page.
+  if (!e.target.matches('body, .workspace, tr[aria-selected=true] .row-link, .inspector, .inspector [aria-label="Close details"]')) return;
   const selected = selectedRowLink()?.closest("tr");
   const adjacent = e.key === "ArrowDown" ? selected?.nextElementSibling : selected?.previousElementSibling;
   const link = adjacent?.querySelector<HTMLAnchorElement>("a.row-link");
@@ -1240,6 +1242,8 @@ function useLiveRouter(
   const approvedClose = useRef<ListEntry | undefined>(undefined);
   const focusRow = useRef<HTMLElement | null>(null);
   const focusInspector = useRef(false);
+  /** Where the next record opens in the panel, until the user moves there. */
+  const nextPlace = useRef<{ place: PanelPlace; id?: string; tab?: string } | undefined>(undefined);
   const [queriesFallbackSpan, setQueriesFallbackSpan] = useState<TimeSpan>(() =>
     presetRange(DEFAULT_PRESET_HOURS, snapToSecond(Date.now())),
   );
@@ -1287,6 +1291,13 @@ function useLiveRouter(
       focusRow.current.focus();
       focusRow.current = null;
     }
+    const next = nextPlace.current;
+    if (next && next.id === route.id && next.tab === route.tab) {
+      return keepPanelPlace(next.place, () => {
+        nextPlace.current = undefined;
+      });
+    }
+    nextPlace.current = undefined;
   }, [route]);
 
   useLayoutEffect(() => {
@@ -1603,11 +1614,13 @@ function useLiveRouter(
     }, page);
   }
 
+  /** Another row opens on the same tab and at the same place, to look at one thing across several items. */
+  const comparesWith = (targetPage: Page) => targetPage === page && Boolean(id) && id !== CREATE_ID && route.tab !== "Duplicate";
+
   const rowRoute = (targetPage: Page, rowId: string): LiveRoute => ({
     page: targetPage,
     id: rowId,
-    // Another row opens on the same tab, to look at one thing across several items.
-    tab: targetPage === page && id && id !== CREATE_ID && route.tab !== "Duplicate" ? route.tab : undefined,
+    tab: comparesWith(targetPage) ? route.tab : undefined,
     view: targetPage === page && rowId === id ? route.view : undefined,
     search,
     filters: targetPage === page ? filters : undefined,
@@ -1620,6 +1633,8 @@ function useLiveRouter(
       const keyboard = event.detail === 0;
       guardRoute(next, () => {
         focusInspector.current = keyboard;
+        const place = comparesWith(targetPage) && rowId !== id ? (nextPlace.current?.place ?? readPanelPlace()) : undefined;
+        nextPlace.current = place && { place, id: next.id, tab: next.tab };
         commitRoute(next);
       });
     });

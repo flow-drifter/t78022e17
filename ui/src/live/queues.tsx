@@ -879,7 +879,7 @@ export function LiveQueueInspector({
 
   if (queueId === CREATE_ID) {
     return (
-      <InspectorShell title="New SQS queue" dismiss={dismiss}>
+      <InspectorShell title="New SQS queue" startsInForm dismiss={dismiss}>
         <div className="tab-body">
           <QueueForm onSaved={(id) => go("queues", id)} onCancel={dismiss} />
         </div>

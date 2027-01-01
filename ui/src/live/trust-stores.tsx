@@ -475,7 +475,7 @@ export function LiveTrustStoreInspector({
   const [nowMs] = useState(() => Date.now());
   if (storeId === CREATE_ID) {
     return (
-      <InspectorShell title="New trust store" dismiss={dismiss}>
+      <InspectorShell title="New trust store" startsInForm dismiss={dismiss}>
         <div className="tab-body">
           <TrustStoreForm
             onSaved={(id) => go("stores", id)}
