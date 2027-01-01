@@ -143,8 +143,8 @@ describe("a feed's updates", () => {
   it("keeps each manual feed's latest edit consistent across status, runs, Explain and the next build", () => {
     const { request } = demo();
     const status = (id: string) => request<Schemas["FeedStatus"]>("GET", `/feeds/${id}/status`).body;
-    const canaries = status("canaries");
-    expect(canaries.latest_run).toMatchObject({ feed_id: "canaries", id: 1 });
+    const other = status("picket--block");
+    expect(other.latest_run).toMatchObject({ feed_id: "picket--block", id: 1 });
     const before = status("manual-block");
     const append = () => request("POST", "/feeds/manual-block/file/lines", { lines: ["||new.example^"] }, 1000);
     expect(append().body).toMatchObject({ changed: true });
@@ -157,8 +157,8 @@ describe("a feed's updates", () => {
     expect(runIds(request, "manual-block")).toEqual([8, 7, 2]);
     expect(request("GET", "/bundles/block-common/explain?name=new.example").body).toMatchObject({ feed_runs: { "manual-block": 8 } });
     expect(bundleStatus(request, "block-common", 4000)).toMatchObject({ feed_runs: { "manual-block": 8 } });
-    expect(status("canaries")).toEqual(canaries);
-    expect(runIds(request, "canaries")).toEqual([1]);
+    expect(status("picket--block")).toEqual(other);
+    expect(runIds(request, "picket--block")).toEqual([1]);
   });
 });
 
@@ -327,7 +327,7 @@ describe("the demo's builds", () => {
     for (const [what, run, latest] of read) expect(run, String(what)).toBe(latest);
     const built = (after: number) => bundleStatus(request, "block-common", after).feed_runs;
     const explained = (after: number) => request<Schemas["Explanation"]>("GET", "/bundles/block-common/explain?name=example.com", undefined, after).body.feed_runs;
-    expect(built(0)).toMatchObject({ "manual-block": 7, canaries: 1, "hagezi-adblock-light": 11, "hagezi-adblock-pro": 11, alphamountain: 11, [PARTNER_THREATS]: 11 });
+    expect(built(0)).toMatchObject({ "manual-block": 7, "picket--block": 1, "hagezi-adblock-light": 11, "hagezi-adblock-pro": 11, alphamountain: 11, [PARTNER_THREATS]: 11 });
     expect(explained(0)).toEqual(built(0));
     request("POST", "/feeds/hagezi-adblock-pro/runs/12/accept", undefined, 1_000);
     expect(inUse(1_000).get("hagezi-adblock-pro")).toBe(13);

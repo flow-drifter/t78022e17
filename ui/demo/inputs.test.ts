@@ -152,7 +152,7 @@ describe("a batch of rules appended to a manual list", () => {
     expect(explain("one.example").matches).toEqual([]);
     expect(runs()).toBe(before.runs);
     expect(status()).toEqual(before.status);
-    expect(append([]).body).toEqual({ version: before.first, changed: false });
+    expect(append([]).body).toEqual({ version: before.first, changed: false, warnings: [] });
 
     // A good batch: one run, in order, a line given twice kept once.
     const added = append(["||one.example^", " ||two.example^ ", "||one.example^"]);
@@ -165,7 +165,7 @@ describe("a batch of rules appended to a manual list", () => {
     expect(status().building).toBe(true);
 
     // A batch of rules the list holds already changes nothing; one with a new rule is one more run.
-    expect(append(["||two.example^", "||one.example^"]).body).toEqual({ version: added.body.version, changed: false });
+    expect(append(["||two.example^", "||one.example^"]).body).toEqual({ version: added.body.version, changed: false, warnings: [] });
     expect(runs()).toBe(before.runs + 1);
     expect(append(["||two.example^", "||three.example^"]).body.changed).toBe(true);
     expect(explain("three.example").matches).toEqual([expect.objectContaining({ line: one[0]!.line + 2 })]);

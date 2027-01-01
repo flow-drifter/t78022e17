@@ -484,7 +484,7 @@ pub fn check_template(t: Option<&Value>) -> Result<(), Vec<String>> {
             "a files entry's feed must be an object of feed settings".into(),
         ]);
     };
-    for k in ["id", "provider", "file", "system"] {
+    for k in ["id", "provider", "file", "system", "picket"] {
         if o.contains_key(k) {
             return Err(vec![format!("a files entry's feed can't set {k} (core sets it)")]);
         }
@@ -1547,6 +1547,7 @@ mod tests {
         assert!(check_template(Some(&json!({"category": "nope"}))).is_err());
         assert!(check_template(Some(&json!({"format": "nope"}))).is_err());
         assert!(check_template(Some(&json!({"format": "plain", "id": "x"}))).is_err());
+        assert!(check_template(Some(&json!({"format": "plain", "picket": true}))).is_err());
         assert!(check_template(None).is_ok());
         let f = new_feed(
             "p-a",

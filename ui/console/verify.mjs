@@ -1171,15 +1171,14 @@ try {
   assert.equal(await byLabel("DNS name").inputValue(), "study-group");
   await byLabel("DNS name").fill("kids");
   await choose("Query log", "Blocked and problem queries");
-  await membership("Allow bundles").click();
-  await multiOption("Common allows").click();
-  await closeMulti();
+  // A new profile starts with the common bundles.
+  assert.match(await membership("Allow bundles").innerText(), /Common allows/);
   await membership("Trial bundles").click();
   await multiOption("Social networks (trial)").click();
   await closeMulti();
   await blocks.click();
+  assert.equal(await multiOption("Common blocks").getAttribute("aria-selected"), "true");
   assert.equal(await multiOption("Social networks (trial)").count(), 0);
-  await multiOption("Common blocks").click();
   await closeMulti();
   await button("Create profile");
   assert.match(await at(".inline-footer [role=alert]").innerText(), /exists/);
@@ -1293,12 +1292,12 @@ try {
   assert.match(await at('[role="tooltip"]').innerText(), /System bundles/);
   await deleteControl.press("Enter");
   assert.equal(await at('[role="dialog"]').count(), 0);
-  assert.equal(await multi.innerText(), "Manual allow");
+  assert.match(await multi.innerText(), /^Manual allow\s+Names Picket allows$/);
   await multi.click();
   assert.equal(await multiOption("Manual allow").getAttribute("aria-selected"), "true");
   const feedOptions = at(".multi-options [role=option]");
   const feed = multiOption("Manual allow");
-  assert.equal(await multi.locator(".choice-tag .feed-emblem > svg").count(), 1);
+  assert.equal(await multi.locator(".choice-tag .feed-emblem > svg").count(), 2);
   assert.equal(await feed.locator(".feed-emblem > svg").count(), 1);
   const optionLayout = () => feed.evaluate((el) => [...el.children].map((child) => [child.offsetLeft, child.offsetWidth]));
   const checkedLayout = await optionLayout();
@@ -1306,12 +1305,13 @@ try {
   assert.equal(await feed.getAttribute("aria-selected"), "false");
   assert.deepEqual(await optionLayout(), checkedLayout);
   await feed.click();
+  // Picket's own list is among them, and goes off.
   for (let i = 1; i < 10; i++) await feedOptions.nth(i).click();
   await closeMulti();
   for (const width of [320, 728, 1366]) {
     await page.setViewportSize({ width, height: 768 });
     const more = multi.locator(".show-tags");
-    assert.equal(await more.innerText(), "+9 more");
+    assert.equal(await more.innerText(), "+8 more");
     assert.ok(
       await multi.evaluate((el) => {
         const { top, bottom } = el.querySelector(".show-tags").getBoundingClientRect();
@@ -1325,8 +1325,8 @@ try {
       }),
     );
   }
-  await button("+9 more");
-  assert.equal(await multi.locator(".choice-tag").count(), 10);
+  await button("+8 more");
+  assert.equal(await multi.locator(".choice-tag").count(), 9);
   await button("Show fewer");
   await button("Cancel");
   await multi.click();
@@ -1354,9 +1354,10 @@ try {
   await feedSearch.press("ArrowDown");
   assert.equal(await at(".multi-options [role=option][data-highlighted]").getAttribute("aria-label"), firstFeed);
   await closeMulti();
-  assert.match(await multi.innerText(), /Social networks/);
+  // Beside the two it starts with.
+  assert.match(await multi.innerText(), /\+2 more/);
   await button("Cancel");
-  assert.equal(await multi.innerText(), "Manual allow");
+  assert.match(await multi.innerText(), /^Manual allow\s+Names Picket allows$/);
   await row("Kids: video");
   await tab("Overview");
   assert.match(await panel(), /Compiled records/);

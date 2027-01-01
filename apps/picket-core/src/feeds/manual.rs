@@ -125,6 +125,8 @@ pub struct SaveResult {
     pub saved_at: Option<String>,
     /// False when the content equals the feed's file (no run).
     pub changed: bool,
+    /// Names that the saved file blocks though Picket allows them, so that the block has no effect.
+    pub warnings: Vec<crate::config::validate::Issue>,
 }
 
 /// A manual feed's file as `manual_files` records it.
@@ -228,6 +230,12 @@ pub(super) enum Operation {
 
 impl Operation {
     fn validate(&self, def: &crate::config::model::FeedDef) -> Result<(), SaveError> {
+        if def.picket {
+            return Err(SaveError::Invalid(format!(
+                "{:?} is Picket's own list, which its releases keep up to date: put your own rules into a list of your own",
+                def.name
+            )));
+        }
         match self {
             Self::Import { replace: true, .. } if !def.is_manual() => Err(SaveError::Invalid(
                 "replacing a provider feed's entries is refused: its next download would undo it; merge instead".into(),
@@ -1536,6 +1544,7 @@ async fn unchanged(
                 version,
                 saved_at,
                 changed: false,
+                warnings: Vec::new(),
             }))
         })
         .await?
@@ -1568,6 +1577,32 @@ async fn refuse_exceptions(
     }
 }
 
+fn warnings_of(
+    c: &rusqlite::Connection,
+    model: &crate::config::Model,
+    feed: &str,
+    path: &std::path::Path,
+) -> anyhow::Result<Vec<crate::config::validate::Issue>> {
+    let text = || std::fs::File::open(path).map(std::io::BufReader::new);
+    crate::config::picket::allowed_anyway(c, model, feed, text)
+}
+
+/// The warnings of a file that is fine to save ([`crate::config::picket::allowed_anyway`]); none if they can't
+/// be told.
+async fn allowed_anyway(
+    state: &SharedState,
+    feed: &str,
+    model: &Arc<crate::config::Model>,
+    path: std::path::PathBuf,
+) -> Vec<crate::config::validate::Issue> {
+    let (m, f) = (model.clone(), feed.to_string());
+    let found = state.db.read(move |c| warnings_of(c, &m, &f, &path)).await;
+    found.unwrap_or_else(|e| {
+        tracing::warn!(feed, error = %format!("{e:#}"), "can't tell whether the file blocks a name that Picket allows");
+        Vec::new()
+    })
+}
+
 /// Stores a new file (unless identical), replaces `manual_files`, and starts its run, unless
 /// the publishing transaction finds the write's `base` no longer current ([`still_current`]):
 /// then nothing is stored, and the staged file goes. An identical file is confirmed the same
@@ -1585,6 +1620,7 @@ pub(crate) async fn store_and_check(
         return unchanged(state, feed, base, true).await;
     }
     let (model, revision) = refuse_exceptions(state, feed, file.path().to_path_buf()).await?;
+    let warnings = allowed_anyway(state, feed, &model, file.path().to_path_buf()).await;
     let mut file = file.compressed().await.map_err(anyhow::Error::from)?;
     let b3 = file.blake3().to_string();
     let size = file.size();
@@ -1643,6 +1679,7 @@ pub(crate) async fn store_and_check(
         version,
         saved_at: Some(saved_at),
         changed: true,
+        warnings,
     })
 }
 
@@ -1727,7 +1764,7 @@ mod publish_tests {
         let mut c = crate::db::open_connection(&opts, 1024).unwrap();
         let tx = c.transaction().unwrap();
         crate::config::system::ensure(&tx, jiff::Timestamp::now(), d.path()).unwrap();
-        let feed = "canaries";
+        let feed = "manual-block";
         crate::feeds::store::new_source_gen(&tx, feed).unwrap();
         let read = |tx: &rusqlite::Transaction<'_>, needs: Needs| Base {
             source_gen: crate::feeds::store::source_gen(tx, feed).unwrap(),

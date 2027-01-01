@@ -19,6 +19,7 @@ import {
 } from "@/features/check/preview";
 import { asReason, stageText } from "@/features/queries/reason";
 import { displayText } from "@/lib/defang";
+import { isOwnList } from "@/features/feeds/state";
 import { escapeControl } from "@/lib/text";
 import { Choice, FactList, Note, PanelAction, UnavailableAction } from "../../console/primitives";
 import { timestamp } from "../../console/time";
@@ -273,7 +274,7 @@ export function eligibleLiveManualFeeds(
 
   for (const feed of feeds) {
     const feedId = feed.id;
-    if (!feedId || feed.provider || (feed.format ?? "adblock") !== "adblock") continue;
+    if (!feedId || !isOwnList(feed) || (feed.format ?? "adblock") !== "adblock") continue;
     if (feed.enabled === false || !feedAcceptsRuleType(feed, ruleType)) continue;
 
     const effectiveBundles = policyBundles.filter((b) => bundleTakesFeedRuleType(b, feed, feedId, ruleType));

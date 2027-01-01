@@ -77,6 +77,17 @@ impl LeftOut {
     }
 }
 
+/// Whether a feed read with `params` stores a rule and a bundle that takes `types` of it gets it.
+pub fn takes(params: &IngestParams, types: &[RuleType]) -> impl Fn(&Rule) -> bool {
+    let policy = params.policy();
+    move |r| {
+        r.rule_type != RuleType::Browser
+            && types.contains(&r.rule_type)
+            && params.mode(r.rule_type) != Mode::Drop
+            && policy.dropping(r).is_empty()
+    }
+}
+
 /// The exceptions of a file read with `params` that a block bundle taking `types` from the feed
 /// would leave out, at most [`NAMED`]; or why it takes none of them. `open` opens the file's text.
 pub fn left_out<R: BufRead>(
@@ -95,13 +106,7 @@ fn left_out_within<R: BufRead>(
     limits: ScanLimits,
 ) -> std::io::Result<Result<Vec<LeftOut>, String>> {
     let cfg = super::ingest::parse_config(params, jiff::Timestamp::UNIX_EPOCH);
-    let policy = params.policy();
-    let takes = |r: &Rule| {
-        r.rule_type != RuleType::Browser
-            && types.contains(&r.rule_type)
-            && params.mode(r.rule_type) != Mode::Drop
-            && policy.dropping(r).is_empty()
-    };
+    let takes = takes(params, types);
     // Most manual files hold no exception: nothing is kept for those.
     let mut any = false;
     picket_rules::formats::parse_feed(&open, &cfg, |e| {

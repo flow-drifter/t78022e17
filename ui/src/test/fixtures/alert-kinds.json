@@ -2282,6 +2282,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "picket_rules_off",
+  "title": "New Picket rule is off",
+  "description": "An update brought a rule that allows a name you block, or Core can't tell whether you do, so the rule starts off.",
+  "area": "lists",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised at the first start of the release that brings the rule."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "event",
+   "condition": null,
+   "when": "Resolved when the rules are switched on. Resolve it by hand to keep them off."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "safety_finding",
   "title": "Entry also on a reference list",
   "description": "A block feed's entries are also on a reference list; they still block.",

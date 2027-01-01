@@ -528,11 +528,12 @@ async fn start_opened(
     // Live defaults (#12): lookup providers' effective definitions as this release resolves them,
     // in their rows before anything reads those.
     let modules = state.config.modules.clone();
+    let at = state.clock.now();
     let refreshed = state
         .db
         .write(move |c| {
             let tx = c.transaction()?;
-            let changed = crate::config::store::refresh_effective(&tx, &modules)?;
+            let changed = crate::config::store::refresh_effective(&tx, at, &modules)?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(changed)
         })
@@ -545,12 +546,15 @@ async fn start_opened(
     // runtime reads them. Built-in modules take over from plugins with their names first.
     let modules = state.config.modules.clone();
     let clock = state.clock.clone();
+    let data_dir = state.data_dir.clone();
     let (alerts, decisions) = (state.alerts.clone(), state.plugins.decisions());
     let refreshed = state
         .db
         .write(move |c| {
             let tx = c.transaction()?;
-            let changes = crate::modules::built_in::settle(&tx, &decisions, &alerts, clock.now())?;
+            let mut changes = crate::modules::built_in::settle(&tx, &decisions, &alerts, clock.now())?;
+            // Picket's own lists and its entries of the system bundles, as this release has them.
+            crate::config::picket::settle(&tx, &alerts, clock.now(), &data_dir, &mut changes)?;
             let changed = crate::config::store::refresh_feeds_effective(&tx, clock.now(), &modules)?;
             tx.commit()?;
             alerts.committed(&changes);

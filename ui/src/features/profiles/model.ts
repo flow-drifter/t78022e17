@@ -53,7 +53,7 @@ export interface ProfileValues {
 // Live defaults (#71, decision record 0220): a profile stores its intent.
 
 /** A profile's identity and relationships: never inherited, always sent. */
-export const PROFILE_MANAGED = ["id", "name", "dns_name", "colour", "allow", "block", "upstream_group", "forward_zones", "lookup_providers", "trial_bundles"] as const;
+export const PROFILE_MANAGED = ["id", "name", "dns_name", "colour", "allow", "block", "forward_zones", "lookup_providers", "trial_bundles"] as const;
 
 /** A profile's intent as "Save mine over it" merges it (features/lists/inherit.ts `mergeIntents`). */
 export const PROFILE_LAYERS = {
@@ -136,10 +136,8 @@ export function inheritedValues(view: Pick<ResolvedView, "inherited"> | undefine
 
 const DEFAULTS = schemaDefault(PROFILE_SCHEMA) as Required<ProfileDef>;
 
-/** The upstream group a new profile starts with: core's default, else the first of `groups`. */
-export function newProfileGroup(groups: readonly { id?: string }[]): string {
-  return (groups.find((g) => g.id === DEFAULTS.upstream_group) ?? groups[0])?.id ?? "";
-}
+/** The bundles a new profile's form starts with, for the admin to keep or take out. */
+export const NEW_PROFILE_BUNDLES = { allow: ["allow-common"], block: ["block-common"] };
 
 /** The profile's values with core's defaults where it sets none, and the paths it sets here (`$overrides`). */
 export function valuesOf(p: Partial<ProfileDef> | undefined, overrides: readonly string[] = []): ProfileValues {

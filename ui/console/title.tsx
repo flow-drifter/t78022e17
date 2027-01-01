@@ -4,6 +4,8 @@ import type { DetailProps } from "./inventory";
 import type { List } from "./model";
 import { TitleEditor } from "./title-editor";
 
+const isPicketList = (feeds: DetailProps["data"]["feeds"], id: string) => feeds.some((f) => f.id === id && f.picket);
+
 // A title edit saves just the name, leaving unrelated Settings drafts untouched.
 function renameAction(page: List, id: string, { data, demo }: DetailProps) {
   if (page === "clients" || page === "unifi") {
@@ -16,7 +18,7 @@ function renameAction(page: List, id: string, { data, demo }: DetailProps) {
     if (data.active(device.edge)) return (name: string) => demo.rename(device, name);
   }
   if (page === "profiles") return (name: string) => demo.editProfile(id, { name });
-  if (page === "feeds") return (name: string) => demo.editFeed(id, { name });
+  if (page === "feeds" && !isPicketList(data.feeds, id)) return (name: string) => demo.editFeed(id, { name });
   if (page === "bundles") return (name: string) => demo.editBundle(id, name);
   if (page === "upstreams" && data.upstreams.some((u) => u.id === id && u.owner)) return;
   if (isArea(page) && newKind(page)) return (name: string) => demo.renameEntry(page, id, name);

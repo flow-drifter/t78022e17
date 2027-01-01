@@ -143,7 +143,7 @@ describe("live download URL validation and permanent-rule eligibility (#1002, #1
       {
         method: "POST",
         path: "/feeds/manual-allow/file/lines",
-        body: { version: "v2", saved_at: "2026-12-19T05:00:00Z", changed: true },
+        body: { version: "v2", saved_at: "2026-12-19T05:00:00Z", changed: true, warnings: [] },
       },
     ]);
 
@@ -1049,7 +1049,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
       {
         method: "POST",
         path: "/feeds/manual-a/import",
-        body: { feed: "manual-a", created: false, mode: "replace", added: 1, removed: 1, unchanged: 0, errors: 0 },
+        body: { feed: "manual-a", created: false, mode: "replace", added: 1, removed: 1, unchanged: 0, errors: 0, warnings: [] },
       },
       {
         method: "POST",

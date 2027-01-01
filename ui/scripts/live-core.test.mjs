@@ -1350,6 +1350,7 @@ test("embedded live checks fail on a broken live write or missing bundle version
           version: "simulated-unpersisted",
           saved_at: new Date().toISOString(),
           changed: true,
+          warnings: [],
         }),
       });
       return;

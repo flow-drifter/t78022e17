@@ -882,6 +882,8 @@ pub struct Imported {
     /// Lines of the export left out of an existing feed: each would have added a DNS or IP rule, a
     /// type that this feed keeps and the exported one doesn't have.
     pub left_out: u64,
+    /// As a save of the file answers them (`SaveResult`).
+    pub warnings: Vec<crate::config::validate::Issue>,
 }
 
 fn invalid(m: impl Into<String>) -> SaveError {
@@ -1777,6 +1779,7 @@ fn new_manual_def(
         modes,
         update_gates: Default::default(),
         system: false,
+        picket: false,
         stored: Some(stored),
     })
 }
@@ -1975,6 +1978,7 @@ pub async fn import(
                 run_queued: false,
                 entries,
                 left_out,
+                warnings: r.warnings,
             })
         }
         (
@@ -2075,6 +2079,7 @@ pub async fn import(
                 run_queued: false,
                 entries: made.entries,
                 left_out,
+                warnings: r.warnings,
             })
         }
         (Target::Existing { feed, .. }, None) => Err(SaveError::NotFound(feed)),
@@ -2264,6 +2269,7 @@ async fn merge_provider(
         run_queued: true,
         entries: made.entries,
         left_out,
+        warnings: Vec::new(),
     })
 }
 
@@ -2411,7 +2417,7 @@ mod tests {
         let mut db = crate::db::open_connection(&opts, 1024).unwrap();
         let tx = db.transaction().unwrap();
         crate::config::system::ensure(&tx, jiff::Timestamp::now(), dir.path()).unwrap();
-        let feed = "canaries";
+        let feed = "manual-block";
         tx.execute(
             "UPDATE feeds SET format = 'misp-warninglist' WHERE id = ?1",
             [feed],
@@ -2635,7 +2641,7 @@ mod tests {
         let mut c = crate::db::open_connection(&opts, 1024).unwrap();
         let tx = c.transaction().unwrap();
         crate::config::system::ensure(&tx, jiff::Timestamp::now(), d.path()).unwrap();
-        let feed = "canaries";
+        let feed = "manual-block";
         let sgen = crate::feeds::store::new_source_gen(&tx, feed).unwrap();
         let options = FormatOptions::default();
         let import = |misp_type: Option<&str>| crate::feeds::store::PendingImport {

@@ -383,7 +383,7 @@ describe("live feed import input invalidation and latest-choice semantics (#1065
       {
         method: "POST",
         path: "/feeds/manual-ver/import",
-        body: { feed: "manual-ver", created: false, mode: "merge", added: 1, removed: 0, unchanged: 0, errors: 0 },
+        body: { feed: "manual-ver", created: false, mode: "merge", added: 1, removed: 0, unchanged: 0, errors: 0, warnings: [] },
       },
     ]);
 
@@ -526,7 +526,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
           const content = typeof call.body === "string" ? call.body : "";
           const nextVersion = savedFile ? "ver-2" : "ver-1";
           savedFile = { content, version: nextVersion };
-          return { version: nextVersion, saved_at: "2026-12-19T12:00:00Z", size: content.length };
+          return { version: nextVersion, saved_at: "2026-12-19T12:00:00Z", size: content.length, warnings: [] };
         },
       },
     ]);
@@ -598,7 +598,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
                   details: { total: 1, rules: [{ feed: "manual-bf", rule: "||pl.ua^", line: 1, breadth: "public_suffix" }] },
                 },
               })
-            : { version: "ver-2", saved_at: "2026-12-19T12:00:01Z", changed: true },
+            : { version: "ver-2", saved_at: "2026-12-19T12:00:01Z", changed: true, warnings: [] },
       },
     ]);
     renderLive("/feeds/manual-bf/records");
@@ -741,7 +741,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
           const content = typeof call.body === "string" ? call.body : "";
           const nextVersion = current ? `${current}-next` : "ver-1";
           remoteFile = { content, version: nextVersion };
-          return { version: nextVersion, saved_at: "2026-12-19T12:00:00Z", size: content.length };
+          return { version: nextVersion, saved_at: "2026-12-19T12:00:00Z", size: content.length, warnings: [] };
         },
       },
     ]);
@@ -797,7 +797,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
           if (fileMode === "conflict" && call.query.get("base_version") !== "ver-2") {
             return reply(409, { error: { code: "conflict", message: "file changed elsewhere" } });
           }
-          return { feed: "manual-imp", created: false, mode: call.query.get("mode") ?? "merge", added: 1, removed: 0, unchanged: 0, errors: 0 };
+          return { feed: "manual-imp", created: false, mode: call.query.get("mode") ?? "merge", added: 1, removed: 0, unchanged: 0, errors: 0, warnings: [] };
         },
       },
     ]);
@@ -1051,7 +1051,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
           }
           const next = typeof call.body === "string" ? call.body : "";
           remote = { content: next, version: "ver-2", saved_at: "2026-12-19T12:05:00Z" };
-          return { version: remote.version, saved_at: remote.saved_at, changed: true };
+          return { version: remote.version, saved_at: remote.saved_at, changed: true, warnings: [] };
         },
       },
       { method: "GET", path: "/feeds/manual-bg/runs", body: { items: [], next_cursor: null } },
@@ -1227,7 +1227,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
     const api = mockApi([
       ...manualFeedRoutes("manual-block", "Manual block"),
       { method: "GET", path: "/feeds/manual-block/file", body: () => ({ content, version: "v1", saved_at: "2026-12-19T12:00:00Z", size: content.length }) },
-      { method: "PUT", path: "/feeds/manual-block/file", body: { version: "v2", saved_at: "2026-12-19T12:00:01Z", changed: true } },
+      { method: "PUT", path: "/feeds/manual-block/file", body: { version: "v2", saved_at: "2026-12-19T12:00:01Z", changed: true, warnings: [] } },
     ]);
     const add = async () => {
       fireEvent.click(await screen.findByRole("button", { name: "Add" }));

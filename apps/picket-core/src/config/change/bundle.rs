@@ -3,7 +3,8 @@
 //! - **Validation.** `system` is the system's to set, `revision` is computed on read (ignored on
 //!   save), and `trial_profile` is a feed trial's (`web::trials`): a public save keeps the stored
 //!   one. `hot`, the default tier, is stored as unset on block bundles.
-//! - **Storage.** The `bundles` row and its `bundle_feeds`. A delete ends a preset install
+//!   Which entries are Picket's, and which of those are off, follows [`picket::keep_entries`].
+//! - **Storage.** The `bundles` row, its `bundle_feeds` and its rows of `picket_off`. A delete ends a preset install
 //!   waiting to attach feeds to it.
 //! - **Sets off.** A build when the compiler's view of it changes, and the configuration objects
 //!   of the edges that name it ([`crate::edges::effects`]).
@@ -15,7 +16,7 @@ use serde_json::Value;
 use super::{Cascade, Decode, Handler, parse};
 use crate::config::model::{BundleDef, BundlePurpose, EntityKind, Model, Tier};
 use crate::config::store::write_bundle;
-use crate::config::system;
+use crate::config::{picket, system};
 use crate::error::CoreResult;
 
 /// Content revision of a bundle definition (16 bytes of BLAKE3, rendered as 32 lowercase hex
@@ -43,7 +44,8 @@ impl Handler for Bundle {
         m.bundles.get(id).map(revision)
     }
 
-    fn decode(_m: &Model, body: Value, _cx: &mut Decode) -> CoreResult<BundleDef> {
+    fn decode(_m: &Model, body: Value, cx: &mut Decode) -> CoreResult<BundleDef> {
+        cx.picket_off_given = body.get("picket_off").is_some();
         let mut b: BundleDef = parse(Self::KIND, body)?;
         // Read-only: computed from the stored definition on read.
         b.revision = None;
@@ -62,6 +64,9 @@ impl Handler for Bundle {
 
     fn store(m: &mut Model, id: &str, mut b: BundleDef, cx: &mut Decode) -> CoreResult<()> {
         b.system = system::is_system(Self::KIND, id);
+        b.id = id.into();
+        let kept = picket::keep_entries(m, m.bundles.get(id), &mut b, cx.picket_off_given)?;
+        cx.kept_entries = kept;
         if cx.opts.set_trial_profile {
             b.trial_start_revision = b.trial_profile.as_ref().map(|_| revision(&b));
         } else {

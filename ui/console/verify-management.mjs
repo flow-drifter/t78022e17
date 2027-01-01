@@ -888,6 +888,8 @@ try {
   assert.equal(await field("DNS name").inputValue(), "office-policy");
   await fill("DNS name", "staff-all");
   await choose("Upstream group", "Office DNS");
+  // It starts with the common bundles.
+  await multi("Block bundles", "Common blocks");
   await multi("Block bundles", "Study bundle");
   await expandSettings("Routing and lookups");
   await multi("Forward zones", "Private names");

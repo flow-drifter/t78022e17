@@ -1356,6 +1356,16 @@ pub const KINDS: &[KindDef] = &[
         NotRaised,
     ),
     k(
+        "picket_rules_off",
+        O,
+        L,
+        "New Picket rule is off",
+        "An update brought a rule that allows a name you block, or Core can't tell whether you do, so the rule starts off.",
+        Now("Raised at the first start of the release that brings the rule."),
+        Event("Resolved when the rules are switched on. Resolve it by hand to keep them off."),
+        NotRaised,
+    ),
+    k(
         "safety_finding",
         O,
         L,

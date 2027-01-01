@@ -3,7 +3,7 @@
 //!
 //! - **Validation.** `POST feeds` creates manual feeds only: a provider feed is added by its
 //!   provider's `files`. A feed's provider and file never change. The system's manual feeds
-//!   can't be deleted.
+//!   can't be deleted, and Picket's own lists (`config::picket`) not edited either.
 //! - **Storage.** The `feeds` row. A delete takes its manual file, state and waiting imports,
 //!   and schedules the purge of its entries and runs.
 //! - **Sets off.** A new feed starts a source generation and model epoch
@@ -69,6 +69,12 @@ impl Handler for Feed {
                     ));
                 }
             }
+            Some(old) if old.picket => {
+                return Err(invalid(format!(
+                    "{:?} is Picket's own list, which its releases keep up to date. Switch its rules off one by one, or the list in its bundle",
+                    old.name
+                )));
+            }
             Some(old) => {
                 // A feed's provider and file never change (feeds.md §1): kept as stored.
                 let other_provider = f.provider.is_some() && f.provider != old.provider;
@@ -83,9 +89,14 @@ impl Handler for Feed {
             }
         }
         f.system = system::is_system(Self::KIND, id);
+        f.picket = false;
         f.rule_policy = f.rule_policy.resolved(f.is_manual());
         m.feeds.insert(id.into(), f);
         Ok(())
+    }
+
+    fn system(before: &Model, id: &str) -> bool {
+        before.feeds.get(id).is_some_and(|f| f.system)
     }
 
     fn remove(m: &mut Model, id: &str, cascade: &mut Cascade) {

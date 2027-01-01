@@ -285,28 +285,40 @@ pub struct Schema {
 /// Version 121: `lookup_queue` has one index by time (`lookup_queue_next` was the beginning of
 /// `lookup_queue_order`), and no `waiting_route`: a name that waits for a route isn't written. A plugin can be
 /// switched off (`plugins.off`).
+/// Version 122: what Picket gives by default is kept apart from the admin's own (`config::picket`): its lists
+/// (`feeds.picket`), its entries of bundles (`bundle_feeds.picket`) and what is switched off of them
+/// (`picket_off`). A profile's upstream group is set in its intent or inherited.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 121,
+    version: 122,
     sql: CORE_SQL,
-    steps: &[Step {
-        version: 120,
-        sql: include_str!("upgrades/core-120.sql"),
-        tables: &[
-            Table {
-                name: "lookup_queue",
-                set: &[],
-                dropped: &["waiting_route"],
-            },
-            Table {
-                name: "plugins",
-                set: &[("off", "0")],
-                dropped: &[],
-            },
-        ],
-        dropped: &[],
-        data: |_| Ok(()),
-    }],
+    steps: &[
+        Step {
+            version: 120,
+            sql: include_str!("upgrades/core-120.sql"),
+            tables: &[
+                Table {
+                    name: "lookup_queue",
+                    set: &[],
+                    dropped: &["waiting_route"],
+                },
+                Table {
+                    name: "plugins",
+                    set: &[("off", "0")],
+                    dropped: &[],
+                },
+            ],
+            dropped: &[],
+            data: |_| Ok(()),
+        },
+        Step {
+            version: 121,
+            sql: include_str!("upgrades/core-121.sql"),
+            tables: &[],
+            dropped: &[],
+            data: super::upgrades::core_121::defaults_stay_as_they_are,
+        },
+    ],
 };
 
 /// `metrics.db`. Version 3 is the first baseline (1 and 2 were migration steps before it).
@@ -953,7 +965,9 @@ CREATE TABLE feeds (
     update_gates_json TEXT NOT NULL,
     -- What the feed sets of its parsing settings and update gates (#70, config::feed_live);
     -- the typed columns hold the effective definition.
-    intent_json TEXT
+    intent_json TEXT,
+    -- One of Picket's own lists, which core writes (config::picket).
+    picket INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE UNIQUE INDEX feeds_provider_file ON feeds(provider_id, file) WHERE provider_id IS NOT NULL;
 
@@ -981,16 +995,31 @@ CREATE TABLE bundles (
     trial_start_revision BLOB
 ) STRICT;
 
--- position keeps the bundle definition's feed order.
+-- position keeps the bundle definition's feed order. picket: the entry is one of Picket's defaults, which a
+-- release adds and removes, and not the admin's.
 CREATE TABLE bundle_feeds (
     bundle_id TEXT NOT NULL,
     feed_id TEXT NOT NULL,
     rule_types_json TEXT,
     tier TEXT NOT NULL DEFAULT 'hot',
     position INTEGER NOT NULL DEFAULT 0,
+    picket INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (bundle_id, feed_id)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX bundle_feeds_feed ON bundle_feeds(feed_id);
+
+-- Picket's defaults that are switched off (config::picket): a feed of a system bundle, or a rule of one of
+-- Picket's lists, by the id the release gives it. A row stays when a release drops the entry, so that it is
+-- still off if a later one brings it back. why: 'admin' switched it off; 'upgrade', the release it came with
+-- changed nothing that was there; 'blocked', an own block names what it allows; 'unreadable', an own list
+-- couldn't be read, or keeps rules that its file no longer has.
+CREATE TABLE picket_off (
+    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('bundle', 'feed')),
+    owner_id TEXT NOT NULL,
+    entry_id TEXT NOT NULL,
+    why TEXT NOT NULL CHECK (why IN ('admin', 'upgrade', 'blocked', 'unreadable')),
+    PRIMARY KEY (owner_kind, owner_id, entry_id)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE lookup_providers (
     id TEXT PRIMARY KEY,
@@ -3230,6 +3259,7 @@ mod tests {
         "lookup_verdicts",
         "manual_files",
         "metric_outbox",
+        "picket_off",
         "plugins",
         "policy_drops",
         "preset_pending",

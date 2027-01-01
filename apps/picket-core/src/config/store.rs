@@ -37,14 +37,14 @@ fn json<T: DeserializeOwned + Default>(what: &str, s: Option<String>) -> T {
     }
 }
 
-fn enum_str<T: Serialize>(v: &T) -> String {
+pub(super) fn enum_str<T: Serialize>(v: &T) -> String {
     match serde_json::to_value(v) {
         Ok(Value::String(s)) => s,
         _ => String::new(),
     }
 }
 
-fn parse_enum<T: DeserializeOwned + Default>(s: &str) -> T {
+pub(super) fn parse_enum<T: DeserializeOwned + Default>(s: &str) -> T {
     serde_json::from_value(Value::String(s.to_string())).unwrap_or_else(|_| {
         let name = std::any::type_name::<T>();
         unreadable::note(name.rsplit("::").next().unwrap_or(name));
@@ -145,13 +145,15 @@ pub fn load_feed(conn: &Connection, id: &str) -> Result<Option<FeedDef>> {
 
 /// The `feeds` columns [`feed_row`] reads.
 const FEED_COLUMNS: &str = "id, name, category, enabled, provider_id, file, format, format_options_json,
-    modes_json, rule_policy_json, update_gates_json, intent_json";
+    modes_json, rule_policy_json, update_gates_json, intent_json, picket";
 
 /// A feed as its `feeds` row stores it ([`FEED_COLUMNS`]), before its live defaults.
 fn feed_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FeedDef> {
     let id: String = r.get(0)?;
+    let picket = r.get::<_, i64>(12)? != 0;
     Ok(FeedDef {
-        system: system::is_system(EntityKind::Feed, &id),
+        system: picket || system::is_system(EntityKind::Feed, &id),
+        picket,
         id,
         name: r.get(1)?,
         category: parse_enum(&r.get::<_, String>(2)?),
@@ -217,7 +219,11 @@ fn refresh_feeds(m: &mut Model, modules: &crate::modules::Catalogues) {
 /// definitions of providers that inherit them, and SQL readers of those columns (verdict
 /// retention's `cache_json`) see the change too. Run at start, before the runtime reads them.
 /// Returns the providers whose definition changed.
-pub fn refresh_effective(tx: &Transaction<'_>, modules: &crate::modules::Catalogues) -> Result<Vec<String>> {
+pub fn refresh_effective(
+    tx: &Transaction<'_>,
+    at: jiff::Timestamp,
+    modules: &crate::modules::Catalogues,
+) -> Result<Vec<String>> {
     let raw = load_parts(tx, Some(EntityKind::LookupProvider))?;
     let mut changed = Vec::new();
     for (id, p) in raw.lookup_providers {
@@ -254,6 +260,17 @@ pub fn refresh_effective(tx: &Transaction<'_>, modules: &crate::modules::Catalog
             .optional()?;
         if was.as_ref() != Some(&(now.0.clone(), Some(now.1.clone()))) {
             write_profile(tx, p)?;
+            // Another company may see the profile's queries now: its history says so.
+            let held = was.and_then(|(body, _)| serde_json::from_str::<Value>(&body).ok());
+            let held = held.map_or(Value::Null, |b| b["upstream_group"].clone());
+            if held != p.edge.upstream_group.as_str() {
+                let mut diff = journal::diff(
+                    Some(&serde_json::json!({"upstream_group": held})),
+                    Some(&serde_json::json!({"upstream_group": p.edge.upstream_group})),
+                );
+                diff["release"] = Value::from(picket_api::release_version());
+                journal::record(tx, at, None, "release", EntityKind::Profile, &p.id, &diff)?;
+            }
         }
     }
     let m = load_parts(tx, Some(EntityKind::Edge))?;
@@ -589,17 +606,22 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
     if want(EntityKind::Bundle) {
         let mut feeds: BTreeMap<String, Vec<BundleFeed>> = BTreeMap::new();
         let mut st = conn.prepare(
-            "SELECT bundle_id, feed_id, rule_types_json, tier FROM bundle_feeds ORDER BY bundle_id, position, feed_id",
+            "SELECT bundle_id, feed_id, rule_types_json, tier, picket FROM bundle_feeds ORDER BY bundle_id, position, feed_id",
         )?;
+        let mut picket: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for row in st.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)? != 0,
             ))
         })? {
-            let (b, f, rt, tier) = row?;
+            let (b, f, rt, tier, by_picket) = row?;
+            if by_picket {
+                picket.entry(b.clone()).or_default().push(f.clone());
+            }
             let rule_types = opt_json("rule types", rt);
             let tier = match tier.as_str() {
                 "cold" => Some(Tier::Cold),
@@ -616,6 +638,14 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 rule_types,
                 tier,
             });
+        }
+        let mut off: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut st = conn.prepare(
+            "SELECT owner_id, entry_id FROM picket_off WHERE owner_kind = 'bundle' ORDER BY owner_id, entry_id",
+        )?;
+        for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (b, f) = row?;
+            off.entry(b).or_default().push(f);
         }
         let mut st = conn.prepare(
             r#"SELECT id, name, system, "purpose", max_shard_keys, hot_max_mib, description, trial_profile, trial_start_revision, pattern_budget_mib FROM bundles"#,
@@ -640,12 +670,16 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 pattern_budget_mib: r.get(9)?,
                 revision: None,
                 feeds: vec![],
+                picket: vec![],
+                picket_off: vec![],
             })
         })?;
         for b in rows {
             let mut b = b?;
             unreadable::of("bundle", &b.id);
             b.feeds = feeds.remove(&b.id).unwrap_or_default();
+            b.picket = picket.remove(&b.id).unwrap_or_default();
+            b.picket_off = off.remove(&b.id).unwrap_or_default();
             m.bundles.insert(b.id.clone(), b);
         }
     }
@@ -900,8 +934,8 @@ pub fn write_zone(tx: &Transaction<'_>, z: &ForwardZoneDef) -> Result<()> {
 pub fn write_feed(tx: &Transaction<'_>, f: &FeedDef) -> Result<()> {
     tx.execute(
         "INSERT INTO feeds(id, name, category, enabled, provider_id, file, format, format_options_json,
-                           modes_json, rule_policy_json, update_gates_json, intent_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                           modes_json, rule_policy_json, update_gates_json, intent_json, picket)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, category = excluded.category, enabled = excluded.enabled,
             format = excluded.format, format_options_json = excluded.format_options_json,
             modes_json = excluded.modes_json, rule_policy_json = excluded.rule_policy_json,
@@ -919,7 +953,8 @@ pub fn write_feed(tx: &Transaction<'_>, f: &FeedDef) -> Result<()> {
             to_json(&f.modes)?,
             to_json(&f.rule_policy.resolved(f.is_manual()))?,
             to_json(&f.update_gates)?,
-            to_json(&super::feed_live::stored_of_feed(f))?
+            to_json(&super::feed_live::stored_of_feed(f))?,
+            f.picket as i64
         ],
     )?;
     Ok(())
@@ -995,14 +1030,27 @@ pub fn write_bundle(tx: &Transaction<'_>, b: &BundleDef) -> Result<()> {
     tx.execute("DELETE FROM bundle_feeds WHERE bundle_id = ?1", [&b.id])?;
     for (i, f) in b.feeds.iter().enumerate() {
         tx.execute(
-            "INSERT OR IGNORE INTO bundle_feeds(bundle_id, feed_id, rule_types_json, tier, position) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT OR IGNORE INTO bundle_feeds(bundle_id, feed_id, rule_types_json, tier, position, picket) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 b.id,
                 f.feed,
                 f.rule_types.as_ref().map(to_json).transpose()?,
                 f.tier.unwrap_or(Tier::Hot).as_str(),
-                i
+                i,
+                b.picket.contains(&f.feed)
             ],
+        )?;
+    }
+    // Those that were off keep why.
+    tx.execute(
+        "DELETE FROM picket_off WHERE owner_kind = 'bundle' AND owner_id = ?1
+           AND entry_id NOT IN (SELECT value FROM json_each(?2))",
+        params![b.id, to_json(&b.picket_off)?],
+    )?;
+    for f in &b.picket_off {
+        tx.execute(
+            "INSERT OR IGNORE INTO picket_off(owner_kind, owner_id, entry_id, why) VALUES ('bundle', ?1, ?2, 'admin')",
+            params![b.id, f],
         )?;
     }
     Ok(())

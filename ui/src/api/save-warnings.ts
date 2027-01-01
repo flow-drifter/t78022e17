@@ -3,7 +3,7 @@
 // show warnings itself, or can forget to.
 import { session, type SessionMark } from "./session";
 import type { EntityKind } from "./entities";
-import type { Outcome, RefEntityKind } from "./types";
+import type { Outcome, RefEntityKind, SaveResult } from "./types";
 
 export interface SaveWarning {
   /** The entity it is about: `kind/id`, as Core's issues name it. */
@@ -79,4 +79,13 @@ export async function noteOutcome<T extends Outcome | { outcome: Outcome }>(
   const answer = await write();
   if (session.isCurrent(mark)) remember(REF_KIND[kind], "outcome" in answer ? answer.outcome : answer, mark);
   return answer;
+}
+
+/** `noteOutcome` for a manual feed's file, saved or imported, whose answer has no entity. */
+export async function noteFileSave<T extends Pick<SaveResult, "warnings">>(feed: string, write: () => Promise<T>): Promise<T> {
+  const { result } = await noteOutcome("feeds", async () => {
+    const result = await write();
+    return { result, outcome: { id: feed, warnings: result.warnings } };
+  });
+  return result;
 }

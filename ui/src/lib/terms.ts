@@ -654,6 +654,7 @@ export const ALERT_KIND: Record<string, string> = {
   ui_auth_failures: "Repeated failed sign-ins",
   upstream_disagrees: "Upstream answer differs from other resolvers",
   upstream_invalid_spike: "Many invalid answers from an upstream",
+  picket_rules_off: "New Picket rule is off",
   safety_check_incomplete: "Safety check skipped because reference bundle is too large",
   safety_finding: "Blocking entry on a reference list",
   transition_false_allow: "Query allowed or wrongly rewritten during a rule transition",

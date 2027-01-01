@@ -335,9 +335,20 @@ describe("shared domain validation and decisive Explain handling in details.tsx"
   });
 });
 
+/** A second list of the admin's own in Common blocks, beside Manual block. */
+const OWN = "0b9e2f6c-5d1a-4c3e-8f70-2a6d1c9b4e55";
+function withOwnList() {
+  const demo = session();
+  const { feeds, bundles } = demo.read();
+  demo.createFeed({ ...feeds.find((f) => f.id === "manual-block")!, id: OWN, name: "My blocks" });
+  const common = bundles.find((b) => b.id === "block-common")!;
+  demo.editBundle(common.id, common.name, { feeds: [...(common.feeds ?? []), { feed: OWN }] });
+  return demo;
+}
+
 describe("rewrite precedence in query Block action", () => {
   it("keeps effective destinations before the rewriting bundle and excludes destinations where the rewrite still wins", () => {
-    const demo = session();
+    const demo = withOwnList();
     const data = demo.read();
     const rewriteLog = data.queries.find((q) => q.profile === "kids" && q.qname === "search.example.com" && q.decision === "rewrite")!;
     expect(rewriteLog).toBeDefined();
@@ -345,7 +356,7 @@ describe("rewrite precedence in query Block action", () => {
     // In default Kids order (block-common then the Kids bundle), only manual feeds in block-common
     // precede the the Kids bundle rewrite; Video sites and Social networks are excluded.
     const resolved = resolvePermanentRuleDestinations(demo, data, "block", "search.example.com", rewriteLog);
-    expect(resolved.choices.map((c) => c.feed.id)).toEqual(["manual-block", "canaries"]);
+    expect(resolved.choices.map((c) => c.feed.id)).toEqual(["manual-block", OWN]);
     expect(resolved.overridden.map((c) => c.feed.id)).toEqual(expect.arrayContaining([KIDS_VIDEO, KIDS_SOCIAL]));
     expect(resolved.rewrite?.bundleId).toBe(KIDS_BUNDLE);
     expect(resolved.rewrite?.feedId).toBe(KIDS_VIDEO);
@@ -360,7 +371,7 @@ describe("rewrite precedence in query Block action", () => {
     fireEvent.click(screen.getByRole("button", { name: "Change" }));
     fireEvent.click(screen.getByRole("combobox", { name: "Manual feed" }));
     expect(screen.getByRole("option", { name: "Manual block" })).toBeInTheDocument();
-    expect(screen.getByRole("option", { name: "Canaries" })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "My blocks" })).toBeInTheDocument();
     expect(screen.queryByRole("option", { name: "Video sites" })).toBeNull();
     expect(screen.queryByRole("option", { name: "Social networks" })).toBeNull();
     fireEvent.click(screen.getByRole("option", { name: "Manual block" }));
@@ -371,7 +382,7 @@ describe("rewrite precedence in query Block action", () => {
     // The new block rule in Common blocks now wins before Kids: video and social,
     // and destinations inside the Kids bundle remain excluded because the rewrite still wins there.
     expect(demo.explain("block-common", { qname: "search.example.com", qtype: "A" }).outcome).toBe("block");
-    demo.editFeed("canaries", { enabled: false });
+    demo.editFeed(OWN, { enabled: false });
     const afterAdd = demo.read();
     const resolvedAfter = resolvePermanentRuleDestinations(demo, afterAdd, "block", "search.example.com", rewriteLog);
     expect(resolvedAfter.choices.map((c) => c.feed.id)).toEqual(["manual-block"]);
@@ -382,10 +393,10 @@ describe("rewrite precedence in query Block action", () => {
   });
 
   it("explains when the existing rewrite needs editing if no manual destination precedes it", () => {
-    const demo = session();
+    const demo = withOwnList();
     // Disable both manual feeds in Common blocks so only Video sites and Social networks (inside the Kids bundle) cover Kids.
     demo.editFeed("manual-block", { enabled: false });
-    demo.editFeed("canaries", { enabled: false });
+    demo.editFeed(OWN, { enabled: false });
     const data = demo.read();
     const rewriteLog = data.queries.find((q) => q.profile === "kids" && q.qname === "search.example.com" && q.decision === "rewrite")!;
 
@@ -419,12 +430,12 @@ describe("rewrite precedence in query Block action", () => {
   });
 
   it("excludes a feed whose own exception would cancel the rule and rechecks on submit when bundle order changes", () => {
-    const demo = session();
+    const demo = withOwnList();
     const data = demo.read();
     const rewriteLog = data.queries.find((q) => q.profile === "kids" && q.qname === "search.example.com" && q.decision === "rewrite")!;
 
     // manual-block's own exception would cancel a block added to it; another feed's block stands.
-    const bypassedDemo = session();
+    const bypassedDemo = withOwnList();
     bypassedDemo.addRule("manual-block", "@@||search.example.com^");
     const bypassedResolved = resolvePermanentRuleDestinations(
       bypassedDemo,
@@ -433,7 +444,7 @@ describe("rewrite precedence in query Block action", () => {
       "search.example.com",
       rewriteLog,
     );
-    expect(bypassedResolved.choices.map((c) => c.feed.id)).toEqual(["canaries"]);
+    expect(bypassedResolved.choices.map((c) => c.feed.id)).toEqual([OWN]);
     expect(bypassedResolved.overridden.map((c) => c.feed.id)).toEqual(
       expect.arrayContaining(["manual-block", KIDS_VIDEO, KIDS_SOCIAL]),
     );
@@ -460,7 +471,7 @@ describe("alert manual block suggestion destination and reach rechecks", () => {
     data.alerts.find((a) => (a.details as { add_to_manual_block?: { line?: string } } | null)?.add_to_manual_block?.line === "||files-cdn.example^")!;
 
   it("blocks offering the suggestion when Manual block is disabled, removed from bundles, IP-only, or unused by profiles", () => {
-    const demo = session();
+    const demo = withOwnList();
     const suggestion = { feed: "manual-block", line: "||files-cdn.example^" };
     expect(checkManualBlockSuggestion(demo.read(), suggestion).eligible).toBe(true);
 

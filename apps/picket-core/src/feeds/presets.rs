@@ -1617,7 +1617,7 @@ mod tests {
         let feed_ids: Vec<&str> = bundle.feeds.iter().map(|f| f.feed.as_str()).collect();
         assert_eq!(
             feed_ids,
-            vec!["manual-block", "canaries", "other-feed", "private-ipv4"]
+            vec!["manual-block", "picket--block", "other-feed", "private-ipv4"]
         );
     }
 
@@ -1681,7 +1681,7 @@ mod tests {
         let bundle = state.config.model().await.unwrap().bundles["block-common"].clone();
         assert_eq!(bundle.name, "Operator added preset feed");
         let feed_ids: Vec<&str> = bundle.feeds.iter().map(|f| f.feed.as_str()).collect();
-        assert_eq!(feed_ids, vec!["manual-block", "canaries", "private-ipv4"]);
+        assert_eq!(feed_ids, vec!["manual-block", "picket--block", "private-ipv4"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1732,7 +1732,7 @@ mod tests {
         let feed_ids: Vec<&str> = bundle.feeds.iter().map(|f| f.feed.as_str()).collect();
         assert_eq!(
             feed_ids,
-            vec!["manual-block", "canaries", "private-ipv4", "private-ipv6"]
+            vec!["manual-block", "picket--block", "private-ipv4", "private-ipv6"]
         );
     }
 

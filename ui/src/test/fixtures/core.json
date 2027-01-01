@@ -110,7 +110,7 @@
       "error": null,
       "behind_feeds": [],
       "feed_runs": {
-        "canaries": 1,
+        "picket--block": 1,
         "manual-block": 7
       },
       "head": "853ad822f1864f393cd77a02c5bf7f608159ef87b44e5cf0128e2b278173e775",
@@ -275,13 +275,20 @@
         "feeds": [
           {
             "feed": "manual-allow"
+          },
+          {
+            "feed": "picket--allow"
           }
         ],
         "hot_max_mib": null,
         "id": "allow-common",
         "max_shard_keys": 1000000,
         "name": "Common allows",
-        "system": true
+        "system": true,
+        "picket": [
+          "manual-allow",
+          "picket--allow"
+        ]
       },
       {
         "purpose": "block",
@@ -290,27 +297,38 @@
             "feed": "manual-block"
           },
           {
-            "feed": "canaries"
+            "feed": "picket--block"
           }
         ],
         "hot_max_mib": null,
         "id": "block-common",
         "max_shard_keys": 1000000,
         "name": "Common blocks",
-        "system": true
+        "system": true,
+        "picket": [
+          "manual-block",
+          "picket--block"
+        ]
       },
       {
         "purpose": "lookup_scope",
         "feeds": [
           {
             "feed": "lookup-exclude"
+          },
+          {
+            "feed": "picket--lookup-exclude"
           }
         ],
         "hot_max_mib": null,
         "id": "lookup-exclude",
         "max_shard_keys": 1000000,
         "name": "Lookup exclusions",
-        "system": true
+        "system": true,
+        "picket": [
+          "lookup-exclude",
+          "picket--lookup-exclude"
+        ]
       },
       {
         "purpose": "reference",
@@ -323,7 +341,10 @@
         "id": "warn-common",
         "max_shard_keys": 1000000,
         "name": "Common warninglist",
-        "system": true
+        "system": true,
+        "picket": [
+          "manual-warn"
+        ]
       },
       {
         "purpose": "ids",
@@ -344,14 +365,18 @@
         "feed": "manual-block"
       },
       {
-        "feed": "canaries"
+        "feed": "picket--block"
       }
     ],
     "hot_max_mib": null,
     "id": "block-common",
     "max_shard_keys": 1000000,
     "name": "Common blocks",
-    "system": true
+    "system": true,
+    "picket": [
+      "manual-block",
+      "picket--block"
+    ]
   },
   "/bundles/block-common/status": {
     "purpose": "block",
@@ -377,7 +402,7 @@
     "error": null,
     "behind_feeds": [],
     "feed_runs": {
-      "canaries": 1,
+      "picket--block": 1,
       "manual-block": 7
     },
     "head": "853ad822f1864f393cd77a02c5bf7f608159ef87b44e5cf0128e2b278173e775",
@@ -445,7 +470,7 @@
         "current": true,
         "definition_hash": "f628cbcf49d5a95a552c3d59ff3a42ab24834e14ee7d8c7616012eed1ae74971",
         "feed_runs": {
-          "canaries": 1,
+          "picket--block": 1,
           "manual-block": 7
         },
         "head": "853ad822f1864f393cd77a02c5bf7f608159ef87b44e5cf0128e2b278173e775",
@@ -493,7 +518,7 @@
         "current": false,
         "definition_hash": "f628cbcf49d5a95a552c3d59ff3a42ab24834e14ee7d8c7616012eed1ae74971",
         "feed_runs": {
-          "canaries": 1,
+          "picket--block": 1,
           "manual-block": 2
         },
         "head": "384b881ba32aa07b289076e522423ce77019d98ce048f000e2c8bb3860e5afd2",
@@ -528,7 +553,7 @@
           "patterns_edge_memory": 0,
           "pruned": 0,
           "reasons": [
-            "feed canaries"
+            "feed picket--block"
           ],
           "rich_rules": 3,
           "shards": 1,
@@ -541,7 +566,7 @@
         "current": false,
         "definition_hash": "f628cbcf49d5a95a552c3d59ff3a42ab24834e14ee7d8c7616012eed1ae74971",
         "feed_runs": {
-          "canaries": 0,
+          "picket--block": 0,
           "manual-block": 0
         },
         "head": "e31c3df6800384bd8d4828ba086fdf95594426f5db3a5b8849f7018a4fc11db6",
@@ -2853,95 +2878,6 @@
         "failing_since": null,
         "failures": 0,
         "failures_24h": 0,
-        "feed": "canaries",
-        "file": null,
-        "pending_update": null,
-        "hits_24h": {
-          "also_matched": 0.0,
-          "decisive": 0.0
-        },
-        "k": null,
-        "last_change": "2026-11-23T09:52:42.750117Z",
-        "last_check": null,
-        "last_download": "2026-11-23T09:52:46.055738Z",
-        "last_ok": null,
-        "latest_run": {
-          "added": {
-            "browser": 0,
-            "dns": 3,
-            "ip": 0
-          },
-          "blob": "7b214782ec8616e3e09beea76bcc78417150055fded7d576f8550d079d111a6c",
-          "confirmed_at": "2026-11-23T09:52:46.055738Z",
-          "downloaded_at": "2026-11-23T09:52:46.055738Z",
-          "error": null,
-          "feed_id": "canaries",
-          "gate": null,
-          "id": 1,
-          "kind": "save",
-          "parse": {
-            "entries": {
-              "browser": 0,
-              "dns": 3,
-              "ip": 0
-            },
-            "error_samples": [],
-            "errors": 0,
-            "kept": 3,
-            "lines": 3,
-            "rule_lines": 3,
-            "warnings": {}
-          },
-          "policy_dropped": {},
-          "removed": {
-            "browser": 0,
-            "dns": 0,
-            "ip": 0
-          },
-          "source_run": null,
-          "status": "accepted",
-          "total": {
-            "browser": 0,
-            "dns": 3,
-            "ip": 0
-          },
-          "updated_at": "2026-11-23T09:52:42.750117Z",
-          "version": "7b214782ec8616e3"
-        },
-        "delay": {
-          "median_s": null,
-          "p90_s": null,
-          "sample": {
-            "exact": 0,
-            "interval_only": 0
-          },
-          "window_s": 604800
-        },
-        "manual": true,
-        "name": "Canaries",
-        "next_ask": null,
-        "next_check": null,
-        "pattern": null,
-        "paused_until": null,
-        "provider": null,
-        "since_last_change_s": 2881,
-        "totals": {
-          "browser": 0,
-          "dns": 3,
-          "ip": 0
-        },
-        "version": null,
-        "saved_at": null,
-        "manual_retry_at": null
-      },
-      {
-        "busy": false,
-        "changes_7d": 0,
-        "checks_24h": 0,
-        "enabled": true,
-        "failing_since": null,
-        "failures": 0,
-        "failures_24h": 0,
         "feed": "lookup-exclude",
         "file": null,
         "pending_update": null,
@@ -3289,50 +3225,279 @@
         "version": null,
         "saved_at": null,
         "manual_retry_at": null
+      },
+      {
+        "busy": false,
+        "changes_7d": 0,
+        "checks_24h": 0,
+        "enabled": true,
+        "failing_since": null,
+        "failures": 0,
+        "failures_24h": 0,
+        "feed": "picket--allow",
+        "file": null,
+        "pending_update": null,
+        "hits_24h": {
+          "also_matched": 0.0,
+          "decisive": 0.0
+        },
+        "k": null,
+        "last_change": "2026-11-23T09:52:42.750117Z",
+        "last_check": null,
+        "last_download": "2026-11-23T09:52:46.055738Z",
+        "last_ok": null,
+        "latest_run": {
+          "added": {
+            "browser": 0,
+            "dns": 1,
+            "ip": 0
+          },
+          "blob": "7b214782ec8616e3e09beea76bcc78417150055fded7d576f8550d079d111a6c",
+          "confirmed_at": "2026-11-23T09:52:46.055738Z",
+          "downloaded_at": "2026-11-23T09:52:46.055738Z",
+          "error": null,
+          "feed_id": "picket--allow",
+          "gate": null,
+          "id": 1,
+          "kind": "save",
+          "parse": {
+            "entries": {
+              "browser": 0,
+              "dns": 1,
+              "ip": 0
+            },
+            "error_samples": [],
+            "errors": 0,
+            "kept": 1,
+            "lines": 1,
+            "rule_lines": 1,
+            "warnings": {}
+          },
+          "policy_dropped": {},
+          "removed": {
+            "browser": 0,
+            "dns": 0,
+            "ip": 0
+          },
+          "source_run": null,
+          "status": "accepted",
+          "total": {
+            "browser": 0,
+            "dns": 1,
+            "ip": 0
+          },
+          "updated_at": "2026-11-23T09:52:42.750117Z",
+          "version": "7b214782ec8616e3"
+        },
+        "delay": {
+          "median_s": null,
+          "p90_s": null,
+          "sample": {
+            "exact": 0,
+            "interval_only": 0
+          },
+          "window_s": 604800
+        },
+        "manual": true,
+        "name": "Names Picket allows",
+        "next_ask": null,
+        "next_check": null,
+        "pattern": null,
+        "paused_until": null,
+        "provider": null,
+        "since_last_change_s": 2881,
+        "totals": {
+          "browser": 0,
+          "dns": 1,
+          "ip": 0
+        },
+        "version": null,
+        "saved_at": null,
+        "manual_retry_at": null
+      },
+      {
+        "busy": false,
+        "changes_7d": 0,
+        "checks_24h": 0,
+        "enabled": true,
+        "failing_since": null,
+        "failures": 0,
+        "failures_24h": 0,
+        "feed": "picket--block",
+        "file": null,
+        "pending_update": null,
+        "hits_24h": {
+          "also_matched": 0.0,
+          "decisive": 0.0
+        },
+        "k": null,
+        "last_change": "2026-11-23T09:52:42.750117Z",
+        "last_check": null,
+        "last_download": "2026-11-23T09:52:46.055738Z",
+        "last_ok": null,
+        "latest_run": {
+          "added": {
+            "browser": 0,
+            "dns": 3,
+            "ip": 0
+          },
+          "blob": "7b214782ec8616e3e09beea76bcc78417150055fded7d576f8550d079d111a6c",
+          "confirmed_at": "2026-11-23T09:52:46.055738Z",
+          "downloaded_at": "2026-11-23T09:52:46.055738Z",
+          "error": null,
+          "feed_id": "picket--block",
+          "gate": null,
+          "id": 1,
+          "kind": "save",
+          "parse": {
+            "entries": {
+              "browser": 0,
+              "dns": 3,
+              "ip": 0
+            },
+            "error_samples": [],
+            "errors": 0,
+            "kept": 3,
+            "lines": 3,
+            "rule_lines": 3,
+            "warnings": {}
+          },
+          "policy_dropped": {},
+          "removed": {
+            "browser": 0,
+            "dns": 0,
+            "ip": 0
+          },
+          "source_run": null,
+          "status": "accepted",
+          "total": {
+            "browser": 0,
+            "dns": 3,
+            "ip": 0
+          },
+          "updated_at": "2026-11-23T09:52:42.750117Z",
+          "version": "7b214782ec8616e3"
+        },
+        "delay": {
+          "median_s": null,
+          "p90_s": null,
+          "sample": {
+            "exact": 0,
+            "interval_only": 0
+          },
+          "window_s": 604800
+        },
+        "manual": true,
+        "name": "Names Picket blocks",
+        "next_ask": null,
+        "next_check": null,
+        "pattern": null,
+        "paused_until": null,
+        "provider": null,
+        "since_last_change_s": 2881,
+        "totals": {
+          "browser": 0,
+          "dns": 3,
+          "ip": 0
+        },
+        "version": null,
+        "saved_at": null,
+        "manual_retry_at": null
+      },
+      {
+        "busy": false,
+        "changes_7d": 0,
+        "checks_24h": 0,
+        "enabled": true,
+        "failing_since": null,
+        "failures": 0,
+        "failures_24h": 0,
+        "feed": "picket--lookup-exclude",
+        "file": null,
+        "pending_update": null,
+        "hits_24h": {
+          "also_matched": 0.0,
+          "decisive": 0.0
+        },
+        "k": null,
+        "last_change": "2026-11-23T09:52:42.750117Z",
+        "last_check": null,
+        "last_download": "2026-11-23T09:52:46.055738Z",
+        "last_ok": null,
+        "latest_run": {
+          "added": {
+            "browser": 0,
+            "dns": 4,
+            "ip": 0
+          },
+          "blob": "7b214782ec8616e3e09beea76bcc78417150055fded7d576f8550d079d111a6c",
+          "confirmed_at": "2026-11-23T09:52:46.055738Z",
+          "downloaded_at": "2026-11-23T09:52:46.055738Z",
+          "error": null,
+          "feed_id": "picket--lookup-exclude",
+          "gate": null,
+          "id": 1,
+          "kind": "save",
+          "parse": {
+            "entries": {
+              "browser": 0,
+              "dns": 4,
+              "ip": 0
+            },
+            "error_samples": [],
+            "errors": 0,
+            "kept": 4,
+            "lines": 4,
+            "rule_lines": 4,
+            "warnings": {}
+          },
+          "policy_dropped": {},
+          "removed": {
+            "browser": 0,
+            "dns": 0,
+            "ip": 0
+          },
+          "source_run": null,
+          "status": "accepted",
+          "total": {
+            "browser": 0,
+            "dns": 4,
+            "ip": 0
+          },
+          "updated_at": "2026-11-23T09:52:42.750117Z",
+          "version": "7b214782ec8616e3"
+        },
+        "delay": {
+          "median_s": null,
+          "p90_s": null,
+          "sample": {
+            "exact": 0,
+            "interval_only": 0
+          },
+          "window_s": 604800
+        },
+        "manual": true,
+        "name": "Names Picket keeps from lookups",
+        "next_ask": null,
+        "next_check": null,
+        "pattern": null,
+        "paused_until": null,
+        "provider": null,
+        "since_last_change_s": 2881,
+        "totals": {
+          "browser": 0,
+          "dns": 4,
+          "ip": 0
+        },
+        "version": null,
+        "saved_at": null,
+        "manual_retry_at": null
       }
     ],
     "next_cursor": null
   },
   "/feeds": {
     "items": [
-      {
-        "category": "mixed",
-        "enabled": true,
-        "file": null,
-        "format": "adblock",
-        "format_options": {},
-        "id": "canaries",
-        "modes": {
-          "browser": {
-            "mode": "drop"
-          },
-          "dns": {
-            "mode": "replace"
-          },
-          "ip": {
-            "mode": "replace"
-          },
-          "suricata": {
-            "mode": "replace"
-          }
-        },
-        "name": "Canaries",
-        "provider": null,
-        "rule_policy": {
-          "browser_changes": "keep",
-          "client_rules": "keep",
-          "redirects": "keep"
-        },
-        "update_gates": {
-          "confirm_after": "1h",
-          "max_change_ratio": 0.2,
-          "max_entries": null,
-          "max_parse_error_ratio": 0.01,
-          "min_change_allowance": 100,
-          "min_entries": null
-        },
-        "system": true
-      },
       {
         "category": "mixed",
         "enabled": true,
@@ -3484,6 +3649,123 @@
           "min_entries": null
         },
         "system": true
+      },
+      {
+        "category": "mixed",
+        "enabled": true,
+        "file": null,
+        "format": "adblock",
+        "format_options": {},
+        "id": "picket--allow",
+        "modes": {
+          "browser": {
+            "mode": "drop"
+          },
+          "dns": {
+            "mode": "replace"
+          },
+          "ip": {
+            "mode": "replace"
+          },
+          "suricata": {
+            "mode": "replace"
+          }
+        },
+        "name": "Names Picket allows",
+        "provider": null,
+        "rule_policy": {
+          "browser_changes": "keep",
+          "client_rules": "keep",
+          "redirects": "keep"
+        },
+        "update_gates": {
+          "confirm_after": "1h",
+          "max_change_ratio": 0.2,
+          "max_entries": null,
+          "max_parse_error_ratio": 0.01,
+          "min_change_allowance": 100,
+          "min_entries": null
+        },
+        "system": true,
+        "picket": true
+      },
+      {
+        "category": "mixed",
+        "enabled": true,
+        "file": null,
+        "format": "adblock",
+        "format_options": {},
+        "id": "picket--block",
+        "modes": {
+          "browser": {
+            "mode": "drop"
+          },
+          "dns": {
+            "mode": "replace"
+          },
+          "ip": {
+            "mode": "replace"
+          },
+          "suricata": {
+            "mode": "replace"
+          }
+        },
+        "name": "Names Picket blocks",
+        "provider": null,
+        "rule_policy": {
+          "browser_changes": "keep",
+          "client_rules": "keep",
+          "redirects": "keep"
+        },
+        "update_gates": {
+          "confirm_after": "1h",
+          "max_change_ratio": 0.2,
+          "max_entries": null,
+          "max_parse_error_ratio": 0.01,
+          "min_change_allowance": 100,
+          "min_entries": null
+        },
+        "system": true,
+        "picket": true
+      },
+      {
+        "category": "mixed",
+        "enabled": true,
+        "file": null,
+        "format": "adblock",
+        "format_options": {},
+        "id": "picket--lookup-exclude",
+        "modes": {
+          "browser": {
+            "mode": "drop"
+          },
+          "dns": {
+            "mode": "replace"
+          },
+          "ip": {
+            "mode": "replace"
+          },
+          "suricata": {
+            "mode": "replace"
+          }
+        },
+        "name": "Names Picket keeps from lookups",
+        "provider": null,
+        "rule_policy": {
+          "browser_changes": "keep",
+          "client_rules": "keep",
+          "redirects": "keep"
+        },
+        "update_gates": {
+          "confirm_after": "1h",
+          "max_change_ratio": 0.2,
+          "max_entries": null,
+          "max_parse_error_ratio": 0.01,
+          "min_change_allowance": 100,
+          "min_entries": null
+        },
+        "system": true,
+        "picket": true
       }
     ],
     "next_cursor": null

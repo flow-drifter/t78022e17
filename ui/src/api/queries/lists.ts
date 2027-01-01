@@ -11,7 +11,7 @@ import { ApiError } from "../errors";
 import { client, request, unwrap } from "../http";
 import { ordered, stampOrder } from "../order";
 import { fetchAllPages } from "../entities";
-import { noteOutcome } from "../save-warnings";
+import { noteFileSave, noteOutcome } from "../save-warnings";
 import type { ExportSize } from "../schema";
 import type {
   ApplyFilesRequest,
@@ -546,18 +546,42 @@ export function useDiscardFeedRun() {
   });
 }
 
+/** The rules of one of Picket's own lists. */
+export function usePicketRules(feed: string) {
+  return useQuery({
+    queryKey: qk.feed(feed, "picket-rules"),
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/feeds/{id}/picket-rules", { params: { path: { id: feed } }, signal })),
+  });
+}
+
+export function useSwitchPicketRule(feed: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ rule, on }: { rule: string; on: boolean }) =>
+      unwrap(client.PUT("/api/ui/v1/feeds/{id}/picket-rules/{rule}", { params: { path: { id: feed, rule } }, body: { on } })),
+    onSuccess: (rules) => qc.setQueryData(qk.feed(feed, "picket-rules"), rules),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["feeds"] });
+      void qc.invalidateQueries({ queryKey: ["alerts"] });
+      void qc.invalidateQueries({ queryKey: qk.attention });
+    },
+  });
+}
+
 export function useSaveFeedFile() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ id, content, baseVersion, reviewBroad = false }: { id: string; content: string; baseVersion?: string; reviewBroad?: boolean }): Promise<SaveResult> =>
       entityWrite("feeds", id, () =>
-        request<SaveResult>("PUT", `/feeds/${encodeURIComponent(id)}/file`, {
-          body: new Blob([content], { type: "text/plain; charset=utf-8" }),
-          query: {
-            ...(baseVersion ? { base_version: baseVersion } : {}),
-            ...(reviewBroad ? { review_broad: true } : {}),
-          },
-        }),
+        noteFileSave(id, () =>
+          request<SaveResult>("PUT", `/feeds/${encodeURIComponent(id)}/file`, {
+            body: new Blob([content], { type: "text/plain; charset=utf-8" }),
+            query: {
+              ...(baseVersion ? { base_version: baseVersion } : {}),
+              ...(reviewBroad ? { review_broad: true } : {}),
+            },
+          }),
+        ),
       ),
     onSettled: (_data, _err, vars) => {
       void qc.invalidateQueries({ queryKey: qk.manualFile(vars.id) });
@@ -580,11 +604,13 @@ export function useAppendFeedLines() {
       query?: QueryParams<"appendFeedLines">;
     }): Promise<SaveResult> =>
       entityWrite("feeds", id, () =>
-        unwrap(
-          client.POST("/api/ui/v1/feeds/{id}/file/lines", {
-            params: { path: { id }, query },
-            body: { lines },
-          }),
+        noteFileSave(id, () =>
+          unwrap(
+            client.POST("/api/ui/v1/feeds/{id}/file/lines", {
+              params: { path: { id }, query },
+              body: { lines },
+            }),
+          ),
         ),
       ),
     onSettled: (_data, _err, vars) => {
@@ -611,7 +637,7 @@ export function useImportFeed() {
     }): Promise<Imported> => {
       const path = id ? `/feeds/${encodeURIComponent(id)}/import` : "/feeds/import";
       const run = () => request<Imported>("POST", path, { body, query: query as Record<string, string | number | boolean | undefined> });
-      return id ? entityWrite("feeds", id, run) : run();
+      return id ? entityWrite("feeds", id, () => noteFileSave(id, run)) : run();
     },
     onSettled: (_data, _err, vars) => {
       if (vars.id) void qc.invalidateQueries({ queryKey: qk.manualFile(vars.id) });

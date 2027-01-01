@@ -251,7 +251,7 @@ try {
   await field("Search everywhere").press("Enter");
   await click("Keep editing");
   assert.equal(await field("Name").inputValue(), "Manual draft");
-  assert.equal(await at(".workspace tbody tr").count(), 8);
+  assert.equal(await at(".workspace tbody tr").count(), 7);
   await click("Cancel");
   await tab("Records");
   await click("Add");

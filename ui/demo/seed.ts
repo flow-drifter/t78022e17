@@ -751,10 +751,10 @@ export function seed(fixtures: Fixtures, now = Date.now(), present = now): DemoS
   const blockT = bundleDefs.find((b) => b.id === "block-common") ?? bundleDefs[0];
   const bundles = [
     ...bundleDefs.map((b) =>
-      bundleOf(b.id === "block-common" ? { ...b, feeds: [{ feed: "manual-block" }, { feed: "canaries" }, { feed: "hagezi-adblock-light" }, { feed: "hagezi-adblock-pro" }, { feed: PARTNER_THREATS }, ...inBlock.map((f) => ({ feed: f.id ?? "" }))] } : b, 5 * HOUR),
+      bundleOf(b.id === "block-common" ? { ...b, feeds: [{ feed: "manual-block" }, { feed: "picket--block" }, { feed: "hagezi-adblock-light" }, { feed: "hagezi-adblock-pro" }, { feed: PARTNER_THREATS }, ...inBlock.map((f) => ({ feed: f.id ?? "" }))] } : b, 5 * HOUR),
     ),
-    bundleOf({ ...blockT, id: KIDS_BUNDLE, name: "Kids: video and social", system: false, feeds: [{ feed: KIDS_VIDEO }, { feed: KIDS_SOCIAL }] }, 26 * HOUR),
-    bundleOf({ ...blockT, id: SOCIAL_TRIAL, name: "Social networks (trial)", system: false, feeds: [{ feed: KIDS_SOCIAL }] }, 30 * HOUR),
+    bundleOf({ ...blockT, picket: undefined, id: KIDS_BUNDLE, name: "Kids: video and social", system: false, feeds: [{ feed: KIDS_VIDEO }, { feed: KIDS_SOCIAL }] }, 26 * HOUR),
+    bundleOf({ ...blockT, picket: undefined, id: SOCIAL_TRIAL, name: "Social networks (trial)", system: false, feeds: [{ feed: KIDS_SOCIAL }] }, 30 * HOUR),
   ];
 
   const devices: SeenDevice[] = [

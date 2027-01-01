@@ -422,7 +422,7 @@ describe("permanent allow that another feed's $badfilter rule cancels", () => {
       { method: "GET", path: "/profiles", body: { items: profiles, next_cursor: null } },
       { method: "GET", path: "/bundles/ok/explain", body: explain },
       { method: "GET", path: "/feeds/mine/file", body: { content, version: "v1" } },
-      { method: "POST", path: "/feeds/mine/file/lines", body: { changed: true, version: "v2" } },
+      { method: "POST", path: "/feeds/mine/file/lines", body: { changed: true, version: "v2", warnings: [] } },
     ]);
     const qc = makeQueryClient({ retry: false });
     render(
@@ -541,7 +541,7 @@ describe("live query inspector and permanent-rule Block rewrite precedence (#110
       {
         method: "POST",
         path: "/feeds/manual-block/file/lines",
-        body: { version: "v2", saved_at: "2026-12-19T15:05:00Z", changed: true },
+        body: { version: "v2", saved_at: "2026-12-19T15:05:00Z", changed: true, warnings: [] },
       },
     ]);
 
@@ -759,7 +759,7 @@ describe("live query inspector and permanent-rule Block rewrite precedence (#110
       {
         method: "POST",
         path: "/feeds/manual-block/file/lines",
-        body: { version: "v2", saved_at: "2026-12-19T15:05:00Z", changed: true },
+        body: { version: "v2", saved_at: "2026-12-19T15:05:00Z", changed: true, warnings: [] },
       },
     ]);
 
@@ -1009,7 +1009,7 @@ describe("live query inspector and permanent-rule Block rewrite precedence (#110
               changed = true;
             }
           }
-          return { version: changed ? "v2" : "v1", saved_at: "2026-12-19T15:05:00Z", changed };
+          return { version: changed ? "v2" : "v1", saved_at: "2026-12-19T15:05:00Z", changed, warnings: [] };
         },
       },
     ]);
@@ -1147,7 +1147,7 @@ describe("live query inspector and permanent-rule Block rewrite precedence (#110
       {
         method: "POST",
         path: "/feeds/manual-block/file/lines",
-        body: { version: "v1", saved_at: "2026-12-19T15:00:00Z", changed: false },
+        body: { version: "v1", saved_at: "2026-12-19T15:00:00Z", changed: false, warnings: [] },
       },
     ]);
 

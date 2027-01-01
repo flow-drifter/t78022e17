@@ -66,7 +66,7 @@ pub const PROVIDER_LEAVES: &[&str] = &["trigger"];
 
 /// A feed's own fields.
 pub const FEED_MANAGED: &[&str] = &[
-    "id", "name", "category", "enabled", "provider", "file", "format", "system",
+    "id", "name", "category", "enabled", "provider", "file", "format", "system", "picket",
 ];
 
 /// The objects of a feed replaced whole: each rule type's mode and its `expire_after`.

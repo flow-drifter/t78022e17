@@ -1723,7 +1723,7 @@ fn accepted_file_tried(c: &Connection, feed: &str, want: &IngestParams) -> anyho
 /// `format` and `options`, the feed's own: an edit of them waits, runs or was rejected. An import
 /// read with the new ones would leave entries of both, which the file replaces once the edit is
 /// applied or taken back.
-pub(super) fn format_edit_waits(
+pub(crate) fn format_edit_waits(
     c: &Connection,
     feed: &str,
     format: crate::config::model::FeedFormat,

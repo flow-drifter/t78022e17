@@ -3718,7 +3718,8 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   font-weight: 440;
 }
 .feed-picker svg:last-child,
-.bundle-member .icon {
+.bundle-member .icon,
+.bundle-member .switch {
   margin-left: auto;
 }
 .multi-options .feed-option small,

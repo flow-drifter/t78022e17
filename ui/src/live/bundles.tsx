@@ -50,6 +50,7 @@ import {
   Panels,
   QuickActions,
   MultiChoice,
+  Toggle,
   Section,
   SettingInput,
   SettingLabel,
@@ -61,6 +62,8 @@ import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { Loading, loadingFacts, loadingPanels } from "./loading";
+import { picketOff } from "@/features/bundles/picket";
+import { feedSource } from "@/features/feeds/state";
 import { BroadReviewNote, useBroadReview } from "./broad-review";
 import {
   classifyBundleCheck,
@@ -773,11 +776,11 @@ function MemberFeedPicker({
       value={[...members]}
       options={feeds.map((feed) => ({
         value: feed.id,
-        search: [feed.name, feed.id, feed.provider || "Manual", feedFormatLabel(feed.format)].join(" "),
+        search: [feed.name, feed.id, feedSource(feed), feedFormatLabel(feed.format)].join(" "),
         label: (
           <span className="feed-option">
             {escapeControl(feed.name || feed.id)}
-            <small>{escapeControl(feed.provider || "Manual")} · {memberRuleTypesSummary(feed, undefined, purpose, formats)}</small>
+            <small>{feedSource(feed)} · {memberRuleTypesSummary(feed, undefined, purpose, formats)}</small>
           </span>
         ),
       }))}
@@ -797,6 +800,7 @@ function BundleMemberRow({
   purpose,
   formats,
   supportsMemoryCap,
+  picket,
   onToggleMember,
   onToggleRuleType,
   onTierChange,
@@ -806,6 +810,8 @@ function BundleMemberRow({
   purpose: BundlePurpose | undefined;
   formats?: readonly FormatInfo[];
   supportsMemoryCap: boolean;
+  /** One of Picket's defaults: it is switched off, not removed. */
+  picket: boolean;
   onToggleMember: () => void;
   onToggleRuleType: (rt: MemberRuleType) => void;
   onTierChange: (tier: BundleTier) => void;
@@ -822,11 +828,15 @@ function BundleMemberRow({
         <div>
           <strong>{name}</strong>
           {feed.enabled === false && purpose !== "ids" && <> <State tone="gray">Disabled</State></>}
-          <small>{escapeControl(feed.provider || "Manual")} · {meta}</small>
+          <small>{picket ? "Picket default" : feedSource(feed)} · {meta}</small>
         </div>
-        <button type="button" className="icon" aria-label={`Remove ${name} from bundle`} onClick={onToggleMember}>
-          <X size={15} />
-        </button>
+        {picket ? (
+          <Toggle inline label={`${name} in this bundle`} value onChange={onToggleMember} />
+        ) : (
+          <button type="button" className="icon" aria-label={`Remove ${name} from bundle`} onClick={onToggleMember}>
+            <X size={15} />
+          </button>
+        )}
       </div>
       {feed.enabled === false && (
         <small className="muted">The feed is off, but the entries it has stay in effect.</small>
@@ -929,6 +939,8 @@ function BundleSettingsPanel({
     return member ? [{ feed, member }] : [];
   });
   const supportsMemoryCap = (bundle.purpose ?? "block") === "block";
+  const picket = new Set([...(base.picket ?? []), ...(base.picket_off ?? [])]);
+  const switchedOff = compatibleFeeds.filter((f) => picketOff(base, currentFeeds).includes(f.id));
 
   function resetDraft() {
     setDraft(null);
@@ -1023,6 +1035,7 @@ function BundleSettingsPanel({
       ...(parsedBudget !== undefined ? { pattern_budget_mib: parsedBudget } : {}),
       ...(supportsMemoryCap ? { hot_max_mib: safeCap } : {}),
       feeds: currentFeeds,
+      picket_off: picketOff(base, currentFeeds),
     };
   }
 
@@ -1124,11 +1137,26 @@ function BundleSettingsPanel({
             purpose={bundle.purpose}
             formats={formats}
             supportsMemoryCap={supportsMemoryCap}
+            picket={picket.has(feed.id)}
             onToggleMember={() => toggleMember(feed.id)}
             onToggleRuleType={(rt) => toggleMemberRuleType(feed, rt)}
             onTierChange={(tier) => setMemberTier(feed.id, tier)}
           />
         ))}
+        {switchedOff.map((feed) => {
+          const off = escapeControl(feed.name || feed.id);
+          return (
+            <div key={feed.id} className="bundle-member">
+              <div className="row">
+                <div>
+                  <strong>{off}</strong>
+                  <small>Picket default · Off</small>
+                </div>
+                <Toggle inline label={`${off} in this bundle`} value={false} onChange={() => toggleMember(feed.id)} />
+              </div>
+            </div>
+          );
+        })}
       </>
     );
   }

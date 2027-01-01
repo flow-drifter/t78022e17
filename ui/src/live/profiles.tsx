@@ -24,12 +24,13 @@ import { mergeIntents, overlapsOf, sameJson } from "@/features/lists/inherit";
 import { withValueAt } from "@/features/lists/value";
 import {
   COLOURS,
+  NEW_PROFILE_BUNDLES,
   PROFILE_LAYERS,
   bodyOf,
   copyOf,
   inheritIn,
   inheritedValues,
-  newProfileGroup,
+  isSet,
   nextColour,
   overridesOf,
   profileWarnings,
@@ -52,6 +53,7 @@ import { PROFILE_COLOUR } from "@/lib/terms";
 import { isIpAddress } from "@/lib/ip";
 import { escapeControl } from "@/lib/text";
 import {
+  InheritedField,
   Action,
   Choice,
   FactList,
@@ -74,6 +76,7 @@ import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
 import { useDecisions } from "../../console/view-state";
 import { Field } from "./field";
+import { FieldError } from "./field-error";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
 import { Loading, LoadingCards, loadingPanels } from "./loading";
@@ -868,9 +871,8 @@ function buildInitialValues(params: {
   effectiveSource: Partial<ProfileDef> | undefined;
   loadedStored: unknown;
   existingProfiles: readonly ProfileDef[];
-  groups: readonly UpstreamGroupDef[];
 }): ProfileValues {
-  const { isNew, duplicateFrom, effectiveSource, loadedStored, existingProfiles, groups } = params;
+  const { isNew, duplicateFrom, effectiveSource, loadedStored, existingProfiles } = params;
   if (duplicateFrom) {
     const copied = copyOf(duplicateFrom.source);
     const freshId = uniqueProfileId(copied.id || profileIdFromName(copied.name ?? ""), existingProfiles);
@@ -881,7 +883,6 @@ function buildInitialValues(params: {
         id: freshId,
         dns_name: freshId,
         colour: nextColour(existingProfiles),
-        upstream_group: copied.upstream_group || newProfileGroup(groups),
       },
       overrides,
     );
@@ -889,7 +890,7 @@ function buildInitialValues(params: {
   if (isNew) {
     return valuesOf({
       colour: nextColour(existingProfiles),
-      upstream_group: newProfileGroup(groups),
+      ...NEW_PROFILE_BUNDLES,
     });
   }
   return valuesOf(effectiveSource, overridesOf(loadedStored));
@@ -1179,14 +1180,12 @@ function ProfileEditorForm({
         effectiveSource,
         loadedStored,
         existingProfiles,
-        groups,
       }),
-    [isNew, duplicateFrom, effectiveSource, loadedStored, existingProfiles, groups],
+    [isNew, duplicateFrom, effectiveSource, loadedStored, existingProfiles],
   );
 
   const [idTouched, setIdTouched] = useState(false);
   const [dnsTouched, setDnsTouched] = useState(false);
-  const [upstreamTouched, setUpstreamTouched] = useState(false);
   const [groupCreateReq, setGroupCreateReq] = useState<Dependency | null>(null);
   const [draft, setDraft] = useState<ProfileDraft | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
@@ -1195,16 +1194,7 @@ function ProfileEditorForm({
   const [overwriting, setOverwriting] = useState(false);
   const overwritePendingRef = useRef(false);
 
-  const activeValues = useMemo(() => {
-    const base = draft?.values ?? initialValues;
-    let effectiveUpstream = base.upstream_group;
-    if (!effectiveUpstream && isNew && !upstreamTouched) {
-      effectiveUpstream = newProfileGroup(groups);
-    }
-    return effectiveUpstream === base.upstream_group
-      ? base
-      : { ...base, upstream_group: effectiveUpstream };
-  }, [draft, initialValues, isNew, upstreamTouched, groups]);
+  const activeValues = draft?.values ?? initialValues;
 
   const hasChanges = draft !== null && !deepEqual(activeValues, initialValues);
   const dirty = isNew || hasChanges;
@@ -1399,7 +1389,6 @@ function ProfileEditorForm({
               ? () => {
                   onReloadResolved();
                   setDraft(null);
-                  setUpstreamTouched(false);
                   setFieldErrors({});
                   setConflict(null);
                   setSaveError("");
@@ -1420,7 +1409,6 @@ function ProfileEditorForm({
             return;
           }
           setDraft(null);
-          setUpstreamTouched(false);
           setFieldErrors({});
           setConflict(null);
           setSaveError("");
@@ -1515,23 +1503,24 @@ function ProfileEditorForm({
         </Section>
 
         <Section title="DNS routing & lookups">
-          <Field label="Upstream group" help="The DNS servers that answer the names this profile lets through." error={fieldErrors.upstream_group}>
-            <Choice
-              label="Upstream group"
-              value={activeValues.upstream_group}
-              inherited={activeValues.upstream_group ? undefined : "Choose an upstream group…"}
-              options={groupOptions}
-              create={{ page: "groups", open: setGroupCreateReq }}
-              onChange={(v) => {
-                setUpstreamTouched(true);
-                updateValues((cur) => ({ ...cur, upstream_group: v }), ["upstream_group"]);
-              }}
-            />
-            <ResourceReadNote label="upstream groups" status={groupsStatus} />
-            {groupsConfirmed && groups.length === 0 && (
-              <small>No upstream groups configured yet. Create one from the menu above to save this profile.</small>
-            )}
-          </Field>
+          <InheritedField
+            label="Upstream group"
+            help="The DNS servers that answer the names this profile lets through."
+            baseline={groupOptions.find((o) => o.value === defaults.upstream_group)?.label ?? defaults.upstream_group}
+            reset={isSet("upstream_group", activeValues) ? () => resetPolicy("upstream_group") : undefined}
+          >
+            <div className="field">
+              <Choice
+                label="Upstream group"
+                value={activeValues.upstream_group}
+                options={groupOptions}
+                create={{ page: "groups", open: setGroupCreateReq }}
+                onChange={(v) => editPolicy("upstream_group", v)}
+              />
+              <FieldError message={fieldErrors.upstream_group} />
+              <ResourceReadNote label="upstream groups" status={groupsStatus} />
+            </div>
+          </InheritedField>
           <ProfileForwardZonesField
             forwardZones={activeValues.forward_zones}
             zones={zones}

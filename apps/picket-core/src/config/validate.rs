@@ -696,6 +696,10 @@ pub const RESERVED_IDS: &[(&str, &str)] = &[
     ("edge", "all"),
     ("edge", "each"),
     ("feed", "import"),
+    // Picket's own lists (`config::picket`).
+    ("feed", "picket--allow"),
+    ("feed", "picket--block"),
+    ("feed", "picket--lookup-exclude"),
 ];
 
 /// The id that no new object can take: the console adds one at `/<list>/new`. An object that an
@@ -3252,12 +3256,19 @@ pub fn feed_setting_issues(f: &FeedDef) -> Vec<Issue> {
         .collect()
 }
 
+/// The ids of Picket's own lists are reserved for them.
+fn check_feed_id(o: &mut Out, id: &str, f: &FeedDef) {
+    if !f.picket {
+        check_id(o, "feed", id);
+    }
+}
+
 fn feed_rules(m: &Model, o: &mut Out) {
     let e = "feed";
     let reg = &m.modules.downloads;
     let mut files: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
     for (id, f) in &m.feeds {
-        check_id(o, e, id);
+        check_feed_id(o, id, f);
         check_name(o, e, id, &f.name);
         match (&f.provider, &f.file) {
             (None, None) => {}

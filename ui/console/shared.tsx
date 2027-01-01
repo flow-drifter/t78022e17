@@ -300,7 +300,7 @@ export function TestResult({
   );
 }
 
-export const feedSource = (f: Feed) => f.providerName ?? "Manual";
+export const feedSource = (f: Feed) => f.providerName ?? (f.picket ? "Picket" : "Manual");
 
 const categories = {
   privacy: {

@@ -1295,6 +1295,11 @@ export type BundleDef = {
      * Empty for none.
      */
     description?: string;
+    /**
+     * The bundle's feeds, in order. In a system bundle some are Picket's (`picket`). One of those
+     * that a save leaves out stays where it was, and the save warns of it: `picket_off` switches it off. So a
+     * client that read the list before an update can't switch off what the update added.
+     */
     feeds?: Array<BundleFeed>;
     /**
      * Block bundles only: the hot part's cap for `auto` feeds; null = no cap. It limits what the names
@@ -1312,6 +1317,15 @@ export type BundleDef = {
      * Pattern matching budget including cache reserve, in MiB. Independent of gateway memory limits.
      */
     pattern_budget_mib?: number;
+    /**
+     * Which of `feeds` are Picket's defaults (read-only): a release adds and removes them.
+     */
+    picket?: Array<string>;
+    /**
+     * Picket's defaults that are switched off. Saved, it is the whole list; left out, nothing changes. One that
+     * `feeds` names is on in any case.
+     */
+    picket_off?: Array<string>;
     purpose?: BundlePurpose;
     /**
      * Content revision of this bundle definition (32 lowercase hex digits): pass as
@@ -4284,13 +4298,19 @@ export type FeedDef = {
     modes?: Modes;
     name?: string;
     /**
+     * One of Picket's own lists (read-only): a release keeps it up to date, and nobody else edits or deletes
+     * it. `GET feeds/{id}/picket-rules` has its rules and `PUT feeds/{id}/picket-rules/{rule}` switches one.
+     */
+    picket?: boolean;
+    /**
      * Its feed provider, set when the provider adds the feed and never
      * changed (read-only); null for a manual feed.
      */
     provider?: string | null;
     rule_policy?: RulePolicy;
     /**
-     * System feeds can be edited but not deleted (read-only).
+     * A system feed can't be deleted (read-only). It can be edited, unless it is one of Picket's own lists
+     * (`picket`).
      */
     system?: boolean;
     update_gates?: UpdateGates;
@@ -5330,6 +5350,10 @@ export type Imported = {
      * A manual feed's file version afterwards.
      */
     version?: string | null;
+    /**
+     * As a save of the file answers them (`SaveResult`).
+     */
+    warnings: Array<Issue>;
 };
 
 /**
@@ -8101,6 +8125,34 @@ export type PendingUpdate = {
 export type Phase = 'rejected' | 'accepted' | 'installing' | 'starting' | 'completed' | 'rolling_back' | 'failed';
 
 /**
+ * A rule of one of Picket's lists, as the console shows it.
+ */
+export type PicketRule = {
+    /**
+     * What it is for.
+     */
+    about: string;
+    id: string;
+    on: boolean;
+    rule: string;
+    /**
+     * Why it is off; null while it is on.
+     */
+    why?: PicketRuleOff | null;
+};
+
+export type PicketRuleList = Array<PicketRule>;
+
+/**
+ * Why a rule is off.
+ */
+export type PicketRuleOff = 'admin' | 'upgrade' | 'blocked' | 'unreadable';
+
+export type PicketRuleSwitch = {
+    on: boolean;
+};
+
+/**
  * `keep`, `disable` or `delete`.
  */
 export type PlainAction = 'keep' | 'disable' | 'delete';
@@ -8665,8 +8717,7 @@ export type ProfileDef = {
     trial_bundles?: Array<string>;
     ttl?: TtlClamp;
     /**
-     * Upstream group id. Defaults to `cloudflare-security` when omitted on creation, and keeps the
-     * stored value when omitted on update.
+     * Upstream group id. In a profile saved on core it is inherited when left out.
      */
     upstream_group?: string;
 };
@@ -10525,6 +10576,10 @@ export type SaveResult = {
      */
     saved_at?: string | null;
     version: string;
+    /**
+     * Names that the saved file blocks though Picket allows them, so that the block has no effect.
+     */
+    warnings: Array<Issue>;
 };
 
 /**
@@ -13165,7 +13220,7 @@ export type ListAlertsData = {
         /**
          * An alert kind.
          */
-        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'blocked_name_reached' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_name_reader_down' | 'edge_names_skipped' | 'edge_state_not_saved' | 'edge_update_result_unread' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_bundles_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_start_fallback' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profiles_lost' | 'unifi_version_unsupported' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'edge_ap_guard_deploy_failed' | 'edge_ap_guard_left_behind' | 'guard_missing' | 'network_cleanup_failed' | 'dns_redirect_repaired' | 'temporary_allow_refused' | 'dns_redirect_exposure' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_provider_other_account' | 'built_in_module' | 'plugin_missing' | 'feed_down' | 'feed_files_failing' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_parser_replay' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'safety_check_incomplete' | 'lookup_provider_down' | 'lookup_provider_auth_failed' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'crosscheck_paused' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'possible_overblock' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
+        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'blocked_name_reached' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_name_reader_down' | 'edge_names_skipped' | 'edge_state_not_saved' | 'edge_update_result_unread' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_bundles_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_start_fallback' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profiles_lost' | 'unifi_version_unsupported' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'edge_ap_guard_deploy_failed' | 'edge_ap_guard_left_behind' | 'guard_missing' | 'network_cleanup_failed' | 'dns_redirect_repaired' | 'temporary_allow_refused' | 'dns_redirect_exposure' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_provider_other_account' | 'built_in_module' | 'plugin_missing' | 'feed_down' | 'feed_files_failing' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_parser_replay' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'picket_rules_off' | 'safety_finding' | 'safety_check_incomplete' | 'lookup_provider_down' | 'lookup_provider_auth_failed' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'crosscheck_paused' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'possible_overblock' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
         /**
          * Items per page (default 100, 1 to 500; else 400).
          */
@@ -17821,6 +17876,84 @@ export type ReplayFeedParserResponses = {
 };
 
 export type ReplayFeedParserResponse = ReplayFeedParserResponses[keyof ReplayFeedParserResponses];
+
+export type ListPicketRulesData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/ui/v1/feeds/{id}/picket-rules';
+};
+
+export type ListPicketRulesErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type ListPicketRulesError = ListPicketRulesErrors[keyof ListPicketRulesErrors];
+
+export type ListPicketRulesResponses = {
+    /**
+     * Success
+     */
+    200: PicketRuleList;
+};
+
+export type ListPicketRulesResponse = ListPicketRulesResponses[keyof ListPicketRulesResponses];
+
+export type SwitchPicketRuleData = {
+    body: PicketRuleSwitch;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path: {
+        id: string;
+        rule: string;
+    };
+    query?: never;
+    url: '/api/ui/v1/feeds/{id}/picket-rules/{rule}';
+};
+
+export type SwitchPicketRuleErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type SwitchPicketRuleError = SwitchPicketRuleErrors[keyof SwitchPicketRuleErrors];
+
+export type SwitchPicketRuleResponses = {
+    /**
+     * Success
+     */
+    200: PicketRuleList;
+};
+
+export type SwitchPicketRuleResponse = SwitchPicketRuleResponses[keyof SwitchPicketRuleResponses];
 
 export type ListFeedPolicyDropsData = {
     body?: never;
@@ -23887,6 +24020,10 @@ export interface components {
     PendingState: PendingState;
     PendingUpdate: PendingUpdate;
     Phase: Phase;
+    PicketRule: PicketRule;
+    PicketRuleList: PicketRuleList;
+    PicketRuleOff: PicketRuleOff;
+    PicketRuleSwitch: PicketRuleSwitch;
     PlainAction: PlainAction;
     PluginFile: PluginFile;
     PluginList: PluginList;
@@ -24255,6 +24392,8 @@ export interface operations {
   appendFeedLines: { method: "POST"; data: AppendFeedLinesData; response: AppendFeedLinesResponse };
   importIntoFeed: { method: "POST"; data: ImportIntoFeedData; response: ImportIntoFeedResponse };
   replayFeedParser: { method: "POST"; data: ReplayFeedParserData; response: ReplayFeedParserResponse };
+  listPicketRules: { method: "GET"; data: ListPicketRulesData; response: ListPicketRulesResponse };
+  switchPicketRule: { method: "PUT"; data: SwitchPicketRuleData; response: SwitchPicketRuleResponse };
   listFeedPolicyDrops: { method: "GET"; data: ListFeedPolicyDropsData; response: ListFeedPolicyDropsResponse };
   getFeedResolved: { method: "GET"; data: GetFeedResolvedData; response: GetFeedResolvedResponse };
   listFeedRuns: { method: "GET"; data: ListFeedRunsData; response: ListFeedRunsResponse };

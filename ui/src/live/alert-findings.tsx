@@ -473,6 +473,42 @@ function formatRuleSampleItems(
   return out;
 }
 
+/** Rules that an update brought and left off, because an own list blocks the name (`picket_rules_off`). */
+export function PicketRulesOffSection({
+  alert,
+  kindInfo,
+  go,
+}: Readonly<{ alert: Alert; kindInfo: AlertKindView | undefined; go: Go }>) {
+  const listed = asRecord(alert.details).rules;
+  const rules = (Array.isArray(listed) ? listed : []).map(asRecord);
+  const own = [...new Set(rules.flatMap((r) => strVal(r, "feed") ?? []))];
+  return (
+    <>
+      <Section title="New Picket rules that are off">
+        <p>
+          An update added these names to the ones Picket allows. Allowing a name overrides every block, so each rule stays off until you
+          decide. To keep it off, resolve this alert.
+        </p>
+        <FactList
+          rows={rules.map((r) => ({
+            label: escapeControl(strVal(r, "name") ?? ""),
+            value: strVal(r, "why") === "blocked" ? "You block it" : "Your list may block it",
+          }))}
+        />
+        <ResolutionHint kindInfo={kindInfo} />
+      </Section>
+      <Section title="Related">
+        {alert.feed && (
+          <VerifiedEntityRow kind="feeds" id={alert.feed} page="feeds" tab="Records" meta="Picket’s list" icon={<List size={16} />} go={go} />
+        )}
+        {own.map((id) => (
+          <VerifiedEntityRow key={id} kind="feeds" id={id} page="feeds" tab="Records" meta="Your list" icon={<List size={16} />} go={go} />
+        ))}
+      </Section>
+    </>
+  );
+}
+
 export function FeedRulesDroppedSection({
   alert,
   kindInfo,

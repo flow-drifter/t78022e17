@@ -7,7 +7,7 @@ import { EDGE_HOME, PARTNER_THREATS, providerFeedId } from "../demo/ids";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 /** Records that Core has from the start (config/system.rs), or from a preset of its own. */
-const SYSTEM = ["canaries", "lookup-exclude", "manual-allow", "manual-block", "manual-warn", "allow-common", "block-common", "warn-common", "ids-common"];
+const SYSTEM = ["picket--allow", "picket--block", "picket--lookup-exclude", "lookup-exclude", "manual-allow", "manual-block", "manual-warn", "allow-common", "block-common", "warn-common", "ids-common"];
 const PRESET_PROVIDERS = ["hagezi", "oisd-big", "emerging-threats", "alphamountain"];
 /** Modules whose providers have one file, which gives the feed the provider's id. */
 const ONE_FILE = ["HTTP", "alphaMountain"];

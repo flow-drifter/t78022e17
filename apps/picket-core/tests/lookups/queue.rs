@@ -944,7 +944,7 @@ async fn async_attachments_call_only_within_their_scope() {
         module,
     )
     .await;
-    // `lookup-exclude` with its rules applied (its preloaded `||lan^` plus one more).
+    // `lookup-exclude` with its rules applied (`||lan^` and one more).
     common::bundles::save(
         &s.c,
         "lookup-exclude",
