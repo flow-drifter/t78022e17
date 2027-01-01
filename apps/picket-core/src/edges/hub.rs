@@ -1190,16 +1190,16 @@ impl Hub {
             let Ok(mut sessions) = self.sessions.lock() else {
                 return (
                     ProxyProbeState::Offline,
-                    Some("edge session table unavailable".into()),
+                    Some("gateway session table unavailable".into()),
                 );
             };
             let Some(slot) = sessions.get_mut(edge) else {
-                return (ProxyProbeState::Offline, Some("edge is offline".into()));
+                return (ProxyProbeState::Offline, Some("gateway is offline".into()));
             };
             if slot.probe_pending.len() >= MAX_PROXY_PROBES_PER_EDGE {
                 return (
                     ProxyProbeState::Unavailable,
-                    Some("too many proxy probes in flight on this edge".into()),
+                    Some("too many proxy probes in flight on this gateway".into()),
                 );
             }
             let id = (self.next.fetch_add(1, Ordering::Relaxed) + 1).to_string();
@@ -1211,7 +1211,7 @@ impl Hub {
             if slot.probe.try_send(req).is_err() {
                 return (
                     ProxyProbeState::Unavailable,
-                    Some("edge probe queue is busy".into()),
+                    Some("gateway probe queue is busy".into()),
                 );
             }
             let (tx, rx) = oneshot::channel();
@@ -1227,11 +1227,11 @@ impl Hub {
         match tokio::time::timeout(PROXY_PROBE_DEADLINE, rx).await {
             Err(_) => (
                 ProxyProbeState::Unavailable,
-                Some("edge did not answer the proxy probe in time".into()),
+                Some("gateway did not answer the proxy probe in time".into()),
             ),
             Ok(Err(_)) => (
                 ProxyProbeState::Offline,
-                Some("edge session ended before answering the probe".into()),
+                Some("gateway session ended before answering the probe".into()),
             ),
             Ok(Ok(reply)) => (reply.state, reply.reason),
         }

@@ -311,7 +311,7 @@ async fn cores_resolver_dials_its_group_through_the_groups_proxy() {
     assert!(r.status().is_client_error(), "{}", r.status());
     let text = r.text().await.unwrap();
     assert!(
-        text.contains("proxy_unreachable_from") && text.contains("relay"),
+        text.contains("proxy_unreachable_from") && text.contains("Relay"),
         "{text}"
     );
 

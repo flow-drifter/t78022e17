@@ -911,7 +911,8 @@ fn core_group_rules(m: &Model, o: &mut Out, key: &str, group: &str, what: &str) 
             Some("group"),
             "group_size",
             format!(
-                "upstream group {group:?} has {} members; {what} takes a group of 1 to {max} (each is tried in turn before a name fails)",
+                "upstream group {:?} has {} members; {what} takes a group of 1 to {max} (each is tried in turn before a name fails)",
+                def.name,
                 def.upstreams.len()
             ),
         );
@@ -924,8 +925,8 @@ fn core_group_rules(m: &Model, o: &mut Out, key: &str, group: &str, what: &str) 
                 Some("group"),
                 "group_not_encrypted",
                 format!(
-                    "upstream group {group:?} holds plain upstream {:?}; {what} takes DoT and DoH upstreams only",
-                    u.id
+                    "upstream group {:?} holds plain upstream {:?}; {what} takes DoT and DoH upstreams only",
+                    def.name, u.name
                 ),
             );
         }
@@ -1047,24 +1048,24 @@ fn edge_rules(m: &Model, o: &mut Out) {
     for (id, edge) in &m.edges {
         check_id(o, e, id);
         check_name(o, e, id, &edge.name);
-        if let Some(other) = names.insert(edge.name.to_lowercase(), id) {
+        if let Some(other) = names.insert(edge.name.to_lowercase(), edge) {
             o.err(
                 e,
                 id,
                 Some("name"),
                 "duplicate_name",
-                format!("edge {other:?} already has the name {:?}", edge.name),
+                format!("another edge already has the name {:?}", other.name),
             );
         }
         match picket_api::ids::parse_fingerprint(&edge.key) {
             Some(h) => {
-                if let Some(other) = keys.insert(h, id) {
+                if let Some(other) = keys.insert(h, edge) {
                     o.err(
                         e,
                         id,
                         Some("key"),
                         "duplicate_key",
-                        format!("edge {other:?} already has this key"),
+                        format!("edge {:?} already has this key", other.name),
                     );
                 }
             }
@@ -1423,7 +1424,7 @@ fn profile_rules(m: &Model, o: &mut Out) {
                             id,
                             Some("forward_zones"),
                             "duplicate_zone",
-                            format!("forward zones {other:?} and {z:?} both route {:?}", def.zone),
+                            format!("two of its forward zones route {:?}", def.zone),
                         );
                     }
                 }
@@ -2160,7 +2161,10 @@ fn group_rules(m: &Model, o: &mut Out) {
                 id,
                 Some("upstreams"),
                 "duplicate",
-                format!("upstream {d:?} is listed twice"),
+                format!(
+                    "upstream {:?} is listed twice",
+                    m.upstreams.get(d).map_or(d, |u| &u.name)
+                ),
             );
         }
         let mut plain = false;
@@ -2219,7 +2223,7 @@ fn group_route_rules(m: &Model, o: &mut Out) {
                     "proxied_plain_member",
                     format!(
                         "upstream {:?} is plain DNS; a proxied group takes DoT and DoH members only, since the proxy could read and change plain answers",
-                        u.id
+                        u.name
                     ),
                 );
             } else if proxy.protocol == ProxyProtocol::MtlsTunnel {
@@ -2229,8 +2233,8 @@ fn group_route_rules(m: &Model, o: &mut Out) {
                     Some("proxy"),
                     "proxy_fixed_origin",
                     format!(
-                        "upstream {:?} goes through mTLS tunnel {pid:?}, whose relay chooses where it connects: its address {} and port {} aren't used, and the relay's origin must serve its TLS name",
-                        u.id, u.ip, u.port
+                        "upstream {:?} goes through mTLS tunnel {:?}, whose relay chooses where it connects: its address {} and port {} aren't used, and the relay's origin must serve its TLS name",
+                        u.name, proxy.name, u.ip, u.port
                     ),
                 );
             } else if u.protocol == UpstreamProtocol::Dot && proxy.protocol != ProxyProtocol::Socks5 {
@@ -2240,8 +2244,8 @@ fn group_route_rules(m: &Model, o: &mut Out) {
                     Some("proxy"),
                     "proxy_dot_port",
                     format!(
-                        "DoT upstream {:?} connects to port {} through HTTP(S) proxy {pid:?}; many HTTP proxies allow CONNECT only to port 443, so DoT may be refused there while DoH works",
-                        u.id, u.port
+                        "DoT upstream {:?} connects to port {} through HTTP(S) proxy {:?}; many HTTP proxies allow CONNECT only to port 443, so DoT may be refused there while DoH works",
+                        u.name, u.port, proxy.name
                     ),
                 );
             }
@@ -2330,7 +2334,8 @@ fn provider_route_rules(m: &Model, o: &mut Out) {
                     Some("dns_group"),
                     "group_not_encrypted",
                     format!(
-                        "upstream group {g:?} holds plain upstreams; a provider's names resolve through DoT and DoH upstreams only (core resolves them too)"
+                        "upstream group {:?} holds plain upstreams; a provider's names resolve through DoT and DoH upstreams only (core resolves them too)",
+                        def.name
                     ),
                 );
             }
@@ -2342,7 +2347,8 @@ fn provider_route_rules(m: &Model, o: &mut Out) {
                     Some("dns_group"),
                     "group_size",
                     format!(
-                        "upstream group {g:?} has {} members; a provider's names resolve through a group of 1 to {max}",
+                        "upstream group {:?} has {} members; a provider's names resolve through a group of 1 to {max}",
+                        def.name,
                         def.upstreams.len()
                     ),
                 );
@@ -2403,14 +2409,19 @@ fn edge_reach_rules(m: &Model, o: &mut Out) {
     }
     for (entity, id, field, pid) in on_edges {
         let Some(proxy) = m.proxies.get(pid) else { continue };
-        for edge in m.edges.keys().filter(|e| !proxy.reachable_from.reaches_edge(e)) {
+        for (_, edge) in m
+            .edges
+            .iter()
+            .filter(|(e, _)| !proxy.reachable_from.reaches_edge(e))
+        {
             o.err(
                 entity,
                 id,
                 Some(field),
                 "proxy_unreachable_from",
                 format!(
-                    "edge {edge:?} runs it, and proxy {pid:?} isn't reachable from that edge: add the edge to the proxy's reachable_from, or choose another route"
+                    "edge {:?} runs it, and proxy {:?} isn't reachable from that edge: add the edge to the proxy's reachable_from, or choose another route",
+                    edge.name, proxy.name
                 ),
             );
         }
@@ -2454,14 +2465,15 @@ fn core_reach_rules(m: &Model, o: &mut Out) {
         on_core.push(("settings", "dnssec", "group", pid));
     }
     for (entity, id, field, pid) in on_core {
-        if m.proxies.get(pid).is_some_and(|p| !p.reachable_from.core) {
+        if let Some(proxy) = m.proxies.get(pid).filter(|p| !p.reachable_from.core) {
             o.err(
                 entity,
                 id,
                 Some(field),
                 "proxy_unreachable_from",
                 format!(
-                    "core runs it, and proxy {pid:?} isn't reachable from core: add core to the proxy's reachable_from, or choose another route"
+                    "core runs it, and proxy {:?} isn't reachable from core: add core to the proxy's reachable_from, or choose another route",
+                    proxy.name
                 ),
             );
         }
@@ -2515,14 +2527,17 @@ fn owned_rules(m: &Model, o: &mut Out, id: &str, g: &UpstreamGroupDef) {
         }
     }
     for u in g.upstreams.iter().filter(|u| !g.members.contains(*u)) {
-        if let Some(owner) = m.upstreams.get(u).and_then(|d| d.owner.as_deref()) {
+        let member = m.upstreams.get(u);
+        if let Some((member, owner)) = member.and_then(|d| Some((d, d.owner.as_deref()?))) {
             o.err(
                 e,
                 id,
                 Some("upstreams"),
                 "owned_member",
                 format!(
-                    "upstream {u:?} is a member of group {owner:?}'s preset: name that group where it's used, or add an upstream of your own from the same preset"
+                    "upstream {:?} is a member of group {:?}'s preset: name that group where it's used, or add an upstream of your own from the same preset",
+                    member.name,
+                    m.upstream_groups.get(owner).map_or(owner, |g| &g.name)
                 ),
             );
         }
@@ -2699,7 +2714,7 @@ pub fn is_valid_sqs_min_interval(d: picket_api::DurationStr) -> bool {
 /// each other's messages).
 fn sqs_queue_rules(m: &Model, o: &mut Out) {
     let e = "sqs_queue";
-    let mut urls: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut urls: BTreeMap<&str, Vec<&SqsQueueDef>> = BTreeMap::new();
     for (id, q) in &m.sqs_queues {
         check_id(o, e, id);
         check_name(o, e, id, &q.name);
@@ -2712,7 +2727,7 @@ fn sqs_queue_rules(m: &Model, o: &mut Out) {
                 "queue_url must be https://sqs.<region>.amazonaws.com/<12-digit account>/<queue name>".into(),
             );
         } else {
-            urls.entry(q.queue_url.as_str()).or_default().push(id.as_str());
+            urls.entry(q.queue_url.as_str()).or_default().push(q);
         }
         // The access key id identifies the key and may be typed; a value holding a reference is
         // that one reference.
@@ -2761,13 +2776,17 @@ fn sqs_queue_rules(m: &Model, o: &mut Out) {
             }
         }
     }
-    for (url, ids) in urls {
-        if ids.len() > 1 {
-            for id in &ids {
-                let others: Vec<&str> = ids.iter().copied().filter(|x| x != id).collect();
+    for (url, queues) in urls {
+        if queues.len() > 1 {
+            for q in &queues {
+                let others: Vec<String> = queues
+                    .iter()
+                    .filter(|x| x.id != q.id)
+                    .map(|x| format!("{:?}", x.name))
+                    .collect();
                 o.err(
                     e,
-                    id,
+                    &q.id,
                     Some("queue_url"),
                     "queue_url_taken",
                     format!(

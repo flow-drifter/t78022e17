@@ -2087,10 +2087,22 @@ fn feed_provider_rules() {
             "AKIAIOSFODNN7EXAMPLE",
         ),
     );
-    c.ok(EntityKind::SqsQueue, queue("q1", lists, "${secret:aws_id}"));
-    refused(
-        c.create(EntityKind::SqsQueue, queue("q2", lists, "${secret:aws_id}")),
-        "queue_url_taken",
+    let mut first = queue("q1", lists, "${secret:aws_id}");
+    first["name"] = json!("Partner events");
+    c.ok(EntityKind::SqsQueue, first);
+    // Its ID is hidden from the admin, so the refusal names it.
+    let second = c.create(EntityKind::SqsQueue, queue("q2", lists, "${secret:aws_id}"));
+    let Err(CoreError::Validation(issues)) = second else {
+        panic!("expected a refusal, got {second:?}")
+    };
+    let taken = issues
+        .iter()
+        .find(|i| i.code == "queue_url_taken" && i.id == "q2")
+        .expect("the new queue's refusal");
+    assert!(
+        taken.message.contains("\"Partner events\"") && !taken.message.contains("q1"),
+        "{}",
+        taken.message
     );
     let sqs = |id: &str, queue: &str| {
         let mut p = fp(
