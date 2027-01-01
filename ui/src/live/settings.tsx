@@ -820,7 +820,7 @@ function DnssecSettingsSection({
           inline
           label="DNSSEC upstream group"
           help="Encrypted upstream group Core asks for DNSSEC keys."
-          baseline="cloudflare"
+          baseline={options.find((o) => o.value === "cloudflare")?.label ?? "cloudflare"}
           reset={ctx.resetAction("dnssec.group")}
         >
           <Choice

@@ -697,7 +697,7 @@ function ProfileAssignmentsPanel({
                 page={target.page}
                 id={target.id}
                 label={escapeControl(m.name || m.mac)}
-                meta={`${escapeControl(nameIn(edges, m.edge))} · ${escapeControl(m.role)}`}
+                meta={`${escapeControl(nameIn(edges, m.edge))} · ${m.role === "allow" ? "Additional (named)" : "Default"}`}
                 icon={<MonitorSmartphone size={16} />}
               />
             );

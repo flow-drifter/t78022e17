@@ -41,7 +41,7 @@ import { LOOKUP_PROVIDER_LAYERS, overIntent, sameJson } from "@/features/lists/i
 import { generateEntityId } from "@/lib/ids";
 import { hasOwnLookupForm, moduleLabel } from "@/lib/plugins";
 import { WaitsForPlugin } from "../../console/plugins";
-import { label, SELF_TEST_RESULT } from "@/lib/terms";
+import { CATEGORY, label, SELF_TEST_RESULT } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
   Action,
@@ -1519,7 +1519,7 @@ export function LiveLookupsPage({
           return moduleLabel(p.module ?? "—", module?.plugin, module?.name);
         },
       },
-      { column: "category", name: "Category", className: "col-secondary", value: (p) => p.category },
+      { column: "category", name: "Category", className: "col-secondary", value: (p) => p.category && label(CATEGORY, p.category) },
       { column: "preset", name: "Preset", className: "col-secondary", value: presetOf },
     ],
     route,
@@ -1565,7 +1565,7 @@ export function LiveLookupsPage({
               <td className="col-secondary">{renderProviderSelfTestCell(summary, statusesQuery.isPending)}</td>
               <td className="col-secondary">{renderProviderActivityCell(summary, statusesQuery.isPending)}</td>
               <td className="col-secondary">{escapeControl(moduleLabel(p.module ?? "—", module?.plugin, module?.name))}</td>
-              <td className="col-secondary">{escapeControl(p.category ?? "—")}</td>
+              <td className="col-secondary">{p.category ? label(CATEGORY, p.category) : "—"}</td>
               <td className="col-secondary">{escapeControl(presetOf(p))}</td>
             </ListRow>
           );
