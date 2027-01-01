@@ -2,7 +2,7 @@ import { useState } from "react";
 import { errorMessage } from "@/api/errors";
 import { reloadAfterConflict, useReferences } from "@/api/queries/core";
 import type { Alert, ProxyDef, RefEntityKind, RefItem, References, SecretView, TrustStoreDef } from "@/api/types";
-import { alertKindLabel } from "@/lib/terms";
+import { alertKindLabel, label, SEVERITY } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { firstNames } from "../../console/more";
 import { icons } from "../../console/icons";
@@ -194,7 +194,7 @@ export function ResourceAlertsSection({
               <span className="related-name">
                 {escapeControl(alert.title)}
                 <small>
-                  {alertKindLabel(alert.kind)} · {relativeTime(alert.last_seen)}
+                  {label(SEVERITY, severity)} · {alertKindLabel(alert.kind)} · {relativeTime(alert.last_seen)}
                 </small>
               </span>
             }

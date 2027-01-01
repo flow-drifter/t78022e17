@@ -102,7 +102,7 @@ import {
   scopedQueriesFilters,
   useRecentQueries,
 } from "./edge-telemetry";
-import { EffectiveProfiles } from "./effective-profiles";
+import { EffectiveProfiles, EncryptedDnsOffHint, useEncryptedDnsOff } from "./effective-profiles";
 import { encodeNetworkKey, networkNames } from "./network-model";
 import { LivePermanentRule } from "./permanent-rule";
 import { profileChoice, ProfileLabel, ProfileName } from "./profile-label";
@@ -1052,10 +1052,13 @@ function EffectiveProtectionSection({
       </a>
     );
   }
+  const encryptedOff = useEncryptedDnsOff();
   const defaultValue = summary.defaultProfileId ? profileValue(summary.defaultProfileId) : summary.defaultLabel;
   let namedValue: ReactNode;
   if (!summary.hasEffective) {
     namedValue = summary.defaultLabel;
+  } else if (encryptedOff) {
+    namedValue = <State tone="amber">Off</State>;
   } else if (summary.namedProfiles.length > 0) {
     namedValue = <span className="chips">{summary.namedProfiles.map((p) => profileValue(p.id))}</span>;
   } else if (summary.namedRefusal) {
@@ -1089,7 +1092,7 @@ function EffectiveProtectionSection({
           </p>
         </Note>
       )}
-      {summary.namedOnly && (
+      {summary.namedOnly && !encryptedOff && (
         <Note title="Named DoH / DoT access only">
           <p>
             Ordinary DNS is refused ({summary.defaultLabel}), while named encrypted DNS remains permitted for{" "}
@@ -1104,6 +1107,7 @@ function EffectiveProtectionSection({
           { label: "Named DoH / DoT profiles", value: namedValue },
         ]}
       />
+      {summary.hasEffective && encryptedOff && <EncryptedDnsOffHint go={go} />}
     </Section>
   );
 }

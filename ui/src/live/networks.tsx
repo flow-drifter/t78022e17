@@ -1,7 +1,6 @@
 import type { QueryStatus, UseQueryResult } from "@tanstack/react-query";
 import { useMemo, useState, type ReactNode } from "react";
 import {
-  AlertTriangle,
   MonitorSmartphone,
   Network,
   Router,
@@ -33,10 +32,11 @@ import type {
   UnifiEdgeStatus,
 } from "@/api/types";
 import { sameJson } from "@/features/lists/inherit";
-import { FW_GRANULARITY, FW_MODE, FW_ON_FULL, options } from "@/lib/terms";
+import { FW_GRANULARITY, FW_MODE, FW_ON_FULL, label, options, SEVERITY } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
   Action,
+  AlertIcon,
   Choice,
   FactList,
   HeaderLink,
@@ -67,7 +67,7 @@ import { ListFilters } from "./filter-menu";
 import { InspectorShell } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
 import { Loading, LoadingCards, loadingFacts, loadingPanels } from "./loading";
-import { liveListCount } from "./helpers";
+import { asSeverity, liveListCount } from "./helpers";
 import { isIntentChangedError } from "./intent-conflict";
 import {
   additionalBindingsOf,
@@ -1731,8 +1731,8 @@ function NetworkRelatedSection({
           page="alerts"
           id={String(a.id)}
           label={escapeControl(a.title)}
-          meta="Open alert"
-          icon={<AlertTriangle size={16} />}
+          meta={`${label(SEVERITY, asSeverity(a.severity))} · Open alert`}
+          icon={<AlertIcon severity={asSeverity(a.severity)} state={a.state} size={16} />}
         />
       ))}
 

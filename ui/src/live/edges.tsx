@@ -138,7 +138,7 @@ import { sortedList, stateValue, timeValue, type ListRoute, type SortableColumn 
 import { Loading, LoadingCards, loadingFacts, loadingPanels } from "./loading";
 import { corePortDefaults } from "./defaults";
 import { ConnectionNamesSection } from "./connection-names";
-import { EffectiveProfiles } from "./effective-profiles";
+import { EffectiveProfiles, EncryptedDnsOffHint, useEncryptedDnsOff } from "./effective-profiles";
 import { connectedClientsForDevice, describeClientEffective, type ClientEffectiveSummary } from "./client-model";
 import {
   EdgeConditionsAndAlertsSection,
@@ -3517,6 +3517,7 @@ function DeviceProtectionSection({
   statusRetrying,
   onRetryStatus,
   isGateway = false,
+  go,
 }: Readonly<{
   device: UnifiDeviceView;
   profiles: readonly ProfileDef[];
@@ -3527,7 +3528,9 @@ function DeviceProtectionSection({
   statusRetrying?: boolean;
   onRetryStatus?: () => void;
   isGateway?: boolean;
+  go: Go;
 }>) {
+  const encryptedOff = useEncryptedDnsOff();
   const summary = summarizeDeviceProtection({
     device,
     edgeUnifi,
@@ -3537,6 +3540,7 @@ function DeviceProtectionSection({
     profiles,
   });
   const assignmentPending = Boolean(statusLoading) && !edgeUnifi;
+  const named = summary.namedLabels.length > 0 ? summary.namedLabels.map(escapeControl).join(", ") : "None";
   const rows: FactRow[] = [
     {
       label: "Adoption",
@@ -3550,7 +3554,7 @@ function DeviceProtectionSection({
     {
       label:
         summary.isActiveOnGateway || assignmentPending ? "Named DoH / DoT profiles" : "Issued named DoH / DoT profiles",
-      value: summary.namedLabels.length > 0 ? summary.namedLabels.map(escapeControl).join(", ") : "None",
+      value: encryptedOff ? <State tone="amber">Off</State> : named,
     },
     ...(summary.namedRefusal
       ? [{ label: "Named access refusal", value: escapeControl(summary.namedRefusal) }]
@@ -3584,6 +3588,7 @@ function DeviceProtectionSection({
         </Note>
       ))}
       <FactList rows={rows} />
+      {encryptedOff && <EncryptedDnsOffHint go={go} />}
       {isGateway && <p>{GATEWAY_OWN_TRAFFIC_NOTE}</p>}
     </>
   );
@@ -3703,6 +3708,7 @@ function EdgeOverviewBody({
             statusRetrying={unifiStatusQuery.isFetching}
             onRetryStatus={() => void unifiStatusQuery.refetch()}
             isGateway
+            go={go}
           />
         )}
         <EdgeOperationalDetailsRow online={online} hasReported={hasReported} status={status} />
@@ -4564,6 +4570,7 @@ function LiveUnifiDeviceInspector({
         statusRetrying={unifiStatusQuery.isFetching}
         onRetryStatus={() => void unifiStatusQuery.refetch()}
         isGateway={isGateway}
+        go={go}
       />
       <ConnectedClientsSection device={device} go={go} />
       <UnifiWriteHistorySection

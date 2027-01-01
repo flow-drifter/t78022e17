@@ -48,7 +48,7 @@ function RenameTitle({ title, rename }: Readonly<{ title: string; rename: Rename
           await rename.save(name);
         } catch (e) {
           const { message } = mapWriteError(e);
-          if (!open.current) notify(`Could not rename ${escapeControl(rename.name)}. ${message}`);
+          if (!open.current) notify(`Could not rename ${escapeControl(rename.name)}. ${message}`, true);
           throw new Error(message, { cause: e });
         }
         if (!rename.queued) notify(`Renamed to ${escapeControl(name)}`);

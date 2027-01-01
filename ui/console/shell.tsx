@@ -16,12 +16,12 @@ import {
   Search,
   Settings2,
   Sun,
-  TriangleExclamationPoint,
   X,
 } from "lucide-react";
 import { Brand } from "./art";
 import { icons } from "./icons";
 import { useShellOverlay } from "./overlay-context";
+import { AlertIcon } from "./primitives";
 import { fmt, groups, isManagement, moreLinks, pages, phoneLinks, sections, type Go, type Page } from "./routes";
 
 export type Theme = "dark" | "light";
@@ -610,7 +610,7 @@ export function ConsoleShell({
       {overlays}
       {toast && (
         <output className="toast">
-          {toastWarning ? <TriangleExclamationPoint size={16} className="amber" /> : <Check size={16} />}
+          {toastWarning ? <AlertIcon severity="warning" size={16} /> : <Check size={16} />}
           <span>{toast}</span>
         </output>
       )}

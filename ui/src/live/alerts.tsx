@@ -3137,9 +3137,11 @@ function AlertListRow({
       icon={<AlertIcon severity={sev} state={alert.state} size={16} />}
       name={displayText(alert.title, flagged)}
     >
+      <td className="col-secondary">{label(SEVERITY, sev)}</td>
       <td>
         <State tone={open ? "amber" : "green"}>{alertStateLabel(open, alert.resolved_by_hand, true)}</State>
         {alert.omitted_since && <State tone="amber">More left out</State>}
+        <small className="alert-severity">{label(SEVERITY, sev)}</small>
       </td>
       <td className="col-secondary">{fmt(alert.count)}</td>
       <td className="col-secondary">{edgeName(edges, alert.edge)}</td>
@@ -3243,6 +3245,7 @@ export function LiveAlertsPage({
       }
       columns={[
         "Alert",
+        { name: "Severity", className: "col-secondary" },
         { name: "State", className: "col-status" },
         { name: "Occurrences", className: "col-secondary" },
         { name: "Gateway", className: "col-secondary" },

@@ -6140,6 +6140,16 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
     width: 76px;
   }
 }
+/* A phone has no column for it. */
+.alert-severity {
+  display: none;
+}
+@container workspace (max-width: 600px) {
+  .alert-severity {
+    display: block;
+    color: var(--muted);
+  }
+}
 /* Plugins: the steps of an upload, the settings form and the log. */
 .plugin-step:focus-visible {
   outline: none;

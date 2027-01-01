@@ -23,7 +23,7 @@ import {
 import type { Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { Field } from "./field";
-import { useLiveSession } from "./provider";
+import { useLiveSession, type Notify } from "./provider";
 import { ReadErrorNote } from "./read-note";
 import { mapWriteError } from "./write-feedback";
 import { ProfileName } from "./profile-label";
@@ -586,7 +586,7 @@ async function submitTempAllowGrant(params: {
   edgeOffline: boolean;
   mutateAsync: ReturnType<typeof useGrantTempAllow>["mutateAsync"];
   qc: ReturnType<typeof useQueryClient>;
-  notify: (message: string) => void;
+  notify: Notify;
   onExistingGrant?: (feedback: ExistingGrantFeedback | null) => void;
 }) {
   const {
@@ -633,7 +633,7 @@ async function submitTempAllowGrant(params: {
         requestedDurationS: seconds,
         requestedSubdomains: subdomains,
       });
-      notify("Existing temporary allow kept; selected duration and subdomain choice were not applied.");
+      notify("Existing temporary allow kept; selected duration and subdomain choice were not applied.", true);
       return;
     }
     onExistingGrant?.(null);

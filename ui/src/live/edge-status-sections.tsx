@@ -1,5 +1,5 @@
 import { StateRow } from "../../console/status-parts";
-import { AlertTriangle, Layers, Radar, RefreshCw } from "lucide-react";
+import { Layers, Radar, RefreshCw } from "lucide-react";
 import { useFlushEdgeCache } from "@/api/queries/edges";
 import type { ActivationFailure, Alert, EdgeStatusView } from "@/api/types";
 import {
@@ -26,11 +26,12 @@ import {
 } from "@/features/edges/rollout";
 import { REQUEST_RETIRED, alertKindLabel, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { Action, FactList, HeaderLink, LinkRow, Note, QuickActions, Section, State, type FactRow } from "../../console/primitives";
+import { Action, AlertIcon, FactList, HeaderLink, LinkRow, Note, QuickActions, Section, State, type FactRow } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { useEdgeTextNames } from "./entity-name";
+import { asSeverity } from "./helpers";
 import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
 
@@ -662,7 +663,7 @@ export function EdgeConditionsAndAlertsSection({
               id={String(alert.id)}
               label={escapeControl(alert.title || alertKindLabel(alert.kind))}
               meta={alertSeverityMeta(alert.severity)}
-              icon={<AlertTriangle size={16} />}
+              icon={<AlertIcon severity={asSeverity(alert.severity)} state={alert.state} size={16} />}
             />
           ))}
         </Section>

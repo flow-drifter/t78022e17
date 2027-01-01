@@ -1,6 +1,6 @@
 import { useMemo, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { AlertTriangle, FileText, Layers, MonitorSmartphone, Router, ShieldAlert } from "lucide-react";
+import { FileText, Layers, MonitorSmartphone, Router, ShieldAlert } from "lucide-react";
 import { client, unwrap } from "@/api/http";
 import type { useAllAlerts } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
@@ -21,13 +21,13 @@ import type {
 } from "@/api/types";
 import { asReason, blockedByUpstream, failedUpstream } from "@/features/queries/reason";
 import { displayText } from "@/lib/defang";
-import { FW_SERVFAIL } from "@/lib/terms";
+import { FW_SERVFAIL, label, SEVERITY } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { FactList, LinkRow, Note, Section, type FactRow } from "../../console/primitives";
+import { AlertIcon, FactList, LinkRow, Note, Section, type FactRow } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { nameIn } from "./entity-name";
-import { numField } from "./helpers";
+import { asSeverity, numField } from "./helpers";
 import { Loading } from "./loading";
 import { ReadErrorNote } from "./read-note";
 import { resolveVerifiedDeviceTarget, unifiClientRowId } from "./unifi-identity";
@@ -762,7 +762,7 @@ function decidingFeedIdsOf(detail: LogDetail): string[] {
 }
 
 function alertRelationMeta(link: VerifiedAlertLink): string {
-  const state = escapeControl(link.alert.state);
+  const state = `${escapeControl(link.alert.state)} · ${label(SEVERITY, asSeverity(link.alert.severity))}`;
   if (link.relation === "dnssec") return `DNSSEC alert · ${state}`;
   if (link.relation === "answer") return `Answer alert · ${state}`;
   return `Associated alert · ${state}`;
@@ -936,7 +936,7 @@ export function QueryRelatedResourcesSection({
           id={String(link.alert.id)}
           label={displayText(link.alert.title, flagged)}
           meta={alertRelationMeta(link)}
-          icon={<AlertTriangle size={16} />}
+          icon={<AlertIcon severity={asSeverity(link.alert.severity)} state={link.alert.state} size={16} />}
         />
       ))}
     </Section>

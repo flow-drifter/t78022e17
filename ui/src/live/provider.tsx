@@ -88,9 +88,14 @@ export interface LiveSessionContextValue {
   retrySignOut: () => Promise<void>;
   dismissSignOutFailure: () => void;
   toast: string;
-  notify: (message: string) => void;
+  /** The toast says that something didn't work. */
+  toastWarning: boolean;
+  notify: Notify;
   clearToast: () => void;
 }
+
+/** Shows a message for a moment. With `failed` it says that something didn't work, and stays longer. */
+export type Notify = (message: string, failed?: boolean) => void;
 
 const LiveSessionContext = createContext<LiveSessionContextValue | null>(null);
 
@@ -286,7 +291,7 @@ function useIdentityTracking(signedIn: boolean, identity: IdentityInfo | undefin
 
 interface SignOutHandlers {
   qc: QueryClient;
-  notify: (message: string) => void;
+  notify: Notify;
   setFailure: (failure: SignOutFailure | null) => void;
 }
 
@@ -297,8 +302,8 @@ function finishLocalSignOut(qc: QueryClient, setFailure: (failure: SignOutFailur
   resetRootLocation();
 }
 
-function refreshSwitchedSession(qc: QueryClient, notify: (message: string) => void) {
-  notify("Another tab already signed in to a different session.");
+function refreshSwitchedSession(qc: QueryClient, notify: Notify) {
+  notify("Another tab already signed in to a different session.", true);
   void session.confirm();
   void qc.invalidateQueries({ queryKey: qk.session });
   void qc.invalidateQueries({ queryKey: qk.account });
@@ -320,7 +325,7 @@ async function handleUnconfirmedSignOut(
     if (fromNamedRetry) {
       refreshSwitchedSession(qc, notify);
     } else {
-      notify("This browser is still signed in. Try logging out again.");
+      notify("This browser is still signed in. Try logging out again.", true);
       void qc.invalidateQueries({ queryKey: qk.session });
       void qc.invalidateQueries({ queryKey: qk.account });
     }
@@ -440,7 +445,7 @@ async function handleSignOutError(
   });
 }
 
-function useSignOut(sessionState: SessionState, notify: (message: string) => void) {
+function useSignOut(sessionState: SessionState, notify: Notify) {
   const qc = useQueryClient();
   const [signOutPending, setSignOutPending] = useState(false);
   const [rawSignOutFailure, setRawSignOutFailure] = useState<SignOutFailure | null>(null);
@@ -593,14 +598,14 @@ function LiveSessionInner({ children }: Readonly<{ children: ReactNode }>) {
   const accountQuery = useAccount({ enabled: signedIn });
   const identityQuery = useIdentity({ enabled: signedIn });
 
-  const [toast, setToast] = useState("");
-  const notify = useCallback((message: string) => setToast(message), []);
-  const clearToast = useCallback(() => setToast(""), []);
+  const [{ toast, toastWarning }, setToast] = useState({ toast: "", toastWarning: false });
+  const notify = useCallback<Notify>((message, failed = false) => setToast({ toast: message, toastWarning: failed }), []);
+  const clearToast = useCallback(() => setToast({ toast: "", toastWarning: false }), []);
   useEffect(() => {
     if (!toast) return;
-    const timer = setTimeout(() => setToast(""), 3500);
+    const timer = setTimeout(clearToast, toastWarning ? 10_000 : 3500);
     return () => clearTimeout(timer);
-  }, [toast]);
+  }, [toast, toastWarning, clearToast]);
 
   const prefs = useAccountPreferences(signedIn, activeIdentity, accountQuery);
   const identity = signedIn ? identityQuery.data : undefined;
@@ -635,6 +640,7 @@ function LiveSessionInner({ children }: Readonly<{ children: ReactNode }>) {
       dismissIncompleteSignOut,
       ...signOutState,
       toast,
+      toastWarning,
       notify,
       clearToast,
     }),
@@ -654,6 +660,7 @@ function LiveSessionInner({ children }: Readonly<{ children: ReactNode }>) {
       dismissIncompleteSignOut,
       signOutState,
       toast,
+      toastWarning,
       notify,
       clearToast,
     ],
