@@ -76,7 +76,7 @@ import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
 import { useDecisions } from "../../console/view-state";
 import { nameIn } from "./entity-name";
-import { copyName, DuplicateSection, useCopySeed } from "./duplicate";
+import { copyName, copySource, DuplicateSection, useCopySeed } from "./duplicate";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
@@ -1129,6 +1129,7 @@ function ProfileEditorForm({
   providersStatus,
   lookupScopesCtx,
   encryptedDnsCtx,
+  duplicateProblem,
   onDuplicate,
   go,
   dismiss,
@@ -1149,6 +1150,7 @@ function ProfileEditorForm({
   providersStatus: ResourceReadState;
   lookupScopesCtx?: ProfileLookupScopesContext;
   encryptedDnsCtx?: ProfileEncryptedDnsContext;
+  duplicateProblem?: string;
   onDuplicate?: () => void;
   go: Go;
   dismiss: () => void;
@@ -1622,7 +1624,7 @@ function ProfileEditorForm({
 
       <NestedCreateDialog request={groupCreateReq} onClose={() => setGroupCreateReq(null)} />
 
-      {!isNew && onDuplicate && <DuplicateSection noun="profile" dirty={dirty} onDuplicate={onDuplicate} />}
+      {!isNew && onDuplicate && <DuplicateSection noun="profile" dirty={dirty} problem={duplicateProblem} onDuplicate={onDuplicate} />}
 
       {!isNew && profile?.system && (
         <div className="delete-row">
@@ -1833,6 +1835,7 @@ function ProfileSettingsTabContent({
   providersStatus,
   lookupScopesCtx,
   encryptedDnsCtx,
+  duplicateProblem,
   onDuplicate,
   go,
   dismiss,
@@ -1851,6 +1854,7 @@ function ProfileSettingsTabContent({
   providersStatus: ResourceReadState;
   lookupScopesCtx: ProfileLookupScopesContext;
   encryptedDnsCtx: ProfileEncryptedDnsContext;
+  duplicateProblem?: string;
   onDuplicate: () => void;
   go: Go;
   dismiss: () => void;
@@ -1912,6 +1916,7 @@ function ProfileSettingsTabContent({
         providersStatus={providersStatus}
         lookupScopesCtx={lookupScopesCtx}
         encryptedDnsCtx={encryptedDnsCtx}
+        duplicateProblem={duplicateProblem}
         onDuplicate={onDuplicate}
         go={go}
         dismiss={dismiss}
@@ -2260,7 +2265,8 @@ export function LiveProfileInspector({
     error: hasLookupAttachments ? lookupScopesQuery.error : null,
     onRetry: () => void lookupScopesQuery.refetch(),
   };
-  const duplicateFrom = useCopySeed(tab === "Duplicate", duplicateSource(profile, resolvedQuery.data));
+  const { view: copyView, problem: duplicateProblem } = copySource(resolvedQuery);
+  const duplicateFrom = useCopySeed(tab === "Duplicate", duplicateSource(profile, copyView));
   const usage = usageQuery.data?.find((u) => u.profile === profileId);
   const groups = useMemo(() => groupsQuery.data ?? [], [groupsQuery.data]);
   const bundles = useMemo(() => bundlesQuery.data ?? [], [bundlesQuery.data]);
@@ -2404,6 +2410,7 @@ export function LiveProfileInspector({
       providersStatus={providersStatus}
       lookupScopesCtx={lookupScopesCtx}
       encryptedDnsCtx={encryptedDnsCtx}
+      duplicateProblem={duplicateProblem}
       onDuplicate={() => setTab("Duplicate")}
       go={go}
       dismiss={dismiss}
