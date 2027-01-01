@@ -4640,6 +4640,7 @@
         "type": "object",
         "properties": {
           "profile": {
+            "title": "NextDNS configuration ID",
             "description": "The NextDNS configuration ID (e.g. `abc123`).",
             "type": "string",
             "pattern": "^[A-Za-z0-9]{1,32}$"
@@ -4762,6 +4763,7 @@
         "type": "object",
         "properties": {
           "profile": {
+            "title": "NextDNS configuration ID",
             "description": "The NextDNS configuration ID (e.g. `abc123`).",
             "type": "string",
             "pattern": "^[A-Za-z0-9]{1,32}$"

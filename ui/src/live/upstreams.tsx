@@ -446,9 +446,8 @@ function schemaParamsOf(presetInfo: UpstreamPresetInfo | undefined): SchemaParam
     const prop = resolveSchemaDef(schema, asRecord(rawProp));
     const options = extractSchemaOptions(schema, key, prop);
     const defaultValue = typeof prop.default === "string" ? prop.default : options?.[0]?.value;
-    const label = key
-      .replaceAll("_", " ")
-      .replace(/^[a-z]/, (c) => c.toUpperCase());
+    const label =
+      asString(prop.title) || key.replaceAll("_", " ").replace(/^[a-z]/, (c) => c.toUpperCase());
     out.push({
       key,
       label,
@@ -2092,6 +2091,7 @@ function GroupEditorFields({
         </Section>
       )}
       <Section title="Extra upstreams">
+        <p className="muted">These servers can also receive the queries sent to this group, whoever runs them.</p>
         <GroupMembershipControls
           upstreams={draft.upstreams}
           activePresetCount={activePresetIds.length}
