@@ -227,6 +227,7 @@ fn delete_refusals_take_precedence_in_order() {
         "f".into(),
         FeedDef {
             id: "f".into(),
+            name: "Ads list".into(),
             provider: Some("p".into()),
             ..FeedDef::default()
         },
@@ -236,7 +237,7 @@ fn delete_refusals_take_precedence_in_order() {
     m.feed_providers.get_mut("p").unwrap().system = false;
     let e = check_delete::<feed_provider::FeedProvider>(&m, "p").unwrap_err();
     assert!(
-        matches!(e, CoreError::Conflict(ref s) if s.contains("still has feeds (f)")),
+        matches!(e, CoreError::Conflict(ref s) if s.contains("still has feeds (Ads list)")),
         "{e}"
     );
 }

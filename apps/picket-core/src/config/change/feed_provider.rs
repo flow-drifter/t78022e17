@@ -87,13 +87,14 @@ impl Handler for FeedProvider {
             .feeds
             .values()
             .filter(|f| f.provider.as_deref() == Some(id))
-            .map(|f| f.id.as_str())
+            .map(|f| f.name.as_str())
             .collect();
         if feeds.is_empty() {
             Ok(())
         } else {
             Err(CoreError::Conflict(format!(
-                "feed provider {id:?} still has feeds ({}); delete them first (Export keeps a feed's entries and dates)",
+                "feed provider {:?} still has feeds ({}); delete them first (Export keeps a feed's entries and dates)",
+                before.feed_providers.get(id).map_or(id, |p| &p.name),
                 feeds.join(", ")
             )))
         }

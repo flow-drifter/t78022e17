@@ -62,11 +62,16 @@ impl Cfg {
 /// The refusal carries an issue with this code.
 #[track_caller]
 fn refused<T: std::fmt::Debug>(r: Result<T, CoreError>, code: &str) {
+    refused_saying(r, code, "");
+}
+
+/// As [`refused`], and the refusal's message has `text` in it.
+fn refused_saying<T: std::fmt::Debug>(r: Result<T, CoreError>, code: &str, text: &str) {
     match r {
         Err(CoreError::Validation(issues)) => {
             assert!(
-                issues.iter().any(|i| i.code == code),
-                "expected {code}, got {issues:?}"
+                issues.iter().any(|i| i.code == code && i.message.contains(text)),
+                "expected {code} with {text:?}, got {issues:?}"
             )
         }
         other => panic!("expected a refusal with {code}, got {other:?}"),
@@ -1977,7 +1982,13 @@ fn feed_provider_rules() {
     let mut m = store::load_model(&c.conn).unwrap();
     m.feeds.get_mut("dup").unwrap().file = Some("x.txt".into());
     let issues = picket_core::config::validate::validate(&m, jiff::Timestamp::now());
-    assert!(issues.iter().any(|i| i.code == "duplicate_file"), "{issues:?}");
+    let same_file = |i: &&picket_core::config::validate::Issue| i.code == "duplicate_file";
+    let said = &issues.iter().find(same_file).expect("a refusal").message;
+    let (one, other) = (&m.feeds["dup"].name, &m.feed_providers["lists"].name);
+    assert!(
+        said.contains(one) && said.contains(&format!("{other:?}")),
+        "{said}"
+    );
     c.conn.execute("DELETE FROM feeds WHERE id = 'dup'", []).unwrap();
     // A provider feed's file is never empty or blank (as stored by an older save, or
     // hand-written).
@@ -2825,6 +2836,87 @@ fn a_profile_without_a_budget_limits_no_provider() {
             .unwrap()
             .get("before_answer_budget_ms")
             .is_none()
+    );
+}
+
+/// Ids of bundles, feeds and lookup providers are random, so a message names each, and the profiles, by its name.
+#[test]
+fn messages_name_what_they_are_about() {
+    let mut c = Cfg::new();
+    for (id, name, format) in [
+        ("f1", "Ads list", "plain"),
+        ("f2", "Warnings", "misp-warninglist"),
+    ] {
+        c.ok(
+            EntityKind::Feed,
+            json!({"id": id, "name": name, "format": format}),
+        );
+    }
+    let bundle = |purpose: &str, feed: &str| json!({"id": "b1", "name": "Ads", "purpose": purpose, "feeds": [{"feed": feed}]});
+    let ids = r#"feed "Ads list" (plain) cannot join"#;
+    refused_saying(
+        c.create(EntityKind::Bundle, bundle("ids", "f1")),
+        "incompatible_format",
+        ids,
+    );
+    let misp = r#"feed "Warnings" (misp"#;
+    refused_saying(
+        c.create(EntityKind::Bundle, bundle("block", "f2")),
+        "incompatible_format",
+        misp,
+    );
+    c.ok(EntityKind::Bundle, bundle("block", "f1"));
+    let ignores = json!({"id": "b2", "name": "Ignores", "purpose": "ignore", "feeds": [{"feed": "f1"}]});
+    let shared = r#"feed "Ads list" is in the block bundle "Ads" too"#;
+    refused_saying(c.create(EntityKind::Bundle, ignores), "ignore_shared", shared);
+
+    let mut lp = provider("lp1");
+    lp["name"] = json!("Reputation");
+    lp["before_answer_timeout_ms"] = json!(500);
+    lp["scope"] = json!({"include_bundles": [], "exclude_bundles": [], "qtypes": ["A"]});
+    c.ok(EntityKind::LookupProvider, lp.clone());
+    let profile = |id: &str, name: &str| {
+        json!({"id": id, "name": name, "before_answer_budget_ms": 150, "trial_bundles": ["b1"],
+            "lookup_providers": [{"provider": "lp1", "timing": "before_answer"}]})
+    };
+    let mut kids = profile("p1", "Kids");
+    kids["block"] = json!(["b1"]);
+    refused_saying(
+        c.create(EntityKind::Profile, kids.clone()),
+        "trial_in_block",
+        r#""Ads" is also"#,
+    );
+    kids["block"] = json!([]);
+    kids["lookup_providers"][0]["exclude_bundles"] = json!(["b1"]);
+    let scope = r#"trial bundle "Ads" is in its sync attachment of "Reputation""#;
+    refused_saying(c.create(EntityKind::Profile, kids), "trial_in_sync_scope", scope);
+    c.ok(EntityKind::Profile, profile("p1", "Kids"));
+    let mut adults = profile("p2", "Adults");
+    adults["trial_bundles"] = json!([]);
+    adults["lookup_providers"][0]["exclude_bundles"] = json!(["b1"]);
+    let said = |out: &picket_core::config::change::Outcome, code: &str| -> Vec<String> {
+        let of_code = out.warnings.iter().filter(|w| w.code == code);
+        of_code.map(|w| w.message.clone()).collect()
+    };
+    let says = |messages: Vec<String>, text: &str| {
+        assert!(messages.iter().any(|m| m.contains(text)), "{text}: {messages:?}");
+    };
+    let out = c.create(EntityKind::Profile, adults).unwrap();
+    let both = r#"lookup provider "Reputation" is shared by profiles Kids, Adults"#;
+    says(said(&out, "shared_scope_restrictions"), both);
+    let budget = r#"lookup provider "Reputation" may take 500 ms before the answer (before_answer_timeout_ms), but profile "Adults""#;
+    says(said(&out, "timeout_exceeds_budget"), budget);
+    let out = c.update(EntityKind::LookupProvider, "lp1", lp.clone()).unwrap();
+    says(said(&out, "shared_scope_restrictions"), both);
+    says(
+        said(&out, "timeout_exceeds_budget"),
+        "Kids (150 ms), Adults (150 ms)",
+    );
+    lp["scope"]["qtypes"] = json!(["A", "AAAA"]);
+    refused_saying(
+        c.update(EntityKind::LookupProvider, "lp1", lp),
+        "scope_widened_shared",
+        both,
     );
 }
 

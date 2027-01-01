@@ -368,9 +368,16 @@ async fn upstreams_and_groups_inherit_from_presets() {
         json!({"name": "mine", "port": 54}),
     )
     .await;
-    assert!(st.is_client_error() && v.to_string().contains("q9"), "{st} {v}");
-    let (st, _) = send(&c, Method::DELETE, "/upstreams/q9--v4b", Value::Null).await;
-    assert!(st.is_client_error(), "{st}");
+    let member = format!(
+        "upstream {:?} is a member of group \"Quad9\"'s preset",
+        m["name"].as_str().unwrap()
+    );
+    let refused = |(st, v): (StatusCode, Value)| {
+        let said = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(st.is_client_error() && said.contains(&member), "{st} {v}");
+    };
+    refused((st, v));
+    refused(send(&c, Method::DELETE, "/upstreams/q9--v4b", Value::Null).await);
     // A preset reference is `{id, params}` only: a field beside them would be stored and
     // exported unread.
     let (st, v) = send(

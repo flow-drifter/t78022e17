@@ -502,7 +502,7 @@ pub fn change_errors(before: &Model, after: &Model, now: Timestamp) -> Vec<Issue
             .profiles
             .iter()
             .filter(|(_, prof)| prof.edge.lookup_providers.iter().any(|a| a.provider == *id))
-            .map(|(pid, _)| pid.as_str())
+            .map(|(_, prof)| prof.name.as_str())
             .collect();
         if shared.len() >= 2 {
             errors.push(Issue {
@@ -512,7 +512,8 @@ pub fn change_errors(before: &Model, after: &Model, now: Timestamp) -> Vec<Issue
                 field: Some("settings.scope".into()),
                 code: "scope_widened_shared".into(),
                 message: format!(
-                    "lookup provider {id:?} is shared by profiles {}; widening its provider-wide scope would disclose additional names to other attached profiles (create separate lookup providers for distinct scopes)",
+                    "lookup provider {:?} is shared by profiles {}; widening its provider-wide scope would disclose additional names to other attached profiles (create separate lookup providers for distinct scopes)",
+                    new_lp.name,
                     shared.join(", ")
                 ),
             });
@@ -1406,7 +1407,10 @@ fn profile_rules(m: &Model, o: &mut Out) {
                     id,
                     Some("trial_bundles"),
                     "trial_in_block",
-                    format!("{b:?} is also in this profile's block list; enforce it or trial it, not both"),
+                    format!(
+                        "{:?} is also in this profile's block list; enforce it or trial it, not both",
+                        m.bundles.get(b).map_or(b, |b| &b.name)
+                    ),
                 );
             }
         }
@@ -1517,9 +1521,10 @@ fn profile_rules(m: &Model, o: &mut Out) {
                         Some("before_answer_budget_ms"),
                         "timeout_exceeds_budget",
                         format!(
-                            "lookup provider {:?} may take {} ms before the answer (before_answer_timeout_ms), but profile {id:?} sets a shorter limit of its own (before_answer_budget_ms), so it gets {} ms here",
-                            a.provider,
+                            "lookup provider {:?} may take {} ms before the answer (before_answer_timeout_ms), but profile {:?} sets a shorter limit of its own (before_answer_budget_ms), so it gets {} ms here",
+                            lp.name,
                             lp.settings.before_answer_timeout_ms,
+                            p.name,
                             ep.before_answer_budget_ms
                         ),
                     );
@@ -1534,7 +1539,7 @@ fn profile_rules(m: &Model, o: &mut Out) {
                                 .iter()
                                 .any(|other| other.provider == a.provider)
                         })
-                        .map(|(pid, _)| pid.as_str())
+                        .map(|(_, prof)| prof.name.as_str())
                         .collect();
                     if shared.len() >= 2 {
                         o.warn(
@@ -1544,7 +1549,7 @@ fn profile_rules(m: &Model, o: &mut Out) {
                             "shared_scope_restrictions",
                             format!(
                                 "lookup provider {:?} is shared by profiles {} with per-profile scope restrictions; provider-level scope edits affect all attached profiles, so use separate providers if they need independent scopes",
-                                a.provider,
+                                lp.name,
                                 shared.join(", ")
                             ),
                         );
@@ -1751,8 +1756,9 @@ fn trial_scope_rules(m: &Model, o: &mut Out) {
                         Some("trial_bundles"),
                         "trial_in_sync_scope",
                         format!(
-                            "trial bundle {t:?} is in {whose} {:?}; the edge would need it for that scope",
-                            a.provider
+                            "trial bundle {:?} is in {whose} {:?}; the edge would need it for that scope",
+                            m.bundles.get(t).map_or(t, |b| &b.name),
+                            provider.map_or(&a.provider, |lp| &lp.name)
                         ),
                     );
                 }
@@ -3370,6 +3376,10 @@ fn feed_rules(m: &Model, o: &mut Out) {
     // providers.md §2: two feeds of one provider can't name the same file.
     for ((p, file), ids) in files {
         if ids.len() > 1 {
+            let names: Vec<&str> = ids
+                .iter()
+                .map(|id| m.feeds.get(*id).map_or(*id, |f| &f.name))
+                .collect();
             for id in &ids {
                 o.err(
                     e,
@@ -3377,8 +3387,9 @@ fn feed_rules(m: &Model, o: &mut Out) {
                     Some("file"),
                     "duplicate_file",
                     format!(
-                        "feeds {} of provider {p:?} name the same file {file:?}",
-                        ids.join(", ")
+                        "feeds {} of provider {:?} name the same file {file:?}",
+                        names.join(", "),
+                        m.feed_providers.get(p).map_or(p, |p| &p.name)
                     ),
                 );
             }
@@ -3432,7 +3443,7 @@ fn bundle_rules(m: &Model, o: &mut Out) {
                         "incompatible_format",
                         format!(
                             "feed {:?} ({}) cannot join an ids bundle; ids bundles accept suricata feeds only",
-                            bf.feed,
+                            feed.name,
                             feed.format.as_str()
                         ),
                     );
@@ -3445,7 +3456,7 @@ fn bundle_rules(m: &Model, o: &mut Out) {
                         "incompatible_format",
                         format!(
                             "feed {:?} (misp-warninglist) can only join reference bundles",
-                            bf.feed
+                            feed.name
                         ),
                     );
                 }
@@ -3457,7 +3468,7 @@ fn bundle_rules(m: &Model, o: &mut Out) {
                         "ignore_not_manual",
                         format!(
                             "feed {:?} comes from a provider, which could then unblock names; ignore bundles take manual feeds only",
-                            bf.feed
+                            feed.name
                         ),
                     );
                 }
@@ -3476,9 +3487,9 @@ fn bundle_rules(m: &Model, o: &mut Out) {
                         "ignore_shared",
                         format!(
                             "feed {:?} is in the {} bundle {:?} too; a feed of an ignore bundle is in no bundle of another purpose",
-                            bf.feed,
+                            feed.name,
                             other.purpose.as_str(),
-                            other.id
+                            other.name
                         ),
                     );
                 }
@@ -3875,26 +3886,26 @@ fn provider_rules(m: &Model, o: &mut Out) {
         let mut attached_profiles: Vec<&str> = Vec::new();
         let mut has_attachment_restrictions = false;
         let mut clamped_profiles: Vec<(&str, u32)> = Vec::new();
-        for (pid, prof) in &m.profiles {
+        for prof in m.profiles.values() {
             for att in &prof.edge.lookup_providers {
                 if att.provider != *id {
                     continue;
                 }
-                attached_profiles.push(pid.as_str());
+                attached_profiles.push(prof.name.as_str());
                 if !att.include_bundles.is_empty() || !att.exclude_bundles.is_empty() {
                     has_attachment_restrictions = true;
                 }
                 if att.timing == LookupTiming::BeforeAnswer
                     && p.settings.before_answer_timeout_ms > prof.edge.before_answer_budget_ms
                 {
-                    clamped_profiles.push((pid.as_str(), prof.edge.before_answer_budget_ms));
+                    clamped_profiles.push((prof.name.as_str(), prof.edge.before_answer_budget_ms));
                 }
             }
         }
         if !clamped_profiles.is_empty() {
             let list: Vec<String> = clamped_profiles
                 .iter()
-                .map(|(pid, budget)| format!("{pid} ({budget} ms)"))
+                .map(|(name, budget)| format!("{name} ({budget} ms)"))
                 .collect();
             o.warn(
                 e,
@@ -3915,7 +3926,8 @@ fn provider_rules(m: &Model, o: &mut Out) {
                 Some("settings.scope"),
                 "shared_scope_restrictions",
                 format!(
-                    "lookup provider {id:?} is shared by profiles {} with per-profile scope restrictions; provider-level scope edits affect all attached profiles, so use separate providers if they need independent scopes",
+                    "lookup provider {:?} is shared by profiles {} with per-profile scope restrictions; provider-level scope edits affect all attached profiles, so use separate providers if they need independent scopes",
+                    p.name,
                     attached_profiles.join(", ")
                 ),
             );
