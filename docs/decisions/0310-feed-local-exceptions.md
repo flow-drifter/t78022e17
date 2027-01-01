@@ -86,7 +86,8 @@ The block stays whole and core reports the exception, its feed and the cause:
   `$badfilter` cancels it;
 - `regex`, `wildcard`: no fixed name bounds the keys it concerns;
 - `pattern_block`: the block is a wildcard or regex of another text. Attaching an exclusion there works, but
-  changes the pattern segment (several MiB) for each edit. Two AdGuard rules are affected today;
+  replaces the whole pattern segment for each edit: several MiB when this was decided, less since
+  (`docs/benchmarks/pattern-alternatives.md`). Two AdGuard rules are affected today;
 - `address_text`: the exception matches part of an IP rule's address by its text (`@@||3.4^` against
   `||1.2.3.4^`);
 - `too_many`: past 1,024 exclusions on one block it keeps those whose reversed names sort first. On a
