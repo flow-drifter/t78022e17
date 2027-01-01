@@ -407,6 +407,11 @@ impl DownloadModule for Module {
         true
     }
 
+    /// It only says which events the files are.
+    fn keeps_state_after_edit(&self) -> bool {
+        true
+    }
+
     /// It writes `plain` lists.
     fn formats(&self) -> &'static [FeedFormat] {
         &[FeedFormat::Plain]

@@ -108,8 +108,9 @@ impl Handler for FeedProvider {
     }
 
     /// Writes the provider and what its edit changes (feeds.md §3 "Editing a feed provider"):
-    /// a new `module` or `config` clears the `last` of the provider and of each of its feeds,
-    /// gives them new source generations and makes the provider due at once; one that points
+    /// a new `module` or `config` clears the `last` of the provider and of each of its feeds (a
+    /// module may keep the provider's, [`keeps_state`]), gives them new source generations and makes
+    /// the provider due at once; one that points
     /// elsewhere (the module's `epoch_key`) also starts a new model epoch for each feed and
     /// drops the listing. An edit of `files` or `exclude` of a module that lists files, with no
     /// whole listing to apply it to (one limited to the patterns, or none), resets the
@@ -240,10 +241,11 @@ impl Handler for FeedProvider {
 /// connections in flight stop and pooled clients are rebuilt.
 pub(super) fn invalidate_provider_route(
     tx: &Transaction<'_>,
+    m: &Model,
     id: &str,
     set_off: &mut Vec<SetOff>,
 ) -> Result<()> {
-    invalidate_provider_source(tx, id, false, set_off)?;
+    invalidate_provider_source(tx, id, false, keeps_state(m, id), set_off)?;
     new_route_gen(tx, id, set_off)?;
     new_list_gen(tx, id, set_off)?;
     let mut feeds = tx.prepare("SELECT id FROM feeds WHERE provider_id = ?1")?;
@@ -256,11 +258,21 @@ pub(super) fn invalidate_provider_route(
     Ok(())
 }
 
-/// A provider checks its source again: a new source generation, its last check forgotten.
+/// Whether the provider's module goes on with its state after an edit that leaves the source where it is
+/// ([`crate::modules::download::DownloadModule::keeps_state_after_edit`]).
+fn keeps_state(m: &Model, id: &str) -> bool {
+    let module = m.feed_providers.get(id).map(|p| &p.module);
+    let module = module.and_then(|module| m.modules.downloads.get(module));
+    module.is_some_and(|module| module.keeps_state_after_edit())
+}
+
+/// A provider checks its source again: a new source generation, its last check forgotten, and its state
+/// too unless `keep_state`.
 fn invalidate_provider_source(
     tx: &Transaction<'_>,
     id: &str,
     created: bool,
+    keep_state: bool,
     set_off: &mut Vec<SetOff>,
 ) -> Result<()> {
     crate::feeds::store::new_provider_source_gen(tx, id)?;
@@ -271,10 +283,11 @@ fn invalidate_provider_source(
     // check starts the provider as a live edit does (no last check, so no `min_interval` wait). Nor does it
     // look as if the end of core had cut a check off, which is one that began after the last one.
     tx.execute(
-        "UPDATE feed_provider_state SET state_json = NULL, state_after_edit_json = NULL, next_check_at = NULL,
-            due_cause = ?2, last_check_at = NULL, check_started_at = NULL
+        "UPDATE feed_provider_state SET state_json = CASE WHEN ?3 THEN state_json END,
+            state_after_edit_json = NULL, next_check_at = NULL, due_cause = ?2, last_check_at = NULL,
+            check_started_at = NULL
          WHERE provider_id = ?1",
-        params![id, if created { "first" } else { "edit" }],
+        params![id, if created { "first" } else { "edit" }, keep_state],
     )?;
     set_off.push(SetOff::ProviderSource(id.into()));
     Ok(())
@@ -282,7 +295,7 @@ fn invalidate_provider_source(
 
 pub(super) fn check_in_full(tx: &Transaction<'_>, m: &Model, id: &str) -> Result<()> {
     let mut set_off = Vec::new();
-    invalidate_provider_source(tx, id, false, &mut set_off)?;
+    invalidate_provider_source(tx, id, false, false, &mut set_off)?;
     new_list_gen(tx, id, &mut set_off)?;
     for f in m.feeds.values().filter(|f| f.provider.as_deref() == Some(id)) {
         invalidate_feed_source(tx, &f.id, &mut set_off)?;
@@ -351,7 +364,8 @@ fn persist_source_change(
 ) -> Result<()> {
     let id = &p.id;
     let reg = &after.modules.downloads;
-    invalidate_provider_source(tx, id, change.created, set_off)?;
+    let keep_state = !change.created && !change.elsewhere && keeps_state(after, id);
+    invalidate_provider_source(tx, id, change.created, keep_state, set_off)?;
     if change.route_changed {
         new_route_gen(tx, id, set_off)?;
     }

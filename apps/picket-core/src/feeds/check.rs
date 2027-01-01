@@ -1787,7 +1787,16 @@ async fn finish_feeds(
             let retry_probe = retry_probe.into_iter().map(|(_, file)| file);
             let to_probe: Vec<String> = fresh_probe.into_iter().chain(retry_probe).take(cap).collect();
             if !to_probe.is_empty() {
-                match probe(state, pdef, &module, &to_probe, provider_gen, Some(&bounds)).await {
+                match probe(
+                    state,
+                    pdef,
+                    &module,
+                    &to_probe,
+                    provider_gen,
+                    Some((&bounds, pstate_new.as_ref())),
+                )
+                .await
+                {
                     Ok(probes) => {
                         probed_detected |= probes.iter().any(|(p, _)| p.outcome == "detected");
                         fetched.extend(probes.into_iter().filter_map(|(_, f)| f));
@@ -2544,14 +2553,15 @@ pub async fn probe_files(
 }
 
 /// [`probe_files`]. As a part of a check, it gives back the files whose format it detected, for the feeds
-/// the check adds, and has a check's time to download them. A request waits for it otherwise.
+/// the check adds, and has a check's time to download them. `check` is its time and the state it ended with,
+/// so that the module knows what it listed. A request waits for it otherwise.
 async fn probe(
     state: &SharedState,
     pdef: &FeedProviderDef,
     module: &std::sync::Arc<dyn DownloadModule>,
     files: &[String],
     expected_source_gen: Option<i64>,
-    check: Option<&Bounds>,
+    check: Option<(&Bounds, Option<&Value>)>,
 ) -> Result<Vec<(FileFormatProbe, Option<Fetched>)>> {
     if files.is_empty() {
         return Ok(Vec::new());
@@ -2606,12 +2616,15 @@ async fn probe(
         .collect();
     let own = check_deadline(checks.len());
     let room_left = room(state);
-    let state_in = pstate.state.clone();
+    let state_in = match check {
+        Some((_, state)) => state.cloned(),
+        None => pstate.state.clone(),
+    };
     let key = format!("feed:{}", pdef.module);
     let keys = [key.as_str(), crate::modules::download::FEED_SHARE_KEY];
     let (s2, scope2) = (state.clone(), scope.clone());
     let (out_tx, out_rx) = tokio::sync::oneshot::channel();
-    let ends = check.map(Bounds::ends);
+    let ends = check.map(|(bounds, _)| bounds.ends());
     let job = move |slot: crate::scheduler::LightSlot| async move {
         let out = if let Some(until) = s2.feeds.paused_until(&scope2) {
             (Err(CheckError::RateLimited { until }), HashMap::new(), None)
@@ -2655,7 +2668,7 @@ async fn probe(
         anyhow::bail!("provider probe queue is busy; try again shortly");
     };
     let joined = match check {
-        Some(bounds) => {
+        Some((bounds, _)) => {
             // It can still wait for its slots when the check's time is up.
             let ended = join(&mut handle, &bounds.superseded);
             let Ok(joined) = tokio::time::timeout_at(bounds.ends(), ended).await else {

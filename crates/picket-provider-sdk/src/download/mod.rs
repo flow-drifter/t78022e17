@@ -455,6 +455,15 @@ pub trait DownloadModule: Send + Sync {
             .map(|(_, t)| t)
             .unwrap_or_else(|| serde_json::json!({}))
     }
+    /// Whether the provider's state stays when its settings, proxy or trust store are edited and its
+    /// [`Self::epoch_key`] doesn't change. The check after such an edit must be a full one, so only a module
+    /// whose state saves no request and no download may say so: no validators, and nothing it has read or
+    /// listed. The states of the files go in any case.
+    ///
+    /// Core asks only its built-in modules. A plugin's state always goes.
+    fn keeps_state_after_edit(&self) -> bool {
+        false
+    }
     /// The pause scope of a provider with this config (providers.md §2): the endpoint whose
     /// quota a `RateLimited` reply speaks for. After one, no check of any provider in the same
     /// scope starts until it ends, and providers in other scopes are untouched. By default the
