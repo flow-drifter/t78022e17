@@ -1523,12 +1523,14 @@ function FeedEntryDetails({
   feed,
   reach,
   edit,
+  go,
 }: Readonly<{
   entry: EntryView;
   comment: string;
   feed: FeedDef & { id: string };
   reach: RuleReach;
   edit?: EditRule;
+  go: Go;
 }>) {
   const allowName = entry.permanent_allow_eligible ? entry.permanent_allow_name : undefined;
   const effect = entry.disabled ? "disabled by its publisher" : escapeControl(entryEffect(entry));
@@ -1564,7 +1566,7 @@ function FeedEntryDetails({
         )}
         {allowName && <LivePermanentRule action="allow" name={allowName} blockingReach={reach} />}
         {feed.provider && entry.effect === "block" && !entry.disabled && (
-          <LiveIgnoreRule compact feed={feed.id} rule={entry.raw} />
+          <LiveIgnoreRule compact feed={feed.id} rule={entry.raw} go={go} />
         )}
       </div>
     </>
@@ -1577,12 +1579,14 @@ function FeedEntryTable({
   dnsReach,
   ipReach,
   edit,
+  go,
 }: Readonly<{
   feed: FeedDef & { id: string };
   items: readonly EntryView[];
   dnsReach: RuleReach;
   ipReach: RuleReach;
   edit?: EditRule;
+  go: Go;
 }>) {
   const [expanded, setExpanded] = useState<string | null>(null);
   return (
@@ -1607,6 +1611,7 @@ function FeedEntryTable({
               feed={feed}
               reach={entry.rule_type === "ip" ? ipReach : dnsReach}
               edit={edit}
+              go={go}
             />
           </RecordEntry>
         );
@@ -2087,6 +2092,7 @@ function FeedRecordsTab({
 
           <div className="grid-scroll" ref={grid}>
             <FeedEntryTable
+              go={go}
               feed={feed}
               items={items}
               dnsReach={dnsReach}

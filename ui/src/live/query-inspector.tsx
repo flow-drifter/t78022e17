@@ -6,7 +6,6 @@ import {
   Layers,
   Radar,
   SearchCheck,
-  EyeOff,
 } from "lucide-react";
 import { ApiError } from "@/api/errors";
 import { client, saveBlob, unwrap } from "@/api/http";
@@ -47,7 +46,6 @@ import {
   Panels,
   QuickActions,
   Section,
-  UnavailableAction,
 } from "../../console/primitives";
 import { fmt, type Go, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
@@ -56,7 +54,7 @@ import { InspectorShell } from "./inspector-shell";
 import { DecodedMessageSection } from "./dns-message";
 import { deviceContextLine, protocolLabel } from "./helpers";
 import { QueryResult, queryResult } from "./query-result";
-import { LiveIgnoreRule } from "./ignore-rule";
+import { IgnoreDecidingRule } from "./ignore-rule";
 import { LivePermanentRule } from "./permanent-rule";
 import { stageValueType } from "./profile-check";
 import { useCurrentProfileCheck, type QueryCheckCatalog } from "./query-inspector-checks";
@@ -1163,12 +1161,14 @@ function QueryQuickActions({
   flagged,
   check,
   onExistingGrant,
+  go,
 }: Readonly<{
   detail: LogDetail;
   edges: readonly EdgeView[] | undefined;
   flagged: ReadonlySet<string>;
   check: ReactNode;
   onExistingGrant: (feedback: ExistingGrantFeedback | null) => void;
+  go: Go;
 }>) {
   const action = queryPermanentAction(detail.decision);
   const showTemporary = detail.decision === "block";
@@ -1200,37 +1200,9 @@ function QueryQuickActions({
           }}
         />
       )}
-      <IgnoreDecidingRule detail={detail} />
+      <IgnoreDecidingRule detail={detail} go={go} />
       {check}
     </QuickActions>
-  );
-}
-
-/** Ignores the rule that decided a block, which may be written for a parent of the name or for a part of the answer. */
-function IgnoreDecidingRule({ detail }: Readonly<{ detail: LogDetail }>) {
-  const reason = asReason(detail.reason);
-  if (detail.decision !== "block" || !reason?.bundle) return null;
-  const decisive = detail.attribution?.matches.find((m) => m.role === "decisive");
-  if (!decisive) {
-    return (
-      <UnavailableAction reason="The rule that decided this query isn't known.">
-        <EyeOff />
-        Ignore this rule
-      </UnavailableAction>
-    );
-  }
-  const blocked = (reason.stage !== "query" && reason.value) || detail.qname;
-  return (
-    <LiveIgnoreRule
-      key={detail.id}
-      feed={decisive.feed}
-      rule={decisive.text}
-      bundle={decisive.bundle}
-      name={blocked}
-      profile={detail.profile ?? undefined}
-      qtype={reason.stage === "query" ? detail.qtype : undefined}
-      source_addr={detail.source_addr}
-    />
   );
 }
 
@@ -1319,6 +1291,7 @@ function QueryOverviewContent({
         flagged={flagged}
         check={check.action}
         onExistingGrant={setExistingGrantFeedback}
+        go={go}
       />
       {check.result}
 
