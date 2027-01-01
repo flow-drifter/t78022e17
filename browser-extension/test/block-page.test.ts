@@ -56,7 +56,7 @@ describe('the block page', () => {
     await startBlockPage(env(DNS));
     expect(document.title).toBe('Blocked: ads.example');
     const details = [...document.querySelectorAll('#details dt, #details dd')].map((e) => e.textContent);
-    expect(details).toEqual(['Name', 'ads.example', 'Bundle', 'block-common (version 3f2a9c0d11aa22bb)', 'Block ID', 'abcdefgh']);
+    expect(details).toEqual(['Name', 'ads.example', 'Bundle ID', 'block-common (version 3f2a9c0d11aa22bb)', 'Block ID', 'abcdefgh']);
     expect([...document.querySelectorAll('#durations button')].map((b) => b.textContent)).toEqual(['15 min', '1 hour', '8 hours', '24 hours', '72 hours']);
     expect($('subdomains-row').hidden).toBe(false);
     expect($('core').hidden).toBe(false);

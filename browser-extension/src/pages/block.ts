@@ -97,10 +97,10 @@ export async function startBlockPage(env: BlockPageEnv = defaultEnv()): Promise<
     setText(lead, 'The name below is blocked by Picket on this network.');
     detailRow(details, 'Name', info.name);
     if (info.lookup !== undefined) {
-      detailRow(details, 'Lookup provider', info.lookup);
+      detailRow(details, 'Lookup provider ID', info.lookup);
       detailRow(details, 'Verdict', info.verdict ?? 'unknown');
     } else if (info.bundle !== undefined) {
-      detailRow(details, 'Bundle', info.head === undefined ? info.bundle : `${info.bundle} (version ${info.head})`);
+      detailRow(details, 'Bundle ID', info.head === undefined ? info.bundle : `${info.bundle} (version ${info.head})`);
     } else {
       detailRow(details, 'Blocked by', 'a Picket rule (details not available)');
     }

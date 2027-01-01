@@ -188,8 +188,8 @@ describe('the popup', () => {
     await startPopup(e);
     expect(got.find((r) => r.type === 'tabBlocks')).toEqual({ type: 'tabBlocks', tabId: 7 });
     expect(rows('blocks')).toEqual([
-      'ads.example bundle block-common',
-      'track.example lookup quad9 (block)',
+      'ads.example bundle ID block-common',
+      'track.example lookup provider ID quad9 (block)',
       '100.100.100.100 firewall',
     ]);
     const checks = document.querySelectorAll<HTMLInputElement>('#blocks input[type=checkbox]');
