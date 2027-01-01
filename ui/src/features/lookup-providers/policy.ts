@@ -1,8 +1,5 @@
 import type { BundleDef } from "@/api/types";
 
-/** A verdict is kept at most this long (core refuses more). */
-export const MAX_TTL_S = 30 * 86400;
-
 /** Why core refuses a bundle in a lookup scope (config/validate.rs `scope_bundles`), or null. */
 export function scopeRefusal(b: BundleDef): string | null {
   if (b.purpose === "reference") return "a safety-check bundle cannot limit a lookup";

@@ -1,4 +1,4 @@
-import type { BundleDef, LookupProviderDef, ProfileDef, ResolvedView } from "@/api/types";
+import type { LookupProviderDef, ProfileDef, ResolvedView } from "@/api/types";
 import { parseCoreDuration } from "@/lib/duration";
 import { formatNumber } from "@/lib/format";
 import { isDnsLabel, isProfileId } from "@/lib/ids";
@@ -566,24 +566,6 @@ export function profileWarnings(v: ProfileValues, saved?: ProfileValues): Record
 // ---------------------------------------------------------------------------------------------
 // The trial list and the block list
 
-type Lists = Pick<ProfileValues, "block" | "trial_bundles">;
-
-/**
- * Enforce (core.md §12): the bundle leaves the trial list and joins the end of the block list.
- * Null when it is not on trial (any more). The one transform both ways of enforcing use: the
- * staged row on a profile's Settings tab and the trial page's action.
- */
-export function enforceTrial<T extends { block?: string[]; trial_bundles?: string[] }>(p: T, bundle: string): T | null {
-  if (!(p.trial_bundles ?? []).includes(bundle)) return null;
-  return { ...p, trial_bundles: (p.trial_bundles ?? []).filter((b) => b !== bundle), block: [...(p.block ?? []).filter((b) => b !== bundle), bundle] };
-}
-
-/** Stops a trial: the bundle leaves the trial list. Null when it is not on trial. */
-export function stopTrial<T extends { trial_bundles?: string[] }>(p: T, bundle: string): T | null {
-  if (!(p.trial_bundles ?? []).includes(bundle)) return null;
-  return { ...p, trial_bundles: (p.trial_bundles ?? []).filter((b) => b !== bundle) };
-}
-
 /** A list with the item at `from` moved one place up (−1) or down (+1); the same list when it cannot move. */
 export function moved<T>(list: T[], from: number, step: -1 | 1): T[] {
   const to = from + step;
@@ -591,12 +573,6 @@ export function moved<T>(list: T[], from: number, step: -1 | 1): T[] {
   const first = Math.min(from, to);
   const second = Math.max(from, to);
   return [...list.slice(0, first), ...list.slice(second, second + 1), ...list.slice(first + 1, second), ...list.slice(first, first + 1), ...list.slice(second + 1)];
-}
-
-export interface BundleChoice {
-  bundle: BundleDef;
-  /** Why it cannot be chosen; null when it can. */
-  blocked: string | null;
 }
 
 /** The lookup providers whose scope, or whose attachment's scope, names a bundle while they run before answering. */
@@ -608,28 +584,6 @@ export function syncScopesNaming(bundle: string, v: Pick<ProfileValues, "lookup_
       return a.include_bundles.includes(bundle) || a.exclude_bundles.includes(bundle) || (scope?.include_bundles ?? []).includes(bundle) || (scope?.exclude_bundles ?? []).includes(bundle);
     })
     .map((a) => a.provider);
-}
-
-/**
- * The bundles a trial can start with: regular block bundles (excluding generated single-feed trial
- * bundles) that the profile does not already block with or trial, and that no before-answering
- * lookup of the profile has in its scope (core refuses those: the edge would need the bundle for
- * the scope, and a trial bundle is never sent to an edge). The others are listed with the reason.
- */
-export function trialChoices(v: Lists & Pick<ProfileValues, "lookup_providers">, bundles: readonly BundleDef[], providers: readonly LookupProviderDef[]): BundleChoice[] {
-  return bundles
-    .filter((b) => (b.purpose ?? "block") === "block" && !b.trial_profile && !v.trial_bundles.includes(b.id ?? ""))
-    .map((bundle) => {
-      const id = bundle.id ?? "";
-      const scopes = syncScopesNaming(id, v, providers);
-      let blocked: string | null = null;
-      if (v.block.includes(id)) {
-        blocked = "already blocks for this profile";
-      } else if (scopes.length > 0) {
-        blocked = `in the scope of the before-answering lookup ${scopes.map(escapeControl).join(", ")}`;
-      }
-      return { bundle, blocked };
-    });
 }
 
 // ---------------------------------------------------------------------------------------------

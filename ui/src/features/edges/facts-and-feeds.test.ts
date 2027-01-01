@@ -28,7 +28,7 @@ import {
   verdictTotal,
 } from "./facts";
 import { bundlesOf, declaredOption, disabledLabel, feedState, FEED_STATE, importMismatch, sum } from "@/features/feeds/state";
-import { MAX_TTL_S, scopeRefusal } from "@/features/lookup-providers/policy";
+import { scopeRefusal } from "@/features/lookup-providers/policy";
 import { withValueAt } from "@/features/lists/value";
 import type { BundleDef, EdgeStatusView, FeedStatus, LookupProviderDef, PolicyRow, ProfileDef, UnifiDeviceView, UnifiEdgeStatus } from "@/api/types";
 
@@ -399,7 +399,6 @@ describe("feed state precedence, import mismatches, lookup scope refusals, and n
   });
 
   it("enforces lookup scope bundle restrictions and immutable dot-path updates", () => {
-    expect(MAX_TTL_S).toBe(30 * 86400);
     expect(scopeRefusal({ id: "ref", purpose: "reference" })).toMatch(/safety-check bundle/);
     expect(scopeRefusal({ id: "ids", purpose: "ids" })).toMatch(/IDS bundle/);
     expect(scopeRefusal({ id: "cold", purpose: "block", feeds: [{ feed: "f1", tier: "cold" }] })).toMatch(/part on disk/);

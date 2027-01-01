@@ -6,7 +6,3 @@ export const DECISIONS = [
   { id: "servfail", label: "Failed", colour: "violet", bar: "violet", field: "failed" },
   { id: "rewrite", label: "Rewritten", colour: "blue", bar: "blue-fill", field: "rewritten" },
 ] as const;
-
-export const decisionColours: Record<string, string> = Object.fromEntries(
-  DECISIONS.map(({ label, colour }) => [label, colour]),
-);

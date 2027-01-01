@@ -9,22 +9,19 @@ import { isComposingKey } from "./keyboard";
  */
 export function TitleEditor({
   saved,
-  draft = saved,
   refusal,
   rename,
   children,
 }: Readonly<{
   saved: string;
-  /** The name to start from, when it differs from the saved one. */
-  draft?: string;
   /** Why renaming can't start now, asked when it is tried. */
   refusal?: () => string | undefined;
   rename: (name: string) => void | Promise<void>;
   children: ReactNode;
 }>) {
   const [text, setText] = useState<string>();
-  // The names the editor opened with. Another session can rename the object while it is open.
-  const [opened, setOpened] = useState({ saved, draft });
+  // The name the editor opened with. Another session can rename the object while it is open.
+  const [opened, setOpened] = useState(saved);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -58,8 +55,8 @@ export function TitleEditor({
             const reason = refusal?.();
             setError(reason ?? "");
             if (reason) return;
-            setOpened({ saved, draft });
-            setText(draft);
+            setOpened(saved);
+            setText(saved);
           }}
         >
           <Pencil aria-hidden size={13} />
@@ -78,11 +75,11 @@ export function TitleEditor({
       else finish(false);
       return;
     }
-    if (!enter && text === opened.draft) {
+    if (!enter && text === opened) {
       finish(false);
       return;
     }
-    if (saved !== opened.saved) {
+    if (saved !== opened) {
       setError(`It was renamed to “${escapeControl(saved)}” in the meantime. Press Escape to see that name.`);
       return;
     }
@@ -100,7 +97,7 @@ export function TitleEditor({
   }
 
   return (
-    <div className="title-edit" data-unsaved={text !== opened.draft || undefined} data-finishing={saving || undefined}>
+    <div className="title-edit" data-unsaved={text !== opened || undefined} data-finishing={saving || undefined}>
       <Pencil aria-hidden size={13} />
       <input
         ref={input}

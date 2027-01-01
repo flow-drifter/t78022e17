@@ -86,7 +86,6 @@ export interface ConsoleShellProps {
   logOutDisabled?: boolean;
   topExtras?: ReactNode;
   accountMenuExtras?: ReactNode;
-  accountTriggerExtra?: ReactNode;
   banners?: ReactNode;
   sessionBanners?: ReactNode;
   inspector?: ReactNode;
@@ -95,7 +94,6 @@ export interface ConsoleShellProps {
   /** The toast says that something didn't work. */
   toastWarning?: boolean;
   onSubmitCapture?: () => void;
-  workspaceKey?: string;
   children: ReactNode;
   overlays?: ReactNode;
 }
@@ -488,7 +486,6 @@ export function ConsoleShell({
   logOutDisabled,
   topExtras,
   accountMenuExtras,
-  accountTriggerExtra,
   banners,
   sessionBanners,
   inspector,
@@ -496,7 +493,6 @@ export function ConsoleShell({
   toast,
   toastWarning = false,
   onSubmitCapture,
-  workspaceKey,
   children,
   overlays,
 }: Readonly<ConsoleShellProps>) {
@@ -548,7 +544,6 @@ export function ConsoleShell({
         <div className="top-actions">
           {topExtras}
           <ThemeMenu theme={theme} themeChoice={themeChoice} onThemeChange={onThemeChange} />
-          {accountTriggerExtra}
           <AccountMenu
             userLabel={userLabel}
             version={version}
@@ -599,7 +594,7 @@ export function ConsoleShell({
         className="workspace"
         ref={workspace}
         tabIndex={-1}
-        key={workspaceKey ?? page}
+        key={page}
         onFocusCapture={(e) => redirectInspectorFocus(e, inspectorRef?.current)}
       >
         {banners}

@@ -20,7 +20,7 @@ export function useView(key: ViewKey): [value: string, set: (value: string) => v
 }
 
 /** Several values, for a filter that takes more than one. */
-export function useViewList(key: ViewKey): [values: string[], set: (values: string[]) => void] {
+function useViewList(key: ViewKey): [values: string[], set: (values: string[]) => void] {
   const [value, setValue] = useView(key);
   return [useMemo(() => (value ? value.split(",") : []), [value]), (values) => setValue(values.join(","))];
 }

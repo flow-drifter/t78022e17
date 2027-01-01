@@ -1,5 +1,4 @@
 import type { ReactNode } from "react";
-import { DECISIONS } from "./decisions";
 import { fmt } from "./routes";
 
 export function toggle(values: string[], id: string) {
@@ -37,55 +36,11 @@ export function ChartFilters({
   );
 }
 
-function chartUnitLabel(total: number, lookup: boolean) {
-  if (lookup) return total === 1 ? "lookup" : "lookups";
-  return total === 1 ? "query" : "queries";
-}
-
-export function ChartTotal({ total, visible, lookup = false }: Readonly<{ total: number; visible: number; lookup?: boolean }>) {
+export function ChartTotal({ total, visible }: Readonly<{ total: number; visible: number }>) {
   return (
     <small className="chart-total">
       {visible !== total && fmt(visible) + " of "}
-      <span>{fmt(total)}</span> {chartUnitLabel(total, lookup)}
+      <span>{fmt(total)}</span> {total === 1 ? "query" : "queries"}
     </small>
-  );
-}
-
-const outcomes = DECISIONS.map(({ label, colour }) => ({ id: label, colour }));
-const verdicts = [
-  { id: "Other verdicts", colour: "blue" },
-  { id: "Block verdicts", colour: "red" },
-  { id: "Failed", colour: "violet" },
-];
-
-export function DecisionFilters({
-  decisions, selected, onChange, layout = "toolbar",
-}: Readonly<{
-  decisions: string[];
-  selected: string[];
-  onChange: (next: string[]) => void;
-  layout?: "toolbar" | "dashboard" | "panel" | "lookup";
-}>) {
-  const toolbar = layout === "toolbar";
-  const lookup = layout === "lookup";
-  const visible = selected.length ? decisions.filter((d) => selected.includes(d)).length : decisions.length;
-  return (
-    <ChartFilters
-      className={toolbar ? "decisions" : "decision-figures figures " + layout + "-figures"}
-      label={lookup ? "Filter by verdict" : "Filter by decision"}
-      items={lookup ? verdicts : outcomes}
-      selected={selected}
-      onChange={onChange}
-      summary={toolbar && <ChartTotal total={decisions.length} visible={visible} />}
-    >
-      {(name) => {
-        const count = fmt(decisions.filter((d) => d === name).length);
-        return toolbar ? (
-          <><i className="chart-key" />{count} {name.toLowerCase()}</>
-        ) : (
-          <><small>{name}</small><strong>{count}</strong></>
-        );
-      }}
-    </ChartFilters>
   );
 }

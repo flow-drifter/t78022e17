@@ -4,12 +4,11 @@ import { ArrowLeft, ArrowRight, Check } from "lucide-react";
 import { ListSearch, MultiCheck } from "./primitives";
 import { fmt } from "./routes";
 
-export const filterKinds = [
-  "state", "status", "access", "preset", "guard", "lookup", "trial", "connection", "device", "gateway", "network", "profile", "purpose", "category", "type", "area", "severity", "process", "component", "feed", "bundle",
-  "protocol", "source", "strategy", "route", "group",
-] as const;
-export type FilterKind = (typeof filterKinds)[number];
-type FilterOption = { id: string; text: string; label: ReactNode; chip?: ReactNode };
+export type FilterKind =
+  | "state" | "status" | "access" | "preset" | "guard" | "lookup" | "trial" | "connection" | "device" | "gateway"
+  | "network" | "profile" | "purpose" | "category" | "type" | "area" | "severity" | "process" | "component" | "feed"
+  | "bundle" | "protocol" | "source" | "strategy" | "route" | "group";
+type FilterOption = { id: string; text: string; label: ReactNode };
 export type FilterGroup = {
   kind: FilterKind;
   options: FilterOption[];
@@ -30,37 +29,6 @@ const pluralOf = (kind: FilterKind) => PLURALS[kind] ?? kind + "s";
 const PLURAL_HEADINGS = new Set<FilterKind>(["device", "gateway", "network", "profile", "trial", "bundle", "feed", "group"]);
 const groupHeading = (kind: FilterKind) => capitalise(PLURAL_HEADINGS.has(kind) ? pluralOf(kind) : kind);
 export { toggle } from "./chart-filters";
-export function SelectPage<T extends string | number>({
-  items,
-  selected,
-  onChange,
-}: Readonly<{
-  items: T[];
-  selected: T[];
-  onChange: (next: T[]) => void;
-}>) {
-  const ids = new Set(selected);
-  const count = items.filter((id) => ids.has(id)).length;
-  return (
-    <input
-      type="checkbox"
-      aria-label="Select this page"
-      disabled={!items.length}
-      checked={!!items.length && count === items.length}
-      ref={(el) => {
-        if (el) el.indeterminate = count > 0 && count < items.length;
-      }}
-      onChange={(e) => {
-        const next = new Set(selected);
-        for (const id of items) {
-          if (e.target.checked) next.add(id);
-          else next.delete(id);
-        }
-        onChange([...next]);
-      }}
-    />
-  );
-}
 
 function FilterChoices({
   kind,
@@ -169,17 +137,6 @@ export function FilterPanel({
   );
 }
 
-export const limit = 50;
-
-type PageRange = {
-  count: number;
-  total: number;
-  start: number;
-  setPage: (start: number) => void;
-  noun: string;
-  action?: ReactNode;
-};
-
 function paginationPrefix(count: number, start: number, pageSize: number) {
   if (count > pageSize) {
     const endRange = pageSize === 1 ? "" : "–" + fmt(Math.min(count, start + pageSize));
@@ -238,15 +195,19 @@ export function CursorPagination({ noun, stack, nextCursor, shown, pages, always
   );
 }
 
-export function Pagination({ count, total, start, setPage, noun, action, pageSize = limit }: PageRange & { pageSize?: number }) {
+export function Pagination({ count, start, setPage, noun, pageSize }: Readonly<{
+  count: number;
+  start: number;
+  setPage: (start: number) => void;
+  noun: string;
+  pageSize: number;
+}>) {
   return (
     <footer className="list-foot">
       <output>
         {paginationPrefix(count, start, pageSize)}
-        {fmt(count)} {count < total && count <= pageSize ? "matching " : ""}
-        {noun}
+        {fmt(count)} {noun}
       </output>
-      {action}
       {count > pageSize && (
         <PageButtons
           previous={start ? () => setPage(start - pageSize) : undefined}
@@ -264,7 +225,7 @@ export function useListPage<T>(rows: readonly T[], noun: string, pageSize = 8) {
   const count = rows.length;
   const start = Math.min(offset, Math.floor(Math.max(0, count - 1) / pageSize) * pageSize);
   const pager = count > pageSize && (
-    <Pagination count={count} total={count} start={start} setPage={setOffset} pageSize={pageSize} noun={noun} />
+    <Pagination count={count} start={start} setPage={setOffset} pageSize={pageSize} noun={noun} />
   );
   return { items: rows.slice(start, start + pageSize), start, pager };
 }
@@ -272,33 +233,4 @@ export function useListPage<T>(rows: readonly T[], noun: string, pageSize = 8) {
 export function RelatedList({ children, noun }: Readonly<{ children: ReactNode; noun: string }>) {
   const { items, pager } = useListPage(Children.toArray(children), noun);
   return <>{items}{pager}</>;
-}
-
-/** What scrolls a page's table: the box around it, or the whole page on a screen too short for both. */
-export function tablePane(box: HTMLElement | null) {
-  if (!box || getComputedStyle(box).overflowY !== "visible") return box;
-  return box.closest<HTMLElement>(".workspace") ?? box;
-}
-
-export function DataTable({
-  label,
-  className,
-  empty,
-  children,
-  ...range
-}: PageRange & {
-  label: string;
-  className: string;
-  empty: ReactNode;
-  children?: ReactNode;
-}) {
-  return (
-    <>
-      <table aria-label={label} className={"grid " + className}>
-        {children}
-      </table>
-      {!range.count && empty}
-      <Pagination {...range} />
-    </>
-  );
 }

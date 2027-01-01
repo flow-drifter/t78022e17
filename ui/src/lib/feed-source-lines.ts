@@ -1,5 +1,4 @@
-// Line-based manual feed source parsing and writing helpers shared between the live console
-// and offline demo without pulling demo fixtures into the production build.
+// Line-based manual feed source parsing and writing helpers.
 import type { FeedFormat } from "@/api/schema";
 
 export const exampleRule = (format: FeedFormat) =>
@@ -11,7 +10,7 @@ export const exampleRule = (format: FeedFormat) =>
     "misp-warninglist": '{"type":"hostname","list":["example.org"]}',
   })[format];
 
-export type SourceRow = {
+type SourceRow = {
   text: string;
   comment?: boolean;
   marker?: string;
