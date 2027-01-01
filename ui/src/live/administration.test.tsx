@@ -225,6 +225,9 @@ describe("Session limits exact durations, bounds, and immediate-expiry warnings 
     fireEvent.change(lifetimeInput, { target: { value: "4m" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText(/must be at least web\.session_idle/i)).toBeInTheDocument();
+    // The error is about both limits, so changing the other one takes it away too.
+    fireEvent.change(idleInput, { target: { value: "6m" } });
+    expect(screen.queryByText(/must be at least web\.session_idle/i)).toBeNull();
 
     fireEvent.change(lifetimeInput, { target: { value: "30d1s" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
@@ -383,6 +386,13 @@ describe("Access, advertised addresses, bind addresses, plain-HTTP port, and res
     fireEvent.click(saveBar(portsSection).getByRole("button", { name: "Apply Changes" }));
     expect(await saveBar(portsSection).findByText(/must differ from administration port/i)).toBeInTheDocument();
     expect(puts).toHaveLength(1);
+    // The error is about both ports, so changing the other one takes it away too.
+    const webPortInput = screen.getByLabelText<HTMLInputElement>("Administration port");
+    const savedWebPort = webPortInput.value;
+    expect(within(portsSection).getAllByText(/must differ from administration port/i).length).toBeGreaterThan(0);
+    fireEvent.change(webPortInput, { target: { value: "9443" } });
+    expect(within(portsSection).queryByText(/must differ from administration port/i)).toBeNull();
+    fireEvent.change(webPortInput, { target: { value: savedWebPort } });
 
     // Saves valid bind addresses and plain-HTTP downloads port with restart notice.
     fireEvent.change(dlHttpInput, { target: { value: "8080" } });
