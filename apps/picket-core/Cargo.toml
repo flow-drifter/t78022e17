@@ -41,6 +41,7 @@ path = "tests/alloc/main.rs"
 # the integration tests (feature `testkit` above)
 picket-provider-sdk.workspace = true
 picket-download.workspace = true
+picket-git.workspace = true
 # the built-in modules (`modules::download`, `modules::lookup`)
 picket-download-alphamountain.workspace = true
 picket-download-emerging-threats.workspace = true

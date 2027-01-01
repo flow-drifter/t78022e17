@@ -158,6 +158,14 @@ export function alertExamples(now: number): Record<string, AlertExample> {
     built_in_module: plain("github", "warning", "Picket's own version of github runs instead of the plugin", {
       module: "github", version: "1.0.3", file: "github-1.0.3", runs: "built_in", reason: `Picket ${RELEASE} is newer than the plugin "github" 1.0.3`,
     }),
+    feed_provider_other_account: ofProvider(`Feed provider ${provider.name}: its source belongs to somebody else now`, {
+      last_error: "GitHub repository example/lists belongs to account 1002 now, not to 1001: nothing is read from it",
+      steps: [
+        "Don't trust this source, nor set it up again by hand: whoever has its name now can publish any list there.",
+        "Picket takes nothing from it. The lists in place stay, without updates.",
+        "An update of Picket will bring a new source. Until then there is nothing to do.",
+      ],
+    }),
     feed_provider_listing_incomplete: ofProvider(`Feed provider ${provider.name} can't list the files its files can select`, { reason: "listing the folder takes more than 20 requests of 100 files and folders: name a folder with fewer, or set a token, which allows more" }),
     feed_limit_reached: ofProvider(`Feed provider ${provider.name}: 2 selected files got no feed, the configuration's feed limit (2048) is reached`, {
       provider: provider.id, limit: 2048, feeds: 2048, skipped: 2, files: ["adblock/example-four.txt", "adblock/example-three.txt"],

@@ -1,9 +1,13 @@
 //! Switching a plugin off and on without removing it: each kind of plugin, with a built-in module of its
 //! name and without one.
 
+use std::sync::{Arc, Mutex};
+
+use picket_provider_sdk::testkit::TestServer;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
+use super::fake::{self, GitLab};
 use super::instance::{Core, changed_offline, killed_and_started, options, provider, sql, start, until};
 use super::{kept, notice, plugin_runs, program_file, server, updated, with_provider};
 
@@ -492,4 +496,56 @@ async fn a_removed_plugin_comes_back_switched_on() {
         (&json!(false), &Value::Null)
     );
     assert!(c.check().await);
+}
+
+/// What a preset says of its project's account counts for the built-in module alone. It counts again as soon as
+/// somebody switches the plugin in its place off, or removes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_account_of_a_presets_project_is_checked_again_without_the_plugin() {
+    const LIST: &str = "dns-blocklists/adblock/tif.txt";
+    let first = GitLab::new("hagezi/mirror", &[(LIST, "||one.example^\n")]);
+    let gitlab = Arc::new(Mutex::new(first));
+    let srv = TestServer::start(&["gitlab.com"], fake::handler(&gitlab)).await;
+    let c = start(options(&srv)).await;
+    let mut body = provider("");
+    body["module"] = "gitlab".into();
+    body["preset"] = json!({"id": "hagezi"});
+    body["files"] = json!([{"match": "adblock/tif.txt", "feed": {"format": "adblock"}}]);
+    body.as_object_mut().unwrap().remove("config");
+    let (status, body) = c.send(Method::POST, "/feed-providers", body).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(c.checked_after(&Value::Null).await);
+
+    let whose = || {
+        srv.seen()
+            .iter()
+            .any(|s| s.path.ends_with("/projects/hagezi%2Fmirror"))
+    };
+    assert!(whose());
+    for (n, way) in [(2, "off"), (4, "removed")] {
+        gitlab.lock().unwrap().account = fake::ACCOUNT;
+        c.upload("gitlab", "99.0.0").await;
+        if way == "removed" {
+            assert_eq!(switch(&c, "gitlab", "on", json!({})).await, DONE);
+        }
+        gitlab.lock().unwrap().commit(n, &[(LIST, "||two.example^\n")]);
+        srv.clear();
+        assert!(c.check().await);
+        assert!(!whose(), "the plugin has its own ways");
+
+        if way == "off" {
+            assert_eq!(switch(&c, "gitlab", "off", json!({})).await, DONE);
+        } else {
+            let (status, body) = c.send(Method::DELETE, "/plugins/gitlab", json!({})).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        }
+        {
+            let mut g = gitlab.lock().unwrap();
+            g.account = 1;
+            g.commit(n + 1, &[(LIST, "||stranger.example^\n")]);
+        }
+        srv.clear();
+        assert!(!c.check().await, "{way}");
+        assert!(whose(), "{way}");
+    }
 }

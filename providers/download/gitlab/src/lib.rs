@@ -20,6 +20,9 @@
 //!   name the blob, so a file the tree didn't show takes one request, changed or not. The project's own
 //!   `/-/raw/` address isn't used: for a project it doesn't show, it leads to the sign-in page.
 //!   Symlinks and submodules aren't files here, and an LFS pointer is read as it is, as in `github`.
+//! - **The account of a preset's project** ([`Known`]): one request for the project before anything is read at
+//!   a new head. What follows asks for the project by its number, so it can't come from whoever takes the
+//!   name meanwhile.
 //! - **A push during a check** can leave the head it began with unknown to the server, when the push
 //!   rewrote the branch. A `404` for that head asks for the head again, and a moved one starts the check
 //!   over, once: every file comes from one commit.
@@ -38,6 +41,7 @@
 )]
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use jiff::Timestamp;
@@ -47,8 +51,8 @@ use serde_json::Value;
 use url::Url;
 
 use picket_git::{
-    FileState, MAX_PATH, MissingAt, ProviderState, Remote, WALK_RETRY, WalkFailed, check_branch, check_path,
-    git_blob_sha1, sha_ok,
+    FileState, Known, MAX_PATH, MissingAt, ProviderState, Remote, WALK_RETRY, WalkFailed, check_branch,
+    check_path, git_blob_sha1, sha_ok,
 };
 use picket_provider_sdk::download::http::{Req, Resp, check_url, cooldown_of, origin_scope, url_key};
 use picket_provider_sdk::download::{
@@ -92,6 +96,10 @@ pub struct Config {
     /// sent to this server only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// Core's, for a preset's project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub known: Option<Known>,
 }
 
 #[derive(Default)]
@@ -224,6 +232,18 @@ pub fn parse_commits(body: &[u8]) -> Result<Vec<Commit>, String> {
         .collect())
 }
 
+/// A project, as far as its account goes.
+#[derive(Deserialize)]
+struct Project {
+    id: u64,
+    namespace: Namespace,
+}
+
+#[derive(Deserialize)]
+struct Namespace {
+    id: u64,
+}
+
 /// Where the next page is, from a `Link` header: the parameters that name it. The address itself isn't
 /// followed, so an answer can't send the token elsewhere.
 fn next_page(link: &str) -> Option<Vec<(String, String)>> {
@@ -241,8 +261,10 @@ fn next_page(link: &str) -> Option<Vec<(String, String)>> {
 /// One provider's server and project.
 struct Api<'a> {
     c: &'a Config,
-    /// `<base>/api/v4/projects/<project>/repository`.
-    repository: Url,
+    /// `<base>/api/v4/projects/<project>`.
+    project: Url,
+    /// The same by the project's number, once [`Self::known_account`] knows it.
+    by_number: OnceLock<Url>,
     token: Option<&'a str>,
     /// The project in an error.
     what: String,
@@ -263,19 +285,20 @@ impl<'a> Api<'a> {
     fn new(c: &'a Config) -> Result<Self, CheckError> {
         checked(c).map_err(failed)?;
         let base = check_base(&c.base_url).map_err(failed)?;
-        let mut repository = Url::parse(&base).map_err(|_| failed("bad base_url"))?;
-        repository
+        let mut project = Url::parse(&base).map_err(|_| failed("bad base_url"))?;
+        project
             .path_segments_mut()
             .map_err(|()| failed("bad base_url"))?
             .pop_if_empty()
-            .extend(["api", "v4", "projects", &c.project, "repository"]);
+            .extend(["api", "v4", "projects", &c.project]);
         let on = if base == DEFAULT_BASE {
             String::new()
         } else {
-            format!(" on {}", repository.host_str().unwrap_or_default())
+            format!(" on {}", project.host_str().unwrap_or_default())
         };
         Ok(Self {
-            repository,
+            project,
+            by_number: OnceLock::new(),
             token: c.token.as_deref().filter(|t| !t.is_empty()),
             what: format!("GitLab project {}{on}", c.project),
             not_there: AtomicBool::new(false),
@@ -304,6 +327,31 @@ impl<'a> Api<'a> {
         .await
     }
 
+    /// Refuses a preset's project that belongs to another account, or whose account can't be read.
+    async fn known_account(&self, ctx: &Ctx) -> Result<(), CheckError> {
+        let Some(known) = self.c.known.filter(|_| self.by_number.get().is_none()) else {
+            return Ok(());
+        };
+        let resp = self.send(ctx, self.project.clone()).await?.ok_or_else(|| {
+            failed(format!(
+                "{} not found: it doesn't exist, was moved or is private",
+                self.what
+            ))
+        })?;
+        let body = ctx.bytes_limited(resp, MAX_PAGE).await?;
+        let project: Project = serde_json::from_slice(&body)
+            .map_err(|_| failed(format!("{}: the projects API doesn't say whose it is", self.what)))?;
+        known.check(&self.what, project.namespace.id)?;
+        let mut url = self.project.clone();
+        url.path_segments_mut()
+            .map_err(|()| failed("bad API URL"))?
+            .pop()
+            .push(&project.id.to_string());
+        // Only this check asks, so nothing is there yet.
+        self.by_number.get_or_init(|| url);
+        Ok(())
+    }
+
     /// A GET under the repository's address. `None` for a 404.
     async fn get(
         &self,
@@ -311,11 +359,17 @@ impl<'a> Api<'a> {
         tail: &[&str],
         query: &[(&str, &str)],
     ) -> Result<Option<Resp>, CheckError> {
-        let mut url = self.repository.clone();
+        let mut url = self.by_number.get().unwrap_or(&self.project).clone();
         url.path_segments_mut()
             .map_err(|()| failed("bad API URL"))?
+            .push("repository")
             .extend(tail);
         url.query_pairs_mut().extend_pairs(query);
+        self.send(ctx, url).await
+    }
+
+    /// A GET to the API. `None` for a 404.
+    async fn send(&self, ctx: &Ctx, url: Url) -> Result<Option<Resp>, CheckError> {
         let mut req = Req::get(url);
         if let Some(t) = self.token {
             req = req.credential("authorization", &format!("Bearer {t}"))?;
@@ -505,6 +559,9 @@ impl Module {
         let list = before.listed_head.as_deref() != Some(head) && !backoff;
         let mut tree = Tree::default();
         let mut listing = None;
+        if list || !todo.is_empty() {
+            api.known_account(ctx).await?;
+        }
         if list || (!todo.is_empty() && !backoff) {
             let read = api.tree(ctx, head).await;
             match read.and_then(|t| t.ok_or_else(|| api.not_found("repository tree"))) {
@@ -840,6 +897,7 @@ impl DownloadModule for Module {
 
     fn normalize_config(&self, cfg: &Value) -> Result<Normalized, String> {
         let mut c: Config = parse_config(cfg)?;
+        Known::refuse(cfg)?;
         c.base_url = check_base(&c.base_url)?;
         c.project = c.project.trim_matches('/').to_owned();
         // An empty folder is the whole repository, also where a preset names one.
@@ -901,6 +959,8 @@ impl DownloadModule for Module {
             return first.map(|check| with_missing(check, &head));
         }
         drop(first);
+        // Whose the project is counts for the new head too.
+        let api = Api::new(&c)?;
         self.check_at(ctx, &api, &now, &before, feeds, select).await
     }
 
@@ -908,6 +968,7 @@ impl DownloadModule for Module {
         let c: Config = serde_json::from_value(cfg.clone())?;
         check_path(file).map_err(|e| anyhow::anyhow!(e))?;
         let api = Api::new(&c)?;
+        api.known_account(ctx).await?;
         let path = in_repository(c.folder.as_deref(), file);
         let since = ctx.now - jiff::SignedDuration::from_hours(24 * HISTORY_DAYS);
         let mut out = Vec::new();

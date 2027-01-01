@@ -31,6 +31,9 @@
 //!   gives exact change times; the download goes by commit, never by branch
 //!   (`raw.githubusercontent.com/<o>/<r>/<head>/<path>`), verified against git's blob hash
 //!   `sha1("blob <len>\0" + body)`; a mismatch fails that file's check.
+//! - **The account of a preset's repository** ([`Known`]): one request for the repository before anything is
+//!   read at a new head. The API is then asked for the repository by its number, and each download is
+//!   checked against the blob id that gives, so nothing can come from whoever takes the name meanwhile.
 //! - `version` = the blob SHA; `updated_at` = the newest commit time touching the path; file
 //!   `state` = `{head, blob}`; provider `state` = `{listed_head, walk_failed, missing}`.
 //! - **Rate limits:** HTTP 429, or 403 with a rate-limit header, is `RateLimited` until
@@ -55,7 +58,7 @@ pub use picket_git::{
     FileState, MAX_PATH, MissingAt, ProviderState, WALK_RETRY, WalkFailed, check_branch, check_path,
     git_blob_sha1, pktline,
 };
-use picket_git::{Remote, sha_ok};
+use picket_git::{Known, Remote, sha_ok};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -112,6 +115,13 @@ pub struct Config {
     /// A read-only GitHub token, as `${secret:name}`; sent to GitHub only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// Core's, for a preset's repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub known: Option<Known>,
+    /// The repository's number, once [`Module::known_account`] has read it.
+    #[serde(skip)]
+    number: Option<u64>,
 }
 
 fn check_name(what: &str, s: &str) -> Result<(), String> {
@@ -295,6 +305,18 @@ pub fn rate_limit_until(resp: &Resp, now: Timestamp) -> Option<Timestamp> {
         .unwrap_or(now + jiff::SignedDuration::from_secs(60));
     let max = time::saturating_add(now, dates::MAX_COOLDOWN);
     Some(until.clamp(now + jiff::SignedDuration::from_secs(1), max))
+}
+
+/// A repository, as far as its account goes.
+#[derive(Deserialize)]
+struct Repository {
+    id: u64,
+    owner: Owner,
+}
+
+#[derive(Deserialize)]
+struct Owner {
+    id: u64,
 }
 
 #[derive(Deserialize)]
@@ -614,7 +636,10 @@ impl Module {
         let mut u = Url::parse(API_HOST).map_err(|_| failed("bad API URL"))?;
         {
             let mut segs = u.path_segments_mut().map_err(|_| failed("bad API URL"))?;
-            segs.clear().push("repos").push(&c.owner).push(&c.repo);
+            match c.number {
+                Some(n) => segs.clear().push("repositories").push(&n.to_string()),
+                None => segs.clear().push("repos").push(&c.owner).push(&c.repo),
+            };
             for s in tail {
                 segs.push(s);
             }
@@ -623,6 +648,26 @@ impl Module {
             u.query_pairs_mut().extend_pairs(query);
         }
         Ok(u)
+    }
+
+    /// Refuses a preset's repository that belongs to another account, or whose account can't be read.
+    async fn known_account(&self, ctx: &Ctx, c: &mut Config) -> Result<(), CheckError> {
+        let Some(known) = c.known else { return Ok(()) };
+        let what = format!("GitHub repository {}/{}", c.owner, c.repo);
+        let url = Self::api_url(c, &[], &[])?;
+        let body = self
+            .rest(ctx, url, token_of(c), MAX_COMMITS)
+            .await?
+            .ok_or_else(|| {
+                failed(format!(
+                    "{what} not found: it doesn't exist, was moved or is private"
+                ))
+            })?;
+        let repository: Repository = serde_json::from_slice(&body)
+            .map_err(|_| failed(format!("{what}: the repos API doesn't say whose it is")))?;
+        known.check(&what, repository.owner.id)?;
+        c.number = Some(repository.id);
+        Ok(())
     }
 
     async fn commits(
@@ -1058,6 +1103,7 @@ impl DownloadModule for Module {
 
     fn normalize_config(&self, cfg: &Value) -> Result<Normalized, String> {
         let c: Config = parse_config(cfg)?;
+        Known::refuse(cfg)?;
         checked(&c)?;
         if c.repo.ends_with(".git") {
             return Err("repo is the repository's name, without .git".into());
@@ -1084,9 +1130,10 @@ impl DownloadModule for Module {
         feeds: &[FileCheck],
         select: &[String],
     ) -> Result<ProviderCheck, CheckError> {
-        let c: Config = config_of(cfg)?;
+        let mut c: Config = config_of(cfg)?;
         checked(&c).map_err(failed)?;
-        let token = token_of(&c);
+        let token = c.token.clone().filter(|t| !t.is_empty());
+        let token = token.as_deref();
         let pstate: ProviderState = state
             .and_then(|s| serde_json::from_value(s.clone()).ok())
             .unwrap_or_default();
@@ -1123,6 +1170,7 @@ impl DownloadModule for Module {
         let list = pstate.listed_head.as_deref() != Some(head.as_str()) && !backoff;
         let mut listing = None;
         if !todo.is_empty() || list {
+            self.known_account(ctx, &mut c).await?;
             let paths: Vec<&str> = todo.iter().map(|(i, _)| feeds[*i].file.as_str()).collect();
             let resolved = if backoff {
                 Ok(Resolved {
@@ -1196,9 +1244,10 @@ impl DownloadModule for Module {
     }
 
     async fn history(&self, ctx: &Ctx, cfg: &Value, file: &str) -> anyhow::Result<Vec<ChangeTime>> {
-        let c: Config = serde_json::from_value(cfg.clone())?;
+        let mut c: Config = serde_json::from_value(cfg.clone())?;
         checked(&c).map_err(|e| anyhow::anyhow!(e))?;
         check_path(file).map_err(|e| anyhow::anyhow!(e))?;
+        self.known_account(ctx, &mut c).await?;
         let token = token_of(&c);
         let since = ctx.now - jiff::SignedDuration::from_hours(24 * (HISTORY_DAYS));
         let mut out = Vec::new();

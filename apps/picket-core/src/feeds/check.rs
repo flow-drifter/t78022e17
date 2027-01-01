@@ -71,6 +71,8 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use picket_git::OtherAccount;
+
 use super::ingest::{DownloadInput, Work};
 use super::schedule::{self, learner::Obs};
 use super::store::{self, CheckRecord, FeedState, RunRow};
@@ -772,6 +774,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             return Ok(());
         }
     };
+    let pdef = super::source::first(&modules.downloads, &pdef);
     // Each feed's stored source must be the one the runtime loaded.
     feeds.retain(|f| {
         befores
@@ -992,6 +995,8 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
     let own = provider_store.redactor();
     let redact_text = |t: &str| own.redact(&redactor.redact(t));
     let redact = |e: CheckError| match e {
+        // Its text has no secret, and its type is asked for later.
+        CheckError::Failed(err) if err.is::<OtherAccount>() => CheckError::Failed(err),
         CheckError::Failed(err) => CheckError::Failed(anyhow!(redact_text(&format!("{err:#}")))),
         other => other,
     };
@@ -1265,6 +1270,7 @@ async fn finish(
                 msg,
                 rate_limited: rl,
                 over_limit: matches!(e, CheckError::OverDownloadLimit(_)),
+                other_account: matches!(&e, CheckError::Failed(e) if e.is::<OtherAccount>()),
             };
             return finish_feeds(
                 state,
@@ -1398,6 +1404,45 @@ struct WholeFailure {
     rate_limited: Option<Timestamp>,
     /// The file it asked for is over the download limit.
     over_limit: bool,
+    /// Its source belongs to another account than its preset's.
+    other_account: bool,
+}
+
+/// The alert for a source that belongs to another account now, until the source is `read` again. An
+/// edit of the source ends it too ([`super::Feeds::reload`]).
+fn other_account_alert(
+    alerts: &crate::alerts::Alerts,
+    tx: &rusqlite::Transaction<'_>,
+    pdef: &FeedProviderDef,
+    stranger: Option<&str>,
+    read: bool,
+    ch: &mut AlertChanges,
+) -> rusqlite::Result<()> {
+    let key = format!("feed_provider_other_account:{}", pdef.id);
+    let Some(error) = stranger else {
+        if read {
+            alerts.resolve_in(tx, &key, Some(&json!({"by": "a check read the source"})), ch)?;
+        }
+        return Ok(());
+    };
+    let spec = RaiseSpec::new(
+        "feed_provider_other_account",
+        Severity::Warning,
+        key,
+        format!("Feed provider {}: its source belongs to somebody else now", pdef.name),
+        json!({"last_error": error, "steps": [
+            "Don't trust this source, nor set it up again by hand: whoever has its name now can publish any list there.",
+            "Picket takes nothing from it. The lists in place stay, without updates.",
+            "An update of Picket will bring a new source. Until then there is nothing to do.",
+        ]}),
+    )
+    .feed_provider(pdef.id.clone());
+    if crate::alerts::Alerts::is_open_in(tx, &spec.dedupe_key)? {
+        alerts.refresh_open_in(tx, &spec, ch)?;
+    } else {
+        alerts.raise_in(tx, &spec, ch)?;
+    }
+    Ok(())
 }
 
 #[expect(
@@ -1486,6 +1531,10 @@ async fn finish_feeds(
         _ => None,
     };
     let down_error = error_text.clone();
+    let stranger = whole.as_ref().filter(|w| w.other_account).map(|w| w.msg.clone());
+    // The same head says nothing of whose the source is now.
+    let new = |o: &CheckOutcome| !matches!(o, CheckOutcome::Unchanged { method, .. } if *method == "ls-refs");
+    let read = listing.is_some() || results.iter().flatten().any(new);
     // 1. The provider's record, state, listing and alerts.
     // A file over the download limit doesn't shrink by trying again, so its alert doesn't wait:
     // each feed's own (`on_failure`), or the provider's while it has no feed to raise one for.
@@ -1748,6 +1797,7 @@ async fn finish_feeds(
                 if provider_down {
                     alerts.refresh_open_in(tx, &spec, &mut ch)?;
                 }
+                other_account_alert(&alerts, tx, &pdef2, stranger.as_deref(), read, &mut ch)?;
                 if selection_ok {
                     let spec = files_failing_spec(tx, &pdef2, module2.as_ref(), files_delay)?;
                     let key = format!("feed_files_failing:{p}");
@@ -2351,13 +2401,14 @@ pub async fn probe_files(
     files: &[String],
     expected_source_gen: Option<i64>,
 ) -> Result<Vec<FileFormatProbe>> {
-    let module = state
-        .feeds
-        .registry()
+    let modules = state.config.modules.as_of_now();
+    let module = modules
+        .downloads
         .runnable(&pdef.module)
         .ok_or_else(|| anyhow!("{:?} is not a download module", pdef.module))?
         .map_err(anyhow::Error::msg)?;
-    let probes = probe(state, pdef, &module, files, expected_source_gen, None).await?;
+    let pdef = super::source::first(&modules.downloads, pdef);
+    let probes = probe(state, &pdef, &module, files, expected_source_gen, None).await?;
     Ok(probes.into_iter().map(|(p, _)| p).collect())
 }
 

@@ -35,7 +35,14 @@ struct Repo {
     /// The recursive tree answer is truncated.
     truncated: bool,
     rate_limit: Option<Reply>,
+    /// The account it belongs to, for a config with `known`.
+    account: u64,
+    /// It has another name now: the API leads from the old one to its number.
+    renamed: bool,
 }
+
+const NUMBER: u64 = 485261484;
+const ACCOUNT: u64 = 104343908;
 
 fn blob_sha(body: &str) -> String {
     let mut h = sha1::Sha1::new();
@@ -111,7 +118,17 @@ fn handler(repo: Arc<Mutex<Repo>>) -> impl Fn(&Seen) -> Reply + Send + Sync + 's
                 Reply::ok(answer).header("content-type", "application/x-git-upload-pack-result")
             }
             "api.github.com" => {
-                let rest = s.path.trim_start_matches("/repos/hagezi/dns-blocklists/");
+                let by_number = format!("/repositories/{NUMBER}");
+                let by_name = s.path.strip_prefix("/repos/hagezi/dns-blocklists");
+                if let Some(rest) = by_name.filter(|_| r.renamed) {
+                    let to = format!("https://api.github.com{by_number}{rest}");
+                    return Reply::status(301).header("location", &to);
+                }
+                let rest = by_name.or_else(|| s.path.strip_prefix(&by_number)).unwrap();
+                if rest.is_empty() {
+                    return Reply::ok(json!({"id": NUMBER, "owner": {"id": r.account}}).to_string());
+                }
+                let rest = &rest[1..];
                 if rest == "commits" {
                     // GitHub's defaults where the query names none: the first page, of 30.
                     let query = s.query.as_deref().unwrap_or_default();
@@ -269,6 +286,89 @@ fn kind(o: &Result<CheckOutcome, CheckError>) -> &'static str {
         Err(CheckError::OverDownloadLimit(_)) => "over_download_limit",
         Err(CheckError::Failed(_)) => "failed",
     }
+}
+
+/// The config as Core gives it for a preset's repository.
+fn known() -> serde_json::Value {
+    json!({"owner": "hagezi", "repo": "dns-blocklists", "known": {"account": ACCOUNT}})
+}
+
+const TIF: &str = "adblock/tif.txt";
+
+async fn check(srv: &TestServer, cfg: &Value, last: Option<&LastRun>) -> Result<ProviderCheck, CheckError> {
+    let d = Staging::new();
+    srv.clear();
+    let ctx = ctx(&srv.client(), d.path(), None);
+    Module.check(&ctx, cfg, None, &[fc(TIF, last)], &[]).await
+}
+
+/// A preset's repository is asked whose it is before anything is read at a new head, also by a provider
+/// whose lists are from before that, and then asked for by its number. Nothing is taken from another
+/// account's.
+#[tokio::test]
+async fn a_repository_of_another_account_is_not_read() {
+    let (srv, repo) = fake().await;
+    set(&repo, H1, &[(TIF, "||a.example^\n")]);
+    repo.lock().unwrap().commits = vec![commit(H1, "2026-12-31T08:00:00Z", true)];
+    let mut before = known();
+    before.as_object_mut().unwrap().remove("known");
+    let pc = check(&srv, &before, None).await.unwrap();
+    let last = last_of(&pc.files[0].1, None);
+
+    repo.lock().unwrap().account = 1;
+    // At the same head too, where the files are still to be listed.
+    let e = check(&srv, &known(), Some(&last)).await.unwrap_err();
+    assert!(e.to_string().contains("belongs to account 1 now"), "{e}");
+    set(&repo, H2, &[(TIF, "||google.com^\n")]);
+    for last in [Some(&last), None] {
+        let e = check(&srv, &known(), last).await.unwrap_err();
+        let CheckError::Failed(e) = e else { panic!("{e}") };
+        assert!(e.is::<picket_git::OtherAccount>(), "{e}");
+        let paths: Vec<String> = srv.seen().into_iter().map(|s| s.path).collect();
+        assert_eq!(paths[1..], ["/repos/hagezi/dns-blocklists"]);
+    }
+    let d = Staging::new();
+    let (ctx, cfg) = (ctx(&srv.client(), d.path(), None), known());
+    assert!(Module.history(&ctx, &cfg, TIF).await.is_err());
+
+    {
+        let mut r = repo.lock().unwrap();
+        r.account = ACCOUNT;
+        r.commits = vec![commit(H2, "2026-12-31T09:00:00Z", true)];
+    }
+    let pc = check(&srv, &known(), Some(&last)).await.unwrap();
+    assert_eq!(kind(&pc.files[0].1), "changed");
+    let seen = srv.seen();
+    let api: Vec<&Seen> = seen.iter().filter(|s| s.host == "api.github.com").collect();
+    let by_number = format!("/repositories/{NUMBER}/");
+    assert!(api.len() == 3 && api[1..].iter().all(|s| s.path.starts_with(&by_number)));
+}
+
+/// A repository that the same account renamed is read on. A token isn't sent along the redirect.
+#[tokio::test]
+async fn a_renamed_repository_of_the_account() {
+    let (srv, repo) = fake().await;
+    set(&repo, H1, &[(TIF, "||a.example^\n")]);
+    {
+        let mut r = repo.lock().unwrap();
+        (r.account, r.renamed) = (ACCOUNT, true);
+    }
+    let mut cfg = known();
+    cfg["token"] = json!("ghp_testtoken123");
+    let pc = check(&srv, &cfg, None).await.unwrap();
+    assert_eq!(kind(&pc.files[0].1), "changed");
+    let seen = srv.seen();
+    assert_eq!(seen[1].path, "/repos/hagezi/dns-blocklists");
+    assert!(seen[1].header("authorization").is_some());
+    assert_eq!(seen[2].path, format!("/repositories/{NUMBER}"));
+    assert!(seen[2].header("authorization").is_none());
+}
+
+#[test]
+fn what_a_preset_knows_is_no_setting() {
+    assert!(Module.normalize_config(&known()).unwrap_err().contains("known"));
+    let schema = serde_json::to_string(&Module.config_schema()).unwrap();
+    assert!(!schema.contains("known"), "{schema}");
 }
 
 /// Several feeds of one provider: one `ls-refs`, one tree (with the listing), then commits and a

@@ -12,6 +12,7 @@ mod providers;
 mod reload;
 mod review_alerts;
 mod runs;
+mod sources;
 mod sqs;
 mod stale;
 mod transfer;

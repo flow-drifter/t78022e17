@@ -1121,6 +1121,19 @@ pub const KINDS: &[KindDef] = &[
         NotRaised,
     ),
     k(
+        "feed_provider_other_account",
+        O,
+        H,
+        "Feed provider's source has another owner",
+        "The account behind a bundled feed preset's source isn't the one that Picket knows. Picket takes no list from it, and the lists in place stay.",
+        Now("Raised by the first check that finds another account."),
+        Condition(
+            None,
+            "Resolved by the provider's next check that reads its source, or when the provider is disabled or deleted.",
+        ),
+        NotRaised,
+    ),
+    k(
         "built_in_module",
         O,
         H,

@@ -2,6 +2,8 @@
 //! them keeps.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
+#[path = "../../../providers/download/gitlab/src/tests/fake.rs"]
+mod fake;
 #[path = "common/instance.rs"]
 mod instance;
 #[path = "built_in/switching.rs"]

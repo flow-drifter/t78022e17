@@ -4,6 +4,7 @@
     "title": "HaGeZi Threat Intelligence Feeds and Multi ULTIMATE",
     "description": "Two feeds of one GitLab provider: threat domains (malware, phishing, scam), and ads, tracking, telemetry, phishing and malware (adblock syntax).",
     "bundle": "block-common",
+    "account": 53554079,
     "provider": {
       "id": "hagezi",
       "name": "HaGeZi DNS blocklists",
@@ -20,6 +21,7 @@
     "title": "OISD big",
     "description": "OISD's big list (ads, tracking, malware) in adblock syntax, from its GitHub repository.",
     "bundle": "block-common",
+    "account": 51121527,
     "provider": {
       "id": "oisd-big",
       "name": "OISD big",
@@ -33,6 +35,7 @@
     "title": "AdGuard DNS filter",
     "description": "AdGuard's DNS filter (ads and tracking), from its gh-pages branch on GitHub.",
     "bundle": "block-common",
+    "account": 8361145,
     "provider": {
       "id": "adguard",
       "name": "AdGuard DNS filter",
