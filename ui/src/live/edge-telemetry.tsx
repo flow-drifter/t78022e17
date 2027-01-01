@@ -1,6 +1,6 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { useOpenAlerts } from "@/api/queries/alerts";
-import { useFirstReading, useMetricsRange } from "@/api/queries/metrics";
+import { useCoverage, useFirstReading, useMetricsRange } from "@/api/queries/metrics";
 import { useLogsPage, useLogTotals, type LogsScope, type LogTotalsView } from "@/api/queries/telemetry";
 import type { ChartLine, EdgeView, LogRecord, TopItem } from "@/api/types";
 import {
@@ -11,7 +11,7 @@ import {
 } from "@/features/status/metrics";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
-import { ChartBars, expiredChartPoints, type ChartPart, type ChartPoint } from "../../console/charts";
+import { ChartBars, expiredChartPoints, markBeforeLog, type ChartPart, type ChartPoint } from "../../console/charts";
 import { DECISIONS } from "../../console/decisions";
 import { FactList, HeaderLink, LinkRow, Note, Section } from "../../console/primitives";
 import { EdgePerformanceView, EdgeResourceTitle, LatencyChoice } from "../../console/resource-charts";
@@ -165,6 +165,7 @@ export function LiveDecisionSummary({
 
   const blocked = totals.by_decision.block ?? 0;
   const blockRate = totals.total > 0 ? ((100 * blocked) / totals.total).toFixed(1) + "%" : "—";
+  const logsBegan = useCoverage().data?.logs_began;
   const points = useMemo(() => {
     // An incomplete scan starts at its partition limit. A previous window can
     // also be visible during refresh. Neither start time proves expiry.
@@ -175,8 +176,8 @@ export function LiveDecisionSummary({
     const retained = buildDecisionLinePoints(totals.over_time, totals.step_s, { from, to: range.to }, selected);
     const last = retained.at(-1);
     if (last?.missing) last.note = "Stale data";
-    return [...expired, ...retained];
-  }, [totals, range, selected]);
+    return markBeforeLog([...expired, ...retained], logsBegan);
+  }, [totals, range, selected, logsBegan]);
   const first = points[0];
   const last = points.at(-1);
   const tick = tickTime(range);

@@ -78,7 +78,7 @@ function isMissingPoint(p: ChartPoint): boolean {
  * A gap that starts later is one that Core had readings before.
  */
 function markBeforeData(points: readonly ChartPoint[], firstReading: number | undefined): readonly ChartPoint[] {
-  const start = points.findIndex((p) => !p.expiredBefore);
+  const start = points.findLastIndex((p) => p.expiredBefore) + 1;
   const first = points[start];
   if (firstReading === undefined || !first || !isMissingPoint(first) || (first.end ?? first.time) > firstReading) return points;
   const next = points.findIndex((p, i) => i > start && !isMissingPoint(p));
@@ -89,6 +89,23 @@ function markBeforeData(points: readonly ChartPoint[], firstReading: number | un
 const EXPIRED = { label: "Expired" };
 const NO_DATA_YET = { label: "No data yet" };
 const GAP = { label: undefined };
+
+/**
+ * Steps from before the query log began, which its totals count as 0, have no data yet, and nothing of them
+ * expired. The step that it began in stays, and so does all from the first one with a count.
+ */
+export function markBeforeLog(points: readonly ChartPoint[], logsBegan: string | null | undefined): ChartPoint[] {
+  const began = Date.parse(logsBegan ?? "");
+  const counted = points.findIndex((p) => p.total);
+  return points.map((p, i) =>
+    (counted === -1 || i < counted) && p.end !== undefined && p.end <= began
+      ? { time: p.time, end: p.end, total: null, parts: [], beforeData: true }
+      : p,
+  );
+}
+
+/** Whether steps can be of different lengths: those before the kept ones are coarser in a long range. */
+const isTimed = (first: ChartPoint | undefined) => Boolean(first?.expiredBefore ?? first?.beforeData);
 
 /** What a part without data is. Only time at the start of a chart has a label. */
 function gapOf(p: ChartPoint): { label?: string } | undefined {
@@ -249,7 +266,7 @@ function ChartTooltip({
 }>) {
   const first = points[0];
   const end = points.at(-1)?.end;
-  const position = first?.expiredBefore && end !== undefined && point.end !== undefined
+  const position = first && isTimed(first) && end !== undefined && point.end !== undefined
     ? ((point.time + point.end) / 2 - first.time) / (end - first.time)
     : (hover + 0.5) / points.length;
   const spanSelection = lo >= 0 && hi > lo ? { start: points[lo], end: points[hi] } : undefined;
@@ -275,7 +292,7 @@ function ChartTooltip({
 function pointIndexAt(e: React.PointerEvent<HTMLDivElement>, points: readonly ChartPoint[]) {
   const box = e.currentTarget.getBoundingClientRect();
   const last = points.length - 1;
-  if (!points[0]?.expiredBefore) {
+  if (!isTimed(points[0])) {
     return Math.min(last, Math.max(0, Math.floor(((e.clientX - box.left) * points.length) / box.width)));
   }
   // Respect the rendered widths of clipped buckets and the minimum hit area for tiny gaps.
@@ -293,7 +310,7 @@ function pointIndexAt(e: React.PointerEvent<HTMLDivElement>, points: readonly Ch
 
 /** The buckets, with each part without data grouped into one area. */
 function ChartBuckets({ points, buckets }: Readonly<{ points: readonly ChartPoint[]; buckets: readonly React.ReactNode[] }>) {
-  const timed = !!points[0]?.expiredBefore;
+  const timed = isTimed(points[0]);
   const shown: React.ReactNode[] = [];
   for (let start = 0, stop; start < points.length; start = stop) {
     const first = points[start];
@@ -421,7 +438,7 @@ export function ChartBars({
       <div
         key={`${p.time}-${p.end ?? ""}`}
         className={"bucket" + (marked ? " marked" : "")}
-        style={first.expiredBefore && p.end !== undefined ? { flexGrow: p.end - p.time } : undefined}
+        style={isTimed(first) && p.end !== undefined ? { flexGrow: p.end - p.time } : undefined}
       >
         <BarStack peak={max} values={p.parts} />
       </div>
@@ -515,7 +532,7 @@ export function ChartBars({
 
 const signed = (sign: string, count: number) => (count ? sign + fmt(count) : "0");
 
-export interface ChangeSeriesPoint extends Pick<ChartPoint, "time" | "end" | "expiredBefore" | "note"> {
+export interface ChangeSeriesPoint extends Pick<ChartPoint, "time" | "end" | "expiredBefore" | "beforeData" | "note"> {
   added: number | null;
   removed: number | null;
   total?: number | null;
@@ -529,7 +546,7 @@ function buildChangePoint(
 ): ChartPoint {
   const missing = s.added === null && s.removed === null;
   if (missing) {
-    return { time: s.time, end, total: null, parts: [], missing: true, expiredBefore: s.expiredBefore, note: s.note };
+    return { time: s.time, end, total: null, parts: [], missing: true, expiredBefore: s.expiredBefore, beforeData: s.beforeData, note: s.note };
   }
   const added = s.added ?? 0;
   const removed = s.removed ?? 0;
