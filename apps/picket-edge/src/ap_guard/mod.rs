@@ -352,6 +352,18 @@ impl CertStore {
             .is_some_and(|rec| rec.report_name == report_name && rec.device_id.as_deref() == device_id)
     }
 
+    /// Whether the certificate for `target` was made for an earlier adoption: a factory reset takes the guard
+    /// with it. Without both device IDs that isn't known.
+    fn adopted_again(&self, target: &ApGuardTarget) -> bool {
+        let made_for = self
+            .by_mac
+            .get(&target.mac)
+            .and_then(|rec| rec.device_id.as_ref());
+        made_for
+            .zip(target.device_id.as_ref())
+            .is_some_and(|(before, now)| before != now)
+    }
+
     /// Returns the existing certificate for `(mac, device_id)`, or replaces it with a new one when
     /// `device_id` changed (factory reset / re-adoption). Persists to disk before updating
     /// in-memory state so a save failure never leaves phantom active certificates.
@@ -2089,7 +2101,18 @@ async fn prune_former_targets(ctx: &mut ReconcileCtx<'_>, targets: &[ApGuardTarg
     ctx.backoff
         .retain(|k, _| k == RELEASE_KEY || active_macs.contains(k.as_str()));
 
-    let active_reports: BTreeSet<String> = targets.iter().map(|t| ap_guard_report_name(&t.mac)).collect();
+    // Nor is a report from before a factory reset one of the guard that it is to get.
+    let active_reports: BTreeSet<String> = {
+        let certs = ctx
+            .certs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        targets
+            .iter()
+            .filter(|t| !certs.adopted_again(t))
+            .map(|t| ap_guard_report_name(&t.mac))
+            .collect()
+    };
     prune_removed_reports(ctx.rep_dir, &active_reports);
     let known: BTreeSet<&str> = ctx
         .deploy_state
@@ -4313,6 +4336,42 @@ pub(crate) mod tests {
         assert_eq!(h.backoff["release"].inputs, AttemptInputs::Release(rebuilt));
         assert_eq!(h.backoff["release"].failures, 1);
 
+        h.running.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_report_from_before_a_factory_reset_goes_even_while_the_ap_is_offline() {
+        let mut h = Harness::start().await;
+        let ap = ap_target();
+        let name = ap_guard_report_name(&ap.mac);
+        let report = h.rep_dir.join(format!("{name}.json"));
+        let adopted_as = |id: Option<&str>| ApGuardTarget {
+            device_id: id.map(str::to_owned),
+            connected: false,
+            ..ap.clone()
+        };
+        let certify = |h: &Harness, id| {
+            let mut certs = h.certs.lock().unwrap();
+            certs.ensure(&ap.mac, Some(id), &name).unwrap();
+        };
+        std::fs::create_dir_all(&h.rep_dir).unwrap();
+        std::fs::write(&report, "{}").unwrap();
+        certify(&h, "dev-1");
+
+        // The same adoption, and one that Core can't tell.
+        for id in [Some("dev-1"), None] {
+            h.reconcile_offer(&undeliverable_offer(), &[adopted_as(id)]).await;
+            assert!(report.try_exists().unwrap(), "{id:?}");
+        }
+        let again = [adopted_as(Some("dev-2"))];
+        h.reconcile_offer(&undeliverable_offer(), &again).await;
+        assert!(!report.try_exists().unwrap());
+
+        // The deploy gives it a new certificate, and what comes with that stays.
+        certify(&h, "dev-2");
+        std::fs::write(&report, "{}").unwrap();
+        h.reconcile_offer(&undeliverable_offer(), &again).await;
+        assert!(report.try_exists().unwrap());
         h.running.shutdown().await;
     }
 
