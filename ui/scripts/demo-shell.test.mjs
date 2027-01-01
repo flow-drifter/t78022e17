@@ -337,3 +337,14 @@ test("search starts at its first result, and the Enter that opens it saves nothi
   await page.getByText("Profile saved").waitFor();
   assert.deepEqual(errors, []);
 });
+
+test("after the LAN CA's root was replaced, its download is in sight", async (t) => {
+  const { page, errors } = await open(t, { viewport: { width: 1280, height: 600 } });
+  await page.goto(demo.url + "/lan-ca?sample=basic");
+  await loaded(page);
+  await page.getByRole("button", { name: "Rotate root" }).click();
+  await page.getByRole("button", { name: "Replace root" }).click();
+  await page.getByText("The LAN CA root was replaced").waitFor();
+  assert.equal(await page.locator("main .admin-scroll").evaluate((el) => el.scrollTop), 0);
+  assert.deepEqual(errors, []);
+});
