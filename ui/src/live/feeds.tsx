@@ -324,6 +324,11 @@ function importStatusText(reading: boolean, source: ImportSourceValue): string |
   return `Detected input: ${label}${suffix}`;
 }
 
+function textSource(text: string): ImportSourceValue {
+  if (!text) return EMPTY_SOURCE;
+  return { file: null, text, info: inspectImport(text.slice(0, HEAD_BYTES), text.length <= HEAD_BYTES) };
+}
+
 const IMPORT_POLICY_CHOICES = options(POLICY_OPTION);
 
 function BareListImportOptions({
@@ -480,6 +485,35 @@ function ImportModesNote({
   );
 }
 
+/** The text to import. While a file is chosen it waits, and can be taken instead. */
+function PastedContent({
+  text,
+  unused,
+  disabled,
+  onUse,
+  onChange,
+}: Readonly<{ text: string; unused: boolean; disabled: boolean; onUse: () => void; onChange: (text: string) => void }>) {
+  if (unused) {
+    return (
+      <button type="button" className="text-link" disabled={disabled} onClick={onUse}>
+        {text ? "Use the pasted text instead" : "Paste text instead"}
+      </button>
+    );
+  }
+  return (
+    <Field label="Or paste content (list, Picket export, or MISP warninglist JSON)">
+      <textarea
+        rows={8}
+        aria-label="Import content"
+        disabled={disabled}
+        value={text}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder="||example.org^"
+      />
+    </Field>
+  );
+}
+
 function ImportFeedPanel({
   launcher,
   route,
@@ -514,12 +548,15 @@ function ImportFeedPanel({
   const [categoryTouched, setCategoryTouched] = useState(false);
   const [replace, setReplace] = useState(false);
   const [source, setSource] = useState<ImportSourceValue>(EMPTY_SOURCE);
+  // A chosen file goes first. The text stays for when the file is taken back.
+  const [pasted, setPasted] = useState("");
   const declared = source.info?.declared;
   // A feed that an earlier release stored as `new` gets another id.
   const declaredName = declared?.name || (declared?.id === "new" ? undefined : declared?.id);
   const [reading, setReading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [fileError, setFileError] = useState("");
+  const [textError, setTextError] = useState("");
   const choiceRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -540,6 +577,7 @@ function ImportFeedPanel({
     () => (source.info ? importMismatch(source.info.declared, feed, currentMispType) : null),
     [source.info, feed, currentMispType],
   );
+  const sourceProblem = source.file ? fileError : textError;
   const { showBareListOptions, showCategoryChoice } = importPanelVisibility(feed, source.info);
   const selectedFormatInfo = formatsQuery.data?.find((f) => f.format === format);
   const supportedPolicyOptions = selectedFormatInfo?.policy_options ?? defaultPolicyOptionsForFormat(format);
@@ -548,20 +586,34 @@ function ImportFeedPanel({
     choiceRef.current += 1;
     setReading(false);
     setSource(EMPTY_SOURCE);
+    setPasted("");
     setFileError("");
+    setTextError("");
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  }
+
+  function takeFileBack() {
+    choiceRef.current += 1;
+    setReading(false);
+    setFileError("");
+    setSource(textSource(pasted));
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  }
+
+  function refuseFile(problem: string) {
+    setFileError(problem);
+    // So that the same file can be chosen again.
     if (fileInputRef.current) fileInputRef.current.value = "";
   }
 
   async function handleFileSelect(file: File | undefined) {
-    const token = ++choiceRef.current;
-    setFileError("");
     if (!file) {
-      setReading(false);
-      setSource(EMPTY_SOURCE);
+      takeFileBack();
       return;
     }
-    // Clear any prior file or pasted text immediately so stale content cannot be imported
-    // while this file is being inspected or if inspection fails.
+    const token = ++choiceRef.current;
+    setFileError("");
+    // Until the file was read there is nothing to import, and nothing takes its place if that fails.
     setSource({ file, text: "", info: null });
     setReading(true);
     try {
@@ -570,18 +622,10 @@ function ImportFeedPanel({
       const next: ImportSourceValue = { file, text: "", info };
       const sizeProblem = await importSizeProblem(next, cap);
       if (choiceRef.current !== token) return;
-      if (sizeProblem) {
-        setSource(EMPTY_SOURCE);
-        setFileError(sizeProblem);
-        if (fileInputRef.current) fileInputRef.current.value = "";
-        return;
-      }
-      setSource(next);
+      if (sizeProblem) refuseFile(sizeProblem);
+      else setSource(next);
     } catch (e) {
-      if (choiceRef.current !== token) return;
-      setSource(EMPTY_SOURCE);
-      setFileError(errorMessage(e));
-      if (fileInputRef.current) fileInputRef.current.value = "";
+      if (choiceRef.current === token) refuseFile(errorMessage(e));
     } finally {
       if (choiceRef.current === token) setReading(false);
     }
@@ -589,24 +633,13 @@ function ImportFeedPanel({
 
   function handleTextChange(text: string) {
     const token = ++choiceRef.current;
-    setReading(false);
-    setFileError("");
-    if (fileInputRef.current) fileInputRef.current.value = "";
-    if (!text) {
-      setSource(EMPTY_SOURCE);
-      return;
-    }
-    const next: ImportSourceValue = {
-      file: null,
-      text,
-      info: inspectImport(text.slice(0, HEAD_BYTES), text.length <= HEAD_BYTES),
-    };
+    setTextError("");
+    setPasted(text);
+    const next = textSource(text);
     setSource(next);
     void importSizeProblem(next, cap)
       .then((sizeProblem) => {
-        if (choiceRef.current === token && sizeProblem) {
-          setFileError(sizeProblem);
-        }
+        if (choiceRef.current === token && sizeProblem) setTextError(sizeProblem);
       })
       .catch(() => {});
   }
@@ -615,7 +648,7 @@ function ImportFeedPanel({
     if (fileReadError) {
       throw new Error("Retry loading the current file version before importing.");
     }
-    if (reading || loadingBaseVersion || fileError || !hasSource(source)) {
+    if (reading || loadingBaseVersion || sourceProblem || !hasSource(source)) {
       throw new Error("Choose a file or paste rules to import.");
     }
     if (previewMismatch) {
@@ -665,7 +698,7 @@ function ImportFeedPanel({
     !reading &&
     !loadingBaseVersion &&
     !fileReadError &&
-    !fileError &&
+    !sourceProblem &&
     !previewMismatch &&
     !submitting &&
     !importFeed.isPending;
@@ -679,7 +712,7 @@ function ImportFeedPanel({
       title={feed ? `Import into ${escapeControl(feed.name || feed.id)}` : "Import new feed"}
       submit="Import"
       submitDisabled={!ready}
-      unsaved={name !== "" || hasSource(source)}
+      unsaved={name !== "" || pasted !== "" || hasSource(source)}
       onOpenChange={(nextOpen) => {
         setOpened(nextOpen);
         invalidateSource();
@@ -772,16 +805,7 @@ function ImportFeedPanel({
           }}
         />
       </Field>
-      <Field label="Or paste content (list, Picket export, or MISP warninglist JSON)">
-        <textarea
-          rows={8}
-          aria-label="Import content"
-          disabled={submitting}
-          value={source.text}
-          onChange={(e) => handleTextChange(e.target.value)}
-          placeholder="||example.org^"
-        />
-      </Field>
+      <PastedContent text={pasted} unused={source.file !== null} disabled={submitting} onUse={takeFileBack} onChange={handleTextChange} />
       <ImportModesNote info={source.info} feed={feed} formats={formatsQuery.data} />
       {Boolean(source.info?.declared?.left_out) && (
         <Note severity="warning">
@@ -791,9 +815,9 @@ function ImportFeedPanel({
           </p>
         </Note>
       )}
-      {(fileError || previewMismatch) && (
+      {(sourceProblem || previewMismatch) && (
         <Note severity="warning">
-          <p>{fileError || previewMismatch}</p>
+          <p>{sourceProblem || previewMismatch}</p>
         </Note>
       )}
       <small>
