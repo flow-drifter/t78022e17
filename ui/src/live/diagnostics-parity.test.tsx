@@ -5,6 +5,7 @@ import * as http from "@/api/http";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
+import { chooseFilter } from "./provider-test-helpers";
 
 type MockRoute = NonNullable<Parameters<typeof mockApi>[0]>[number];
 
@@ -272,7 +273,7 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     expect(await screen.findByText("gateway core (helper) line")).toBeInTheDocument();
     expect(screen.getByRole("combobox", { name: "Log source" })).toHaveTextContent("Core Gateway");
     expect(await listChoiceOptions("Log source")).toEqual(["Picket Core", "Core Gateway"]);
-    expect(screen.getByRole("combobox", { name: "Gateway process" })).toHaveTextContent("Helper");
+    expect(screen.getByRole("button", { name: "Clear process filter Helper" })).toHaveTextContent("Process: Helper");
 
     // Exporting gateway "core" hits /diagnostics/edges/core/export with process=helper.
     fireEvent.click(screen.getByRole("button", { name: "Download logs" }));
@@ -285,7 +286,7 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     expect(await screen.findByText("core daemon log line")).toBeInTheDocument();
     expect(window.location.pathname).toBe("/diagnostics");
     expect(window.location.search).toBe("");
-    expect(screen.queryByRole("combobox", { name: "Gateway process" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /process filter/ })).not.toBeInTheDocument();
 
     // Browser Back pops the history entry pushed by the picker and restores /diagnostics?gateway=core&process=helper.
     act(() => {
@@ -619,14 +620,14 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     // Changing a filter within the 300ms debounce window commits the typed draft atomically (one request, no drift).
     queriesSent.length = 0;
     fireEvent.change(searchInput, { target: { value: "upstream" } });
-    await chooseOption("Minimum severity", "Warn and above");
+    await chooseFilter("Warn and above");
     await waitFor(() => expect(queriesSent).toEqual([{ q: "upstream", severity: "warn" }]));
     await act(async () => {
       vi.advanceTimersByTime(400);
     });
     expect(queriesSent).toEqual([{ q: "upstream", severity: "warn" }]);
     expect(searchInput).toHaveValue("upstream");
-    await chooseOption("Minimum severity", "All severities");
+    await chooseFilter("All severities");
 
     // Clearing search commits immediately without waiting for debounce (and refetches once stale).
     queriesSent.length = 0;
@@ -926,14 +927,14 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     expect(screen.queryByText("Preparing diagnostic export")).not.toBeInTheDocument();
 
     // 3. Changing a filter mid-export aborts it, and switching back does NOT resurrect a stuck "Preparing" state.
-    await chooseOption("Minimum severity", "Warn and above");
+    await chooseFilter("Warn and above");
     fireEvent.click(screen.getByRole("button", { name: "Download logs" }));
     await screen.findByText("Preparing diagnostic export");
     const filterAbortSignal = signals.at(-1)!;
-    await chooseOption("Minimum severity", "Error only");
+    await chooseFilter("Error only");
     await waitFor(() => expect(filterAbortSignal.aborted).toBe(true));
     expect(screen.queryByText("Preparing diagnostic export")).not.toBeInTheDocument();
-    await chooseOption("Minimum severity", "Warn and above");
+    await chooseFilter("Warn and above");
     expect(screen.queryByText("Preparing diagnostic export")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Download logs" })).toBeEnabled();
 
@@ -1014,8 +1015,9 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     const msgCell = document.querySelector(".log-lines tbody td:last-child") as HTMLElement;
     expect(msgCell.textContent).toBe("thread 'main' panicked:\nframe 1\\x07\nframe 2");
 
-    // Minimum severity options clarify >= semantics.
-    expect(await listChoiceOptions("Minimum severity")).toEqual([
+    // The severities say that each takes the worse ones too.
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+    expect(within(screen.getByRole("group", { name: "Filter by severity" })).getAllByRole("button").map((b) => b.textContent.trim())).toEqual([
       "All severities",
       "Error only",
       "Warn and above",
@@ -1063,9 +1065,9 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     expect(await screen.findByText("a call failed")).toBeInTheDocument();
     const asked = () => calls.filter((c) => c.path === "/diagnostics/core").at(-1)?.query.get("component");
     expect(asked()).toBe("plugin:example_list");
-    expect(screen.getByRole("button", { name: "Clear filter example_list · plugin" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Clear component filter example_list · plugin" })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Filter, example_list · plugin" }));
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
     // By its name, for one that has one.
     expect(await screen.findByRole("button", { name: "Example reputation · plugin" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Lookups" }));
@@ -1075,5 +1077,36 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     const save = vi.spyOn(http, "download").mockResolvedValue(undefined);
     fireEvent.click(screen.getByRole("button", { name: "Download logs" }));
     await waitFor(() => expect(save.mock.calls[0]?.[1]).toMatchObject({ component: "plugin:example_list,lookups" }));
+  });
+
+  it("narrows a gateway's log by severity and process in the Filter panel, with a tag for each", async () => {
+    const { calls } = mockApi([
+      { path: "/diagnostics/sources", body: [coreSource(), edgeSource("gw-1", "Home gateway")] },
+      { path: "/diagnostics/edges/gw-1", body: { items: [], next_cursor: null, gap: null } },
+    ]);
+    renderLive("/diagnostics?gateway=gw-1");
+    const asked = () => {
+      const query = calls.filter((c) => c.path === "/diagnostics/edges/gw-1").at(-1)?.query;
+      return [query?.get("severity"), query?.get("process")];
+    };
+    await waitFor(() => expect(asked()).toEqual([null, "edge"]));
+
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Process" }));
+    // A log is that of one process, so there is no choice of all.
+    const processes = within(screen.getByRole("group", { name: "Filter by process" })).getAllByRole("button");
+    expect(processes.map((b) => b.textContent.trim())).toEqual(["Edge", "Helper", "Updater"]);
+    expect(processes[0]).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+
+    await chooseFilter("Updater", "Process");
+    await chooseFilter("Warn and above", "Severity");
+    await waitFor(() => expect(asked()).toEqual(["warn", "updater"]));
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear process filter Updater" }));
+    await waitFor(() => expect(asked()).toEqual(["warn", "edge"]));
+    fireEvent.click(screen.getByRole("button", { name: "Clear severity filter Warn and above" }));
+    await waitFor(() => expect(window.location.search).toBe("?gateway=gw-1"));
+    expect(screen.queryByRole("button", { name: /^Clear .* filter/ })).not.toBeInTheDocument();
   });
 });

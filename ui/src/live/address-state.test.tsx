@@ -89,7 +89,7 @@ const STATES: [path: string, control: Control, address: string][] = [
   ["/feeds?show=held", filter("category", "Security", "Category"), "/feeds?show=held&category=security"],
   ["/bundles", filter("purpose", "Allow"), "/bundles?purpose=allow"],
   ["/feed-providers", filter("status", "Disabled"), "/feed-providers?state=disabled"],
-  ["/diagnostics", choice("Minimum severity", "Error only"), "/diagnostics?severity=error"],
+  ["/diagnostics", filter("severity", "Error only"), "/diagnostics?severity=error"],
   ["/diagnostics", choice("Log range", "Last hour"), "/diagnostics?window=1h"],
   ["/feeds/manual-block/records", search(/^Search records/, "example"), "/feeds/manual-block/records?find=example"],
   ["/feeds/manual-block/records", choice("Record type", "IP"), "/feeds/manual-block/records?kind=ip"],
