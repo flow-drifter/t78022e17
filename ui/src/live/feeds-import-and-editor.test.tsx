@@ -128,6 +128,8 @@ function submitImportButton(): HTMLButtonElement {
   return buttons.at(-1)!;
 }
 
+const pastedText = () => screen.getByLabelText<HTMLTextAreaElement>("Import content");
+
 async function openNewFeedImport(importedFeedId = "imported", extraRoutes: Route[] = []) {
   const api = mockApi([
     { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
@@ -145,7 +147,6 @@ async function openNewFeedImport(importedFeedId = "imported", extraRoutes: Route
   return {
     api,
     fileInput: screen.getByLabelText<HTMLInputElement>("Import file"),
-    textarea: screen.getByLabelText<HTMLTextAreaElement>("Import content"),
   };
 }
 
@@ -157,7 +158,7 @@ it("imports an exported feed with its id, unless that is `new`, which no new fee
 
 describe("live feed import input invalidation and latest-choice semantics (#1065)", () => {
   it("invalidates a prior file immediately while a second file is inspecting and blocks saving stale content after failure", async () => {
-    const { api, fileInput, textarea } = await openNewFeedImport("imported", [
+    const { api, fileInput } = await openNewFeedImport("imported", [
       {
         method: "GET",
         path: "/settings",
@@ -193,17 +194,24 @@ describe("live feed import input invalidation and latest-choice semantics (#1065
     expect(submitImportButton()).toBeDisabled();
     expect(api.calls.filter((c) => c.method === "POST" && c.path === "/feeds/import")).toHaveLength(0);
 
-    // Selecting an oversized file after valid pasted text also invalidates the pasted text.
-    fireEvent.change(textarea, { target: { value: "||pasted-valid.example^\n" } });
+    // A file that is refused isn't replaced by the pasted text on its own. The text comes back when asked for.
+    fireEvent.click(screen.getByRole("button", { name: "Paste text instead" }));
+    expect(screen.queryByText("could not read second.txt")).not.toBeInTheDocument();
+    fireEvent.change(pastedText(), { target: { value: "||pasted-valid.example^\n" } });
     expect(submitImportButton()).toBeEnabled();
 
     const oversized = new File(["x".repeat(1024 * 1024 + 64)], "huge.txt", { type: "text/plain" });
     fireEvent.change(fileInput, { target: { files: [oversized] } });
 
     expect(await screen.findByText(/core takes at most/i)).toBeInTheDocument();
-    expect(textarea.value).toBe("");
+    expect(screen.queryByLabelText("Import content")).not.toBeInTheDocument();
     expect(submitImportButton()).toBeDisabled();
     expect(api.calls.filter((c) => c.method === "POST" && c.path === "/feeds/import")).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Use the pasted text instead" }));
+    expect(pastedText().value).toBe("||pasted-valid.example^\n");
+    expect(screen.queryByText(/core takes at most/i)).not.toBeInTheDocument();
+    expect(submitImportButton()).toBeEnabled();
   });
 
   it("holds a file to core's default size limit, and says so, when the settings can't be read", async () => {
@@ -264,20 +272,21 @@ describe("live feed import input invalidation and latest-choice semantics (#1065
   });
 
   it("keeps pasted text when a prior slow file later resolves or fails, and imports the pasted text", async () => {
-    const { api, fileInput, textarea } = await openNewFeedImport("pasted-list");
+    const { api, fileInput } = await openNewFeedImport("pasted-list");
 
     // Start slow file 1, switch to pasted text, then let slow file 1 resolve late.
     const slowSuccess = deferredFile("late-ok.txt", "||late-file.example^\n");
     fireEvent.change(fileInput, { target: { files: [slowSuccess.file] } });
     expect(screen.getByText("Reading file…")).toBeInTheDocument();
 
-    fireEvent.change(textarea, { target: { value: "||pasted-one.example^\n" } });
+    fireEvent.click(screen.getByRole("button", { name: "Paste text instead" }));
+    fireEvent.change(pastedText(), { target: { value: "||pasted-one.example^\n" } });
     expect(screen.queryByText("Reading file…")).not.toBeInTheDocument();
     expect(submitImportButton()).toBeEnabled();
 
     slowSuccess.resolve();
     await flushMicrotasks();
-    expect(textarea.value).toBe("||pasted-one.example^\n");
+    expect(pastedText().value).toBe("||pasted-one.example^\n");
     expect(screen.queryByText(/late-ok\.txt/)).not.toBeInTheDocument();
 
     // Start slow file 2, switch to pasted text, then let slow file 2 reject late.
@@ -285,12 +294,14 @@ describe("live feed import input invalidation and latest-choice semantics (#1065
     fireEvent.change(fileInput, { target: { files: [slowFailure.file] } });
     expect(submitImportButton()).toBeDisabled();
 
-    fireEvent.change(textarea, { target: { value: "||pasted-final.example^\n" } });
+    fireEvent.click(screen.getByRole("button", { name: "Use the pasted text instead" }));
+    expect(pastedText().value).toBe("||pasted-one.example^\n");
+    fireEvent.change(pastedText(), { target: { value: "||pasted-final.example^\n" } });
     expect(submitImportButton()).toBeEnabled();
 
     slowFailure.reject("stale read failure");
     await flushMicrotasks();
-    expect(textarea.value).toBe("||pasted-final.example^\n");
+    expect(pastedText().value).toBe("||pasted-final.example^\n");
     expect(screen.queryByText("stale read failure")).not.toBeInTheDocument();
     expect(submitImportButton()).toBeEnabled();
 
@@ -1299,7 +1310,8 @@ describe("live manual file editor for new feeds, load errors, and version confli
         ? JSON.stringify({ picket_feed_export: 1, feed: { id: "src", format: "adblock", modes }, entries: [] })
         : `! picket-feed-export: 1\n! feed: src\n! format: adblock\n! modes: ${JSON.stringify(modes)}\n@@||a.example/\n`;
     };
-    const { textarea } = await openNewFeedImport();
+    await openNewFeedImport();
+    const textarea = pastedText();
     // What the export itself leaves out.
     for (const value of [
       JSON.stringify({ picket_feed_export: 1, feed: { id: "src", format: "adblock", left_out: 3 }, entries: [] }),
@@ -1357,7 +1369,8 @@ describe("live manual file editor for new feeds, load errors, and version confli
   });
 
   it("sends bare-list rule policy options (redirects, client_rules, browser_changes) on adblock import (#1297)", async () => {
-    const { api, textarea } = await openNewFeedImport("bare-policy");
+    const { api } = await openNewFeedImport("bare-policy");
+    const textarea = pastedText();
 
     fireEvent.change(textarea, { target: { value: "||example.org^\n" } });
     expect(await screen.findByText(/Detected input: a plain list file/i)).toBeInTheDocument();
