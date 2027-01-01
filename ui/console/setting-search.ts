@@ -93,7 +93,8 @@ function indexFeedSettings(f: Data["feeds"][number], add: AddSetting) {
 function indexBundleSettings(b: Data["bundles"][number], add: AddSetting) {
   add("bundles", b, "Source feeds");
   if (b.purpose === "allow" || b.purpose === "block") add("bundles", b, "Memory cap (MiB)");
-  if (b.feeds?.length && b.purpose !== "ids") {
+  if (b.purpose === "block") add("bundles", b, "Ignore bundle");
+  if (b.feeds?.length && b.purpose !== "ids" && b.purpose !== "ignore") {
     add("bundles", b, "Rule types");
     if (b.purpose === "block") add("bundles", b, "Storage");
   }

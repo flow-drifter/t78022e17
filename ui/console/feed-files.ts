@@ -1,6 +1,6 @@
 import { isIpAddress } from "../src/lib/ip";
 import { splitRule } from "../src/features/bundles/rule-comment";
-import { importMismatch } from "../src/features/feeds/state";
+import { importMismatch, isOwnList } from "../src/features/feeds/state";
 import type { FeedFormat } from "../src/api/schema";
 import { slugFromName } from "../src/lib/ids";
 import { inspectImport, textWithoutBom } from "../src/lib/import-file";
@@ -19,8 +19,14 @@ export type ImportedRule = Omit<Rule, "feed" | "line">;
 
 // Mirror Core's format_info constraints for the offline bundle pickers.
 export function acceptsFeed(purpose?: string | null, format?: FeedFormat | null) {
+  if (purpose === "ignore") return false;
   if (purpose === "ids") return format === "suricata";
   return format !== "misp-warninglist" || purpose === "reference";
+}
+
+/** Whether a bundle takes a feed. An ignore bundle takes only a person's own, never a provider's. */
+export function acceptsMember(purpose: string, feed: Pick<Feed, "format" | "provider" | "picket">) {
+  return purpose === "ignore" ? isOwnList(feed) && feed.format !== "misp-warninglist" : acceptsFeed(purpose, feed.format);
 }
 
 const domain = /^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?$/i;

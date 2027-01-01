@@ -451,6 +451,7 @@ const BUNDLE_FIELD_LABELS: Record<string, string> = {
   feeds: "Member feeds",
   hot_max_mib: "Memory cap",
   pattern_budget_mib: "Pattern budget",
+  ignore: "Ignore bundle",
 };
 
 export function describeConflictField(kind: "feed" | "provider" | "bundle", path: string): string {

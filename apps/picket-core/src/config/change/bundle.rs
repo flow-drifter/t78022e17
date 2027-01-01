@@ -63,7 +63,9 @@ impl Handler for Bundle {
     }
 
     fn store(m: &mut Model, id: &str, mut b: BundleDef, cx: &mut Decode) -> CoreResult<()> {
-        b.system = system::is_system(Self::KIND, id);
+        // An admin's own can have an id that became Picket's later.
+        let old = m.bundles.get(id);
+        b.system = old.map_or_else(|| system::is_system(Self::KIND, id), |b| b.system);
         b.id = id.into();
         let kept = picket::keep_entries(m, m.bundles.get(id), &mut b, cx.picket_off_given)?;
         cx.kept_entries = kept;
@@ -76,6 +78,11 @@ impl Handler for Bundle {
         }
         m.bundles.insert(id.into(), b);
         Ok(())
+    }
+
+    fn system(before: &Model, id: &str) -> bool {
+        let bundle = before.bundles.get(id);
+        bundle.map_or_else(|| system::is_system(Self::KIND, id), |b| b.system)
     }
 
     fn remove(m: &mut Model, id: &str, _cascade: &mut Cascade) {

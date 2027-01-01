@@ -256,6 +256,7 @@ export const names: Record<string, string> = {
   reference: "Reference",
   lookup_scope: "Lookup scope",
   ids: "IDS",
+  ignore: "Ignore",
 };
 
 export const countLabel = (n: number, singular: string) => `${n} ${singular}${n === 1 ? "" : "s"}`;

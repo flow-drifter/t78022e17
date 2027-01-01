@@ -1398,6 +1398,13 @@ async function installLiveCoreStub(
     if (apiPath === "/bundle-status" && req.method() === "GET") {
       return json(200, data.bundleStatuses);
     }
+    if (apiPath === "/ignore-preview" && req.method() === "GET") {
+      const target = "tracker.analytics.example";
+      return json(200, {
+        target, entry: target, subdomains: true, save_to: "manual-ignore", exists: false, reason: null,
+        bundles: 1, rules: 2, feeds: 2, more: false, blocked_by: null,
+      });
+    }
     const explained = /^\/bundles\/([^/]+)\/explain$/.exec(apiPath);
     if (explained && req.method() === "GET") {
       return json(200, {
@@ -1449,6 +1456,7 @@ async function installLiveCoreStub(
         allows: [],
         sent_to: [{ provider: "domain-reputation", profiles, bundles }],
         kept_from: [],
+        ignored_in: [],
         other_bundles: ["reference-of-shared-infrastructure"],
       });
     }

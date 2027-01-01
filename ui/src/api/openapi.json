@@ -2636,6 +2636,24 @@
             "default": "",
             "type": "string"
           },
+          "ignore": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IgnoreChoice"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Block bundles only: the bundle of purpose `ignore` whose entries this one leaves out of its feeds from a\nprovider. Left out or null = Picket's default, the bundle `ignore-common`.",
+            "x-picket": {
+              "applies_when": {
+                "purpose": [
+                  "block"
+                ]
+              }
+            }
+          },
           "max_shard_keys": {
             "default": 1000000,
             "description": "Keys per shard; 0 = one shard.",
@@ -3021,6 +3039,11 @@
           {
             "const": "ids",
             "description": "A Suricata rules file for a firewall's IDS (`/lists/<bundle>.rules`); compiles nothing,\nso it never blocks or allows. Core only.",
+            "type": "string"
+          },
+          {
+            "const": "ignore",
+            "description": "Names, addresses and ranges whose block rules the block bundles that use it leave out of their feeds from a\nprovider. It never allows or blocks. Core only.",
             "type": "string"
           }
         ]
@@ -9326,6 +9349,13 @@
             },
             "type": "array"
           },
+          "ignored_in": {
+            "description": "Block bundles that leave out of their feeds from a provider what the feed lists.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "kept_from": {
             "description": "Lookup providers that leave out a bundle that holds the feed: a name it matches is not\nlooked up there, also where it is in a bundle of `sent_to`.",
             "items": {
@@ -9361,6 +9391,7 @@
           "allows",
           "sent_to",
           "kept_from",
+          "ignored_in",
           "other_bundles"
         ],
         "type": "object"
@@ -10486,6 +10517,104 @@
           "boot_id",
           "started_at",
           "dataset"
+        ],
+        "type": "object"
+      },
+      "IgnoreChoice": {
+        "additionalProperties": false,
+        "description": "The ignore bundle that a block bundle names itself.",
+        "properties": {
+          "bundle": {
+            "description": "The bundle's id; null = none: every rule counts.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "IgnorePreview": {
+        "properties": {
+          "blocked_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StillBlocked"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What blocks the name all the same."
+          },
+          "bundles": {
+            "description": "The block bundles that it applies to.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "entry": {
+            "description": "The line to save.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exists": {
+            "description": "The entry is there already.",
+            "type": "boolean"
+          },
+          "feeds": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "more": {
+            "description": "There are more rules than were counted.",
+            "type": "boolean"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NotIgnored"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rules": {
+            "description": "The rules that it takes in them, and the feeds that have them.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "save_to": {
+            "description": "The manual feed to save it in.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subdomains": {
+            "description": "A rule it takes blocks the names below too.",
+            "type": "boolean"
+          },
+          "target": {
+            "description": "The name, address or range that the rule is written for; null when it can't be ignored.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "subdomains",
+          "exists",
+          "bundles",
+          "rules",
+          "feeds",
+          "more"
         ],
         "type": "object"
       },
@@ -16396,6 +16525,36 @@
           "explanation"
         ],
         "type": "object"
+      },
+      "NotIgnored": {
+        "description": "Why a rule can't be ignored.",
+        "oneOf": [
+          {
+            "const": "manual_rule",
+            "description": "The feed doesn't come from a provider: its rules always count.",
+            "type": "string"
+          },
+          {
+            "const": "pattern",
+            "description": "A wildcard or a regex isn't written for one name.",
+            "type": "string"
+          },
+          {
+            "const": "not_a_block",
+            "description": "An exception, a rewrite or something else that isn't a block.",
+            "type": "string"
+          },
+          {
+            "const": "no_ignore_bundle",
+            "description": "No block bundle that has the feed has an ignore bundle.",
+            "type": "string"
+          },
+          {
+            "const": "no_manual_feed",
+            "description": "The ignore bundle has no feed that the entry can be saved in.",
+            "type": "string"
+          }
+        ]
       },
       "NotLoadedPart": {
         "description": "A part the running object names that isn't loaded.",
@@ -25144,6 +25303,33 @@
             "type": "string"
           }
         ]
+      },
+      "StillBlocked": {
+        "description": "A rule that still blocks the name.",
+        "properties": {
+          "bundle": {
+            "type": "string"
+          },
+          "feed": {
+            "type": "string"
+          },
+          "line": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "rule": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "bundle",
+          "feed",
+          "rule"
+        ],
+        "type": "object"
       },
       "StoreCoverage": {
         "description": "What one store holds now (A-1 `GET coverage`).",
@@ -37611,6 +37797,107 @@
         "summary": "Core's identity fingerprint and LAN CA",
         "tags": [
           "system"
+        ]
+      }
+    },
+    "/api/ui/v1/ignore-preview": {
+      "get": {
+        "operationId": "previewIgnore",
+        "parameters": [
+          {
+            "description": "The block bundle it decided in. Without one, every block bundle that has the feed counts.",
+            "in": "query",
+            "name": "bundle",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The feed that has the rule.",
+            "in": "query",
+            "name": "feed",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The name that was asked for, or the address. Without one, what the rule is written for.",
+            "in": "query",
+            "name": "name",
+            "required": false,
+            "schema": {
+              "maxLength": 254,
+              "type": "string"
+            }
+          },
+          {
+            "description": "The profile that blocked it: `blocked_by` looks at all its block bundles.",
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "What was asked for, for `blocked_by`: a record type (default A).",
+            "in": "query",
+            "name": "qtype",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The rule as the feed writes it.",
+            "in": "query",
+            "name": "rule",
+            "required": true,
+            "schema": {
+              "maxLength": 4096,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Who asked: an address.",
+            "in": "query",
+            "name": "source_addr",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IgnorePreview"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "What ignoring a rule of a provider's feed would do: the entry and where it goes, the rules it takes, and what still blocks the name",
+        "tags": [
+          "bundles"
         ]
       }
     },

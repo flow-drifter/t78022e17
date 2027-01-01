@@ -184,7 +184,7 @@ pub fn in_bundle(
         Read::Unreadable => return Ok(undecided),
     };
     let Reading { spec, runs, key, .. } = &*read;
-    let view = View::new(entries, spec, runs);
+    let view = View::new(entries, spec, runs)?;
     let mut bad = 0u64;
     let mut keyed: Vec<Row> = Vec::new();
     let rn = picket_rules::OwnedName::from_dotted(name);

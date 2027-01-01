@@ -55,6 +55,7 @@ export type SaveResult = S["SaveResult"];
 export type PicketRule = S["PicketRule"];
 export type FeedStatus = S["FeedStatus"];
 export type FeedUses = S["FeedUses"];
+export type IgnorePreview = S["IgnorePreview"];
 export type PendingUpdate = S["PendingUpdate"];
 export type ParseSummary = S["ParseSummary"];
 export type ErrorSample = S["ErrorSample"];

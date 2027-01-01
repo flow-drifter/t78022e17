@@ -53,6 +53,7 @@ function unknownFields(schema: Schema, v: unknown, at = ""): string[] {
 /** The queries of the routes that need one. */
 const QUERIES: Record<string, string> = {
   "/bundles/{id}/explain": "name=ads.example.net",
+  "/ignore-preview": "feed=hagezi-adblock-light&rule=%7C%7Cads.example.net%5E&bundle=block-common&name=ads.example.net",
   "/metrics": "series=queries&window=24h",
 };
 
@@ -72,7 +73,7 @@ const IDS: Record<string, (s: DemoState) => (string | number | null | undefined)
 const SIMULATED = [
   "/alert-kinds", "/alerts/{id}", "/alerts/{id}/evidence", "/bundle-status", "/bundles/{id}/explain", "/diagnostics/core", "/diagnostics/edges/{id}", "/dnssec/results",
   "/edges/{id}/resolved", "/feed-providers", "/feed-providers/{id}/checks", "/feed-providers/{id}/listing", "/feeds/{id}/checks", "/feeds/{id}/picket-rules", "/feeds/{id}/resolved", "/feeds/{id}/runs",
-  "/feeds/{id}/status", "/identity", "/metrics", "/profiles/{id}/resolved", "/queues", "/settings", "/sqs-queues/{id}/status", "/unifi/clients", "/unifi/devices",
+  "/feeds/{id}/status", "/identity", "/ignore-preview", "/metrics", "/profiles/{id}/resolved", "/queues", "/settings", "/sqs-queues/{id}/status", "/unifi/clients", "/unifi/devices",
   "/unifi/network-policies", "/unifi/networks", "/unifi/status",
 ] as const;
 /** The answers that aren't a 200: an offline edge has no live diagnostics. */

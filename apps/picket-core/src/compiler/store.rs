@@ -61,6 +61,8 @@ pub struct BuildState {
     /// The head's side index ([`super::side_index`]): the blob its next build applies its
     /// changes to. `None`: none yet (the next build of an edge bundle is a fresh one).
     pub override_index: Option<String>,
+    /// The feeds whose entries the build left out as ignored ([`super::spec::Spec::ignores`]).
+    pub ignores: Vec<String>,
 }
 
 /// A rank: the later of a key's last hit and first seen (RFC 3339), then its hash (hex), most

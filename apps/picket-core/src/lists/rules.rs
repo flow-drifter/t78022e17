@@ -84,7 +84,10 @@ fn keeps_signatures(d: &FeedDef) -> bool {
 /// The `suricata` member feeds of a bundle that retain original signatures (`modes.suricata != drop`),
 /// in bundle definition order.
 pub fn rules_feeds(def: &BundleDef, model: &Model) -> Vec<String> {
-    if matches!(def.purpose, BundlePurpose::Reference | BundlePurpose::LookupScope) {
+    if matches!(
+        def.purpose,
+        BundlePurpose::Reference | BundlePurpose::LookupScope | BundlePurpose::Ignore
+    ) {
         return Vec::new();
     }
     def.feeds

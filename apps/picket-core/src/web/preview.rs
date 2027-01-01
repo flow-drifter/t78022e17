@@ -291,16 +291,30 @@ impl Evaluator<'_> {
                 .get(bundle)
                 .map(|h| self.caches.version(self.c, bundle, h))
                 .transpose()?;
-            let unchanged = retained
-                .as_deref()
-                .and_then(|v| v.as_ref().ok())
-                .is_some_and(|v| v.spec.def_hash == proposed.def_hash);
+            let retained = retained.as_deref().and_then(|v| v.as_ref().ok());
+            let unchanged = match retained {
+                Some(v) => v.spec.def_hash == proposed.def_hash && self.same_ignores(v, &proposed)?,
+                None => false,
+            };
             (!unchanged).then(|| Rc::new(proposed))
         } else {
             None
         };
         self.proposed_specs.insert(bundle.into(), spec.clone());
         Ok(spec)
+    }
+
+    /// True when version `v` ignores what the proposed bundle does. A version can be from before there were
+    /// ignores, and stands as long as nothing is.
+    fn same_ignores(&self, v: &replay::VersionInfo, proposed: &Spec) -> ApiResult<bool> {
+        if v.spec.ignores == proposed.ignores {
+            return Ok(true);
+        }
+        let now = spec::snapshot(self.entries, proposed).runs;
+        let held = |feeds: &[String], runs: &spec::Runs| {
+            crate::compiler::ignore::at(self.entries, feeds, runs).map_err(anyhow::Error::from)
+        };
+        Ok(held(&v.spec.ignores, &v.runs)?.is_empty() && held(&proposed.ignores, &now)?.is_empty())
     }
 
     /// A changed bundle's matcher over `rows`: built once per distinct row set, then reused.
@@ -476,7 +490,7 @@ impl Evaluator<'_> {
                 self.proposed_runs.insert(bundle.into(), snapshot.runs.clone());
                 snapshot.runs
             };
-            let view = View::new(self.entries, &spec, &runs);
+            let view = View::new(self.entries, &spec, &runs).map_err(anyhow::Error::from)?;
             let mut bad = 0;
             let labels: Vec<Vec<u8>> = match value {
                 replay::Value::Name(labels) => labels.clone(),

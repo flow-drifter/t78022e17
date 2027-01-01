@@ -478,7 +478,7 @@ export function mockApi(routes: Route[] = []) {
     }
     // Every feed page and editor shows what uses the feed.
     if (req.method === "GET" && /^\/feeds\/[^/]+\/uses$/.test(path)) {
-      return respond(200, { blocks: [], trials: [], allows: [], sent_to: [], kept_from: [], other_bundles: [] });
+      return respond(200, { blocks: [], trials: [], allows: [], sent_to: [], kept_from: [], ignored_in: [], other_bundles: [] });
     }
     // The shell's startup reads: a signed-in browser and its local account preferences.
     if (req.method === "GET" && path === "/session") {

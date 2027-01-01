@@ -25,7 +25,8 @@
 //! edge runs, with the highest counters of the kept heads (`layout_seed`). *Full* (a definition
 //! change, or a member feed whose store was rebuilt since the last build, so its changes since
 //! then cannot be read): every key of the old and new state, diffed like an incremental build. *Incremental*:
-//! the keys the member feeds' runs since the last build changed, plus their listed descendants,
+//! the keys the member feeds' runs since the last build changed, those of the rules that the ignore bundle
+//! takes now or took then, plus their listed descendants,
 //! the keys of the bundle-wide rules (rewrites, entities) and pending hit promotions.
 //!
 //! **Snapshot reads.** Each feed is read at the run the setup took ([`super::spec::snapshot`]), so
@@ -49,6 +50,7 @@ use picket_rules::{Flags, RuleType};
 use super::BuildCx;
 use super::compile::{self, Action, BundleWide, CompileCounts};
 use super::guard::Findings;
+use super::ignore::{Ignored, Target};
 use super::keyset::{BuildKeys, KeySet, Keys, Op, Seed};
 use super::rich_cut;
 use super::source::{self, View};
@@ -66,6 +68,8 @@ pub const KEYS_PER_STEP: usize = 10_000;
 pub const DESCENDANT_ROWS_PER_STEP: usize = 20_000;
 /// Entries read per collect step.
 pub const ENTRIES_PER_STEP: usize = 20_000;
+/// Changed entries of the ignore bundle one step looks up.
+const IGNORED_PER_STEP: usize = 2_000;
 /// Changed keys whose descendants one expand step looks for (at most).
 pub const DESCENDANTS_PER_STEP: usize = 5_000;
 /// The most pattern rules a bundle holds (the `patterns.bin` reader's cap).
@@ -254,6 +258,10 @@ pub struct Ctx {
     /// Keeps the member feeds readable at `runs` until the build ends.
     pub pin: crate::entries::Pin,
     pub old_runs: Runs,
+    /// The feeds of the ignore bundle at the last build.
+    old_ignores: Vec<String>,
+    /// What the ignore bundle has or had of the two builds' entries, once compared (an incremental build).
+    ignored: Option<IgnoredChanges>,
     pub mode: Mode,
     pub prev: Option<Prev>,
     pub seed: u64,
@@ -310,6 +318,12 @@ pub struct Ctx {
     /// Committed ancestor kept states cached across `Phase::Keys` steps (bounded by
     /// [`ANCESTOR_CACHE_CAP`], strictly isolated from an uncommitted chunk's `local` map).
     ancestor_cache: HashMap<String, Option<(Part, Flags)>>,
+}
+
+/// The entries that the ignore bundle gained or lost since the last build.
+struct IgnoredChanges {
+    left: Vec<Target>,
+    now: Arc<Ignored>,
 }
 
 /// The keys above the names of an incremental build's changed exceptions. A feed's exception for
@@ -616,9 +630,9 @@ impl BuildJob {
             .read(move |_| Ok::<_, anyhow::Error>(spec::snapshot(&entries, &spec).changed_runs))
             .await?;
         Ok(!spec::feeds_up_to_date(&ctx.runs, &changed)
-            || super::commit::current_hash(&self.cx, &self.bundle)
+            || super::commit::current_definition(&self.cx, &self.bundle)
                 .await
-                .is_some_and(|h| h != ctx.spec.def_hash))
+                .is_some_and(|(hash, ignores)| hash != ctx.spec.def_hash || ignores != ctx.spec.ignores))
     }
 
     /// Ends this re-rank with nothing published. The end of the job submits the request that waits,
@@ -881,10 +895,15 @@ impl BuildJob {
         if let Some(file) = &lost_file {
             tracing::warn!(bundle = %self.bundle, file = %file, "a file of the bundle's published version is missing; this build writes every file again");
         }
-        let up_to_date = spec::feeds_up_to_date(&old_runs, &changed_runs);
+        let up_to_date = spec::feeds_up_to_date(&old_runs, &changed_runs) && state.ignores == spec.ignores;
+        // What the ignore bundle held at the last build can't be told any more.
+        let ignored_unknown = state.ignores.iter().any(|f| {
+            let run = old_runs.get(f).copied().unwrap_or(0);
+            run > 0 && !matches!(self.cx.entries.content_of(f, run), Ok(Some(_)))
+        });
         let mode = if !has_state || damaged.is_some() || no_index || lost_file.is_some() || start_fresh {
             Mode::Fresh
-        } else if old_hash != spec.def_hash || !replayable || psl_full && !up_to_date {
+        } else if old_hash != spec.def_hash || !replayable || ignored_unknown || psl_full && !up_to_date {
             Mode::Full
         } else {
             Mode::Incremental
@@ -924,6 +943,7 @@ impl BuildJob {
             return Ok(None);
         }
         let mut state = state;
+        let old_ignores = std::mem::replace(&mut state.ignores, spec.ignores.clone());
         if spec.hot_max_mib.is_none() || !spec.cold_capable() {
             // Every auto key is hot: no cutoffs.
             state.tier = None;
@@ -1027,6 +1047,8 @@ impl BuildJob {
             runs,
             pin,
             old_runs,
+            old_ignores,
+            ignored: None,
             mode,
             prev,
             seed,
@@ -1248,7 +1270,7 @@ impl BuildJob {
             Done,
         }
         let outcome = tokio::task::spawn_blocking(move || -> Result<OrderOut> {
-            let view = View::with_browser(&entries, &spec, &runs);
+            let view = View::with_browser(&entries, &spec, &runs)?;
             let feeds: Vec<String> = view.feeds().map(|(f, _)| f.to_string()).collect();
             let mut active = match stream.take() {
                 Some(s) => s,
@@ -1371,6 +1393,10 @@ impl BuildJob {
         }
         let ctx = self.ctx()?;
         let Some(m) = ctx.spec.members.get(at.member).cloned() else {
+            if ctx.mode == Mode::Incremental && self.ignored_changes().await? {
+                return Ok(Phase::Collect(at));
+            }
+            let ctx = self.ctx()?;
             if let Some(feed) = ctx.touched.lifted.pop_first() {
                 self.lifted_blocks(feed).await?;
                 return Ok(Phase::Collect(at));
@@ -1562,7 +1588,7 @@ impl BuildJob {
             let local = ctx.wide.local.clone();
             let hits = db
                 .read(move |c| {
-                    let view = View::new(&entries_store, &spec, &runs);
+                    let view = View::new(&entries_store, &spec, &runs)?;
                     super::guard::in_force(c, &view, local.as_deref(), &feed, &lifted, hits)
                 })
                 .await?;
@@ -1573,6 +1599,82 @@ impl BuildJob {
         ctx.stats.changed_keys += keys.len() as u64;
         self.add_changed(keys).await?;
         Ok(())
+    }
+
+    /// One step over the entries that the ignore bundle gained or lost: the rules they take change as if their
+    /// feeds had gained or lost them. True while there are more.
+    async fn ignored_changes(&mut self) -> Result<bool> {
+        let entries = self.cx.entries.clone();
+        let db = self.cx.db.clone();
+        let ctx = self.ctx()?;
+        let Some(changes) = ctx.ignored.as_mut() else {
+            let (spec, old, new) = (ctx.spec.clone(), ctx.old_runs.clone(), ctx.runs.clone());
+            let old_ignores = ctx.old_ignores.clone();
+            let changes = tokio::task::spawn_blocking(move || {
+                let was = super::ignore::at(&entries, &old_ignores, &old)?;
+                let now = super::ignore::at(&entries, &spec.ignores, &new)?;
+                Ok::<_, crate::entries::Error>(IgnoredChanges {
+                    left: was.changed(&now),
+                    now,
+                })
+            });
+            let changes = changes.await.map_err(|e| anyhow!("the ignored entries: {e}"))??;
+            let more = !changes.left.is_empty();
+            ctx.ignored = Some(changes);
+            return Ok(more);
+        };
+        let rest = changes.left.len().saturating_sub(IGNORED_PER_STEP);
+        let page = changes.left.split_off(rest);
+        if page.is_empty() {
+            return Ok(false);
+        }
+        let (spec, runs, now) = (ctx.spec.clone(), ctx.runs.clone(), Arc::clone(&changes.now));
+        let local = ctx.wide.local.clone();
+        let (keys, touched, findings) = db
+            .read(move |c| {
+                let view = View::new(&entries, &spec, &runs)?;
+                let (mut keys, mut touched) = (Vec::new(), Touched::default());
+                let mut back: BTreeMap<&str, Vec<super::guard::Hit>> = BTreeMap::new();
+                for target in &page {
+                    let in_force = !now.contains(target);
+                    let taken = view.taken_by(c, target)?;
+                    if !taken.is_empty() {
+                        keys.extend(target.domain_key());
+                        touched.ip |= matches!(target, Target::Range(_));
+                    }
+                    for (m, e) in taken {
+                        touched.rule_of(&m.feed, in_force);
+                        let (rt, kind) = (e.rule_type, e.kind.as_str());
+                        let hit =
+                            super::guard::check_entry(&spec, m, rt, kind, &e.key, e.flags, &e.value_json);
+                        back.entry(&m.feed).or_default().extend(hit.filter(|_| in_force));
+                    }
+                }
+                let mut findings = Vec::new();
+                for (feed, hits) in back {
+                    findings.extend(super::guard::in_force(
+                        c,
+                        &view,
+                        local.as_deref(),
+                        feed,
+                        &[],
+                        hits,
+                    )?);
+                }
+                Ok::<_, anyhow::Error>((keys, touched, findings))
+            })
+            .await?;
+        let ctx = self.ctx()?;
+        ctx.touched.ip |= touched.ip;
+        ctx.touched.feeds.extend(touched.feeds);
+        ctx.touched.removed_from.extend(touched.removed_from);
+        // Which browser rules an entry takes isn't looked up: their key is their text.
+        let browser = |m: &spec::Member| m.downloaded && m.takes(RuleType::Browser);
+        ctx.touched.browser |= ctx.spec.has_browser_list() && ctx.spec.members.iter().any(browser);
+        ctx.findings.take(findings);
+        ctx.stats.changed_keys += keys.len() as u64;
+        self.add_changed(keys).await?;
+        Ok(true)
     }
 
     /// Finds the broad blocks of `feed` its changed exceptions put back in force.
@@ -1620,7 +1722,7 @@ impl BuildJob {
         // literals (`RuleType::Ip`) held by IP-only members; skip expansion entirely when no
         // member contributes `dns` rules (only `dns` rules can act as wildcard ancestors).
         let (feeds, dns_mask, ip_mask) = {
-            let view = View::new(&entries, &ctx.spec, &ctx.runs);
+            let view = View::new(&entries, &ctx.spec, &ctx.runs)?;
             let feeds: Vec<(String, i64)> = view.feeds().map(|(f, r)| (f.to_string(), r)).collect();
             (feeds, view.dns_mask(), view.ip_mask())
         };
@@ -1701,7 +1803,7 @@ impl BuildJob {
         let mut above = std::mem::take(&mut ctx.above);
         let mut ordered = match ctx.keys_src.take() {
             Some(src) => src,
-            None => View::new(&input.entries, &input.spec, &input.runs).open_ordered()?,
+            None => View::new(&input.entries, &input.spec, &input.runs)?.open_ordered()?,
         };
         let (above, ordered, added) = self
             .cx
@@ -1778,7 +1880,7 @@ impl BuildJob {
         let mut rich = ctx.rich.take().ok_or_else(|| anyhow!("rich builder missing"))?;
         let mut ordered = match ctx.keys_src.take() {
             Some(src) => src,
-            None => View::new(&entries, &ctx.spec, &ctx.runs).open_ordered()?,
+            None => View::new(&entries, &ctx.spec, &ctx.runs)?.open_ordered()?,
         };
         let mut ancestor_cache = std::mem::take(&mut ctx.ancestor_cache);
         let cur = cursor.clone();
@@ -2093,7 +2195,7 @@ impl WidePass {
                     .db
                     .read(move |c| {
                         let mut bad = 0u64;
-                        let view = View::new(&entries, &spec, &runs);
+                        let view = View::new(&entries, &spec, &runs)?;
                         let l = view.local_exceptions(c, &mut bad)?;
                         let none = source::LocalByFeed::default();
                         let (own, cut) = match &l {
@@ -2122,7 +2224,7 @@ impl WidePass {
                 let (rewrites, cancellers, bad) = cx
                     .db
                     .read(move |c| {
-                        let view = View::new(&entries, &spec, &runs);
+                        let view = View::new(&entries, &spec, &runs)?;
                         let mut bad = 0u64;
                         let r = match view.rewrites(c, cut.as_ref(), MAX_WIDE_RULES, &mut bad)? {
                             // Their order is for what an edge answers. Without it only a warning is missing.
@@ -2151,7 +2253,7 @@ impl WidePass {
                 let (keys, stored, bad) = cx
                     .db
                     .read(move |c| {
-                        let view = View::new(&entries, &spec, &runs);
+                        let view = View::new(&entries, &spec, &runs)?;
                         let mut bad = 0u64;
                         let (mut keys, mut stored) = (BTreeSet::new(), BTreeSet::new());
                         view.entity_rules(c, cut.as_ref(), &mut bad, |r| {
@@ -2182,7 +2284,7 @@ impl WidePass {
                 let (cands, bad, copies) = cx
                     .db
                     .read(move |c| {
-                        let view = View::new(&entries, &spec, &runs);
+                        let view = View::new(&entries, &spec, &runs)?;
                         let mut bad = 0u64;
                         let mut work = usize::MAX;
                         let v =
@@ -2316,7 +2418,7 @@ fn key_pass(
     let build = p.keyset.build(c, &p.bundle, p.mode == Mode::Fresh);
     let head = p.keyset.head(c, &p.bundle);
     let page = build.changed_after(cursor, KEYS_PER_STEP)?;
-    let placer = Placer::new(c, p, &build);
+    let placer = Placer::new(c, p, &build)?;
     let mut out = KeyPassOut {
         ops: Vec::new(),
         last: page.next,
@@ -2415,14 +2517,14 @@ struct Placer<'a, B> {
 }
 
 impl<'a, B: BuildKeys> Placer<'a, B> {
-    fn new(c: &'a rusqlite::Connection, p: &'a KeyPass, build: &'a B) -> Self {
-        Placer {
+    fn new(c: &'a rusqlite::Connection, p: &'a KeyPass, build: &'a B) -> Result<Self> {
+        Ok(Placer {
             c,
             p,
             build,
-            view: View::new(&p.entries, &p.spec, &p.runs),
+            view: View::new(&p.entries, &p.spec, &p.runs)?,
             tiers: p.spec.members.iter().map(|m| (m.feed.as_str(), m.tier)).collect(),
-        }
+        })
     }
 
     /// `key` as the build leaves it, noted in `out.local`; `None` when no rule of it takes part or
@@ -2494,7 +2596,7 @@ fn above_pass(
 ) -> Result<usize> {
     let build = p.keyset.build(c, &p.bundle, false);
     let head = p.keyset.head(c, &p.bundle);
-    let placer = Placer::new(c, p, &build);
+    let placer = Placer::new(c, p, &build)?;
     // Only the states count: the key pass compiles these keys again, and counts them.
     let mut out = KeyPassOut {
         local: std::mem::take(&mut above.kept),

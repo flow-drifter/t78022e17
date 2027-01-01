@@ -501,6 +501,9 @@ const MODIFYING: &[&str] = &[
     "mp4",
 ];
 
+/// What a pattern of a host starts with ([`NetworkRule::blocked_host`]).
+pub const HOST_ANCHORS: [&str; 4] = ["||", "|https://", "|http://", "://"];
+
 /// Parses a network rule (`@@`, pattern, `$` options split at unescaped commas).
 pub fn parse_network(text: &str) -> NetworkRule {
     let (exception, rest) = match text.strip_prefix("@@") {
@@ -564,6 +567,23 @@ impl NetworkRule {
     /// The host of a `||host` anchor followed by `^`, `/` or `:` (bundles.md §8), lowercased.
     pub fn host_anchor(&self) -> Option<String> {
         host_anchor(&self.pattern)
+    }
+
+    /// The host that the rule blocks as a whole, and nothing else: a pattern of a host alone (`||host^`), whatever
+    /// the options, in a rule that blocks. A rule with `$redirect` does, and gives the browser something else.
+    pub fn blocked_host(&self) -> Option<String> {
+        let changes = |o: &BrowserOption| o.name != "redirect" && MODIFYING.contains(&o.name.as_str());
+        if self.exception || self.is_badfilter() || self.options.iter().any(changes) {
+            return None;
+        }
+        let rest = HOST_ANCHORS.iter().find_map(|p| self.pattern.strip_prefix(p))?;
+        let host = rest.trim_end_matches('|');
+        let host = host.strip_suffix('^').unwrap_or(host);
+        let v6 = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+        if let Some(ip) = v6.and_then(|h| h.parse::<std::net::Ipv6Addr>().ok()) {
+            return Some(ip.to_string());
+        }
+        RuleName::parse_kept(host).ok().map(String::from)
     }
 
     /// The names of `$domain=` and `from=` (with `~` for negated ones), lowercased; a `/regex/`

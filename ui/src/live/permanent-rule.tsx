@@ -77,14 +77,15 @@ export type FeedMemberRuleType = "dns" | "ip" | "browser";
  * Rule types a feed can actually supply to a bundle of `purpose`, combining Core's format
  * `produces` metadata (with a fallback only while formats load), the feed's effective storage
  * modes (`browser` defaults to `drop` in Core unless explicitly enabled), and the bundle purpose
- * (`lookup_scope` is DNS-only, `reference` has no browser rules, `ids` uses original signatures).
+ * (`lookup_scope` is DNS-only, `reference` has no browser rules, `ids` uses original signatures, and
+ * `ignore` takes every rule for what it is written for).
  */
 export function availableFeedRuleTypes(
   feed: FeedDef | undefined,
   purpose?: BundlePurpose,
   formats?: readonly { format: string; produces?: readonly string[] }[],
 ): FeedMemberRuleType[] {
-  if (purpose === "ids") return [];
+  if (purpose === "ids" || purpose === "ignore") return [];
   const format = feed?.format ?? "adblock";
   const formatInfo = formats?.find((f) => f.format === format);
   const produces = formatInfo?.produces;

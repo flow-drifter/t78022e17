@@ -621,6 +621,17 @@ export function useAppendFeedLines() {
   });
 }
 
+/** A block rule of a feed, as its line has it. */
+export type IgnoreTarget = QueryParams<"previewIgnore">;
+
+/** What ignoring the rule would do, or why it can't be ignored. */
+export function useIgnorePreview(query: IgnoreTarget) {
+  return useQuery({
+    queryKey: qk.ignorePreview(query),
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/ignore-preview", { params: { query }, signal })),
+  });
+}
+
 export type ImportFeedQuery = QueryParams<"importIntoFeed"> | QueryParams<"importNewFeed">;
 
 export function useImportFeed() {

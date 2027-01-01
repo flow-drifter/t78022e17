@@ -356,10 +356,10 @@ async fn serving_proposed_historical_and_source_selection_are_explicit() {
     let proposal = preview(&c, bundle_change).await;
     assert_eq!(proposal["before"]["outcome"], "block_response");
     assert_eq!(proposal["after"]["outcome"], "answer");
-    assert_eq!(
-        proposal["after"]["policy"]["proposed_feed_runs"]["preview-block"],
-        json!({})
-    );
+    // It has no feed, but those of its ignore bundle.
+    let runs = &proposal["after"]["policy"]["proposed_feed_runs"]["preview-block"];
+    let runs = runs.as_object().unwrap().keys().collect::<Vec<_>>();
+    assert_eq!(runs, ["manual-ignore"]);
     assert!(
         proposal["after"]["policy"]["evaluated_heads"]
             .get("preview-block")
@@ -1098,7 +1098,7 @@ async fn explanation_caps_preserve_decisions_and_proposed_reads_stop_at_the_work
         .read(move |db| {
             let spec = Spec::of(&model.bundles["preview-block"], &model);
             let snapshot = spec::snapshot(&entries, &spec);
-            let view = View::new(&entries, &spec, &snapshot.runs);
+            let view = View::new(&entries, &spec, &snapshot.runs)?;
             let mut work = 3;
             let mut bad = 0;
             assert!(

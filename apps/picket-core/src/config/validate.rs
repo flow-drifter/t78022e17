@@ -1686,7 +1686,7 @@ fn unsupported_format(module: &str, formats: &[FeedFormat]) -> String {
     format!("a {module} feed's format must be {}", names.join(" or "))
 }
 
-/// Lookup scope bundles: exist, and are neither warn or IDS bundles nor cold-capable block
+/// Lookup scope bundles: exist, and are neither warn, IDS or ignore bundles nor cold-capable block
 /// bundles (edge.md §10), checked whichever side changes.
 fn scope_bundles(m: &Model, o: &mut Out, entity: &str, id: &str, field: &str, list: &[String]) {
     check_len(o, entity, id, field, list);
@@ -1697,6 +1697,8 @@ fn scope_bundles(m: &Model, o: &mut Out, entity: &str, id: &str, field: &str, li
                 format!("{b:?} is a warn bundle; lookup scopes can't name warn bundles")),
             Some(def) if def.purpose == BundlePurpose::Ids => o.err(entity, id, Some(field), "scope_ids",
                 format!("{b:?} is an IDS bundle; lookup scopes can't name IDS bundles")),
+            Some(def) if def.purpose == BundlePurpose::Ignore => o.err(entity, id, Some(field), "scope_ignore",
+                format!("{b:?} is an ignore bundle; lookup scopes can't name ignore bundles")),
             Some(def) if def.cold_capable() => o.err(entity, id, Some(field), "scope_cold",
                 format!("{b:?} can have a cold part (tier cold, or auto with hot_max_mib); lookup scopes can't name it")),
             _ => {}
@@ -3413,6 +3415,39 @@ fn bundle_rules(m: &Model, o: &mut Out) {
                         ),
                     );
                 }
+                if b.purpose == BundlePurpose::Ignore && !feed.is_manual() {
+                    o.err(
+                        e,
+                        id,
+                        Some("feeds"),
+                        "ignore_not_manual",
+                        format!(
+                            "feed {:?} comes from a provider, which could then unblock names; ignore bundles take manual feeds only",
+                            bf.feed
+                        ),
+                    );
+                }
+                // Its lines would also block or allow the names, or keep them from a lookup provider.
+                let shares = |other: &BundleDef| {
+                    other.purpose != BundlePurpose::Ignore && other.feeds.iter().any(|f| f.feed == bf.feed)
+                };
+                if b.purpose == BundlePurpose::Ignore
+                    && feed.is_manual()
+                    && let Some(other) = m.bundles.values().find(|other| shares(other))
+                {
+                    o.err(
+                        e,
+                        id,
+                        Some("feeds"),
+                        "ignore_shared",
+                        format!(
+                            "feed {:?} is in the {} bundle {:?} too; a feed of an ignore bundle is in no bundle of another purpose",
+                            bf.feed,
+                            other.purpose.as_str(),
+                            other.id
+                        ),
+                    );
+                }
             } else {
                 o.err(
                     e,
@@ -3420,6 +3455,15 @@ fn bundle_rules(m: &Model, o: &mut Out) {
                     Some("feeds"),
                     "unknown_feed",
                     format!("no feed {:?}", bf.feed),
+                );
+            }
+            if b.purpose == BundlePurpose::Ignore && bf.rule_types.is_some() {
+                o.err(
+                    e,
+                    id,
+                    Some("feeds.rule_types"),
+                    "ignore_rule_types",
+                    "an ignore bundle takes every entry of its feeds; leave rule_types out".into(),
                 );
             }
             if let Some(rt) = &bf.rule_types {
@@ -3489,6 +3533,37 @@ fn bundle_rules(m: &Model, o: &mut Out) {
                     "range",
                     "hot_max_mib must be 1–65536".into(),
                 );
+            }
+        }
+        if b.ignore.is_some() && b.purpose != BundlePurpose::Block {
+            o.err(
+                e,
+                id,
+                Some("ignore"),
+                "ignore_not_block",
+                "ignore applies to block bundles only".into(),
+            );
+        }
+        if let Some(named) = b.ignore.as_ref().and_then(|i| i.bundle.as_ref()) {
+            match m.bundles.get(named) {
+                None => o.err(
+                    e,
+                    id,
+                    Some("ignore"),
+                    "unknown_bundle",
+                    format!("no bundle {named:?}"),
+                ),
+                Some(def) if def.purpose != BundlePurpose::Ignore => o.err(
+                    e,
+                    id,
+                    Some("ignore"),
+                    "wrong_action",
+                    format!(
+                        "{named:?} is a {} bundle; ignore takes only an ignore bundle",
+                        def.purpose.as_str()
+                    ),
+                ),
+                Some(_) => {}
             }
         }
         if let Some(want) = system::system_bundle_action(id)

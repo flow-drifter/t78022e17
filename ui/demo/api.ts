@@ -274,6 +274,10 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
     const b = s.bundles.find((x) => x.def.id === seg[1]);
     if (!b) return notFound("bundle");
     const next = body as BundleDef;
+    const downloaded = (id?: string) => s.feeds.some((f) => f.id === id && (f.provider || f.picket));
+    if (b.def.purpose === "ignore" && next.feeds?.some((m) => downloaded(m.feed))) {
+      return { status: 422, body: { error: { code: "ignore_not_manual", message: "an ignore bundle takes manual feeds only" } } };
+    }
     // Picket's entries stay Picket's, on or off.
     const picket = [...(b.def.picket ?? []), ...(b.def.picket_off ?? [])].filter((id) => next.feeds?.some((f) => f.feed === id));
     b.def = { ...next, id: b.def.id, picket };

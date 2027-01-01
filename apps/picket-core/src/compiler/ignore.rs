@@ -1,0 +1,279 @@
+//! What a block bundle leaves out of its feeds from a provider: the entries of its ignore bundle
+//! (`BundleDef::ignore`, docs/decisions/0460-ignored-rules.md).
+//!
+//! An ignored rule is as if its list didn't have it, for all that is built from the bundle and all that explains
+//! it. So [`super::source::View`] leaves it out where a stored entry becomes a rule, before the feeds' rules meet.
+//! An entry takes the rules written for exactly its name, address or range ([`Target`]), whatever their form and
+//! options. Rules of manual feeds and of Picket's own lists always count.
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use picket_rules::browser::{BrowserRule, parse_browser};
+use picket_rules::flags::Flags;
+use picket_rules::ip::IpRange;
+use picket_rules::name::{RuleName, reverse_dotted};
+use picket_rules::{Kind, Rule};
+
+use crate::entries::seg::OrderStep;
+use crate::entries::{self, Entries, Entry, FeedRun, Runs};
+use crate::logs::replay::Lru;
+
+/// The most entries that the ignore bundle of one block bundle may have: they are held in memory.
+pub const MAX_IGNORED: usize = 100_000;
+
+/// Entries one step of a read takes.
+const PAGE: usize = 10_000;
+/// The sets kept, and their bytes.
+const KEPT: (usize, usize) = (64, 64 << 20);
+
+/// What a block is written for.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Target {
+    /// A name, with or without those below it: its key ([`RuleName::reversed`]).
+    Name(String),
+    /// Only the names below one (`*.example.com`).
+    Below(String),
+    Range(IpRange),
+}
+
+impl Target {
+    /// What `rule` blocks by name or address; `None` for an exception, a `$badfilter`, a rewrite, a host mapping
+    /// and a pattern.
+    pub fn of(rule: &Rule) -> Option<Target> {
+        if rule.is_exception() || rule.is_badfilter() || rule.is_rewrite() {
+            return None;
+        }
+        match rule.kind {
+            Kind::Name if rule.flags.intersects(Flags::ALL_EXACT) => Some(Target::Name(rule.key.clone())),
+            Kind::Name => Some(Target::Below(rule.key.clone())),
+            Kind::IpLiteral | Kind::IpRange => rule.ip_range().map(Target::Range),
+            _ => None,
+        }
+    }
+
+    /// [`Self::of`] a browser rule's text.
+    pub fn of_browser(text: &str) -> Option<Target> {
+        let BrowserRule::Network(rule) = parse_browser(text) else {
+            return None;
+        };
+        let host = rule.blocked_host()?;
+        Some(match host.parse() {
+            Ok(ip) => Target::Range(IpRange::single(ip)),
+            Err(_) => Target::Name(RuleName::parse_kept(&host).ok()?.reversed()),
+        })
+    }
+
+    /// The key that a build compiles what it blocks under.
+    pub fn domain_key(&self) -> Option<String> {
+        match self {
+            Target::Name(key) | Target::Below(key) => Some(key.clone()),
+            Target::Range(r) if r.v4 && r.first == r.last => {
+                let ip = std::net::Ipv4Addr::from(u32::try_from(r.first).ok()?);
+                Some(reverse_dotted(&ip.to_string()))
+            }
+            Target::Range(_) => None,
+        }
+    }
+}
+
+/// The entries of a block bundle's ignore bundle.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ignored(HashSet<Target>);
+
+impl Ignored {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// True when `rule`, of a feed from a provider, is left out.
+    pub fn has(&self, rule: &Rule) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let target = match rule.kind.is_browser() {
+            true => Target::of_browser(&rule.key),
+            false => Target::of(rule),
+        };
+        target.is_some_and(|t| self.0.contains(&t))
+    }
+
+    /// [`Self::has`] of a browser rule's text.
+    pub fn has_browser(&self, text: &str) -> bool {
+        !self.0.is_empty() && Target::of_browser(text).is_some_and(|t| self.0.contains(&t))
+    }
+
+    /// What only one of the two has, in order.
+    pub fn changed(&self, other: &Ignored) -> Vec<Target> {
+        let mut out: Vec<Target> = self.0.symmetric_difference(&other.0).cloned().collect();
+        out.sort();
+        out
+    }
+
+    pub fn contains(&self, target: &Target) -> bool {
+        self.0.contains(target)
+    }
+
+    /// An entry with conditions ignores nothing: the rules it would take block for others too.
+    fn add(&mut self, e: &Entry) {
+        let rule = e.rule().filter(|r| !r.spec.has_restriction());
+        self.0.extend(rule.as_ref().and_then(Target::of));
+    }
+
+    fn bytes(&self) -> usize {
+        let text = |t: &Target| match t {
+            Target::Name(k) | Target::Below(k) => k.len(),
+            Target::Range(_) => 0,
+        };
+        let own = std::mem::size_of::<Target>() + 16;
+        self.0.iter().map(|t| text(t) + own).sum()
+    }
+}
+
+/// The sets read last, by what the feeds had then. Most builds and questions read the same one.
+pub struct Known(Mutex<Lru<String, Arc<Ignored>>>);
+
+impl Default for Known {
+    fn default() -> Self {
+        Known(Mutex::new(Lru::new(KEPT.0, KEPT.1)))
+    }
+}
+
+impl std::fmt::Debug for Known {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Known").finish_non_exhaustive()
+    }
+}
+
+/// What `feeds`, the feeds of an ignore bundle, hold at `runs`. A build from before one was there read none of it.
+pub fn at(entries: &Entries, feeds: &[String], runs: &Runs) -> entries::Result<Arc<Ignored>> {
+    let feeds = feeds.iter().filter_map(|f| Some((f.as_str(), *runs.get(f)?)));
+    read(entries, &feeds.collect::<Vec<_>>())
+}
+
+/// What `feeds` hold. With more than [`MAX_IGNORED`] entries it
+/// fails: a build then keeps the bundle's last version, and its alert says so.
+fn read(entries: &Entries, feeds: &[FeedRun<'_>]) -> entries::Result<Arc<Ignored>> {
+    if feeds.is_empty() {
+        return Ok(Arc::default());
+    }
+    let mut content = String::new();
+    for (feed, run) in feeds {
+        content.push_str(&format!("{:?} ", entries.content_of(feed, *run)?));
+    }
+    let known = || entries.ignored.0.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(found) = known().get(&content) {
+        return Ok(found);
+    }
+    let mut out = Ignored::default();
+    for feed in feeds {
+        let Some(mut stream) = entries.order_stream(*feed)? else {
+            continue;
+        };
+        loop {
+            let OrderStep::Rows { entries: page, done } = stream.step(PAGE, PAGE)? else {
+                continue;
+            };
+            page.iter().for_each(|e| out.add(e));
+            if out.0.len() > MAX_IGNORED {
+                return Err(entries::Error::Store(anyhow::anyhow!(
+                    "its ignore bundle has more than {MAX_IGNORED} entries; take some out of the bundle's feeds, or choose another ignore bundle"
+                )));
+            }
+            if done {
+                break;
+            }
+        }
+    }
+    let (out, bytes) = (Arc::new(out), content.len());
+    let bytes = bytes.saturating_add(out.bytes());
+    known().insert(content, Arc::clone(&out), bytes);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use picket_rules::classify::{Item, Line, classify_adblock_line};
+
+    fn target(line: &str) -> Option<Target> {
+        let Line::Items(items) = classify_adblock_line(line, false) else {
+            return None;
+        };
+        items.iter().find_map(|i| match i {
+            Item::Rule(r) if !r.kind.is_browser() => Target::of(r),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_block_is_for_its_name_or_address() {
+        let site = || Some(Target::Name("example.site".into()));
+        for line in [
+            "||site.example^",
+            "|site.example^",
+            "site.example",
+            "0.0.0.0 site.example",
+            "||site.example^$important",
+            "||site.example^$dnstype=AAAA",
+        ] {
+            assert_eq!(target(line), site(), "{line}");
+        }
+        assert_eq!(
+            target("*.site.example^"),
+            Some(Target::Below("example.site".into()))
+        );
+        let ip = |text| IpRange::parse(text).map(Target::Range);
+        assert_eq!(target("||192.0.2.1^"), ip("192.0.2.1"));
+        for line in [
+            "@@||site.example^",
+            "||site.example^$badfilter",
+            "||site.example^$dnsrewrite=NXDOMAIN;;",
+            "192.0.2.5 site.example",
+            "||si*e.example^",
+            "/site/",
+        ] {
+            assert_eq!(target(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_browser_rule_is_for_its_host_alone() {
+        let site = || Some(Target::Name("example.site".into()));
+        for text in [
+            "||site.example^$third-party",
+            "||site.example^",
+            "||SITE.example^$document,popup",
+            "|https://site.example^$all",
+            "||site.example^$script,redirect=noopjs",
+            "||site.example^$domain=a.example|b.example",
+        ] {
+            assert_eq!(Target::of_browser(text), site(), "{text}");
+        }
+        for text in [
+            "@@||site.example^$image",
+            "||site.example^$third-party,badfilter",
+            "||site.example/ads/",
+            "||site.example^ads",
+            "||site.*^$script",
+            "||site.example^$removeparam=x",
+            "||site.example^$csp=default-src 'self'",
+            "||site.example^$redirect-rule=noopjs",
+            "site.example##.ad",
+            "site.example##+js(nowebrtc)",
+            "site.example^$script",
+        ] {
+            assert_eq!(Target::of_browser(text), None, "{text}");
+        }
+        for (text, ip) in [
+            ("||192.0.2.1^$script", "192.0.2.1"),
+            ("||[2001:db8::1]^$script", "2001:db8::1"),
+        ] {
+            assert_eq!(
+                Target::of_browser(text),
+                IpRange::parse(ip).map(Target::Range),
+                "{text}"
+            );
+        }
+    }
+}

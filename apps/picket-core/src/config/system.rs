@@ -1,9 +1,10 @@
 //! System objects (core.md §2): created at every start when missing; editable, never deletable.
 //!
-//! - the admin's manual feeds `manual-allow`, `manual-block`, `manual-warn` and `lookup-exclude`, all empty at
-//!   first, and Picket's own lists (`config::picket`);
+//! - the admin's manual feeds `manual-allow`, `manual-block`, `manual-warn`, `manual-ignore` and
+//!   `lookup-exclude`, all empty at first, and Picket's own lists (`config::picket`);
 //! - the scope bundle `lookup-exclude`; bundles `allow-common`, `block-common`, the warn bundle
-//!   `warn-common` and the IDS bundle `ids-common` (no feeds until a preset adds some);
+//!   `warn-common`, the ignore bundle `ignore-common` and the IDS bundle `ids-common` (no feeds until a preset
+//!   adds some);
 //! - the upstream group `cloudflare` with its upstreams, the DNSSEC audit's group by
 //!   default (`dnssec.group`, #72), and `cloudflare-security`, Cloudflare's malware-blocking
 //!   resolvers, a new profile's group by default.
@@ -27,7 +28,18 @@ const SYSTEM_GROUPS: &[(&str, &str)] = &[
 /// The starter profile `init` creates (not a system object: it may be deleted).
 pub const DEFAULT_PROFILE: &str = "default";
 
-pub const SYSTEM_FEEDS: &[&str] = &["manual-allow", "manual-block", "manual-warn", "lookup-exclude"];
+pub const SYSTEM_FEEDS: &[&str] = &[
+    "manual-allow",
+    "manual-block",
+    "manual-warn",
+    IGNORE_FEED,
+    "lookup-exclude",
+];
+
+/// The ignore bundle of a block bundle that names none itself.
+pub const DEFAULT_IGNORE_BUNDLE: &str = "ignore-common";
+/// The manual feed in it.
+pub const IGNORE_FEED: &str = "manual-ignore";
 
 /// The system bundles with their default feeds, which `config::picket` keeps up to date.
 pub const SYSTEM_BUNDLES: &[(&str, BundlePurpose, &[&str])] = &[
@@ -47,6 +59,7 @@ pub const SYSTEM_BUNDLES: &[(&str, BundlePurpose, &[&str])] = &[
         &["manual-block", "picket--block"],
     ),
     ("warn-common", BundlePurpose::Reference, &["manual-warn"]),
+    (DEFAULT_IGNORE_BUNDLE, BundlePurpose::Ignore, &[IGNORE_FEED]),
     ("ids-common", BundlePurpose::Ids, &[]),
 ];
 
@@ -87,11 +100,12 @@ pub(super) fn manual_feed(id: &str, name: &str) -> FeedDef {
     }
 }
 
-fn system_feeds() -> [FeedDef; 4] {
+fn system_feeds() -> [FeedDef; 5] {
     [
         manual_feed("manual-allow", "Manual allow"),
         manual_feed("manual-block", "Manual block"),
         manual_feed("manual-warn", "Manual warn"),
+        manual_feed(IGNORE_FEED, "Manual ignore"),
         manual_feed("lookup-exclude", "Lookup exclusions"),
     ]
 }
@@ -113,6 +127,10 @@ fn system_bundle(id: &str, purpose: BundlePurpose, feeds: &[&str]) -> BundleDef 
         "warn-common" => (
             "Common warninglist",
             "Well-known names that block lists must not catch: by default, security feeds are checked against it in list safety checks. Reference data on core only: it never blocks, allows or raises alerts itself, and edges never get it. Starts with the Manual warn feed.",
+        ),
+        DEFAULT_IGNORE_BUNDLE => (
+            "Common ignores",
+            "Names, addresses and ranges whose block rules are left out of the lists that come from a provider, in each block bundle that uses it. A rule for another name, above or below, still blocks, and so do your own rules. It never allows or blocks, and edges never get it. Starts with the Manual ignore feed.",
         ),
         "ids-common" => (
             "Common IDS rules",
@@ -196,7 +214,9 @@ pub fn ensure(
             store::write_feed(tx, &feed)?;
             store::write_manual_file(tx, now, data_dir, &feed.id, b"")?;
             created.push((EntityKind::Feed, feed.id.clone()));
-        } else if !store::has_manual_file(tx, &feed.id)? {
+        } else if model.feeds.get(&feed.id).is_some_and(FeedDef::is_manual)
+            && !store::has_manual_file(tx, &feed.id)?
+        {
             store::write_manual_file(tx, now, data_dir, &feed.id, b"")?;
             super::journal::record(
                 tx,
@@ -221,8 +241,16 @@ pub fn ensure(
             // An admin's feed with the id of one of Picket's lists isn't that list.
             let taken =
                 |f: &str| !is_system(EntityKind::Feed, f) && model.feeds.get(f).is_some_and(|d| !d.picket);
-            let feeds: Vec<&str> = feeds.iter().copied().filter(|f| !taken(f)).collect();
-            store::write_bundle(tx, &system_bundle(id, *action, &feeds))?;
+            let mut feeds: Vec<&str> = feeds.iter().copied().filter(|f| !taken(f)).collect();
+            // Nor is one that was there before `manual-ignore` was Picket's: what it blocks would be let through.
+            let mut off = Vec::new();
+            if *id == DEFAULT_IGNORE_BUNDLE && model.feeds.contains_key(IGNORE_FEED) {
+                feeds.retain(|f| *f != IGNORE_FEED);
+                off.push(IGNORE_FEED.to_string());
+            }
+            let mut bundle = system_bundle(id, *action, &feeds);
+            bundle.picket_off = off;
+            store::write_bundle(tx, &bundle)?;
             created.push((EntityKind::Bundle, id.to_string()));
         }
     }

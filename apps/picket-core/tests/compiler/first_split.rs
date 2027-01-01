@@ -180,6 +180,7 @@ fn a_cutoff_that_no_longer_holds_is_not_taken() {
             id: B.into(),
             purpose: picket_core::config::model::BundlePurpose::Block,
             members: vec![member],
+            ignores: Vec::new(),
             max_shard_keys: 0,
             hot_max_mib: mib,
             pattern_budget: 0,

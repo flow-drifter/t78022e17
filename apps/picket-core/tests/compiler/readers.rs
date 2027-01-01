@@ -290,7 +290,7 @@ async fn scope_agrees(
 async fn agree(seed: u64) {
     let lists = Lists::start().await;
     let c = lists.core().await;
-    let mut rng = Rng(seed);
+    let (mut rng, mut ignores) = (Rng(seed), Rng(seed + 100));
     let mut text = [(); 2].map(|()| vec![Vec::new(); GROUPS]);
     for lines in text.iter_mut().flatten() {
         for _ in 0..LINES {
@@ -318,6 +318,16 @@ async fn agree(seed: u64) {
                 lists.set(&c, feed, &list(groups)).await;
             }
         }
+        // Names and addresses whose rules the block bundle leaves out.
+        let ignored = (0..GROUPS).map(|group| {
+            let (name, ip) = (
+                NAMES[ignores.below(NAMES.len())],
+                ["||198.51.100.%^", "198.51.100.%/30"],
+            );
+            of_group(&format!("{name}\n{}\n", ip[ignores.below(2)]), group)
+        });
+        let ignored = ignored.collect::<String>();
+        save(&c, "manual-ignore", &ignored).await;
         idle(&c).await;
         for (id, _) in bundles {
             let head = build(&c, id).await.unwrap();
@@ -329,7 +339,7 @@ async fn agree(seed: u64) {
                 let of = i * GROUPS / qs.len();
                 let lines = [&text[0][of], &text[1][of]];
                 format!(
-                    "seed {seed}, revision {revision}, {id}, {:?}: group {of}: {lines:#?}",
+                    "seed {seed}, revision {revision}, {id}, {:?}: group {of}: {lines:#?}, ignored {ignored}",
                     qs[i]
                 )
             };

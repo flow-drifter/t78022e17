@@ -19,6 +19,7 @@ import { ANSWERED_BY, BOOTS, capturedStatus, recordManualRun, TABLET, KIDS, LIST
 import { getEvidencePerAlert, onEvidenceCapChange } from "./system";
 import { splitRule } from "../src/features/bundles/rule-comment";
 import { nameOfRule } from "../src/features/feeds/rule-name";
+import { ignoredBy, previewIgnore, ruleTarget } from "./ignore";
 import { PICKET_RULES } from "./picket";
 import { lookupsOf } from "./trace";
 
@@ -450,6 +451,9 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
     { feed: KIDS_VIDEO, text: "||search.example.com^$dnsrewrite=NOERROR;CNAME;safe.search.example.com", line: 21, name: "search.example.com", does: "rewrite", cname: "safe.search.example.com" },
     // A name a lookup provider is never asked about (the scope bundle lookup-exclude).
     { feed: "lookup-exclude", text: "||bank.example.com^", line: 5, name: "bank.example.com", does: "block" },
+    // What the block bundles leave out of the providers' feeds.
+    { feed: "manual-ignore", text: "downloads.example.org  # Breaks app updates", line: 1, name: "downloads.example.org", does: "block" },
+    { feed: "manual-ignore", text: "203.0.113.0/24  # Partner network", line: 2, name: "", does: "block", recordKind: "ip" },
     // What Core puts into its own feeds (config/picket.rs).
     ...Object.keys(PICKET_RULES).flatMap((feed) => picketRules(feed)),
   ];
@@ -858,11 +862,12 @@ function matchRole(r: Rule, winner: Rule | undefined) {
 }
 
 /** `GET bundles/{id}/explain`: the bundle's rules as its lists stand now, each list by the bundle's kind. */
-function explain(s: DemoState, inv: Investigate, b: DemoBundle, q: URLSearchParams) {
+function explain(s: DemoState, inv: Investigate, b: DemoBundle, q: URLSearchParams, ignoring?: string) {
   const name = (q.get("name") ?? "").toLowerCase().replace(/\.$/, "");
   const feeds = new Set((b.def.feeds ?? []).filter(includesDns).map((f) => f.feed ?? ""));
-  const hits = inv.rules.filter((r) => feeds.has(r.feed) && covers(s, r, name));
   const action = b.def.purpose ?? "block";
+  const ignored = action === "block" ? ignoredBy(s, inv.rules, b.def, ignoring) : () => false;
+  const hits = inv.rules.filter((r) => feeds.has(r.feed) && covers(s, r, name) && !ignored(r));
   let outcome: unknown = "none";
   let winner: Rule | undefined;
   if (action === "allow") {
@@ -932,27 +937,29 @@ function appendLines(s: DemoState, inv: Investigate, feed: string, body: unknown
   if (!f) return refuse(404, "not_found", "no such feed");
   if (f.provider || f.picket) return refuse(409, "conflict", "only a manual list can be edited");
   const lines: unknown[] = Array.isArray((body as { lines?: unknown } | undefined)?.lines) ? (body as { lines: unknown[] }).lines : [];
-  const parsed: { text: string; m: RegExpExecArray }[] = [];
+  const parsed: { text: string; rule: string; name: string }[] = [];
   for (const line of lines) {
     // A line is a string without a line break, as core takes it.
     const text = typeof line === "string" && !/[\r\n]/.test(line) ? line.trim() : "";
-    const m = /^(@@)?\|\|([a-z0-9_.-]+)\^$/i.exec(splitRule(text).rule);
-    if (!m) return refuse(422, "invalid", `the demo adds only rules of the form ||name^ or @@||name^, not ${JSON.stringify(line)}`);
-    parsed.push({ text, m });
+    const { rule } = splitRule(text);
+    const name = /^(?:@@)?\|\|([a-z0-9_.-]+)\^$/i.exec(rule)?.[1] ?? ruleTarget(rule);
+    if (!name) return refuse(422, "invalid", `the demo adds only names, addresses and rules of the form ||name^ or @@||name^, not ${JSON.stringify(line)}`);
+    parsed.push({ text, rule, name: name.toLowerCase() });
   }
   const mine = inv.rules.filter((r) => r.feed === feed);
   const rules = new Set(mine.map((r) => splitRule(r.text).rule));
   let last = mine.reduce((n, r) => Math.max(n, r.line), 0);
   let added = 0;
-  for (const { text, m } of parsed) {
-    const { rule } = splitRule(text);
+  for (const { text, rule, name } of parsed) {
     if (rules.has(rule)) continue;
     rules.add(rule);
-    inv.rules.push({ feed, text, line: ++last, name: required(m[2], "domain").toLowerCase(), does: m[1] ? "allow" : "block" });
+    const ip = /[:/]|^[\d.]+$/.test(name);
+    inv.rules.push({ feed, text, line: ++last, name: ip ? "" : name, does: rule.startsWith("@@") ? "allow" : "block", ...(ip ? { recordKind: "ip" } : {}) });
     added++;
   }
   if (added) {
-    recordManualRun(s, feed, now, { dns: added });
+    const ip = inv.rules.filter((r) => r.feed === feed).slice(-added).filter((r) => r.recordKind === "ip").length;
+    recordManualRun(s, feed, now, { dns: added - ip, ip });
     for (const b of s.bundles) {
       if ((b.def.feeds ?? []).some((x) => x.feed === feed)) startBuild(s, b, now);
     }
@@ -1026,6 +1033,15 @@ export function withInvestigate(inner: Inner): Inner {
     if (method === "GET" && path === "/dnssec/results") {
       const outcome = q.get("outcome");
       return ok(pageByKey(inv.results.filter((r) => !outcome || r.outcome === outcome), q, (r) => padId(r.id)));
+    }
+
+    if (method === "GET" && path === "/ignore-preview") {
+      return ok(previewIgnore(s, inv.rules, q, (def, name, target) => {
+        const b = s.bundles.find((x) => x.def === def);
+        const result = b && explain(s, inv, b, new URLSearchParams({ name }), target);
+        const match = result?.outcome === "block" ? result.matches.find((m) => m.role === "decisive") : undefined;
+        return match ? { feed: match.feed, rule: match.rule, line: match.line, bundle: def.id ?? "" } : null;
+      }));
     }
 
     if (seg[0] === "bundles" && seg.length === 3 && method === "GET" && seg[2] === "explain") {

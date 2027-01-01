@@ -418,6 +418,7 @@ pub struct Entries {
     report_damage: bool,
     /// Kept here, where all who read a bundle's rules find it.
     pub(crate) rich_cuts: Arc<crate::compiler::rich_cut::Known>,
+    pub(crate) ignored: Arc<crate::compiler::ignore::Known>,
 }
 
 impl Default for Entries {
@@ -437,6 +438,7 @@ impl Entries {
             reg,
             report_damage: true,
             rich_cuts: Arc::default(),
+            ignored: Arc::default(),
         }
     }
 

@@ -1075,10 +1075,10 @@ export function QuickActions({ children }: Readonly<{ children: ReactNode }>) {
   );
 }
 
-export function UnavailableAction({ reason, children }: Readonly<{ reason: ReactNode; children: ReactNode }>) {
+export function UnavailableAction({ reason, compact, children }: Readonly<{ reason: ReactNode; compact?: boolean; children: ReactNode }>) {
   return (
     <ActionHint hint={reason} disabled>
-      <button type="button" className="action secondary" aria-disabled="true">
+      <button type="button" className={compact ? "text-link" : "action secondary"} aria-disabled="true">
         {children}
       </button>
     </ActionHint>

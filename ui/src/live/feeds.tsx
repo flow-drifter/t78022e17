@@ -41,7 +41,7 @@ import type {
 } from "@/api/types";
 import { ruleReach, type RuleReach } from "@/features/bundles/rule";
 import { splitRecord } from "@/features/bundles/rule-comment";
-import { feedSource, feedState, FEED_STATE, hasHeldOrRejected, importMismatch, isOwnList, sum } from "@/features/feeds/state";
+import { bundlesOf, feedSource, feedState, FEED_STATE, hasHeldOrRejected, importMismatch, isOwnList, sum } from "@/features/feeds/state";
 import { FEED_FORMATS, formatOptionKeys } from "@/lib/feed-formats";
 import { formatBytes } from "@/lib/format";
 import { generateEntityId } from "@/lib/ids";
@@ -109,6 +109,7 @@ import type { TrackedManualSave } from "./manual-file";
 import { PicketRules } from "./picket-rules";
 import { isMissingManualFileError } from "./manual-file";
 import { ManualFileEditorPanel, ManualSaveOutcomeBanner, RuleAction, type ManualEdit } from "./manual-lines";
+import { LiveIgnoreRule } from "./ignore-rule";
 import { bundleTakesFeedRuleType, LivePermanentRule, type PermanentRuleType } from "./permanent-rule";
 import { useCreateRoute } from "./create-route";
 import { useLiveSession } from "./provider";
@@ -1472,24 +1473,38 @@ type EditRule = {
   onSaved: (saved: TrackedManualSave) => void;
 };
 
-function feedEffectTone(entry: EntryView) {
-  if (entry.disabled) return "muted";
+function feedEffectTone(entry: EntryView, ignores: boolean) {
+  if (entry.disabled || entryEffect(entry, ignores) === "ignore") return "muted";
   return ["allow", "block", "rewrite"].includes(entry.effect) ? decisionTone(entry.effect) : "muted";
+}
+
+/** What an entry does. In a feed that only ignore bundles hold, a block rule is one that they ignore. */
+function entryEffect(entry: EntryView, ignores: boolean) {
+  return ignores && entry.effect === "block" ? "ignore" : entry.effect;
 }
 
 function FeedEntryDetails({
   entry,
   comment,
+  feed,
+  ignores,
   reach,
   edit,
-}: Readonly<{ entry: EntryView; comment: string; reach: RuleReach; edit?: EditRule }>) {
+}: Readonly<{
+  entry: EntryView;
+  comment: string;
+  feed: FeedDef & { id: string };
+  ignores: boolean;
+  reach: RuleReach;
+  edit?: EditRule;
+}>) {
   const allowName = entry.permanent_allow_eligible ? entry.permanent_allow_name : undefined;
-  const effect = entry.disabled ? "disabled by its publisher" : escapeControl(entry.effect);
+  const effect = entry.disabled ? "disabled by its publisher" : escapeControl(entryEffect(entry, ignores));
   const rows: FactRow[] = [
     ...(comment ? [{ label: "Comment", value: escapeControl(comment) }] : []),
     {
       label: "Type · Effect",
-      value: <>{escapeControl(entry.rule_type)} · <span className={feedEffectTone(entry)}>{effect}</span></>,
+      value: <>{escapeControl(entry.rule_type)} · <span className={feedEffectTone(entry, ignores)}>{effect}</span></>,
     },
     { label: "Kind", value: escapeControl(entry.kind) },
     { label: "Source", value: escapeControl(entry.source) },
@@ -1516,36 +1531,55 @@ function FeedEntryDetails({
           </>
         )}
         {allowName && <LivePermanentRule action="allow" name={allowName} blockingReach={reach} />}
+        {feed.provider && entry.effect === "block" && !entry.disabled && (
+          <LiveIgnoreRule compact feed={feed.id} rule={entry.raw} />
+        )}
       </div>
     </>
   );
 }
 
 function FeedEntryTable({
-  format,
+  feed,
+  ignores,
   items,
   dnsReach,
   ipReach,
   edit,
-}: Readonly<{ format: FeedDef["format"]; items: readonly EntryView[]; dnsReach: RuleReach; ipReach: RuleReach; edit?: EditRule }>) {
+}: Readonly<{
+  feed: FeedDef & { id: string };
+  /** Only ignore bundles hold the feed. */
+  ignores: boolean;
+  items: readonly EntryView[];
+  dnsReach: RuleReach;
+  ipReach: RuleReach;
+  edit?: EditRule;
+}>) {
   const [expanded, setExpanded] = useState<string | null>(null);
   return (
     <RecordTable label="Feed records" heading="Rule · Effect">
       {items.map((entry) => {
         const key = `${entry.rule_type}:${entry.id}:${entry.key}`;
         const open = expanded === key;
-        const effect = entry.disabled ? "disabled" : escapeControl(entry.effect);
-        const { rule, comment } = splitRecord(entry.raw, format);
+        const effect = entry.disabled ? "disabled" : escapeControl(entryEffect(entry, ignores));
+        const { rule, comment } = splitRecord(entry.raw, feed.format);
         return (
           <RecordEntry
             key={key}
             text={escapeControl(rule)}
             status={effect}
-            tone={feedEffectTone(entry)}
+            tone={feedEffectTone(entry, ignores)}
             open={open}
             onToggle={() => setExpanded(open ? null : key)}
           >
-            <FeedEntryDetails entry={entry} comment={comment} reach={entry.rule_type === "ip" ? ipReach : dnsReach} edit={edit} />
+            <FeedEntryDetails
+              entry={entry}
+              comment={comment}
+              feed={feed}
+              ignores={ignores}
+              reach={entry.rule_type === "ip" ? ipReach : dnsReach}
+              edit={edit}
+            />
           </RecordEntry>
         );
       })}
@@ -1929,6 +1963,8 @@ function FeedRecordsTab({
 
   const dnsReach = useMemo(() => blockingReachForRuleType(feed, bundles, profiles, "dns"), [feed, bundles, profiles]);
   const ipReach = useMemo(() => blockingReachForRuleType(feed, bundles, profiles, "ip"), [feed, bundles, profiles]);
+  const holding = bundlesOf(feed.id, bundles);
+  const ignores = holding.length > 0 && holding.every((b) => b.purpose === "ignore");
   const items = entriesQuery.data?.items ?? [];
   const sizeWarning = exportSizeWarning(exportSizeQuery.data);
 
@@ -2026,7 +2062,8 @@ function FeedRecordsTab({
 
           <div className="grid-scroll" ref={grid}>
             <FeedEntryTable
-              format={feed.format}
+              feed={feed}
+              ignores={ignores}
               items={items}
               dnsReach={dnsReach}
               ipReach={ipReach}

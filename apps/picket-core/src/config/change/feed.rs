@@ -88,7 +88,7 @@ impl Handler for Feed {
                 f.file = old.file.clone();
             }
         }
-        f.system = system::is_system(Self::KIND, id);
+        f.system = system::is_system(Self::KIND, id) && f.is_manual();
         f.picket = false;
         f.rule_policy = f.rule_policy.resolved(f.is_manual());
         m.feeds.insert(id.into(), f);

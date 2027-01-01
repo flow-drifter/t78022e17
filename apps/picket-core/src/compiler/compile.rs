@@ -638,8 +638,8 @@ mod tests {
             if let Line::Items(v) = classify_adblock_line(l, false) {
                 for it in v {
                     if let Item::Rule(r) = it {
-                        out.push(Row {
-                            order: OrderKey {
+                        out.push(Row::staged(
+                            OrderKey {
                                 position: 0,
                                 line_no: n as i64 + 1,
                                 rule_type: r.rule_type.as_str(),
@@ -648,11 +648,11 @@ mod tests {
                                 flags: r.flags.bits(),
                                 value_json: r.value_json(),
                             },
-                            feed: "f".into(),
-                            rule: r,
-                            first_seen_at: String::new(),
-                            entry_id: n as i64,
-                        });
+                            "f".into(),
+                            r,
+                            String::new(),
+                            n as i64,
+                        ));
                     }
                 }
             }

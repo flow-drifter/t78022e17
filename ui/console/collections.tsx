@@ -517,7 +517,7 @@ function bundlesTable(data: Data): Table {
       ["Last built", 98, 6, true],
       ["Build", 132, 3],
     ],
-    filters: ["Block", "Allow", "IDS", "Other"],
+    filters: ["Block", "Allow", "IDS", "Ignore", "Other"],
     groups: [
       {
         kind: "feed",
@@ -537,11 +537,12 @@ function bundlesTable(data: Data): Table {
     rows: data.bundles.map((b) => {
       const edge = edgeBuild(b);
       const status = buildState(b);
+      const built = b.purpose !== "ignore";
       return {
         id: b.id,
         search: [b.name, b.id, b.purpose, ...(b.feeds ?? []).map((f) => f.feed)].join(" "),
         values: { feed: (b.feeds ?? []).map((f) => f.feed) },
-        tags: [edge || b.purpose === "ids" ? purpose(b.purpose) : "Other"],
+        tags: [edge || b.purpose === "ids" || !built ? purpose(b.purpose) : "Other"],
         cells: [
           b.trial_profile ? cell(b.name, <span className="trial-name">
             {nameCell(b.name, <icons.bundles />).text}<small>Trial</small>
@@ -550,8 +551,8 @@ function bundlesTable(data: Data): Table {
           cell(b.feeds?.length || 0),
           cell(edge ? b.keys : -1, edge ? fmt(b.keys) : "—"),
           cell(edge ? b.ram : -1, edge ? memory(b.ram) : "—"),
-          timeCell(b.build.built_at ?? "", relativeTime(b.build.built_at, undefined, { inline: true })),
-          cell(status.label, <State attention={status.tone === "red"} tone={status.tone}>{status.label}</State>),
+          built ? timeCell(b.build.built_at ?? "", relativeTime(b.build.built_at, undefined, { inline: true })) : cell("", "—"),
+          built ? cell(status.label, <State attention={status.tone === "red"} tone={status.tone}>{status.label}</State>) : cell("", "—"),
         ],
       };
     }),

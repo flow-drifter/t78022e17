@@ -1989,10 +1989,19 @@ pub fn set_pause(c: &Connection, scope: &str, until: Timestamp) -> rusqlite::Res
     Ok(())
 }
 
-/// Bundles a feed is a member of.
+/// The bundles whose builds read a feed: those it is a member of, and the block bundles whose ignore bundle it
+/// is in ([`crate::config::Model::ignore_bundle`]).
 pub fn bundles_of(c: &Connection, feed: &str) -> rusqlite::Result<Vec<String>> {
-    let mut st =
-        c.prepare_cached("SELECT bundle_id FROM bundle_feeds WHERE feed_id = ?1 ORDER BY bundle_id")?;
+    let mut st = c.prepare_cached(
+        "SELECT bundle_id FROM bundle_feeds WHERE feed_id = ?1
+         UNION
+         SELECT b.id FROM bundle_feeds f
+           JOIN bundles i ON i.id = f.bundle_id AND i.purpose = 'ignore'
+           JOIN bundles b ON b.purpose = 'block'
+            AND i.id = CASE b.ignore_set WHEN 0 THEN 'ignore-common' ELSE b.ignore_bundle END
+          WHERE f.feed_id = ?1
+         ORDER BY 1",
+    )?;
     st.query_map([feed], |r| r.get(0))?.collect()
 }
 

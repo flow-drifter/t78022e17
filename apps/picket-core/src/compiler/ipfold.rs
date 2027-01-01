@@ -348,7 +348,7 @@ pub async fn load_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
     let (spec, runs) = (ctx.spec.clone(), ctx.runs.clone());
     let (at, sorter, bad) = cx
         .db
-        .read(move |c| load_page(c, &View::new(&entries, &spec, &runs), &keys, at, limit))
+        .read(move |c| load_page(c, &View::new(&entries, &spec, &runs)?, &keys, at, limit))
         .await?;
     ctx.bad_rows += bad;
     ctx.ip_load = Some(match sorter {
@@ -453,21 +453,16 @@ fn row_of_rec(rec: &[u8]) -> Result<Row> {
     let (feed, first_seen_at) = (text()?, text()?);
     let (flags, rule) = super::source::stored_rule(&rule_type, &kind, &key, flags, &value_json)
         .ok_or_else(|| anyhow!("a staged IP rule does not parse"))?;
-    Ok(Row {
-        order: OrderKey {
-            position,
-            line_no,
-            rule_type: rule.rule_type.as_str(),
-            kind: rule.kind.as_str(),
-            key,
-            flags,
-            value_json,
-        },
-        feed,
-        rule,
-        first_seen_at,
-        entry_id,
-    })
+    let order = OrderKey {
+        position,
+        line_no,
+        rule_type: rule.rule_type.as_str(),
+        kind: rule.kind.as_str(),
+        key,
+        flags,
+        value_json,
+    };
+    Ok(Row::staged(order, feed, rule, first_seen_at, entry_id))
 }
 
 /// The staged rules not read yet, in order: at least one.
@@ -881,8 +876,8 @@ mod tests {
                     };
                     let flags = [Flags::B_EXACT, Flags::A_EXACT][(next() % 2) as usize].bits();
                     let rule = Rule::from_stored("ip", "ip_range", &key, flags, "{}").unwrap();
-                    Row {
-                        order: OrderKey {
+                    Row::staged(
+                        OrderKey {
                             position: f,
                             line_no: (next() % 1_000) as i64 - 10,
                             rule_type: rule.rule_type.as_str(),
@@ -891,22 +886,20 @@ mod tests {
                             flags,
                             value_json: "{}".into(),
                         },
-                        feed: format!("feed-{f}"),
+                        format!("feed-{f}"),
                         rule,
-                        first_seen_at: format!("2030-01-01T00:00:{:02}Z", next() % 60),
-                        entry_id: (next() >> 20) as i64 - 1_000,
-                    }
+                        format!("2030-01-01T00:00:{:02}Z", next() % 60),
+                        (next() >> 20) as i64 - 1_000,
+                    )
                 })
                 .collect();
             feed.sort_by_key(|r| {
                 let ip = r.rule.ip_range().unwrap();
                 (!ip.v4, ip.first, ip.last)
             });
-            let again = feed[feed.len() - 1].clone();
-            feed.push(Row {
-                first_seen_at: "again".into(),
-                ..again
-            });
+            let mut again = feed[feed.len() - 1].clone();
+            again.first_seen_at = "again".into();
+            feed.push(again);
             out.extend(feed);
         }
         out

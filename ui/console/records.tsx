@@ -10,8 +10,10 @@ import { isComposingKey } from "./keyboard";
 import { exampleRule, parseList, ruleValue, sourceRows, writeSource, type SourceRow } from "./feed-files";
 import type { DetailProps } from "./inventory";
 import { countLabel, feedCount, fmt, isDnsLabel, type Feed } from "./model";
+import { IgnoreRule } from "./ignore-rule";
 import { PermanentRule } from "./query";
 import { isIpAddress } from "../src/lib/ip";
+import { bundlesOf } from "../src/features/feeds/state";
 import { ruleFor, ruleReach, type RuleReach } from "../src/features/bundles/rule";
 import { splitRecord, splitRule } from "../src/features/bundles/rule-comment";
 import { relativeTime } from "./time";
@@ -151,7 +153,9 @@ function recordEffect(
   text: string,
   does: string | undefined,
   blocking: boolean,
+  ignores: boolean,
 ) {
+  if (ignores && does !== "allow") return "Ignore in block bundles";
   if (feed.format === "misp-warninglist") return "Reference only";
   if (type === "IDS") return "IDS signature";
   if (type === "Browser") return "Browser filter";
@@ -257,6 +261,7 @@ function RecordRow({
   showTypeColumn,
   blocking,
   blockingReach,
+  ignores,
   active,
   selected,
   onToggleSelect,
@@ -278,6 +283,8 @@ function RecordRow({
   showTypeColumn: boolean;
   blocking: boolean;
   blockingReach?: RuleReach;
+  /** Only ignore bundles hold the feed. */
+  ignores: boolean;
   active: boolean;
   selected: boolean;
   onToggleSelect: () => void;
@@ -289,8 +296,9 @@ function RecordRow({
   const display = escapeControl(ruleText);
   const firstSeen = rule && ctx.demo.firstSeen(rule);
   const domain = rule?.name.replace(/\.$/, "");
-  const allow = canAllowRecord(blocking, hasDraft, type, rule, domain);
-  const effect = recordEffect(feed, type, ruleText, rule?.does, blocking);
+  const allowed = canAllowRecord(blocking, hasDraft, type, rule, domain) ? domain : undefined;
+  const ignorable = feed.provider && rule?.does === "block" ? rule.text : undefined;
+  const effect = recordEffect(feed, type, ruleText, rule?.does, blocking, ignores);
   const commentPrefix = line?.marker ?? (feed.format === "adblock" ? "! " : "# ");
   const retained = feed.retainedRule === text ? feed.modes?.dns?.expire_after || "never" : undefined;
   const editButton = useRef<HTMLButtonElement>(null);
@@ -330,7 +338,12 @@ function RecordRow({
         firstSeen={firstSeen}
         effect={effect}
         retained={retained}
-        action={allow && domain && <PermanentRule action="allow" name={domain} ctx={ctx} blockingReach={blockingReach} />}
+        action={(allowed || ignorable) && (
+          <div className="line-tools">
+            {allowed && <PermanentRule action="allow" name={allowed} ctx={ctx} blockingReach={blockingReach} />}
+            {ignorable && <IgnoreRule compact ctx={ctx} feed={feed.id} rule={ignorable} />}
+          </div>
+        )}
       />
     );
   }
@@ -433,6 +446,8 @@ export function FeedRecords({ feed, ctx, children }: Readonly<{ feed: Feed; ctx:
   const blockingReach = feed.enabled !== false && feed.modes?.dns?.mode !== "drop"
     ? ruleReach("block", feed.id, ctx.data.dnsBundles, ctx.data.profiles) : undefined;
   const blocking = !!blockingReach?.profiles.length;
+  const holding = bundlesOf(feed.id, ctx.data.bundles);
+  const ignores = holding.length > 0 && holding.every((b) => b.purpose === "ignore");
   const misp = feed.format === "misp-warninglist";
   const editable = !feed.provider && (!misp || !!feed.mispType);
   const file = useMemo(() => feed.source === undefined ? undefined : sourceRows(feed.source, feed.format), [feed.source, feed.format]);
@@ -615,6 +630,7 @@ export function FeedRecords({ feed, ctx, children }: Readonly<{ feed: Feed; ctx:
                   showTypeColumn={showTypeColumn}
                   blocking={blocking}
                   blockingReach={blockingReach}
+                  ignores={ignores}
                   active={editing === i}
                   selected={selected.includes(i)}
                   onToggleSelect={() => setSelected(selected.includes(i) ? selected.filter((n) => n !== i) : [...selected, i])}

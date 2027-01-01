@@ -580,7 +580,12 @@ pub async fn check_name(
         // One state of the feeds and one of the database for every bundle and value.
         let defs = bundles.iter().filter_map(|b| model.bundles.get(*b));
         let feeds: BTreeSet<&str> = defs
-            .flat_map(|d| d.feeds.iter().map(|f| f.feed.as_str()))
+            .flat_map(|d| {
+                d.feeds
+                    .iter()
+                    .chain(model.ignore_bundle(d).into_iter().flat_map(|i| &i.feeds))
+            })
+            .map(|f| f.feed.as_str())
             .collect();
         let snapshot = entries.snapshot(feeds);
         let tx = c.unchecked_transaction()?;

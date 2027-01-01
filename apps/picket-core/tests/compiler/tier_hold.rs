@@ -33,6 +33,7 @@ fn returning_all_feeds_to_hot_still_waits_for_its_tier_change_dry_run() {
             tier: Tier::Hot,
             downloaded: false,
         }],
+        ignores: Vec::new(),
         max_shard_keys: 100_000,
         hot_max_mib: None,
         pattern_budget: picket_bundle::patterns::DEFAULT_BUDGET,

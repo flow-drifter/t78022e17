@@ -66,6 +66,8 @@ export const qk = {
   bundleRewritePrecedence: (params: object) => ["bundles", "rewrite-precedence", params] as const,
   /** Under `feeds`: any feed's run can add or remove the rule that cancels. */
   allowCancelled: (params: object) => ["feeds", "allow-cancelled", params] as const,
+  /** Under `feeds` too: any feed's run or any bundle's save can change what it says. */
+  ignorePreview: (params: object) => ["feeds", "ignore-preview", params] as const,
   downloadModules: ["modules", "download"] as const,
   plugins: ["plugins"] as const,
   lookupModules: ["modules", "lookup"] as const,

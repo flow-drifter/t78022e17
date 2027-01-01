@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use picket_rules::badfilter::{BadfilterEffect, resolve, resolve_by_feed};
 use picket_rules::exclusion::{LocalExceptions, Reach, is_local_exception};
@@ -23,7 +24,8 @@ use picket_rules::rule::RichRule;
 use picket_rules::{BundleMatcher, Kind, Rule, RuleType};
 use rusqlite::Connection;
 
-use super::spec::{Runs, Spec};
+use super::ignore::{self, Ignored, Target};
+use super::spec::{Member, Runs, Spec};
 use crate::config::model::BundlePurpose;
 use crate::entries::{self, Entries, Entry, EntrySource, FeedRun, KeyFilter, RawLine, Special};
 
@@ -51,12 +53,37 @@ pub struct Row {
     pub first_seen_at: String,
     /// The entry's id (to fetch its line for alerts).
     pub entry_id: i64,
+    #[expect(dead_code, reason = "keeps other modules from making a row")]
+    read: Read,
 }
 
+/// Only this module makes a [`Row`], from an entry that its bundle takes and doesn't ignore.
+#[derive(Clone, Copy, Debug)]
+struct Read;
+
 impl Row {
+    /// A row that a [`View`] gave, as a build's work file has it.
+    pub(super) fn staged(
+        order: OrderKey,
+        feed: String,
+        rule: Rule,
+        first_seen_at: String,
+        entry_id: i64,
+    ) -> Row {
+        Row {
+            order,
+            feed,
+            rule,
+            first_seen_at,
+            entry_id,
+            read: Read,
+        }
+    }
+
     /// `rule` as the only rule of its bundle (a one-rule matcher's row).
     pub fn alone(feed: String, rule: Rule, entry_id: i64) -> Row {
         Row {
+            read: Read,
             order: OrderKey {
                 position: 0,
                 line_no: 0,
@@ -79,9 +106,13 @@ pub struct View<'a> {
     pub spec: &'a Spec,
     pub runs: &'a Runs,
     entries: Entries,
-    members: HashMap<&'a str, (u32, Vec<RuleType>)>,
+    /// Each feed's position, the types taken, and whether its rules can be ignored.
+    members: HashMap<&'a str, (u32, Vec<RuleType>, bool)>,
     /// The feeds read and their runs, in definition order.
     pairs: Vec<FeedRun<'a>>,
+    ignored: Arc<Ignored>,
+    /// Ignored too, in a preview.
+    also: Option<Target>,
 }
 
 /// Blocks one page of [`View::cut_below`] reads.
@@ -98,18 +129,18 @@ pub struct PreviewSpecials {
 }
 
 impl<'a> View<'a> {
-    pub fn new(entries: &Entries, spec: &'a Spec, runs: &'a Runs) -> View<'a> {
+    pub fn new(entries: &Entries, spec: &'a Spec, runs: &'a Runs) -> entries::Result<View<'a>> {
         View::of(entries, spec, runs, false)
     }
 
     /// A view that also takes `browser` rules (the whole bundle in bundle order, for urlfilter's
     /// order, which counts host-level browser network rules).
-    pub fn with_browser(entries: &Entries, spec: &'a Spec, runs: &'a Runs) -> View<'a> {
+    pub fn with_browser(entries: &Entries, spec: &'a Spec, runs: &'a Runs) -> entries::Result<View<'a>> {
         View::of(entries, spec, runs, true)
     }
 
-    fn of(entries: &Entries, spec: &'a Spec, runs: &'a Runs, browser: bool) -> View<'a> {
-        let members: HashMap<&'a str, (u32, Vec<RuleType>)> = spec
+    fn of(entries: &Entries, spec: &'a Spec, runs: &'a Runs, browser: bool) -> entries::Result<View<'a>> {
+        let members: HashMap<&'a str, (u32, Vec<RuleType>, bool)> = spec
             .members
             .iter()
             .map(|m| {
@@ -117,22 +148,34 @@ impl<'a> View<'a> {
                 if browser && m.takes(RuleType::Browser) {
                     t.push(RuleType::Browser);
                 }
-                (m.feed.as_str(), (m.position, t))
+                (m.feed.as_str(), (m.position, t, m.downloaded))
             })
             .collect();
         let pairs = spec
             .members
             .iter()
-            .filter(|m| members.get(m.feed.as_str()).is_some_and(|(_, t)| !t.is_empty()))
+            .filter(|m| {
+                members
+                    .get(m.feed.as_str())
+                    .is_some_and(|(_, t, _)| !t.is_empty())
+            })
             .map(|m| (m.feed.as_str(), runs.get(&m.feed).copied().unwrap_or(0)))
             .collect();
-        View {
+        Ok(View {
+            ignored: ignore::at(entries, &spec.ignores, runs)?,
+            also: None,
             spec,
             runs,
             entries: entries.clone(),
             members,
             pairs,
-        }
+        })
+    }
+
+    /// The view if the ignore bundle had `target` too.
+    pub fn without(mut self, target: Option<Target>) -> View<'a> {
+        self.also = target;
+        self
     }
 
     /// The feeds read and their runs, in definition order.
@@ -146,6 +189,13 @@ impl<'a> View<'a> {
         for (feed, run) in self.feeds() {
             let content = self.entries.content_of(feed, run)?;
             out.push_str(&format!(" {content:?}:{:?}", self.members.get(feed)));
+        }
+        for feed in &self.spec.ignores {
+            let content = self.entries.content_of(feed, self.run_of(feed))?;
+            out.push_str(&format!(" less {content:?}"));
+        }
+        if let Some(target) = &self.also {
+            out.push_str(&format!(" and {target:?}"));
         }
         Ok(out)
     }
@@ -162,7 +212,7 @@ impl<'a> View<'a> {
             .map(|(feed, _)| {
                 self.members
                     .get(feed)
-                    .is_some_and(|(_, types)| types.contains(&RuleType::Dns))
+                    .is_some_and(|(_, types, _)| types.contains(&RuleType::Dns))
             })
             .collect()
     }
@@ -174,7 +224,7 @@ impl<'a> View<'a> {
             .map(|(feed, _)| {
                 self.members
                     .get(feed)
-                    .is_some_and(|(_, types)| types.contains(&RuleType::Ip))
+                    .is_some_and(|(_, types, _)| types.contains(&RuleType::Ip))
             })
             .collect()
     }
@@ -190,6 +240,38 @@ impl<'a> View<'a> {
         self.row(e, bad)
     }
 
+    /// True when the bundle leaves `rule` of `feed` out as ignored.
+    pub fn ignores(&self, feed: &str, rule: &Rule) -> bool {
+        self.members.get(feed).is_some_and(|(.., imported)| *imported) && self.has_ignored(rule)
+    }
+
+    fn has_ignored(&self, rule: &Rule) -> bool {
+        self.ignored.has(rule) || self.also.is_some() && Target::of(rule) == self.also
+    }
+
+    /// The `dns` and `ip` rules that an entry for `target` takes, whether or not the ignore bundle has one, with
+    /// their members.
+    pub fn taken_by(&self, c: &Connection, target: &Target) -> entries::Result<Vec<(&'a Member, Entry)>> {
+        let imported = |f: &str| self.members.get(f).is_some_and(|(.., imported)| *imported);
+        let feeds: Vec<FeedRun<'a>> = self.pairs.iter().copied().filter(|(f, _)| imported(f)).collect();
+        let mut out = Vec::new();
+        let mut take = |i: usize, e: Entry| {
+            let member = feeds.get(i).and_then(|(feed, _)| self.spec.member(feed));
+            if let Some(m) = member.filter(|m| self.spec.compiled_types(m).contains(&e.rule_type))
+                && e.rule().and_then(|r| Target::of(&r)).as_ref() == Some(target)
+            {
+                out.push((m, e));
+            }
+            ControlFlow::Continue(())
+        };
+        let src = self.entries.open(c);
+        match target {
+            Target::Name(key) | Target::Below(key) => src.at_key(&feeds, key, false, &mut take)?,
+            Target::Range(r) => src.ip_at(&feeds, &first_bytes(r), false, &mut take)?,
+        }
+        Ok(out)
+    }
+
     /// The entry store the view reads.
     pub fn entries(&self) -> &Entries {
         &self.entries
@@ -202,7 +284,7 @@ impl<'a> View<'a> {
     /// An entry (live at its feed's run) as a row, when the view takes its feed and type and it
     /// makes a rule.
     fn row(&self, e: Entry, bad: &mut u64) -> Option<Row> {
-        let (position, types) = self.members.get(e.feed.as_str())?;
+        let (position, types, imported) = self.members.get(e.feed.as_str())?;
         if !types.contains(&e.rule_type) {
             return None;
         }
@@ -210,7 +292,11 @@ impl<'a> View<'a> {
             *bad += 1;
             return None;
         };
+        if *imported && self.has_ignored(&rule) {
+            return None;
+        }
         Some(Row {
+            read: Read,
             order: OrderKey {
                 position: *position,
                 line_no: e.line_no.unwrap_or(0),
@@ -842,7 +928,7 @@ impl<'a> View<'a> {
             if !self
                 .members
                 .get(feed.0)
-                .is_some_and(|(_, types)| types.contains(&RuleType::Dns))
+                .is_some_and(|(_, types, _)| types.contains(&RuleType::Dns))
             {
                 continue;
             }
@@ -985,6 +1071,12 @@ impl<'a> View<'a> {
             .open(c)
             .raw_of((&row.feed, self.run_of(&row.feed)), row.entry_id)
     }
+}
+
+/// The first address of `r` as an entry keeps it ([`Entry::ip`]).
+fn first_bytes(r: &picket_rules::ip::IpRange) -> [u8; 16] {
+    let mapped = if r.v4 { 0xffff_0000_0000 } else { 0 };
+    (r.first | mapped).to_be_bytes()
 }
 
 /// Each member feed's exceptions, for a bundle whose feeds keep them to themselves.

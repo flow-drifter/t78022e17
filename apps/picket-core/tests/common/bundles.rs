@@ -511,7 +511,7 @@ pub async fn reference_rows(c: &Core, bundle: &str) -> (Spec, Vec<Row>) {
         .db
         .read(move |db| {
             let snapshot = spec::snapshot(&entries, &spec);
-            let view = View::new(&entries, &spec, &snapshot.runs);
+            let view = View::new(&entries, &spec, &snapshot.runs)?;
             let out = rows_in_order(&view, db)?;
             drop(view);
             Ok::<_, anyhow::Error>((spec, out))

@@ -406,7 +406,7 @@ pub async fn patterns_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         let (rows, places, digest, bad) = cx
             .db
             .read(move |c| {
-                let view = View::new(&entries, &spec, &runs);
+                let view = View::new(&entries, &spec, &runs)?;
                 let mut bad = 0u64;
                 let rows = view
                     .patterns(c, view.pattern_cap(), &mut bad)?
@@ -473,7 +473,7 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
         .db
         .read(move |c| {
             let r = (|| -> Result<_> {
-                let view = View::new(&entries, &spec, &runs);
+                let view = View::new(&entries, &spec, &runs)?;
                 let mut bad = 0u64;
                 let budget = spec.pattern_budget;
                 // More numeric keys than the cap: every class counts (over-approximating only
@@ -561,7 +561,7 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
         let found = cx
             .db
             .read(move |c| {
-                let view = View::new(&entries, &spec, &runs);
+                let view = View::new(&entries, &spec, &runs)?;
                 super::major::check(&view, c, &compiler, local.as_deref())
             })
             .await?;
@@ -2429,6 +2429,9 @@ async fn finish(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
     let patterns_id = a.patterns_blob.clone().unwrap_or_default();
     let (rich_id, _) = a.rich_blob.clone().ok_or_else(|| anyhow!("no rich.json"))?;
     let pats = ctx.patterns.clone().unwrap_or_default();
+    // Two versions can hold the same and differ in which feed's rule was left out. With nothing ignored the head
+    // is what it would be without an ignore bundle.
+    let ignores = !super::ignore::at(&cx.entries, &ctx.spec.ignores, &ctx.runs)?.is_empty();
     // The head.
     let hot = a.hot.clone().ok_or_else(|| anyhow!("no hot part"))?;
     let cold = a.cold.clone();
@@ -2470,6 +2473,7 @@ async fn finish(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
         feed_runs: ctx
             .runs
             .iter()
+            .filter(|(f, _)| ignores || ctx.spec.member(f).is_some())
             .map(|(f, r)| (f.clone(), u64::try_from(*r).unwrap_or(0)))
             .collect(),
         issued_at: now.clone(),

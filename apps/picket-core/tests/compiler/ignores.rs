@@ -1,0 +1,743 @@
+//! Ignored rules (`docs/decisions/0460-ignored-rules.md`): a block bundle is built as if the lists of its
+//! providers didn't have them, and everything that explains it says the same.
+
+use std::collections::BTreeSet;
+
+use crate::common;
+use common::Core;
+use common::bundles::*;
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+
+use super::builds::{build_tiered, canonical_bundle_state};
+
+/// What bundle `id`'s newest head and the reference matcher decide, which must agree.
+async fn decides(c: &Core, id: &str, head: &str, q: &Q) -> String {
+    let (bundle, pages, _) = load(c, head);
+    let got = decide(&bundle, &pages, q);
+    assert_eq!(got, decide_ref(&reference(c, id).await, q), "{id}: {q:?}");
+    got
+}
+
+async fn mode(c: &Core, id: &str) -> String {
+    let (_, st) = get(c, &format!("/bundles/{id}/status")).await;
+    st["stats"]["mode"].as_str().unwrap_or_default().to_string()
+}
+
+async fn block_bundle(c: &Core, id: &str, feeds: Value, extra: Value) {
+    let mut def = json!({"id": id, "name": id, "feeds": feeds});
+    def.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    put_entity(c, "bundles", id, def).await;
+}
+
+/// The table of #3070, each way a list can write the name, and what an entry leaves alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_takes_the_rules_for_exactly_its_name() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    manual_feed(&c, "own", json!({})).await;
+    lists.set(&c, "ads", "||start.example^\n").await;
+    lists
+        .set_as(&c, "hosts", "0.0.0.0 start.example\n", json!({"format": "hosts"}))
+        .await;
+    lists
+        .set_as(&c, "plain", "start.example\n", json!({"format": "plain"}))
+        .await;
+    let feeds = json!([{"feed": "ads"}, {"feed": "hosts"}, {"feed": "plain"}, {"feed": "own"}]);
+    block_bundle(&c, "bb", feeds, json!({})).await;
+    let (site, sub) = ("site.example", "sub.site.example");
+    // The lists, the ignored entries, and whether the name and one below it are blocked.
+    for (ads, hosts, plain, own, ignored, want) in [
+        ("||site.example^", "", "", "", "", [true, true]),
+        ("||site.example^", "", "", "", "site.example", [false, false]),
+        ("||site.example^", "", "", "", "||site.example^", [false, false]),
+        (
+            "||site.example^\n||sub.site.example^",
+            "",
+            "",
+            "",
+            "site.example",
+            [false, true],
+        ),
+        ("||sub.site.example^", "", "", "", "site.example", [false, true]),
+        ("||site.example^", "", "", "", "sub.site.example", [true, true]),
+        ("||example^", "", "", "", "site.example", [true, true]),
+        // Every way to write it, in every list.
+        (
+            "||site.example^",
+            "0.0.0.0 site.example",
+            "site.example",
+            "",
+            "site.example",
+            [false, false],
+        ),
+        (
+            "||site.example^$important",
+            "",
+            "",
+            "",
+            "site.example",
+            [false, false],
+        ),
+        ("|site.example^", "", "", "", "site.example", [false, false]),
+        (
+            "||site.example^$dnstype=A",
+            "",
+            "",
+            "",
+            "site.example",
+            [false, false],
+        ),
+        ("*.site.example^", "", "", "", "site.example", [false, true]),
+        ("*.site.example^", "", "", "", "*.site.example^", [false, false]),
+        // Own rules, wildcards and regexes aren't taken.
+        (
+            "||site.example^",
+            "",
+            "",
+            "||site.example^",
+            "site.example",
+            [true, true],
+        ),
+        ("||si*e.example^", "", "", "", "site.example", [true, true]),
+        ("/^site\\.example$/", "", "", "", "site.example", [true, false]),
+        // An entry with a condition takes nothing, nor does an exception.
+        (
+            "||site.example^",
+            "",
+            "",
+            "",
+            "||site.example^$dnstype=A",
+            [true, true],
+        ),
+        ("||site.example^", "", "", "", "@@||site.example^", [true, true]),
+    ] {
+        let what = format!("{ads:?} {hosts:?} {plain:?} {own:?}, ignored {ignored:?}");
+        let rest = "||other.example^\n";
+        lists.set(&c, "ads", &format!("{rest}{ads}\n")).await;
+        lists
+            .set(&c, "hosts", &format!("0.0.0.0 h.other.example\n{hosts}\n"))
+            .await;
+        lists
+            .set(&c, "plain", &format!("p.other.example\n{plain}\n"))
+            .await;
+        save(&c, "own", &format!("{own}\n")).await;
+        save(&c, "manual-ignore", &format!("{ignored}\n")).await;
+        let head = build(&c, "bb").await.unwrap();
+        for (name, want) in [(site, want[0]), (sub, want[1]), ("other.example", true)] {
+            let want = if want { "block" } else { "none" };
+            assert_eq!(
+                decides(&c, "bb", &head, &Q::name(name)).await,
+                want,
+                "{name}: {what}"
+            );
+        }
+    }
+}
+
+/// An address and a range, however they are written, and no other range that holds them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_takes_exactly_its_address_or_range() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let text = "||192.0.2.1^\n192.0.2.9\n198.51.100.0/24\n203.0.113.0/25\n2001:db8:1::/48\n2001:db8::7\n";
+    lists.set(&c, "ips", text).await;
+    block_bundle(&c, "bb", json!([{"feed": "ips"}]), json!({})).await;
+    build(&c, "bb").await.unwrap();
+    let all = [
+        "192.0.2.1",
+        "192.0.2.9",
+        "198.51.100.5",
+        "203.0.113.5",
+        "2001:db8:1::1",
+        "2001:db8::7",
+    ];
+    for (ignored, open) in [
+        ("192.0.2.1", vec!["192.0.2.1"]),
+        ("||192.0.2.9^", vec!["192.0.2.9"]),
+        (
+            "198.51.100.0/24\n2001:db8:1::/48",
+            vec!["198.51.100.5", "2001:db8:1::1"],
+        ),
+        ("198.51.100.5\n203.0.113.0/24\n2001:db8::/32", vec![]),
+        ("2001:db8:0::7", vec!["2001:db8::7"]),
+        ("", vec![]),
+    ] {
+        save(&c, "manual-ignore", &format!("{ignored}\n")).await;
+        let head = build(&c, "bb").await.unwrap();
+        assert_eq!(mode(&c, "bb").await, "incremental");
+        for ip in all {
+            let want = if open.contains(&ip) { "none" } else { "block" };
+            assert_eq!(
+                decides(&c, "bb", &head, &Q::ip(ip)).await,
+                want,
+                "{ip}, ignored {ignored:?}"
+            );
+        }
+        // The name that looks like the address.
+        let want = if open.contains(&"192.0.2.1") {
+            "none"
+        } else {
+            "block"
+        };
+        assert_eq!(
+            decides(&c, "bb", &head, &Q::name("192.0.2.1")).await,
+            want,
+            "{ignored:?}"
+        );
+    }
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from(self.0 % n as u64).unwrap()
+    }
+
+    fn some<'a>(&mut self, of: &[&'a str], one_in: usize) -> Vec<&'a str> {
+        let mut out = of.to_vec();
+        out.retain(|_| self.below(one_in) == 0);
+        out
+    }
+}
+
+/// Random edits of two lists, of own rules and of the entries: a build that goes on from the last one holds what
+/// one from scratch does, and both what the same lists give without the lines that are ignored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn builds_are_as_if_the_lists_lacked_the_rules() {
+    as_if_the_lists_lacked_the_rules(["hot", "hot"]).await;
+}
+
+/// The same with names that are in the cold part.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn builds_with_a_cold_part_are_as_if_the_lists_lacked_the_rules() {
+    as_if_the_lists_lacked_the_rules(["hot", "cold"]).await;
+}
+
+async fn as_if_the_lists_lacked_the_rules(tiers: [&str; 2]) {
+    const NAMES: &[&str] = &[
+        "a.example",
+        "b.a.example",
+        "c.b.a.example",
+        "d.a.example",
+        "e.example",
+        "f.e.example",
+        "example",
+        "x.y.test",
+        "y.test",
+        "192.0.2.1",
+        "192.0.2.0/28",
+        "198.51.100.7",
+    ];
+    {
+        let lists = Lists::start().await;
+        let c = lists.core().await;
+        manual_feed(&c, "own", json!({})).await;
+        for f in ["la", "lb", "wa", "wb"] {
+            lists.set(&c, f, "||start.test^\n").await;
+        }
+        let members = |a: &str, b: &str| json!([{"feed": a, "tier": tiers[0]}, {"feed": b, "tier": tiers[1]}, {"feed": "own"}]);
+        for id in ["inc", "fresh"] {
+            block_bundle(&c, id, members("la", "lb"), json!({})).await;
+        }
+        // The lists without the ignored lines, and nothing ignored.
+        block_bundle(
+            &c,
+            "want",
+            members("wa", "wb"),
+            json!({"ignore": {"bundle": null}}),
+        )
+        .await;
+        let mut random = Random(0x5eed + tiers[1].len() as u64);
+        let mut modes = BTreeSet::new();
+        for round in 0..8 {
+            let _quiet = c.state.feeds.dirty().suppress_dispatch();
+            let ignored = random.some(NAMES, 3);
+            save(&c, "manual-ignore", &(ignored.join("\n") + "\n")).await;
+            let own = random.some(NAMES, 6);
+            save(&c, "own", &(own.join("\n") + "\n")).await;
+            for (list, without) in [("la", "wa"), ("lb", "wb")] {
+                let mut lines = vec![("keep.test".to_string(), "||keep.test^".to_string())];
+                for name in random.some(NAMES, 2) {
+                    let line = match (name.parse::<std::net::IpAddr>(), random.below(3)) {
+                        _ if name.contains('/') => name.to_string(),
+                        (Ok(_), 0) => name.to_string(),
+                        (Ok(_), _) => format!("||{name}^"),
+                        (_, 0) => name.to_string(),
+                        (_, 1) => format!("||{name}^$important"),
+                        _ => format!("||{name}^"),
+                    };
+                    lines.push((name.to_string(), line));
+                }
+                let text = |keep: &dyn Fn(&str) -> bool| {
+                    let kept = lines.iter().filter(|(name, _)| keep(name));
+                    kept.map(|(_, line)| format!("{line}\n")).collect::<String>()
+                };
+                lists.set(&c, list, &text(&|_| true)).await;
+                lists
+                    .set(&c, without, &text(&|name| !ignored.contains(&name)))
+                    .await;
+            }
+            common::idle(&c).await;
+            for id in ["inc", "fresh", "want"] {
+                c.state.feeds.dirty().take(id);
+                if round == 0 {
+                    build_tiered(&c, id).await;
+                }
+            }
+            let what = format!("{tiers:?}, round {round}: ignored {ignored:?}, own {own:?}");
+            let inc = build(&c, "inc").await.unwrap();
+            modes.insert(mode(&c, "inc").await);
+            retire(&c, "fresh").await;
+            let fresh = build(&c, "fresh").await.unwrap();
+            let want = build(&c, "want").await.unwrap();
+            assert_eq!(
+                canonical_bundle_state(&c, "inc", &inc),
+                canonical_bundle_state(&c, "fresh", &fresh),
+                "{what}"
+            );
+            let (bundle, pages, _) = load(&c, &want);
+            for name in NAMES.iter().filter(|n| !n.contains('/')) {
+                let q = match name.parse::<std::net::IpAddr>() {
+                    Ok(_) => Q::ip(name),
+                    Err(_) => Q::name(name),
+                };
+                let below = Q::name(&format!("z.{name}"));
+                for q in [q, below] {
+                    let want = decide(&bundle, &pages, &q);
+                    assert_eq!(decides(&c, "inc", &inc, &q).await, want, "{q:?}: {what}");
+                }
+            }
+        }
+        assert_eq!(modes, BTreeSet::from(["incremental".to_string()]), "{tiers:?}");
+    }
+}
+
+/// A block bundle follows Picket's default, names another ignore bundle, or none; each change is an incremental
+/// build, and what it is built from is what its feeds had then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_setting_chooses_the_entries() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    lists
+        .set(&c, "ads", "||one.example^\n||two.example^\n||a.two.example^\n")
+        .await;
+    manual_feed(&c, "mine", json!({})).await;
+    save(&c, "mine", "two.example\n").await;
+    save(&c, "manual-ignore", "one.example\n").await;
+    let other = json!({"id": "other", "name": "other", "purpose": "ignore", "feeds": [{"feed": "mine"}]});
+    put_entity(&c, "bundles", "other", other).await;
+    let feeds = || json!([{"feed": "ads"}]);
+    block_bundle(&c, "bb", feeds(), json!({})).await;
+    let mut heads = Vec::new();
+    for (i, (ignore, want)) in [
+        (None, ["none", "block", "block"]),
+        (Some(json!({"bundle": "other"})), ["block", "none", "block"]),
+        (Some(json!({"bundle": null})), ["block", "block", "block"]),
+        (
+            Some(json!({"bundle": "ignore-common"})),
+            ["none", "block", "block"],
+        ),
+        (None, ["none", "block", "block"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let extra = ignore.clone().map_or(json!({}), |i| json!({"ignore": i}));
+        block_bundle(&c, "bb", feeds(), extra).await;
+        let (_, def) = get(&c, "/bundles/bb").await;
+        assert_eq!(def.get("ignore").cloned(), ignore, "{def}");
+        let head = build(&c, "bb").await.unwrap();
+        if i > 0 {
+            assert_eq!(mode(&c, "bb").await, "incremental", "{ignore:?}");
+        }
+        for (name, want) in ["one.example", "two.example", "a.two.example"]
+            .into_iter()
+            .zip(want)
+        {
+            assert_eq!(
+                decides(&c, "bb", &head, &Q::name(name)).await,
+                want,
+                "{name}: {ignore:?}"
+            );
+        }
+        heads.push((head, want));
+    }
+    // An earlier version is explained with the entries it had.
+    for (head, want) in &heads {
+        for (name, want) in ["one.example", "two.example"].into_iter().zip(want) {
+            let (st, v) = get(&c, &format!("/bundles/bb/explain?name={name}&head={head}")).await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            assert_eq!(v["outcome"], *want, "{name} at {head}: {v}");
+        }
+    }
+}
+
+async fn refused(c: &Core, id: &str, def: Value) -> Vec<String> {
+    let r = ui(c, Method::PUT, &format!("/bundles/{id}"))
+        .json(&def)
+        .send()
+        .await
+        .unwrap();
+    let (st, v): (_, Value) = (r.status(), r.json().await.unwrap());
+    assert!(st.is_client_error(), "{v}");
+    let issues = v["error"]["issues"].as_array().unwrap_or_else(|| panic!("{v}"));
+    issues
+        .iter()
+        .map(|i| i["code"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// While nothing is ignored a bundle is the same, byte for byte, as one without an ignore bundle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_ignore_bundle_changes_nothing() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    lists
+        .set(
+            &c,
+            "ads",
+            "||one.example^\n||two.example^$dnstype=A\n/ads[0-9]/\n192.0.2.0/24\n",
+        )
+        .await;
+    block_bundle(
+        &c,
+        "bb",
+        json!([{"feed": "ads"}]),
+        json!({"ignore": {"bundle": null}}),
+    )
+    .await;
+    let without = build(&c, "bb").await.unwrap();
+    block_bundle(&c, "bb", json!([{"feed": "ads"}]), json!({})).await;
+    for text in [
+        "! only a comment\n",
+        "@@||one.example^\n",
+        "||one.example^$dnstype=A\n",
+    ] {
+        save(&c, "manual-ignore", text).await;
+        assert_eq!(build(&c, "bb").await.unwrap(), without, "{text:?}");
+    }
+    save(&c, "manual-ignore", "one.example\n").await;
+    let head = build(&c, "bb").await.unwrap();
+    assert_ne!(head, without);
+    let (.., head) = load(&c, &head);
+    assert!(head.feed_runs.contains_key("manual-ignore"));
+}
+
+/// What an ignore bundle can hold, and who can use one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_save_refuses() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    lists.set(&c, "ads", "||one.example^\n").await;
+    block_bundle(&c, "bb", json!([{"feed": "ads"}]), json!({})).await;
+    let ignores = |feed: &str| json!({"id": "ignore-common", "name": "x", "purpose": "ignore", "feeds": [{"feed": feed}]});
+    // A list from a provider could let names through.
+    assert_eq!(
+        refused(&c, "ignore-common", ignores("ads")).await,
+        ["ignore_not_manual"]
+    );
+    // What blocks or allows somewhere isn't an entry too.
+    manual_feed(&c, "own", json!({})).await;
+    block_bundle(&c, "mine", json!([{"feed": "own"}]), json!({})).await;
+    assert_eq!(
+        refused(&c, "ignore-common", ignores("own")).await,
+        ["ignore_shared"]
+    );
+    let mut typed = ignores("manual-ignore");
+    typed["feeds"][0]["rule_types"] = json!(["ip"]);
+    assert_eq!(refused(&c, "ignore-common", typed).await, ["ignore_rule_types"]);
+    let with =
+        |ignore: Value| json!({"id": "bb", "name": "bb", "feeds": [{"feed": "ads"}], "ignore": ignore});
+    assert_eq!(
+        refused(&c, "bb", with(json!({"bundle": "nowhere"}))).await,
+        ["unknown_bundle"]
+    );
+    assert_eq!(
+        refused(&c, "bb", with(json!({"bundle": "warn-common"}))).await,
+        ["wrong_action"]
+    );
+    let mut reference = with(json!({"bundle": null}));
+    (reference["id"], reference["purpose"]) = (json!("warn-common"), json!("reference"));
+    assert_eq!(refused(&c, "warn-common", reference).await, ["ignore_not_block"]);
+    for (field, code) in [
+        ("allow", "wrong_action"),
+        ("block", "wrong_action"),
+        ("trial_bundles", "trial_not_block"),
+    ] {
+        let (_, mut p) = get(&c, "/profiles/default").await;
+        p[field] = json!(["ignore-common"]);
+        let r = ui(&c, Method::PUT, "/profiles/default")
+            .json(&p)
+            .send()
+            .await
+            .unwrap();
+        let v: Value = r.json().await.unwrap();
+        assert!(v.to_string().contains(code), "{field}: {v}");
+    }
+    // One in use stays; the page that lists its uses names the bundle.
+    let other = json!({"id": "other", "name": "other", "purpose": "ignore", "feeds": []});
+    put_entity(&c, "bundles", "other", other).await;
+    put_entity(&c, "bundles", "bb", with(json!({"bundle": "other"}))).await;
+    let r = ui(&c, Method::DELETE, "/bundles/other").send().await.unwrap();
+    assert!(r.status().is_client_error());
+    let v: Value = r.json().await.unwrap();
+    assert!(v.to_string().contains("bb"), "{v}");
+}
+
+/// A broad block that is ignored isn't in force: its alert goes, and comes back with the rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn alerts_follow_what_is_ignored() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    lists.set(&c, "ads", "||com^\n||co.uk^\n").await;
+    block_bundle(&c, "bb", json!([{"feed": "ads"}]), json!({})).await;
+    for (ignored, open) in [("", true), ("com\nco.uk", false), ("", true)] {
+        save(&c, "manual-ignore", &format!("{ignored}\n")).await;
+        build(&c, "bb").await.unwrap();
+        for kind in ["broad_block", "bundle_guardrail"] {
+            let alerts = open_alerts(&c, kind, "bb").await;
+            assert_eq!(
+                !alerts.is_empty(),
+                open,
+                "{kind}, ignored {ignored:?}: {alerts:?}"
+            );
+        }
+    }
+}
+
+/// Saving a bundle without its ignores asks about the broad blocks that come back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn broad_blocks_that_come_back_are_reviewed() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    lists.set(&c, "ads", "||com^\n||site.example^\n").await;
+    block_bundle(&c, "bb", json!([{"feed": "ads"}]), json!({})).await;
+    for (ignored, status) in [
+        ("site.example\n", StatusCode::OK),
+        ("com\n", StatusCode::CONFLICT),
+    ] {
+        save(&c, "manual-ignore", ignored).await;
+        block_bundle(&c, "bb", json!([{"feed": "ads"}]), json!({})).await;
+        let none = json!({"id": "bb", "name": "bb", "feeds": [{"feed": "ads"}], "ignore": {"bundle": null}});
+        let r = ui(&c, Method::PUT, "/bundles/bb?review_broad=true")
+            .json(&none)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), status, "{ignored}");
+        if status == StatusCode::CONFLICT {
+            let v: Value = r.json().await.unwrap();
+            assert!(v.to_string().contains("||com^"), "{v}");
+        }
+    }
+}
+
+/// The browser lists lack the rule too, and have what DNS no longer covers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_browser_lists_lack_an_ignored_rule() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let replace = json!({"mode": "replace"});
+    let modes = json!({"modes": {"dns": replace, "ip": replace, "browser": replace}});
+    let rules = [
+        "||site.example^$third-party",
+        "||site.example^$document",
+        "||site.example/ads.js",
+        "||sub.site.example^$script",
+        "@@||site.example^$image",
+        "site.example##.ad",
+        "||other.example^$third-party",
+    ];
+    lists
+        .set_as(
+            &c,
+            "ads",
+            &format!("||site.example^\n{}\n", rules.join("\n")),
+            modes,
+        )
+        .await;
+    block_bundle(&c, "bb", json!([{"feed": "ads"}]), json!({})).await;
+    let (_, mut p) = get(&c, "/profiles/default").await;
+    (p["allow"], p["block"]) = (json!([]), json!(["bb"]));
+    put_entity(&c, "profiles", "default", p).await;
+    let served = async |path: &str| {
+        let r = common::client()
+            .get(format!("{}{path}", c.downloads("http")))
+            .send()
+            .await
+            .unwrap();
+        r.text().await.unwrap()
+    };
+    for ignored in [false, true, false] {
+        save(&c, "manual-ignore", if ignored { "site.example\n" } else { "\n" }).await;
+        build(&c, "bb").await.unwrap();
+        picket_core::lists::build_bundle_list(&c.state, "bb")
+            .await
+            .unwrap();
+        picket_core::lists::build_profile_lists(&c.state, "default")
+            .await
+            .unwrap();
+        let taken = &rules[..2];
+        for path in [
+            "/lists/bb.txt",
+            "/lists/profiles/default-all.txt",
+            "/lists/profiles/default.txt",
+        ] {
+            let list = served(path).await;
+            let has = |rule: &str| list.lines().any(|l| l == rule);
+            let pruned = path.ends_with("default.txt");
+            for rule in taken {
+                assert_eq!(
+                    has(rule),
+                    !ignored && !pruned,
+                    "{rule} in {path}, {ignored}: {list}"
+                );
+            }
+            // DNS blocks the site while its rule counts, and the list leaves this one out.
+            assert_eq!(has(rules[2]), ignored || !pruned, "{path}, {ignored}: {list}");
+            assert!(has(rules[6]), "{path}: {list}");
+        }
+    }
+}
+
+/// More entries than a build takes, over all the bundle's feeds: the last version stays, and the alert says what
+/// to do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn too_many_entries_keep_the_last_version() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    lists.set(&c, "ads", "||site.example^\n").await;
+    manual_feed(&c, "more", json!({})).await;
+    let feeds = json!([{"feed": "manual-ignore"}, {"feed": "more"}]);
+    let ignores = json!({"id": "ignore-common", "name": "Ignores", "purpose": "ignore", "feeds": feeds});
+    put_entity(&c, "bundles", "ignore-common", ignores).await;
+    block_bundle(&c, "bb", json!([{"feed": "ads"}]), json!({})).await;
+    let first = build(&c, "bb").await.unwrap();
+    let half = picket_core::compiler::ignore::MAX_IGNORED / 2 + 1;
+    let names = |p: &str| (0..half).map(|i| format!("{p}{i}.example\n")).collect::<String>();
+    save(&c, "manual-ignore", &format!("site.example\n{}", names("a"))).await;
+    save(&c, "more", &names("b")).await;
+    wait("the refused build", || async {
+        let (_, st) = get(&c, "/bundles/bb/status").await;
+        st["status"] == "failed"
+    })
+    .await;
+    let (_, st) = get(&c, "/bundles/bb/status").await;
+    assert_eq!(
+        (&st["status"], &st["head"]),
+        (&json!("failed"), &json!(first)),
+        "{st}"
+    );
+    let alerts = open_alerts(&c, "bundle_build_failed", "bb").await;
+    assert!(
+        serde_json::to_string(&alerts).unwrap().contains("take some out"),
+        "{alerts:?}"
+    );
+    save(&c, "more", "\n").await;
+    let head = build(&c, "bb").await.unwrap();
+    assert_eq!(decides(&c, "bb", &head, &Q::name("site.example")).await, "none");
+}
+
+/// What the console shows before an entry is saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_preview_says_what_an_entry_does() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    manual_feed(&c, "own", json!({})).await;
+    save(&c, "own", "||mine.example^\n").await;
+    lists.set(&c, "ads", "||site.example^\n||mine.example^\n||si*e.test^\n@@||ok.example^\n||192.0.2.1^\n||example.net^\n||www.example.net^\n").await;
+    lists
+        .set_as(
+            &c,
+            "hosts",
+            "0.0.0.0 first.example site.example\n",
+            json!({"format": "hosts"}),
+        )
+        .await;
+    let feeds = json!([{"feed": "ads"}, {"feed": "hosts"}, {"feed": "own"}]);
+    block_bundle(&c, "bb", feeds.clone(), json!({})).await;
+    block_bundle(&c, "strict", feeds, json!({"ignore": {"bundle": null}})).await;
+    let ask = async |feed: &str, rule: &str, more: &str| {
+        let q = form_urlencoded(&[("feed", feed), ("rule", rule)]);
+        let (st, v) = get(&c, &format!("/ignore-preview?{q}{more}")).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        v
+    };
+    let v = ask("ads", "||site.example^", "&bundle=bb&name=www.site.example").await;
+    let want = json!({"target": "site.example", "entry": "site.example", "subdomains": true, "save_to": "manual-ignore",
+        "exists": false, "reason": null, "bundles": 2, "rules": 2, "feeds": 2, "more": false, "blocked_by": null});
+    // `block-common` uses the same entries.
+    assert_eq!(v, want);
+    // The name of a hosts line that was asked for.
+    let v = ask(
+        "hosts",
+        "0.0.0.0 first.example site.example",
+        "&bundle=bb&name=site.example",
+    )
+    .await;
+    assert_eq!(
+        (&v["target"], &v["rules"]),
+        (&json!("site.example"), &json!(2)),
+        "{v}"
+    );
+    let v = ask("ads", "||192.0.2.1^", "").await;
+    assert_eq!(
+        (&v["entry"], &v["rules"]),
+        (&json!("192.0.2.1"), &json!(1)),
+        "{v}"
+    );
+    // Still blocked: by an own rule, and by a rule above.
+    let v = ask("ads", "||mine.example^", "&bundle=bb").await;
+    assert_eq!(
+        v["blocked_by"],
+        json!({"bundle": "bb", "feed": "own", "rule": "||mine.example^", "line": 1})
+    );
+    let v = ask("ads", "||www.example.net^", "&bundle=bb").await;
+    assert_eq!(v["blocked_by"]["rule"], "||example.net^", "{v}");
+    for (feed, rule, more, reason) in [
+        ("own", "||mine.example^", "", "manual_rule"),
+        ("ads", "||si*e.test^", "", "pattern"),
+        ("ads", "@@||ok.example^", "", "not_a_block"),
+        ("ads", "||site.example^", "&bundle=strict", "no_ignore_bundle"),
+    ] {
+        let v = ask(feed, rule, more).await;
+        assert_eq!(
+            (&v["reason"], &v["entry"]),
+            (&json!(reason), &Value::Null),
+            "{rule}: {v}"
+        );
+    }
+    // For who asked, and what for.
+    save(
+        &c,
+        "own",
+        "||site.example^$dnstype=AAAA\n||example.net^$client=192.0.2.20\n",
+    )
+    .await;
+    for (rule, more, blocked) in [
+        ("||site.example^", "&bundle=bb", false),
+        ("||site.example^", "&bundle=bb&qtype=AAAA", true),
+        ("||example.net^", "&bundle=bb", false),
+        ("||example.net^", "&bundle=bb&source_addr=192.0.2.20", true),
+    ] {
+        let v = ask("ads", rule, more).await;
+        assert_eq!(!v["blocked_by"].is_null(), blocked, "{rule} {more}: {v}");
+    }
+    save(&c, "manual-ignore", "site.example  # why\n").await;
+    assert_eq!(ask("ads", "||site.example^", "").await["exists"], true);
+}
+
+fn form_urlencoded(pairs: &[(&str, &str)]) -> String {
+    reqwest::Url::parse_with_params("http://x/", pairs)
+        .unwrap()
+        .query()
+        .unwrap()
+        .to_string()
+}

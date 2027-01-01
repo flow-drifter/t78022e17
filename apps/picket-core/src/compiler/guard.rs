@@ -150,7 +150,7 @@ impl Identity {
     }
 
     /// The rule itself.
-    fn rule(&self) -> Option<Rule> {
+    pub(crate) fn rule(&self) -> Option<Rule> {
         Rule::from_stored(
             &self.rule_type,
             &self.kind,
@@ -520,7 +520,7 @@ pub(super) fn exempted(local: Option<&LocalByFeed>, feed: &str, rule: &Rule) -> 
 }
 
 /// The rules the bundle doesn't apply: those `$badfilter` removes for every query, resolved once
-/// per key as they are asked for, and the blocks their feed's exceptions cancel whole.
+/// per key as they are asked for, the blocks their feed's exceptions cancel whole, and the ignored ones.
 struct Cancelled<'v, 'a> {
     view: &'v View<'a>,
     /// [`super::compile::BundleWide::local`].
@@ -539,6 +539,9 @@ impl<'v, 'a> Cancelled<'v, 'a> {
     }
 
     fn has(&mut self, c: &rusqlite::Connection, ident: &Identity) -> Result<bool> {
+        if ident.rule().is_some_and(|r| self.view.ignores(&ident.feed, &r)) {
+            return Ok(true);
+        }
         if self.local.is_some_and(|l| l.get(&ident.feed).is_some())
             && ident
                 .rule()
@@ -984,7 +987,7 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         let (read, cut_feeds) = cx
             .db
             .read(move |c| {
-                let view = View::new(&entries, &spec, &runs);
+                let view = View::new(&entries, &spec, &runs)?;
                 let mut bad = 0u64;
                 let cancellers = view.cancellers(c, MAX_CANCELLERS, &mut bad)?;
                 let cut_feeds = c
@@ -1098,7 +1101,7 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         let (out, ordered_back, ip_rules_back) = cx
             .db
             .read(move |c| {
-                let view = View::new(&entries, &spec, &runs);
+                let view = View::new(&entries, &spec, &runs)?;
                 let out = scan_chunk(c, &view, &mut ordered, &mut ip_rules, chunk, work, own_names)?;
                 Ok::<_, anyhow::Error>((out, ordered, ip_rules))
             })
@@ -1164,7 +1167,7 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
             let (out, ordered_back) = cx
                 .db
                 .read(move |c| {
-                    let view = View::new(&entries, &spec, &runs);
+                    let view = View::new(&entries, &spec, &runs)?;
                     let out = sweep_step(
                         c,
                         &view,
@@ -1292,7 +1295,7 @@ async fn blocks_step(cx: &BuildCx, ctx: &Ctx, scan: &mut CancelScan) -> Result<(
     let (met, patterns) = cx
         .db
         .read(move |c| {
-            let view = View::new(&entries, &spec, &runs);
+            let view = View::new(&entries, &spec, &runs)?;
             let met = match patterns_of(c, &view, &mut patterns)? {
                 Some(all) => {
                     let blocks = all.get(page.patterns(all.len())).unwrap_or(&[]);
@@ -3103,8 +3106,8 @@ mod tests {
 
     fn row(line: &str, feed: &str) -> Row {
         let rule = rule(line);
-        Row {
-            order: OrderKey {
+        Row::staged(
+            OrderKey {
                 position: 0,
                 line_no: 1,
                 rule_type: rule.rule_type.as_str(),
@@ -3113,11 +3116,11 @@ mod tests {
                 flags: rule.flags.bits(),
                 value_json: String::new(),
             },
-            feed: feed.into(),
+            feed.into(),
             rule,
-            first_seen_at: String::new(),
-            entry_id: 0,
-        }
+            String::new(),
+            0,
+        )
     }
 
     #[test]

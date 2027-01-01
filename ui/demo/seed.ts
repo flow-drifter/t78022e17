@@ -8,6 +8,7 @@ import { required } from "./required";
 // moment the demo starts, so ranges and "last seen" read naturally.
 import type { Alert, BundleDef, BundleFeed, EdgeView, FeedDef, FeedProviderDef, LogRecord, ProfileDef, SeenDevice } from "../src/api/types";
 import { feedDefaults } from "../src/test/feed-core";
+import { ignoringBundles } from "../src/features/bundles/picket";
 import { lookupsOf, STEPS_US } from "./trace";
 import { homePolicies, mac, ordinaryAccess, seedUniFi } from "./unifi";
 import { initInvestigate, recordId } from "./investigate";
@@ -479,6 +480,12 @@ export function settleBuild(s: DemoState, b: DemoBundle, now: number) {
  * the build is published; a build this one replaces before that passes it on.
  */
 export function startBuild(s: DemoState, b: DemoBundle, now: number, config = false) {
+  // An ignore bundle is never built. The block bundles that use it are.
+  if (b.def.purpose === "ignore") {
+    const users = new Set(ignoringBundles(b.def.id ?? "", s.bundles.map((x) => x.def)));
+    for (const x of s.bundles) if (users.has(x.def)) startBuild(s, x, now, config);
+    return;
+  }
   settleBuild(s, b, now);
   b.next = {
     head: hex(`bundle:${b.def.id}:${Math.floor(now / 1000)}`),
@@ -730,6 +737,7 @@ export function seed(fixtures: Fixtures, now = Date.now(), present = now): DemoS
   ];
   const feeds = [
     ...items<FeedDef>("/feeds").map(withDefaults),
+    { ...manual(feedT, "manual-ignore", "Manual ignore"), system: true },
     ...inBlock,
     // Its rewrite of a search site is wanted.
     downloaded("hagezi", "adblock/light.txt", { name: "HaGeZi Light", category: "privacy", rule_policy: { redirects: "keep", client_rules: "drop", browser_changes: "keep" } }),
@@ -753,7 +761,8 @@ export function seed(fixtures: Fixtures, now = Date.now(), present = now): DemoS
     ...bundleDefs.map((b) =>
       bundleOf(b.id === "block-common" ? { ...b, feeds: [{ feed: "manual-block" }, { feed: "picket--block" }, { feed: "hagezi-adblock-light" }, { feed: "hagezi-adblock-pro" }, { feed: PARTNER_THREATS }, ...inBlock.map((f) => ({ feed: f.id ?? "" }))] } : b, 5 * HOUR),
     ),
-    bundleOf({ ...blockT, picket: undefined, id: KIDS_BUNDLE, name: "Kids: video and social", system: false, feeds: [{ feed: KIDS_VIDEO }, { feed: KIDS_SOCIAL }] }, 26 * HOUR),
+    bundleOf({ id: "ignore-common", name: "Common ignores", purpose: "ignore", system: true, feeds: [{ feed: "manual-ignore" }], picket: ["manual-ignore"] }, 26 * HOUR),
+    bundleOf({ ...blockT, picket: undefined, id: KIDS_BUNDLE, name: "Kids: video and social", ignore: { bundle: null }, system: false, feeds: [{ feed: KIDS_VIDEO }, { feed: KIDS_SOCIAL }] }, 26 * HOUR),
     bundleOf({ ...blockT, picket: undefined, id: SOCIAL_TRIAL, name: "Social networks (trial)", system: false, feeds: [{ feed: KIDS_SOCIAL }] }, 30 * HOUR),
   ];
 
@@ -854,6 +863,7 @@ export function seed(fixtures: Fixtures, now = Date.now(), present = now): DemoS
   for (const id of [KIDS_VIDEO, KIDS_SOCIAL]) {
     recordManualRun(state, id, now - 36 * HOUR, { dns: rules.filter((r) => r.feed === id).length });
   }
+  recordManualRun(state, "manual-ignore", now - 36 * HOUR, { dns: 1, ip: 1 });
   for (const b of bundles) {
     b.built = bundleEntries(state, b);
     b.runs = feedRuns(state, b);

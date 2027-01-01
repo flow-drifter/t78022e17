@@ -5545,7 +5545,7 @@ async fn patterns_two_feeds_share_are_charged_once() {
             let caches = replay::ReplayCaches::new(entries);
             let v = replay::load_version(db, &caches.entries, "sp", &head)?.unwrap();
             let cut = caches.admission_cut(db, &v)?.unwrap();
-            let view = picket_core::compiler::source::View::new(&caches.entries, &v.spec, &v.runs);
+            let view = picket_core::compiler::source::View::new(&caches.entries, &v.spec, &v.runs)?;
             let rows = view.patterns(db, 10_000, &mut 0)?.unwrap();
             let dropped = rows.iter().filter(|r| cut.drops(r));
             // The second feed comes after the cut. Its first four patterns repeat the first feed's.
@@ -5646,7 +5646,7 @@ async fn patterns_past_a_limit_on_a_lookups_work_are_left_out_everywhere() {
             let caches = replay::ReplayCaches::new(entries);
             let v = replay::load_version(db, &caches.entries, "lim", &head)?.unwrap();
             let cut = caches.admission_cut(db, &v)?.unwrap();
-            let view = picket_core::compiler::source::View::new(&caches.entries, &v.spec, &v.runs);
+            let view = picket_core::compiler::source::View::new(&caches.entries, &v.spec, &v.runs)?;
             let rows = view.patterns(db, 10_000, &mut 0)?.unwrap();
             let dropped: Vec<_> = rows.iter().filter(|r| cut.drops(r)).collect();
             assert_eq!(dropped.len(), 31);
@@ -5694,7 +5694,7 @@ async fn patterns_past_a_limit_on_a_lookups_work_are_left_out_everywhere() {
             let caches = replay::ReplayCaches::new(entries);
             let v = replay::load_version(db, &caches.entries, "lim", &head)?.unwrap();
             let cut = caches.admission_cut(db, &v)?.unwrap();
-            let view = picket_core::compiler::source::View::new(&caches.entries, &v.spec, &v.runs);
+            let view = picket_core::compiler::source::View::new(&caches.entries, &v.spec, &v.runs)?;
             let rows = view.patterns(db, 10_000, &mut 0)?.unwrap();
             let dropped = rows.iter().filter(|r| cut.drops(r));
             Ok::<_, anyhow::Error>(dropped.map(|r| r.rule.key.clone()).collect::<Vec<_>>())
@@ -5848,7 +5848,7 @@ async fn patterns_two_feeds_share_count_once_for_the_limit() {
             let caches = replay::ReplayCaches::new(entries);
             let v = replay::load_version(db, &caches.entries, "un", &at)?.unwrap();
             let cut = caches.admission_cut(db, &v)?.unwrap();
-            let view = picket_core::compiler::source::View::new(&caches.entries, &v.spec, &v.runs);
+            let view = picket_core::compiler::source::View::new(&caches.entries, &v.spec, &v.runs)?;
             let rows = view.patterns(db, view.pattern_cap(), &mut 0)?.unwrap();
             let dropped = rows.iter().filter(|r| cut.drops(r));
             Ok::<_, anyhow::Error>(dropped.map(|r| r.rule.key.clone()).collect::<BTreeSet<_>>())

@@ -82,7 +82,7 @@ problem).
 | **File** | keep | Something a provider lists. Browsing files reads metadata only. |
 | **Feed** | keep | One file's rules as Picket ingests them, or a manual list edited in Picket. "Add as feed" changes configuration; browsing does not. |
 | **Bundle** | keep | Feeds compiled together for one purpose and delivered as a unit. The feed/bundle distinction stays; no synonym ("collection", "list group") is introduced. |
-| **Bundle purpose** | rename (was "Action") | What a bundle is for. Choices: **Block**, **Allow**, **Lookup scope** (was `scope`), **Reference** (was `warn`). A reference bundle never blocks or allows; it is what list safety checks compare against. |
+| **Bundle purpose** | rename (was "Action") | What a bundle is for. Choices: **Block**, **Allow**, **Lookup scope** (was `scope`), **Reference** (was `warn`). A reference bundle never blocks or allows; it is what list safety checks compare against. Also **IDS** (a Suricata rules file) and **Ignore**: names, addresses and ranges whose rules block bundles leave out of their feeds from a provider ([0460](0460-ignored-rules.md)). |
 | **Category** | qualify | A feed's classification: Security, Privacy, Mixed. On a provider's file rule the same field is **Default category for new feeds** — it does not reclassify existing feeds. |
 | **Format** | keep | How a file is parsed: Adblock, Hosts, Plain domains, MISP warninglist. A format is not a purpose: a MISP-warninglist feed becomes reference data only by being in a reference bundle. |
 | **Rule types** | keep | DNS, IP, Browser: the kinds of entries a feed stores and a bundle takes. |

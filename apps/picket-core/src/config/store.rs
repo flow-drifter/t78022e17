@@ -152,7 +152,9 @@ fn feed_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FeedDef> {
     let id: String = r.get(0)?;
     let picket = r.get::<_, i64>(12)? != 0;
     Ok(FeedDef {
-        system: picket || system::is_system(EntityKind::Feed, &id),
+        // A provider's feed can have an id from before it was Picket's.
+        system: picket
+            || system::is_system(EntityKind::Feed, &id) && r.get::<_, Option<String>>(4)?.is_none(),
         picket,
         id,
         name: r.get(1)?,
@@ -648,7 +650,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             off.entry(b).or_default().push(f);
         }
         let mut st = conn.prepare(
-            r#"SELECT id, name, system, "purpose", max_shard_keys, hot_max_mib, description, trial_profile, trial_start_revision, pattern_budget_mib FROM bundles"#,
+            r#"SELECT id, name, system, "purpose", max_shard_keys, hot_max_mib, description, trial_profile, trial_start_revision, pattern_budget_mib, ignore_set, ignore_bundle FROM bundles"#,
         )?;
         let rows = st.query_map([], |r| {
             Ok(BundleDef {
@@ -668,6 +670,10 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 trial_profile: r.get(7)?,
                 trial_start_revision: r.get(8)?,
                 pattern_budget_mib: r.get(9)?,
+                ignore: match r.get::<_, i64>(10)? {
+                    0 => None,
+                    _ => Some(IgnoreChoice { bundle: r.get(11)? }),
+                },
                 revision: None,
                 feeds: vec![],
                 picket: vec![],
@@ -1008,12 +1014,13 @@ pub fn write_feed_provider(
 
 pub fn write_bundle(tx: &Transaction<'_>, b: &BundleDef) -> Result<()> {
     tx.execute(
-        r#"INSERT INTO bundles(id, name, system, "purpose", max_shard_keys, hot_max_mib, description, trial_profile, trial_start_revision, pattern_budget_mib)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        r#"INSERT INTO bundles(id, name, system, "purpose", max_shard_keys, hot_max_mib, description, trial_profile, trial_start_revision, pattern_budget_mib, ignore_set, ignore_bundle)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
            ON CONFLICT(id) DO UPDATE SET name = excluded.name, "purpose" = excluded."purpose",
               max_shard_keys = excluded.max_shard_keys, hot_max_mib = excluded.hot_max_mib,
               description = excluded.description,
-              trial_profile = excluded.trial_profile, pattern_budget_mib = excluded.pattern_budget_mib, trial_start_revision = excluded.trial_start_revision"#,
+              trial_profile = excluded.trial_profile, pattern_budget_mib = excluded.pattern_budget_mib, trial_start_revision = excluded.trial_start_revision,
+              ignore_set = excluded.ignore_set, ignore_bundle = excluded.ignore_bundle"#,
         params![
             b.id,
             b.name,
@@ -1025,6 +1032,8 @@ pub fn write_bundle(tx: &Transaction<'_>, b: &BundleDef) -> Result<()> {
             b.trial_profile,
             b.trial_start_revision,
             b.pattern_budget_mib,
+            b.ignore.is_some(),
+            b.ignore.as_ref().and_then(|i| i.bundle.as_deref()),
         ],
     )?;
     tx.execute("DELETE FROM bundle_feeds WHERE bundle_id = ?1", [&b.id])?;

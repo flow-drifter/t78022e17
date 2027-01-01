@@ -388,7 +388,7 @@ impl MatcherLoad {
     /// The names of the members whose `dns` rules the bundle takes (bundles.md §1 rule_types): one
     /// selected only for its IP rules contributes none.
     fn names(&self) -> Result<Names> {
-        let view = View::new(&self.entries, &self.spec, &self.runs);
+        let view = View::new(&self.entries, &self.spec, &self.runs)?;
         let feeds = feeds_taking(&self.spec, &view, picket_rules::RuleType::Dns);
         Names::open(
             &self.entries,
@@ -421,8 +421,8 @@ impl MatcherLoad {
     /// One step: `Some(Ok(m))` when loaded, `Some(Err(_))` when the bundle is too large to check,
     /// `None` while there is more to read.
     pub fn step(&mut self, c: &Connection) -> Result<Option<std::result::Result<Matcher, TooLarge>>> {
-        let view = View::new(&self.entries, &self.spec, &self.runs);
-        let whole = View::new(&self.entries, &self.whole, &self.runs);
+        let view = View::new(&self.entries, &self.spec, &self.runs)?;
+        let whole = View::new(&self.entries, &self.whole, &self.runs)?;
         let mut bad = 0u64;
         match &mut self.stage {
             LoadStage::Entities => {
@@ -684,6 +684,7 @@ fn unassigned_spec(model: &Model, feeds: &BTreeSet<String>) -> Spec {
         id: UNASSIGNED_TARGET.to_string(),
         purpose: BundlePurpose::Block,
         members,
+        ignores: Vec::new(),
         max_shard_keys: 0,
         hot_max_mib: None,
         pattern_budget: picket_bundle::patterns::DEFAULT_BUDGET,
@@ -815,7 +816,7 @@ struct Held {
 impl Held {
     fn of(c: &Connection, entries: &Entries, spec: Spec) -> Result<Held> {
         let snapshot = spec::snapshot(entries, &spec);
-        let compiled = Arc::new(Compiled::of(&View::new(entries, &spec, &snapshot.runs), c)?);
+        let compiled = Arc::new(Compiled::of(&View::new(entries, &spec, &snapshot.runs)?, c)?);
         Ok(Held {
             spec,
             snapshot,
@@ -823,7 +824,7 @@ impl Held {
         })
     }
 
-    fn view(&self, entries: &Entries) -> View<'_> {
+    fn view(&self, entries: &Entries) -> entries::Result<View<'_>> {
         View::new(entries, &self.spec, &self.snapshot.runs)
     }
 }
@@ -938,7 +939,7 @@ impl WarnCheck {
         let (local, own) = (ctx.wide.local.clone(), ctx.wide.local.clone());
         let left_out = cx
             .db
-            .read(move |c| LeftOutRules::of(&View::new(&entries, &spec, &runs), c, own.as_deref()))
+            .read(move |c| LeftOutRules::of(&View::new(&entries, &spec, &runs)?, c, own.as_deref()))
             .await?;
         let compiled = Compiled { local, left_out };
         let mut ids: Vec<String> = warn.keys().cloned().collect();
@@ -1034,7 +1035,7 @@ async fn check_keys_step(
     let (ops, last, ordered_back) = cx
         .db
         .read(move |c| {
-            let view = View::new(&entries, &spec, &runs);
+            let view = View::new(&entries, &spec, &runs)?;
             let ChangedPage { keys, next } = keyset
                 .build(c, &bundle, fresh)
                 .changed_after(&cursor, KEYS_PER_STEP)?;
@@ -1084,7 +1085,7 @@ async fn check_ips_step(
     let (ops, next) = cx
         .db
         .read(move |c| {
-            let view = View::new(&entries, &spec, &runs);
+            let view = View::new(&entries, &spec, &runs)?;
             let (rows, next) = ip_rules_page(c, &view, at)?;
             let ms: Vec<&Matcher> = matchers.values().flatten().collect();
             let mut ops = Vec::new();
@@ -2577,7 +2578,7 @@ impl RecheckJob {
                     .cx
                     .db
                     .read(move |c| {
-                        let view = held.view(&entries);
+                        let view = held.view(&entries)?;
                         let (warn, _) = concerned_for(&model, &held.spec.id);
                         Self::recheck_keyed_batch(
                             c,
@@ -2627,7 +2628,7 @@ impl RecheckJob {
                     .cx
                     .db
                     .read(move |c| {
-                        let view = held.view(&entries);
+                        let view = held.view(&entries)?;
                         let (warn, _) = concerned_for(&model, &held.spec.id);
                         Self::recheck_patterns_batch(
                             c,
@@ -2671,7 +2672,7 @@ impl RecheckJob {
                     .cx
                     .db
                     .read(move |c| {
-                        let view = held.view(&entries);
+                        let view = held.view(&entries)?;
                         let (warn, _) = concerned_for(&model, &held.spec.id);
                         let (rows, next) = ip_rules_page(c, &view, at)?;
                         let mut ops = Vec::new();
@@ -3088,7 +3089,7 @@ fn holds(
         Some((read_id, held)) if *read_id == id => held,
         _ => &mut read.insert((id, Held::of(c, entries, spec)?)).1,
     };
-    let modes = listed_modes(c, &held.view(entries), &held.compiled, &o.feed, &o.value)?;
+    let modes = listed_modes(c, &held.view(entries)?, &held.compiled, &o.feed, &o.value)?;
     if !modes.any() {
         return Ok(false);
     }
@@ -3327,6 +3328,7 @@ mod tests {
                     downloaded: true,
                 })
                 .collect(),
+            ignores: Vec::new(),
             max_shard_keys: 0,
             hot_max_mib: None,
             pattern_budget: picket_bundle::patterns::DEFAULT_BUDGET,
@@ -3341,7 +3343,7 @@ mod tests {
         let warn = BTreeMap::from([("wr".to_string(), BTreeSet::from(["f1".to_string()]))]);
         let block = spec("b", BundlePurpose::Block, &["f1", "f2"]);
         let runs = Runs::from([("f1".into(), 1), ("f2".into(), 1)]);
-        let view = View::new(&entries, &block, &runs);
+        let view = View::new(&entries, &block, &runs).unwrap();
         let compiled = Compiled::of(&view, &c).unwrap();
 
         let check = |open: &OpenWarnings| {

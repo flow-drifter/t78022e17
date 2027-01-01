@@ -586,6 +586,8 @@ install follows at its next start.
 - **A profile's `allow` and `block` are still not inherited.** A profile may filter nothing on purpose, and there
   is no telling that from one that was never looked at. Updates reach every profile through what is in the common
   bundles instead, and the form for a new profile starts with these chosen.
+- **A block bundle's ignore bundle** is inherited: `ignore-common`, which is empty at first ([0460](0460-ignored-rules.md)).
+  One set to a bundle or to none keeps it. An admin's own bundle that has that id isn't taken for it.
 - **The feeds of a system bundle** are Picket's entries and the admin's. Only Picket's come and go with a release;
   new ones go last. The order and each entry's `tier` and `rule_types` are the admin's. An entry that the admin
   added stays theirs when Picket gives the same one, and when Picket takes it away again.
