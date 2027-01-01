@@ -110,7 +110,7 @@ function makeResolvedView(stored: FeedDef, effective: FeedDef): ResolvedView {
     modes: {
       dns: { ...CORE_MODE_DEFAULTS.dns },
       ip: { ...CORE_MODE_DEFAULTS.ip },
-      browser: { ...CORE_MODE_DEFAULTS.browser },
+      browser: isManual ? { mode: "replace" } : { ...CORE_MODE_DEFAULTS.browser },
       suricata: { ...CORE_MODE_DEFAULTS.suricata },
     },
     rule_policy: isManual
@@ -587,30 +587,26 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     expect(screen.getByText(error)).toBeInTheDocument();
   });
 
-  it("keeps manual-only overview and settings separate and saves manual thresholds without adding rule_policy or provider gates", async () => {
-    let manualStored: FeedDef = {
-      id: "manual-plain",
-      name: "Manual Plain",
-      format: "plain",
-      category: "privacy",
-      enabled: true,
-    };
-    const manualEffective = (s: FeedDef): FeedDef => ({
-      ...s,
-      format_options: { domains_as: "exact", strict_hostnames: false, ...s.format_options },
-      update_gates: { ...CORE_UPDATE_GATE_DEFAULTS, ...s.update_gates },
-      rule_policy: { redirects: "keep", client_rules: "keep", browser_changes: "keep", ...s.rule_policy },
-    });
+  const manualEffective = (s: FeedDef): FeedDef => ({
+    ...s,
+    format_options: { strict_hostnames: false, ...(s.format === "plain" ? { domains_as: "exact" } : {}), ...s.format_options },
+    update_gates: { ...CORE_UPDATE_GATE_DEFAULTS, ...s.update_gates },
+    rule_policy: { redirects: "keep", client_rules: "keep", browser_changes: "keep", ...s.rule_policy },
+    modes: { ...CORE_MODE_DEFAULTS, browser: { mode: "replace" }, ...s.modes },
+  });
 
-    const api = mockApi([
-      { method: "GET", path: "/feeds", pure: true, body: () => ({ items: [manualEffective(manualStored)], next_cursor: null }) },
+  function mockManualFeed(initial: FeedDef & { id: string; name: string }) {
+    const path = `/feeds/${initial.id}`;
+    let stored: FeedDef = initial;
+    return mockApi([
+      { method: "GET", path: "/feeds", pure: true, body: () => ({ items: [manualEffective(stored)], next_cursor: null }) },
       { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
       {
         method: "GET",
-        path: "/feeds/manual-plain/status",
+        path: `${path}/status`,
         body: baseFeedStatus({
-          feed: "manual-plain",
-          name: "Manual Plain",
+          feed: initial.id,
+          name: initial.name,
           manual: true,
           provider: null,
           file: null,
@@ -624,27 +620,32 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
           active_by_kind: { ...emptyMatchKinds(), dns_exact: 5 },
         }),
       },
-      {
-        method: "GET",
-        path: "/feeds/manual-plain/resolved",
-        pure: true,
-        body: () => makeResolvedView(manualStored, manualEffective(manualStored)),
-      },
-      { method: "GET", path: "/feeds/manual-plain/summaries", body: [] },
-      { method: "GET", path: "/feeds/manual-plain/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: `${path}/resolved`, pure: true, body: () => makeResolvedView(stored, manualEffective(stored)) },
+      { method: "GET", path: `${path}/summaries`, body: [] },
+      { method: "GET", path: `${path}/entries`, body: { items: [], next_cursor: null } },
       { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
       { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
       {
         method: "PUT",
-        path: "/feeds/manual-plain",
+        path,
         body: (call: Call) => {
-          manualStored = call.body as FeedDef;
-          return manualEffective(manualStored);
+          stored = call.body as FeedDef;
+          return manualEffective(stored);
         },
       },
     ]);
+  }
 
-    renderLive("/feeds/manual-plain");
+  it.each(["plain", "adblock", "suricata"] as const)("offers a manual %s list no rule policy, thresholds or rule handling", async (format) => {
+    const feed: FeedDef & { id: string; name: string } = { id: "manual-list", name: "Manual list", format, category: "privacy", enabled: true };
+    // An import stores the defaults too. They are no choice to show.
+    if (format === "adblock") {
+      feed.rule_policy = { redirects: "keep", client_rules: "keep", browser_changes: "keep" };
+      feed.modes = { ...CORE_MODE_DEFAULTS, browser: { mode: "replace" } };
+    }
+    const api = mockManualFeed(feed);
+
+    renderLive("/feeds/manual-list");
     expect(await screen.findByText("Saved file")).toBeInTheDocument();
     expect(screen.getByText("abcdef12")).toBeInTheDocument();
     expect(screen.queryByText("Last check")).not.toBeInTheDocument();
@@ -652,29 +653,57 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     expect(screen.queryByText("Next check")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
-    const parseInput = await screen.findByLabelText<HTMLInputElement>("Unreadable lines (%)");
-    expect(screen.getByRole("combobox", { name: "Domain matching" })).toBeInTheDocument();
-    expect(screen.getByRole("switch", { name: "Strict hostnames" })).toBeInTheDocument();
-    expect(screen.queryByLabelText("Change limit (%)")).not.toBeInTheDocument();
-    expect(screen.queryByLabelText("Confirmation delay")).not.toBeInTheDocument();
-    expect(screen.queryByLabelText("Large drop (%)")).not.toBeInTheDocument();
-    expect(screen.queryByLabelText("Fewest entries")).not.toBeInTheDocument();
-    expect(screen.queryByLabelText("Most entries")).not.toBeInTheDocument();
+    const strict = await screen.findByRole("switch", { name: "Strict hostnames" });
+    for (const title of ["Rule policy", "Update thresholds", "Rule handling"]) {
+      expect(screen.queryByText(title)).not.toBeInTheDocument();
+    }
 
-    // Save Unreadable lines (%) on manual feed: sends only max_parse_error_ratio, no rule_policy or provider gates.
-    fireEvent.change(parseInput, { target: { value: "5" } });
+    fireEvent.click(strict);
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => {
-      const put = api.calls.find((c) => c.method === "PUT" && c.path === "/feeds/manual-plain");
+      const put = api.calls.find((c) => c.method === "PUT" && c.path === "/feeds/manual-list");
+      expect(put?.body).toEqual({ ...feed, format_options: { strict_hostnames: true } });
+    });
+  });
+
+  it("shows what a manual list is set to do otherwise, and resets it", async () => {
+    const feed: FeedDef & { id: string; name: string } = {
+      id: "manual-set",
+      name: "Manual set",
+      format: "adblock",
+      category: "privacy",
+      enabled: true,
+      modes: { dns: { mode: "replace" }, browser: { mode: "drop" } },
+      rule_policy: { redirects: "drop", client_rules: "keep" },
+      update_gates: { max_parse_error_ratio: 0.05, max_change_ratio: 0.2 },
+    };
+    const api = mockManualFeed(feed);
+
+    renderLive("/feeds/manual-set/settings");
+    expect(await screen.findByRole("combobox", { name: "Browser rules" })).toHaveTextContent("Not stored");
+    expect(screen.getByRole("combobox", { name: "Redirects" })).toHaveTextContent("Drop");
+    expect(screen.getByLabelText<HTMLInputElement>("Unreadable lines (%)").value).toBe("5");
+    for (const name of ["DNS rules", "IP rules", "Client-specific rules"]) {
+      expect(screen.queryByRole("combobox", { name })).not.toBeInTheDocument();
+    }
+    expect(screen.queryByLabelText("Change limit (%)")).not.toBeInTheDocument();
+
+    for (const label of ["Browser rules", "Redirects", "Unreadable lines (%)"]) {
+      fireEvent.click(screen.getByRole("button", { name: `Reset ${label} to default` }));
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => {
+      const put = api.calls.find((c) => c.method === "PUT" && c.path === "/feeds/manual-set");
       expect(put?.body).toEqual({
-        id: "manual-plain",
-        name: "Manual Plain",
-        format: "plain",
-        category: "privacy",
-        enabled: true,
-        update_gates: { max_parse_error_ratio: 0.05 },
+        ...feed,
+        modes: { dns: { mode: "replace" } },
+        rule_policy: { client_rules: "keep" },
+        update_gates: { max_change_ratio: 0.2 },
       });
     });
+    for (const title of ["Rule policy", "Update thresholds", "Rule handling"]) {
+      await waitFor(() => expect(screen.queryByText(title)).not.toBeInTheDocument());
+    }
   });
 
   it("shows what the $all and xn-- switches reach before they are turned on, and saves only what changed", async () => {
@@ -1428,6 +1457,8 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
       id: "adblock-policy",
       name: "Adblock Policy",
       format: "adblock",
+      provider: "gh-lists",
+      file: "adblock.txt",
       category: "privacy",
       enabled: true,
       rule_policy: { redirects: "keep" },
@@ -1471,9 +1502,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
         body: baseFeedStatus({
           feed: "adblock-policy",
           name: "Adblock Policy",
-          manual: true,
-          provider: null,
-          file: null,
+          file: "adblock.txt",
           applicable: {
             "format_options.domains_as": { applies: false, reason: "plain only" },
             "modes.dns": { applies: true },

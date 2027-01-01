@@ -18,14 +18,14 @@ const FEED_LEAVES = ["modes.dns", "modes.ip", "modes.browser", "modes.suricata"]
 const PROVIDER_MANAGED = ["id", "name", "enabled", "system", "module", "preset", "proxy", "trust_store", "files", "exclude"];
 const PROVIDER_LEAVES = ["trigger"];
 
-/** A feed's code defaults: its format's (`domains_as` for plain only) and its kind's (a manual list keeps every rule kind). */
+/** A feed's code defaults: its format's (`domains_as` for plain only) and its kind's (a manual list keeps every rule kind and stores browser rules). */
 export function feedDefaults(format: unknown, manual: boolean): Rec {
   const keep = manual ? "keep" : "drop";
   return {
     update_gates: { min_entries: 1, max_entries: null, max_change_ratio: 0.5, min_change_allowance: 100, confirm_after: "1h", max_parse_error_ratio: 0.01, reject_drop_ratio: 0.99, reject_drop_min_entries: 100 },
     format_options: format === "plain" ? { strict_hostnames: false, domains_as: "exact" } : { strict_hostnames: false },
     rule_policy: { redirects: keep, client_rules: keep, browser_changes: "keep" },
-    modes: { dns: { mode: "replace" }, ip: { mode: "replace" }, browser: { mode: "drop" }, suricata: { mode: "replace" } },
+    modes: { dns: { mode: "replace" }, ip: { mode: "replace" }, browser: { mode: manual ? "replace" : "drop" }, suricata: { mode: "replace" } },
   };
 }
 

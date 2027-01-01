@@ -388,6 +388,9 @@ that does not keep adding drops the expiry. A new manual list sends only what is
 `files` entry's feed settings leave an option "not set" out rather than sending `null`. The Review
 tab's Turn off and Delete change a feed's or a provider's own fields from its stored intent.
 
+A manual list takes its rules as they are written, so its settings have no rule policy, update thresholds or
+rule handling. What is set on the list otherwise still shows there, with its reset.
+
 Upstreams (`features/upstreams/upstream-page.tsx`): a standalone upstream may name an upstream
 preset (a service's address by slot, over DoT or DoH); protocol, address, port, TLS name, path,
 operator and block page addresses each show their source with Inherit; the name stays the
