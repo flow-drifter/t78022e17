@@ -61,6 +61,7 @@ import { bundlePurpose, fmt, type Go, type LinkProps, type LiveFilters, type Sel
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { nameIn } from "./entity-name";
+import { CopyPanel, copyName, copyNameProblem, DuplicateSection, useCopySeed } from "./duplicate";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { Loading, loadingFacts, loadingPanels } from "./loading";
 import { picketOff } from "@/features/bundles/picket";
@@ -861,6 +862,32 @@ function BundleMemberRow({
   );
 }
 
+/** One of Picket's defaults that the bundle goes without. */
+function SwitchedOffRow({ name, onSwitchOn }: Readonly<{ name: string; onSwitchOn: () => void }>) {
+  return (
+    <div className="bundle-member">
+      <div className="row">
+        <div>
+          <strong>{name}</strong>
+          <small>Picket default · Off</small>
+        </div>
+        <Toggle inline label={`${name} in this bundle`} value={false} onChange={onSwitchOn} />
+      </div>
+    </div>
+  );
+}
+
+/** What the button that saves says, where it isn't the usual. */
+function submitLabel(isCopy: boolean, needsReview: boolean): string | undefined {
+  if (isCopy) return "Create bundle";
+  return needsReview ? "Save anyway" : undefined;
+}
+
+/** What a bundle sets. All else is its own state, such as its revision or the trial it came from. */
+function bundleSettings({ description, purpose, feeds, hot_max_mib, max_shard_keys, pattern_budget_mib }: BundleDef): BundleDef {
+  return { description, purpose, feeds, hot_max_mib, max_shard_keys, pattern_budget_mib };
+}
+
 function BundleSettingsPanel({
   bundle,
   feeds,
@@ -868,6 +895,9 @@ function BundleSettingsPanel({
   feedsError,
   feedsPending,
   onRetryFeeds,
+  copy,
+  duplicateProblem,
+  onDuplicate,
   go,
 }: Readonly<{
   bundle: BundleDef & { id: string };
@@ -876,13 +906,17 @@ function BundleSettingsPanel({
   feedsError: unknown;
   feedsPending: boolean;
   onRetryFeeds: () => void;
+  /** The bundle is a copy that isn't saved yet. */
+  copy?: { bundles: readonly BundleDef[]; cancel: () => void };
+  duplicateProblem?: string;
+  onDuplicate?: () => void;
   go: Go;
 }>) {
   const qc = useQueryClient();
   const { notify } = useLiveSession();
   const saveBundle = useSaveEntity("bundles");
   const deleteBundle = useDeleteEntity("bundles");
-  const refsQuery = useReferences("bundle", bundle.id);
+  const refsQuery = useReferences("bundle", bundle.id, !copy);
 
   const [draft, setDraft] = useState<BundleSettingsDraft | null>(null);
   const [conflict, setConflict] = useState<BundleConflictState | null>(null);
@@ -1024,9 +1058,23 @@ function BundleSettingsPanel({
     return { saveBase, body, reviewed, review: broad.reviewOf(reviewed) };
   }
 
+  async function createCopy(bundles: readonly BundleDef[]) {
+    const body = { ...bundleSettings(buildDraftBody()), id: bundle.id, name: name.trim() };
+    const nameProblem = copyNameProblem("bundle", name, bundles);
+    if (nameProblem) throw new Error(nameProblem);
+    try {
+      await saveBundle.mutateAsync({ body });
+    } catch (e) {
+      throw new Error(mapWriteError(e).message, { cause: e });
+    }
+    notify("Bundle duplicated");
+    go("bundles", bundle.id);
+  }
+
   async function saveWithBase(reviewedConflict: BundleConflictState | null) {
     setSaveError("");
     validateDraft();
+    if (copy) return createCopy(copy.bundles);
     const { saveBase: effectiveBase, body, reviewed, review } = composeSave(reviewedConflict);
     try {
       await saveBundle.mutateAsync({
@@ -1119,20 +1167,9 @@ function BundleSettingsPanel({
             onTierChange={(tier) => setMemberTier(feed.id, tier)}
           />
         ))}
-        {switchedOff.map((feed) => {
-          const off = escapeControl(feed.name || feed.id);
-          return (
-            <div key={feed.id} className="bundle-member">
-              <div className="row">
-                <div>
-                  <strong>{off}</strong>
-                  <small>Picket default · Off</small>
-                </div>
-                <Toggle inline label={`${off} in this bundle`} value={false} onChange={() => toggleMember(feed.id)} />
-              </div>
-            </div>
-          );
-        })}
+        {switchedOff.map((feed) => (
+          <SwitchedOffRow key={feed.id} name={escapeControl(feed.name || feed.id)} onSwitchOn={() => toggleMember(feed.id)} />
+        ))}
       </>
     );
   }
@@ -1140,11 +1177,12 @@ function BundleSettingsPanel({
   return (
     <>
       <InlineEdit
-        dirty={dirty}
-        submit={review ? "Save anyway" : undefined}
+        dirty={dirty || copy !== undefined}
+        unsaved={dirty}
+        submit={submitLabel(copy !== undefined, review !== null)}
         submitDisabled={Boolean(effectiveConflict)}
         error={saveError}
-        cancel={resetDraft}
+        cancel={copy ? copy.cancel : resetDraft}
         saving={saveBundle.isPending}
         apply={() => saveWithBase(null)}
         footerNote={
@@ -1225,16 +1263,20 @@ function BundleSettingsPanel({
         </Section>
       </InlineEdit>
 
-      <LiveDeleteSection
-        noun="bundle"
-        name={bundle.name || bundle.id}
-        references={refsQuery.data}
-        referencesPending={refsQuery.isPending}
-        referencesError={refsQuery.isError}
-        onRetryReferences={() => void refsQuery.refetch()}
-        disabledReason={bundle.system ? "Built-in system bundles cannot be deleted." : undefined}
-        onDelete={handleDelete}
-      />
+      {onDuplicate && <DuplicateSection noun="bundle" dirty={dirty} problem={duplicateProblem} onDuplicate={onDuplicate} />}
+
+      {!copy && (
+        <LiveDeleteSection
+          noun="bundle"
+          name={bundle.name || bundle.id}
+          references={refsQuery.data}
+          referencesPending={refsQuery.isPending}
+          referencesError={refsQuery.isError}
+          onRetryReferences={() => void refsQuery.refetch()}
+          disabledReason={bundle.system ? "Built-in system bundles cannot be deleted." : undefined}
+          onDelete={handleDelete}
+        />
+      )}
     </>
   );
 }
@@ -1605,7 +1647,7 @@ function BundleOverviewTab({
 
 export function LiveBundleInspector({
   bundleId,
-  tab,
+  tab: routeTab,
   setTab,
   go,
   dismiss,
@@ -1616,6 +1658,8 @@ export function LiveBundleInspector({
   go: Go;
   dismiss: () => void;
 }>) {
+  // Until a copy can start, its settings say what is missing.
+  const tab = routeTab === "Duplicate" ? "Settings" : routeTab;
   const saveName = useRenameEntity("bundles", bundleId);
   const bundlesQuery = useEntities("bundles");
   const feedsQuery = useEntities("feeds");
@@ -1629,6 +1673,32 @@ export function LiveBundleInspector({
   const bundle = bundles.find((b): b is BundleDef & { id: string } => b.id === bundleId);
   const status = statusesQuery.data?.find((s) => s.bundle === bundleId);
   const detail = detailQuery.data;
+  const duplicateProblem = bundlesQuery.error ? errorMessage(bundlesQuery.error) : undefined;
+  const copy = useCopySeed(
+    routeTab === "Duplicate",
+    bundle && !bundlesQuery.isFetching && !duplicateProblem
+      ? () => ({ ...bundleSettings(bundle), id: generateEntityId(), name: copyName(bundle, bundles) })
+      : undefined,
+  );
+  if (copy) {
+    return (
+      <CopyPanel title="Duplicate bundle" onClose={() => setTab("Settings")}>
+        {(close) => (
+          <BundleSettingsPanel
+            bundle={copy}
+            feeds={feedsQuery.data ?? []}
+            formats={formatsQuery.data}
+            feedsError={feedsQuery.error}
+            feedsPending={feedsQuery.isPending}
+            onRetryFeeds={() => void feedsQuery.refetch()}
+            copy={{ bundles, cancel: close }}
+            go={go}
+          />
+        )}
+      </CopyPanel>
+    );
+  }
+
   function renderContent() {
     if (bundlesQuery.isPending) return <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Safety", "History", "Settings"], tab, "Loading bundle…")} />;
     if (bundlesQuery.isError && !bundle) {
@@ -1690,6 +1760,8 @@ export function LiveBundleInspector({
             feedsError={feedsQuery.error}
             feedsPending={feedsQuery.isPending}
             onRetryFeeds={() => void feedsQuery.refetch()}
+            duplicateProblem={duplicateProblem}
+            onDuplicate={() => setTab("Duplicate")}
             go={go}
           />
         ),

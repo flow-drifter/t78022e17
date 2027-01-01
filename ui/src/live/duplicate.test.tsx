@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import openapi from "@/api/openapi.json";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { viewOf } from "@/test/net-model";
@@ -165,5 +166,59 @@ describe("duplicating an upstream", () => {
     ]);
     expect(await screen.findByText("Managed by upstream group")).toBeInTheDocument();
     expect(screen.queryByText("Duplicate upstream")).toBeNull();
+  });
+});
+
+describe("duplicating a bundle", () => {
+  it("copies its settings and members, and none of its state or Picket's switches", async () => {
+    const settings = {
+      purpose: "block",
+      description: "For the children",
+      feeds: [{ feed: "manual", tier: "hot" }, { feed: "ads", rule_types: ["dns"] }],
+      hot_max_mib: 64,
+      max_shard_keys: 5000,
+      pattern_budget_mib: 100,
+    };
+    // `picket` and `picket_off` say which entries of a system bundle are Picket's. An admin's bundle has neither.
+    const bundle = { id: "kids", name: "Kids", ...settings, system: true, revision: "0".repeat(32), trial_profile: "teens", picket: ["ads"], picket_off: ["off"] };
+    // A new setting of bundles has to be copied too, or to be named here as state.
+    const state = ["id", "name", "system", "revision", "trial_profile", "picket", "picket_off"];
+    expect(new Set(Object.keys(openapi.components.schemas.BundleDef.properties))).toEqual(new Set([...Object.keys(settings), ...state]));
+
+    const api = open("/bundles/kids/settings", "bundles", [
+      list("/bundles", [bundle, { id: "other", name: "Kids copy" }]),
+      list("/feeds", ["manual", "ads", "off"].map((id) => ({ id, name: `Feed ${id}`, format: "adblock", enabled: true }))),
+    ]);
+    await duplicate("bundle");
+    const form = within(await panel("Duplicate bundle"));
+    expect(form.getByLabelText("Name")).toHaveValue("Kids copy 2");
+    expect(form.getByLabelText("Memory cap (MiB)")).toHaveValue(64);
+    expect(await form.findByRole("button", { name: "Remove Feed ads from bundle" })).toBeInTheDocument();
+    expect(form.queryByRole("switch")).toBeNull();
+    expect(form.queryByText("Feed off")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Delete bundle" })).toBeNull();
+
+    create("Create bundle");
+    expect(await screen.findByText("Bundle duplicated")).toBeInTheDocument();
+    const id = String(api.posts[0]?.id);
+    expect(id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(api.posts).toEqual([{ ...settings, id, name: "Kids copy 2" }]);
+    await waitFor(() => expect(window.location.pathname).toBe(`/bundles/${id}`));
+  });
+
+  it("refuses a name that is taken, and saves what was changed in the form", async () => {
+    const api = open("/bundles/kids/duplicate", "bundles", [
+      list("/bundles", [{ id: "kids", name: "Kids", purpose: "allow", feeds: [{ feed: "manual" }] }]),
+      list("/feeds", [{ id: "manual", name: "Manual", format: "adblock", enabled: true }]),
+    ]);
+    const form = within(await panel("Duplicate bundle"));
+    fireEvent.change(form.getByLabelText("Name"), { target: { value: "Kids" } });
+    create("Create bundle");
+    expect(await screen.findByText("Another bundle has this name.")).toBeInTheDocument();
+    fireEvent.change(form.getByLabelText("Name"), { target: { value: "Guests" } });
+    fireEvent.click(await form.findByRole("button", { name: "Remove Manual from bundle" }));
+    create("Create bundle");
+    expect(await screen.findByText("Bundle duplicated")).toBeInTheDocument();
+    expect(api.posts).toMatchObject([{ name: "Guests", purpose: "allow", feeds: [] }]);
   });
 });
