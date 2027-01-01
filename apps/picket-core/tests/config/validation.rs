@@ -991,6 +991,54 @@ fn ids_the_api_uses_itself_are_refused() {
     );
 }
 
+/// The console adds an object at `/<list>/new`, so none gets the id `new` any more. One that an
+/// earlier release stored is still saved, and deleted.
+#[test]
+fn no_new_object_gets_the_id_new() {
+    let mut c = Cfg::new();
+    let proxy = |id: &str| json!({"id": id, "name": "P", "protocol": "socks5", "address": "192.0.2.1:1080"});
+    for (kind, body) in [
+        (
+            EntityKind::Edge,
+            json!({"id": "new", "name": "new", "key": format!("SHA256:{}", "A".repeat(43))}),
+        ),
+        (EntityKind::Profile, json!({"id": "new", "name": "New"})),
+        (EntityKind::Feed, feed("new")),
+        (EntityKind::Proxy, proxy("new")),
+    ] {
+        refused(c.create(kind, body), "reserved_id");
+    }
+    let secret = |c: &mut Cfg| {
+        store::with_tx(&mut c.conn, |tx| {
+            let update = store::SecretUpdate {
+                value: Some("value"),
+                ..Default::default()
+            };
+            store::update_secret(
+                tx,
+                jiff::Timestamp::UNIX_EPOCH,
+                None,
+                "new",
+                update,
+                &Actor::cli(),
+            )
+        })
+    };
+    refused(secret(&mut c), "reserved_id");
+
+    c.ok(EntityKind::Proxy, proxy("old"));
+    c.conn
+        .execute_batch(
+            "UPDATE proxies SET id = 'new', body_json = json_set(body_json, '$.id', 'new');
+             INSERT INTO secrets(name, value_enc, revision, updated_at) VALUES ('new', x'00', 'r', '2026-12-01T00:00:00Z');",
+        )
+        .unwrap();
+    assert_eq!(c.issues().iter().filter(|i| i.id == "new").count(), 0);
+    c.update(EntityKind::Proxy, "new", proxy("new")).unwrap();
+    secret(&mut c).unwrap();
+    c.apply(EntityKind::Proxy, Op::Delete("new".into())).unwrap();
+}
+
 /// #172: core accepts exactly what an edge runs. A configuration at every bound the edge counts
 /// or ranges in its journal warnings (`limit_warnings`) or checks its logging numbers against
 /// (`logging_problem`), all from `picket_api::edge_limits`, has none of these errors, and the

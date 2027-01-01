@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 fn definition(hot_max_mib: Option<u32>, tier: &str) -> Value {
     json!({"id": B, "name": B, "hot_max_mib": hot_max_mib, "feeds": [
         {"feed": "h", "tier": "hot"}, {"feed": "old", "tier": tier},
-        {"feed": "new", "tier": tier}, {"feed": "u", "tier": tier}]})
+        {"feed": "later", "tier": tier}, {"feed": "u", "tier": tier}]})
 }
 
 /// A bundle that was never split, days after its names came, some of which were hit since.
@@ -146,7 +146,7 @@ async fn a_re_rank_that_joins_a_split_without_a_cutoff_sends_no_name_cold() {
     let mut cold = definition(Some(1), "auto");
     cold["feeds"][1]["tier"] = json!("cold");
     assert_eq!(split_joined(&c, cold).await, 1);
-    assert_eq!(part(&c, &name("new", 0)), Some(Part::Hot));
+    assert_eq!(part(&c, &name("later", 0)), Some(Part::Hot));
     assert_eq!(part(&c, &name("old", 5)), Some(Part::Cold));
 }
 

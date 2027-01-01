@@ -450,7 +450,7 @@ async fn a_waiting_provider_can_be_renamed_disabled_and_deleted_but_not_reconfig
         &c,
         Method::POST,
         "/feed-providers",
-        &def("new", "https://lists.example/a"),
+        &def("other", "https://lists.example/a"),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);

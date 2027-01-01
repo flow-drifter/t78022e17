@@ -1397,11 +1397,11 @@ export function session(dataSet: DataSet = "basic") {
     const oneFile = catalog.providers.some((p) => p.id === provider && (p.values.source === "HTTP" || p.values.source === "alphaMountain"));
     return freeId(oneFile ? provider : providerFeedId(provider, file), state.feeds);
   };
-  /** Core adds `-2`, `-3` … to an id that another feed has. */
+  /** Core adds `-2`, `-3` … to an id that another feed has, and gives no new object the id `new`. */
   const freeId = (wanted: string, taken: readonly { id?: string }[], n = 1): string => {
     const suffix = `-${n}`;
     const id = n === 1 ? wanted : trimTrailingHyphens(wanted.slice(0, 64 - suffix.length)) + suffix;
-    return taken.some((r) => r.id === id) ? freeId(wanted, taken, n + 1) : id;
+    return id === "new" || taken.some((r) => r.id === id) ? freeId(wanted, taken, n + 1) : id;
   };
   function addProviderFiles(
     provider: Entry,
@@ -2155,7 +2155,7 @@ export function session(dataSet: DataSet = "basic") {
       // can free up its DNS name while its original group still exists.
       let id = profile.dns_name;
       let i = 2;
-      while (id === "none" || !isProfileId(id) || state.profiles.some((p) => p.id === id)) {
+      while (id === "new" || !isProfileId(id) || state.profiles.some((p) => p.id === id)) {
         const suffix = `-${i++}`;
         id = trimTrailingHyphens(profile.dns_name.slice(0, 63 - suffix.length)) + suffix;
       }

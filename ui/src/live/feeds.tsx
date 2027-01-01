@@ -295,7 +295,8 @@ export function buildImportQuery(
   const declares = declaresSettings(kind);
   const isExport = kind === "json-export" || kind === "misp-export" || kind === "file-export";
   const isBareList = !declares && kind !== "misp-list";
-  const hasExplicitId = isExport || Boolean(declared?.id?.trim());
+  // A feed that an earlier release stored as `new` comes back with another id.
+  const hasExplicitId = declared?.id !== "new" && (isExport || Boolean(declared?.id?.trim()));
   const sendFormat = isBareList && !declared?.format;
   const sendCategory = !declared?.category && (!declares || Boolean(opts.categoryTouched));
   const query: Record<string, string | boolean | undefined> = {};

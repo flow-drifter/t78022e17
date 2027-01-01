@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { derFingerprint, MAX_PEM_BYTES, pemProblem, rootCertificate } from "./pem";
-import { generateEntityId, isDnsLabel, isProfileId, isSlug, profileIdFromName, slugFromName } from "./ids";
+import { generateEntityId, idFromName, isDnsLabel, isProfileId, isSlug, profileIdFromName, slugFromName } from "./ids";
 import { isIpAddress, isIpv4Address, isIpv6Address } from "./ip";
 import { componentSchema } from "./openapi";
 
@@ -41,6 +41,13 @@ describe("PEM validation and LAN CA root decoding", () => {
 });
 
 describe("entity IDs, DNS labels, IP addresses, and OpenAPI schema lookups", () => {
+  it("gives a new object another id than the one of the page that adds it", () => {
+    expect(idFromName("New")).toBe("new-2");
+    expect(profileIdFromName(" new! ")).toBe("new-2");
+    expect(idFromName("New York")).toBe("new-york");
+    expect(slugFromName("New")).toBe("new");
+  });
+
   it("derives slugs and profile IDs without trailing -all and checks Core validation rules", () => {
     expect(slugFromName("  Home & Guest Wi-Fi!  ")).toBe("home-guest-wi-fi");
     expect(profileIdFromName("Kids All")).toBe("kids");

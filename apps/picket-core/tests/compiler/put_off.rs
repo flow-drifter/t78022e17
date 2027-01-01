@@ -41,7 +41,7 @@ fn rules(feed: &str, n: usize) -> String {
 fn definition(max_shard_keys: u32) -> Value {
     json!({"id": B, "name": B, "hot_max_mib": 1, "max_shard_keys": max_shard_keys, "feeds": [
         {"feed": "h", "tier": "hot"}, {"feed": "old", "tier": "auto"},
-        {"feed": "new", "tier": "auto"}, {"feed": "u", "tier": "auto"}]})
+        {"feed": "later", "tier": "auto"}, {"feed": "u", "tier": "auto"}]})
 }
 
 pub(super) fn start_time() -> ManualTime {
@@ -69,7 +69,7 @@ pub(super) async fn bundle(time: &ManualTime, hot: usize, auto: usize, definitio
     c.state
         .compiler
         .set_fixed_time(Some("2030-06-01T00:00:00.000000Z".into()));
-    for (feed, n) in [("h", hot), ("old", auto), ("new", auto), ("u", 1)] {
+    for (feed, n) in [("h", hot), ("old", auto), ("later", auto), ("u", 1)] {
         manual_feed(&c, feed, json!({})).await;
         save_only(&c, feed, &rules(feed, n), &[]).await;
         time.advance(Duration::from_secs(1));
@@ -284,7 +284,7 @@ async fn an_update_in_any_phase_of_a_re_rank_is_built_first() {
 pub(super) async fn decides_right(c: &Core, at: &str) {
     let (b, pages, _) = load(c, &head(c).await.0);
     let rules = reference(c, B).await;
-    for feed in ["h", "old", "new", "u"] {
+    for feed in ["h", "old", "later", "u"] {
         for i in (0..20).chain([AUTO - 1, HOT - 1]) {
             for q in [
                 Q::name(&name(feed, i)),

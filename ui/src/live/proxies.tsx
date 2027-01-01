@@ -8,7 +8,7 @@ import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entit
 import { useTestProxy } from "@/api/queries/network";
 import type { Alert, Issue, ProxyAuth, ProxyDef, ProxyTestResult, ReachableFrom } from "@/api/types";
 import { PROTOCOLS, isProtocol, protocolLabel } from "@/features/proxies/proxy-endpoint";
-import { isSlug, slugFromName } from "@/lib/ids";
+import { idFromName, isSlug } from "@/lib/ids";
 import { isIpAddress } from "@/lib/ip";
 import { merge3Together } from "@/lib/merge";
 import { pemProblem } from "@/lib/pem";
@@ -841,7 +841,7 @@ export function ProxyForm({
             const nextName = e.target.value;
             patchDraft({
               name: nextName,
-              ...(isNew && !idEdited ? { id: slugFromName(nextName) } : {}),
+              ...(isNew && !idEdited ? { id: idFromName(nextName) } : {}),
             });
           }}
         />

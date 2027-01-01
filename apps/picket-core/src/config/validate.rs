@@ -698,6 +698,29 @@ pub const RESERVED_IDS: &[(&str, &str)] = &[
     ("feed", "import"),
 ];
 
+/// The id that no new object can take: the console adds one at `/<list>/new`. An object that an
+/// earlier release stored with it stays as it is, so this is no rule of the model.
+pub const NEW_ID: &str = "new";
+
+/// Refuses [`NEW_ID`] for an object that is being made.
+pub fn check_new_id(kind: EntityKind, field: &str, id: &str) -> crate::error::CoreResult<()> {
+    if id != NEW_ID {
+        return Ok(());
+    }
+    let mut o = Out(Vec::new());
+    o.err(
+        kind.as_str(),
+        id,
+        Some(field),
+        "reserved_id",
+        format!(
+            "{id:?} can't be used as the {field} of a new {}: the console uses it for the page that adds one",
+            kind.as_str().replace('_', " ")
+        ),
+    );
+    Err(crate::error::CoreError::Validation(o.0))
+}
+
 /// Why `id` can't name an `entity`, when the API uses it for something of its own.
 fn check_reserved(o: &mut Out, entity: &str, id: &str, field: &str) {
     if RESERVED_IDS.contains(&(entity, id)) {

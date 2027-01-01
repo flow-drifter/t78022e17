@@ -6,7 +6,7 @@ import { useReferences, useSecrets, useSqsQueueStatus, useSqsQueueStatuses } fro
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
 import { useProviderStatuses } from "@/api/queries/lists";
 import type { Alert, FeedProviderDef, ProviderStatus, ProxyDef, QueueStatus, SecretView, SqsQueueDef } from "@/api/types";
-import { isSlug, slugFromName } from "@/lib/ids";
+import { idFromName, isSlug } from "@/lib/ids";
 import { merge3Together } from "@/lib/merge";
 import { secretNameOf, secretReference } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
@@ -584,7 +584,7 @@ export function QueueForm({
             const nextName = e.target.value;
             patchDraft({
               name: nextName,
-              ...(isNew && !idEdited ? { id: slugFromName(nextName) } : {}),
+              ...(isNew && !idEdited ? { id: idFromName(nextName) } : {}),
             });
           }}
         />

@@ -1412,6 +1412,7 @@ pub fn update_secret(
     }
     let sealed = secrets::seal(key, name, value).map_err(|e| invalid(format!("{e:#}")))?;
     if !existed {
+        validate::check_new_id(EntityKind::Secret, "name", name)?;
         let n: i64 = tx.query_row("SELECT count(*) FROM secrets", [], |r| r.get(0))?;
         if usize::try_from(n).unwrap_or(usize::MAX) >= validate::max_entities(EntityKind::Secret) {
             return Err(CoreError::Validation(vec![validate::too_many(

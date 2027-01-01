@@ -6,6 +6,7 @@ import type {
   ProxyProbeState,
   UpstreamHealthState,
 } from "@/api/types";
+import { newObjectId } from "@/lib/ids";
 import { escapeControl } from "@/lib/text";
 import type { AlertSeverity } from "../../console/primitives";
 import { DECISIONS } from "../../console/decisions";
@@ -25,7 +26,7 @@ export function slugify(text: string, maxLen = 48): string {
     .toLowerCase()
     .replaceAll(/[^a-z0-9]+/g, "-");
   const clean = trimDashes(trimDashes(collapsed).slice(0, maxLen));
-  return clean || "item";
+  return newObjectId(clean || "item");
 }
 
 export function normalizeOperator(raw: string): string {
