@@ -175,10 +175,13 @@ pub enum ProbeOutcome {
 /// What the guard remembers of its leak self-test from one check to the next.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LastProbes {
-    /// Since when it has had no result, in seconds after the boot.
+    /// Since when it has had no result although the gateway had a connection, in seconds after the boot.
     pub untested_since: Option<u64>,
     /// The last result was a leak.
     pub leaked: bool,
+    /// It had no result, as the gateway has no Internet connection ([`DefaultRoutes::usable`]).
+    #[serde(default)]
+    pub offline: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -392,6 +395,8 @@ struct DefaultRoutes {
     ifaces: BTreeSet<String>,
     /// Ids of nexthop objects whose output interfaces are not known.
     unresolved: BTreeSet<String>,
+    /// One of them can carry traffic: not all lead to `lo`, or to a port that the kernel marks as without a link.
+    usable: bool,
 }
 
 impl DefaultRoutes {
@@ -413,11 +418,17 @@ impl DefaultRoutes {
             if !in_default_route {
                 continue;
             }
-            routes.ifaces.extend(devices(&tokens));
+            let devices = devices(&tokens);
             // Ids are numbers, unlike what could follow a table or protocol named `nhid`.
             let id = tokens
                 .windows(2)
                 .find(|pair| pair[0] == "nhid" && pair[1].parse::<u32>().is_ok());
+            // The kernel deletes an object whose port loses its link, and the routes through it.
+            let linkdown = tokens
+                .windows(2)
+                .any(|pair| pair[1] == "linkdown" && !matches!(pair[0], "dev" | "table" | "proto"));
+            routes.usable |= id.is_some() || (!devices.is_empty() && !linkdown);
+            routes.ifaces.extend(devices);
             routes.unresolved.extend(id.map(|pair| pair[1].to_string()));
         }
         routes
@@ -548,16 +559,21 @@ pub fn evaluate_check_results(
     if mode == Mode::Enforce {
         for (target, outcome) in probes {
             match outcome {
-                // Without a network there is no result: see [`untested`].
+                // Without a route there is no result: see [`untested`].
                 ProbeOutcome::BlockedLocal(_) | ProbeOutcome::Inconclusive(_) => {}
                 ProbeOutcome::Leaked(detail) => {
                     failures.push(format!(
-                        "LEAK DETECTED: non-Picket probe to {}:{}: {detail}",
-                        target.host, target.port
+                        "LEAK DETECTED: non-Picket probe to {}: {}",
+                        address(target),
+                        without_os_error(detail)
                     ));
                 }
                 ProbeOutcome::Error(err) => {
-                    failures.push(format!("probe error for {}:{}: {err}", target.host, target.port));
+                    failures.push(format!(
+                        "probe error for {}: {}",
+                        address(target),
+                        without_os_error(err)
+                    ));
                 }
             }
         }
@@ -565,36 +581,83 @@ pub fn evaluate_check_results(
     failures
 }
 
-/// The probes that found no route, as during an Internet outage. They say nothing about the guard.
-fn untested(mode: Mode, probes: &[(&ProbeTarget, &ProbeOutcome)]) -> Vec<String> {
-    let without_result = probes.iter().filter_map(|(target, outcome)| match outcome {
-        ProbeOutcome::Inconclusive(detail) if mode == Mode::Enforce => Some(format!(
-            "probe inconclusive for {}:{}: {detail}",
-            target.host, target.port
-        )),
-        _ => None,
-    });
-    without_result.collect()
+fn address(target: &ProbeTarget) -> SocketAddr {
+    SocketAddr::new(target.host, target.port)
 }
 
+/// `detail` without the number that the standard library adds to an error of the system. The line of the probe in
+/// the check's output has it.
+fn without_os_error(detail: &str) -> String {
+    match detail.split_once(" (os error ") {
+        Some((before, rest)) => {
+            let after = rest.split_once(')').map_or("", |(_, after)| after);
+            format!("{before}{after}")
+        }
+        None => detail.to_string(),
+    }
+}
+
+/// What the probes tried to reach that found no route, as during an Internet outage. They say nothing about the
+/// guard.
+fn untested(mode: Mode, probes: &[(&ProbeTarget, &ProbeOutcome)]) -> Vec<String> {
+    probes
+        .iter()
+        .filter(|(_, outcome)| mode == Mode::Enforce && matches!(outcome, ProbeOutcome::Inconclusive(_)))
+        .map(|(target, _)| address(target).to_string())
+        .collect()
+}
+
+/// The summary of a check that is otherwise fine.
+const OFFLINE: &str =
+    "No Internet connection, so the self-test had no result. It runs again once the connection is back.";
+
 impl LastProbes {
-    /// After probes that found a leak, or no route (`untested`), at `now` seconds after the boot.
-    fn next(self, leaked: bool, untested: bool, now: u64) -> Self {
+    /// After probes at `now` seconds after the boot. `leaked` is `None` if they can't tell, as one had no result.
+    /// `untested`: one found no route. `offline`: the gateway has no connection that they could have used.
+    fn next(self, leaked: Option<bool>, untested: bool, offline: bool, now: u64) -> Self {
         Self {
-            // The status file can be from before the last boot.
-            untested_since: untested.then(|| self.untested_since.map_or(now, |since| since.min(now))),
-            leaked: leaked || (untested && self.leaked),
+            // The status file can be from before the last boot. Once the connection is back it counts anew.
+            untested_since: (untested && !offline)
+                .then(|| self.untested_since.map_or(now, |since| since.min(now))),
+            leaked: leaked.unwrap_or(self.leaked),
+            offline: untested && offline,
         }
     }
 
-    /// Whether a self-test without a result counts as failed: after a leak, which only a result can show to
-    /// be over, or once it lasts as long as the edge waits for a guard that says nothing
-    /// ([`HEALTH_MAX_AGE_SECS`]), as nobody has seen for that long that the guard works.
-    fn overdue(self, now: u64) -> bool {
-        self.leaked
-            || self
-                .untested_since
-                .is_some_and(|since| now.saturating_sub(since) >= HEALTH_MAX_AGE_SECS)
+    /// What to say of a self-test that found no route to `addresses`, and whether that is a failure. It is one
+    /// after a leak, which only a result can show to be over. With a connection it also is once it lasts as long
+    /// as the edge waits for a guard that says nothing ([`HEALTH_MAX_AGE_SECS`]), as nobody has seen for that
+    /// long that the guard works. Without a connection there is nowhere to leak to.
+    fn without_result(self, addresses: &str, now: u64) -> (bool, String) {
+        let why = format!("there is no route to {addresses}");
+        if self.leaked {
+            let leak = "The last self-test with a result found a leak";
+            return if self.offline {
+                (
+                    true,
+                    format!("{leak}. It can't run again until the Internet connection is back."),
+                )
+            } else {
+                (true, format!("{leak}, and since then {why}."))
+            };
+        }
+        if self.offline {
+            return (false, OFFLINE.to_string());
+        }
+        let overdue = self
+            .untested_since
+            .is_some_and(|since| now.saturating_sub(since) >= HEALTH_MAX_AGE_SECS);
+        if overdue {
+            let minutes = HEALTH_MAX_AGE_SECS / 60;
+            return (
+                true,
+                format!(
+                    "No self-test result for {minutes} minutes: {why}, although the gateway seems to have an \
+                     Internet connection."
+                ),
+            );
+        }
+        (false, format!("The self-test had no result: {why}."))
     }
 }
 
@@ -1281,8 +1344,14 @@ fn build_health_status_report(input: HealthStatusInput<'_>) -> (HealthStatusRepo
     };
 
     let (status, mut summary) = health_status_summary(role, mode, repaired, repaired_issues, failures);
-    if failures.is_empty() && probes.is_some_and(|p| p.untested_since.is_some()) {
-        summary.push_str("; the leak self-test found no network to try");
+    if let Some(probes) = probes.filter(|_| failures.is_empty()) {
+        if probes.offline && repaired {
+            summary = format!("{summary}. {OFFLINE}");
+        } else if probes.offline {
+            summary = OFFLINE.to_string();
+        } else if probes.untested_since.is_some() {
+            summary.push_str("; the self-test had no result, as it found no route");
+        }
     }
 
     let verdict = evaluate_console_health(&status, mode, edge.as_ref());
@@ -2227,18 +2296,35 @@ fn check_watch_service(cfg: &GuardConfig) -> WatchCheckOutcome {
     })
 }
 
-fn collect_route_failures(cfg: &GuardConfig) -> (Vec<String>, bool) {
-    let mut route_failures = Vec::new();
-    let v4 = read_default_routes(false).unwrap_or_else(|err| {
-        route_failures.push(format!("cannot inspect IPv4 routing tables: {err:#}"));
-        DefaultRoutes::default()
-    });
-    let v6 = read_default_routes(true).unwrap_or_else(|err| {
-        route_failures.push(format!("cannot inspect IPv6 routing tables: {err:#}"));
-        DefaultRoutes::default()
-    });
-    route_failures.extend(check_default_routes_against_lan(&cfg.lan_interfaces, &v4, &v6));
-    (route_failures, v6.any())
+struct RouteCheck {
+    failures: Vec<String>,
+    has_v6_default: bool,
+    /// No default route of either family can carry traffic. Not if one of them can't be read.
+    offline: bool,
+}
+
+fn check_routes(cfg: &GuardConfig, v4: Result<DefaultRoutes>, v6: Result<DefaultRoutes>) -> RouteCheck {
+    let offline = [&v4, &v6]
+        .iter()
+        .all(|routes| routes.as_ref().is_ok_and(|routes| !routes.usable));
+    let mut failures = Vec::new();
+    let mut or_none = |family: &str, routes: Result<DefaultRoutes>| {
+        routes.unwrap_or_else(|err| {
+            failures.push(format!("cannot inspect {family} routing tables: {err:#}"));
+            DefaultRoutes::default()
+        })
+    };
+    let (v4, v6) = (or_none("IPv4", v4), or_none("IPv6", v6));
+    failures.extend(check_default_routes_against_lan(&cfg.lan_interfaces, &v4, &v6));
+    RouteCheck {
+        failures,
+        has_v6_default: v6.any(),
+        offline,
+    }
+}
+
+fn has_result(outcome: &ProbeOutcome) -> bool {
+    matches!(outcome, ProbeOutcome::BlockedLocal(_) | ProbeOutcome::Leaked(_))
 }
 
 /// What is wrong with the gateway's traffic, whichever rules are loaded, in words that name no detail
@@ -2412,6 +2498,46 @@ fn resolves(getent: &str) -> bool {
         .any(|ip| ip != Ipv4Addr::UNSPECIFIED && ip != Ipv6Addr::UNSPECIFIED && !ip.is_loopback())
 }
 
+/// Adds what there is to say of probes without a result to the `failures` or the `warnings`. Returns what the next
+/// check has to know.
+fn judge_self_test(
+    cfg: &GuardConfig,
+    probes: &[(&ProbeTarget, &ProbeOutcome)],
+    leaked: bool,
+    offline: bool,
+    failures: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> LastProbes {
+    let untested = untested(cfg.mode, probes);
+    let can_tell = leaked || probes.iter().all(|(_, outcome)| has_result(outcome));
+    let now = since_boot();
+    // Without a status file nothing is remembered.
+    let last = cfg
+        .check
+        .status_file
+        .as_deref()
+        .map(Path::new)
+        .map(|path| read_last_report(path).map_or_else(LastProbes::default, |report| report.probes));
+    let next = last
+        .unwrap_or_default()
+        .next(can_tell.then_some(leaked), !untested.is_empty(), offline, now);
+    if untested.is_empty() {
+        return next;
+    }
+    let (failed, text) = next.without_result(&untested.join(", "), now);
+    if failed {
+        failures.push(text);
+    } else if last.is_none() {
+        failures.push(format!(
+            "{text} Without check.status_file the guard doesn't know whether the last one found a leak."
+        ));
+    } else {
+        eprintln!("WARNING: {text}");
+        warnings.push(text);
+    }
+    next
+}
+
 pub fn run_check(
     cfg: &GuardConfig,
     uids: &ResolvedUids,
@@ -2461,9 +2587,14 @@ pub fn run_check(
         warnings.push(boots::PROVISION_HINT.to_string());
     }
 
-    let (route_failures, has_v6_default) = collect_route_failures(cfg);
-    let (targets, outcomes) =
-        run_probe_suite(cfg, &cfg.check.probe_user, probe_uid, probe_gid, has_v6_default);
+    let routes = check_routes(cfg, read_default_routes(false), read_default_routes(true));
+    let (targets, outcomes) = run_probe_suite(
+        cfg,
+        &cfg.check.probe_user,
+        probe_uid,
+        probe_gid,
+        routes.has_v6_default,
+    );
     let watch_outcome = check_watch_service(cfg);
 
     if rule_failures.is_empty() {
@@ -2483,26 +2614,9 @@ pub fn run_check(
     }
 
     let paired: Vec<(&ProbeTarget, &ProbeOutcome)> = targets.iter().zip(outcomes.iter()).collect();
-    let mut failures = evaluate_check_results(cfg.mode, &rule_failures, &route_failures, &paired);
-    let untested = untested(cfg.mode, &paired);
+    let mut failures = evaluate_check_results(cfg.mode, &rule_failures, &routes.failures, &paired);
     let leaked = cfg.mode == Mode::Enforce && outcomes.iter().any(|o| matches!(o, ProbeOutcome::Leaked(_)));
-    let now = since_boot();
-    // Without a status file nothing is remembered.
-    let last = cfg
-        .check
-        .status_file
-        .as_deref()
-        .map(Path::new)
-        .map(|path| read_last_report(path).map_or_else(LastProbes::default, |report| report.probes));
-    let probes = last.unwrap_or_default().next(leaked, !untested.is_empty(), now);
-    if last.is_none() || probes.overdue(now) {
-        failures.extend(untested);
-    } else {
-        for w in untested {
-            eprintln!("WARNING: {w}");
-            warnings.push(w);
-        }
-    }
+    let probes = judge_self_test(cfg, &paired, leaked, routes.offline, &mut failures, &mut warnings);
     if let WatchCheckOutcome::Failed(f) = watch_outcome {
         failures.push(f);
     }
@@ -2944,14 +3058,26 @@ mod tests {
         assert_eq!(leak_fails.len(), 1);
         assert!(leak_fails[0].contains("LEAK DETECTED"));
 
-        // Without a network there is no result: that is no failure, but noted.
+        // Without a route there is no result: see `without_result`.
         let probes = [(&target, &inconclusive), (&target, &blocked_local)];
         assert!(evaluate_check_results(Mode::Enforce, &[], &[], &probes).is_empty());
-        assert_eq!(
-            untested(Mode::Enforce, &probes),
-            ["probe inconclusive for 1.1.1.1:443: network unreachable"]
-        );
+        assert_eq!(untested(Mode::Enforce, &probes), ["1.1.1.1:443"]);
         assert!(untested(Mode::Monitor, &probes).is_empty());
+
+        // In plain words, also if more follows.
+        for (outcome, text) in [
+            (
+                ProbeOutcome::Error("UDP bind failed: Too many open files (os error 24)".into()),
+                "probe error for 1.1.1.1:443: UDP bind failed: Too many open files",
+            ),
+            (
+                ProbeOutcome::Leaked("TCP EPERM (Operation not permitted (os error 1))".into()),
+                "LEAK DETECTED: non-Picket probe to 1.1.1.1:443: TCP EPERM (Operation not permitted)",
+            ),
+        ] {
+            let failures = evaluate_check_results(Mode::Enforce, &[], &[], &[(&target, &outcome)]);
+            assert_eq!(failures, [text]);
+        }
 
         let rule_fails = evaluate_check_results(
             Mode::Enforce,
@@ -2975,65 +3101,177 @@ mod tests {
         );
     }
 
-    /// The check runs every ten minutes. One outage doesn't fail it, but half an hour without a result does,
-    /// and any outage after a leak. The wall clock has no part in it.
+    /// The check runs every ten minutes. With a connection, half an hour without a result fails it. Without one
+    /// nothing does but a leak before. The wall clock has no part in it.
     #[test]
-    fn a_self_test_without_a_result_fails_after_half_an_hour_or_a_leak() {
+    fn a_self_test_without_a_result_fails_after_a_leak_or_half_an_hour_with_a_connection() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("status.json");
-        let report = |probes: Option<LastProbes>, failures: &[&str]| {
-            let failures: Vec<String> = failures.iter().map(ToString::to_string).collect();
+        let report = |probes: Option<LastProbes>, repaired, failures: &[String]| {
             let input = HealthStatusInput {
                 name: HEALTH_CHECK_NAME,
                 role: Role::Gateway,
                 status_path: Some(&path),
                 mode: Mode::Enforce,
-                repaired: false,
+                repaired,
                 repaired_issues: &[],
-                failures: &failures,
+                failures,
                 warnings: &[],
                 probes,
                 edge: None,
                 picket_ui_url: None,
                 access_points: None,
             };
-            let (report, _) = build_health_status_report(input);
+            let (report, public) = build_health_status_report(input);
             atomic_write_json_0644(&path, &report).unwrap();
-            report
+            (report, public)
         };
         let last = || read_last_report(&path).map_or_else(LastProbes::default, |r| r.probes);
         // As `run_check` reports a check whose probes found no route.
-        let untested = |now| {
-            let probes = last().next(false, true, now);
-            let failures: &[&str] = if probes.overdue(now) {
-                &["probe inconclusive"]
-            } else {
-                &[]
-            };
-            report(Some(probes), failures).status
+        let untested = |offline, now| {
+            let probes = last().next(None, true, offline, now);
+            let (failed, text) = probes.without_result("1.1.1.1:443", now);
+            report(
+                Some(probes),
+                false,
+                if failed { std::slice::from_ref(&text) } else { &[] },
+            )
+            .0
         };
-        let blocked = |now| report(Some(last().next(false, false, now)), &[]);
-        assert_eq!(untested(5_000), "ok", "no report yet");
-        assert_eq!(untested(5_630), "ok");
-        assert!(last().untested_since == Some(5_000));
-        assert_eq!(untested(6_890), "failed");
-        assert_eq!(untested(7_520), "failed");
+        let status = |offline, now| untested(offline, now).status;
+        let blocked = |now| report(Some(last().next(Some(false), false, false, now)), false, &[]).0;
+        let broken_config = || report(None, false, &["cannot read the config".to_string()]);
+        let (online, offline) = (false, true);
+
+        let first = untested(online, 5_000);
+        assert_eq!(first.status, "ok", "no report yet");
+        assert!(
+            first
+                .summary
+                .ends_with("the self-test had no result, as it found no route")
+        );
+        assert_eq!(status(online, 5_630), "ok");
+        assert_eq!(last().untested_since, Some(5_000));
+        let overdue = untested(online, 6_890);
+        assert_eq!(overdue.status, "failed");
+        assert_eq!(
+            overdue.failures,
+            [
+                "No self-test result for 30 minutes: there is no route to 1.1.1.1:443, although the gateway seems to \
+                 have an Internet connection."
+            ]
+        );
         // A report without probes, of a mistake in the config say, changes nothing.
-        report(None, &["cannot read the config"]);
-        assert_eq!(untested(8_150), "failed");
+        broken_config();
+        assert_eq!(status(online, 8_150), "failed");
         // A result ends it, and a restart of the gateway starts it again.
         assert_eq!(blocked(8_780).summary, "egress guard check passed (mode=enforce)");
-        assert_eq!(untested(9_410), "ok");
-        assert_eq!(untested(130), "ok");
+        assert_eq!(status(online, 9_410), "ok");
+        assert_eq!(status(online, 130), "ok");
+
+        // An outage of any length is fine, from the first check on too, and its time doesn't count later.
+        assert_eq!(status(offline, 760), "ok");
+        fs::remove_file(&path).unwrap();
+        for now in [1_000, 9_000, 90_000] {
+            let report = untested(offline, now);
+            assert_eq!((report.status.as_str(), report.healthy), ("ok", true));
+            assert_eq!(report.guard_state.as_deref(), Some("Enforcing"));
+            assert_eq!(report.summary, OFFLINE);
+        }
+        broken_config();
+        assert!(last().offline);
+        assert_eq!(status(online, 90_630), "ok");
+        assert_eq!(status(online, 92_430), "failed");
+        // The sign-in page learns nothing of it, and a repair still shows.
+        let probes = last().next(None, true, offline, 93_000);
+        let (repaired, public) = report(Some(probes), true, &[]);
+        assert_eq!(repaired.status, "repaired");
+        assert!(repaired.summary.starts_with("egress guard repaired") && repaired.summary.ends_with(OFFLINE));
+        assert!(!serde_json::to_string(&public).unwrap().contains("Internet"));
 
         // An outage doesn't end a leak, right after the start either.
         blocked(700);
-        report(Some(last().next(true, false, 1_330)), &["LEAK DETECTED"]);
-        assert_eq!(untested(1_960), "failed");
-        report(None, &["cannot read the config"]);
-        assert_eq!(untested(2_590), "failed");
+        let leaked = last().next(Some(true), false, false, 1_330);
+        report(Some(leaked), false, &["LEAK DETECTED".to_string()]);
+        // Nor do probes that couldn't even run.
+        let error = last().next(None, false, false, 1_400);
+        report(Some(error), false, &["probe error".to_string()]);
+        for (offline, now, why) in [
+            (
+                offline,
+                1_960,
+                ". It can't run again until the Internet connection is back.",
+            ),
+            (
+                online,
+                2_590,
+                ", and since then there is no route to 1.1.1.1:443.",
+            ),
+        ] {
+            let report = untested(offline, now);
+            assert_eq!(report.status, "failed");
+            assert_eq!(
+                report.failures,
+                [format!("The last self-test with a result found a leak{why}")]
+            );
+            broken_config();
+        }
         blocked(3_220);
-        assert_eq!(untested(3_850), "ok");
+        assert_eq!(status(online, 3_850), "ok");
+    }
+
+    /// The guard before this one wrote no `offline`, and reads a report that has it.
+    #[test]
+    fn what_the_last_probes_showed_can_be_read_by_both_versions() {
+        let old: LastProbes = serde_json::from_str(r#"{"untested_since": 5, "leaked": true}"#).unwrap();
+        let want = LastProbes {
+            untested_since: Some(5),
+            leaked: true,
+            offline: false,
+        };
+        assert_eq!(old, want);
+        let new = serde_json::to_value(LastProbes::default().next(Some(true), true, true, 9)).unwrap();
+        assert_eq!(
+            new,
+            serde_json::json!({"untested_since": null, "leaked": true, "offline": true})
+        );
+    }
+
+    #[test]
+    fn the_gateway_is_offline_only_if_no_default_route_can_carry_traffic() {
+        let cfg = crate::config::parse_config_str("{}").unwrap();
+        let routes = |text: &str| Ok(DefaultRoutes::parse(text));
+        let offline = |v4, v6| check_routes(&cfg, v4, v6).offline;
+        let none = "192.0.2.0/24 dev br0 proto kernel scope link src 192.0.2.1\n";
+        let none_v6 =
+            "unreachable default dev lo metric 4294967295 pref medium\nfe80::/64 dev br0 metric 256\n";
+        assert!(offline(routes(none), routes(none_v6)));
+        assert!(offline(routes(""), routes("")));
+        for down in [
+            "blackhole default table 201\n",
+            "default via 198.51.100.1 dev eth8 table 201 proto static linkdown \n",
+            "default table 201 \n\tnexthop via 198.51.100.1 dev eth8 weight 1 linkdown \n\tnexthop via \
+             203.0.113.1 dev eth9 weight 1 dead linkdown \n",
+        ] {
+            assert!(offline(routes(down), routes(none_v6)), "{down}");
+        }
+        // One is enough, in any table and of either family, also one whose port can't be told.
+        for up in [
+            "default via 198.51.100.1 dev eth8 proto static \n",
+            "default dev ppp0 table 202 scope link \n",
+            "default dev linkdown table linkdown proto linkdown \n",
+            "default nhid 10 table 201 \n",
+            "default table 201 \n\tnexthop via 198.51.100.1 dev eth8 weight 1 linkdown \n\tnexthop via \
+             203.0.113.1 dev eth9 weight 1 \n",
+        ] {
+            assert!(!offline(routes(up), routes(none_v6)), "{up}");
+            assert!(!offline(routes(none), routes(up)), "{up}");
+        }
+        // What can't be read proves nothing.
+        assert!(!offline(Err(anyhow::anyhow!("no ip")), routes("")));
+        let unread = check_routes(&cfg, routes(""), Err(anyhow::anyhow!("no ip")));
+        assert!(!unread.offline);
+        assert_eq!(unread.failures, ["cannot inspect IPv6 routing tables: no ip"]);
     }
 
     #[test]
@@ -3056,6 +3294,7 @@ mod tests {
         DefaultRoutes {
             ifaces: set(ifaces),
             unresolved: set(unresolved),
+            usable: !ifaces.is_empty() || !unresolved.is_empty(),
         }
     }
 
