@@ -631,7 +631,7 @@ test("embedded live UI completes first login, short password setup, theme save, 
   const afterStatus = await apiJson(page, "GET", core.adminUrl + "/api/ui/v1/bundles/e2e-block/status");
   assert.equal(afterStatus.head, publishedHead, "Core bundle status should report the published head from bundle_version");
 
-  // 4c. Repeat key verify-links.mjs checks against live Core routes: middle-click new tab, search/filter reload,
+  // 4c. Links against live Core routes: middle-click new tab, search/filter reload,
   //     Back navigation, live Finder middle-click, and exact timestamps without per-cell tab stops.
   await page.getByLabel("Close details").click();
   assert.equal(new URL(page.url()).pathname + new URL(page.url()).search, "/bundles?purpose=block");

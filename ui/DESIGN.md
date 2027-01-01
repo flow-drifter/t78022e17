@@ -1,6 +1,7 @@
 # Picket web UI — design
 
-> Historical design for the retired screens. See the [current console](console/README.md) and [live integration checklist](https://github.com/flow-drifter/t78022e17/issues/932).
+> Sections 1 to 12 were written for the screens that #1009 replaced. Section 13 has what was agreed for today's console:
+> where the two disagree, section 13 and the code count. [README.md](README.md) says how to run the console and its demo.
 
 The information architecture, route map, shared interaction patterns and acceptance journeys of
 the redesigned UI (#123). Vocabulary is fixed by
@@ -972,7 +973,6 @@ src/
   index.css                  tokens, focus ring, target sizes                    frozen
   pages/                     old pages, shrinking; an area deletes the ones it replaces
   test/                      mock core, contract checks, render helpers          frozen
-demo/                        seeded demo core for `npm run demo` (not shipped)
 ```
 
 "Frozen" means: area workstreams import from these and do not edit them. A needed change goes to
@@ -1024,46 +1024,9 @@ units, and its pages on the patterns. The manual list editor is `patterns/code-e
 Candidates for `patterns/` once another area needs them: `Setting`/`SettingsSection`,
 `NameIdFields`, `EditFrame` and `DeleteObject`, none of which knows about lists.
 
-**Demo data.** `npm run demo` serves the UI against a seeded core in the dev server
-(`demo/`): three edges with one offline, devices, clients, profiles, bundles that build and
-roll out over a few seconds, and a query log. It answers the reads the built journeys make and
-the changes they save, and refuses everything else, so it never pretends. It is how the
-screenshots in `rework/ui-screens/` are taken. An area adds what its pages read and save as its
-own module beside `demo/api.ts`, called first from `handle` (`demo/protect.ts`: profile writes
-with core's refusals, and the trials those saves start and end). The Protect area's screens are taken by
-`rework/ui-shots-protect.cjs` into `rework/ui-screens/protect/`; like the shared script it
-reports a page that scrolls sideways, a touch target that is too small, and any console error.
-The Lists area's module is `demo/lists.ts`: three feed providers (one that lists files, two with a
-single file, one of them checked on SQS messages) with checks and a file listing, new feeds that wait for a review,
-a held update with its history, and the changes to a feed answered as core answers them (a new
-feed's alert resolves once the feed is in a bundle, off or gone). Its screens are taken by `rework/ui-shots-lists.cjs` into `rework/ui-screens/lists/`.
+**Demo data** comes from a Core simulated in the browser: [simulator/README.md](simulator/README.md).
 
-The System area's module is `demo/system.ts`: settings kept per stored key as core keeps them
-(a save is applied, `null` resets, a port out of range is refused with the issue at its key),
-storing a secret, which starts the controllers that use it over, the job queues, and plausible series for core's own resources so
-the evidence limit has a value beside it. Its screens are taken by `rework/ui-shots-system.cjs`
-into `rework/ui-screens/system/`. The browser extension builds come from `demo/extension.ts`:
-an empty placeholder archive per browser, replaced by the real archives once `npm run package`
-has run in `browser-extension/`. The build embeds them.
-
-The Investigate area's module is `demo/investigate.ts`, the first one called. It keeps alerts
-with their history and evidence copies (one history row per raise; resolve, reopen and delete; an alert whose condition still holds is raised again a few seconds after a resolve),
-temporary allows with a revoke the edge confirms a few seconds later (the offline edge keeps it
-"Revoke requested"), the DNSSEC audit's results, and Explain for the seeded lists, with
-one name for each case Check a name words: a block, an allow over a block, an exception, a replaced
-answer, a lookup scope, no rule. A rule added from a record goes into the manual list and builds
-the bundles that hold it. The demo sends no events, so a confirmed revoke or an alert raised again
-shows on the page's next read. Its screens are taken by `rework/ui-shots-investigate.cjs` into
-`rework/ui-screens/investigate/`; the steps walk journeys 1 and 7.
-
-Two smaller modules answer what no area owned.
-`demo/diagnostics.ts` gives core's and each connected edge's diagnostic lines, some repeating up to
-now so a narrow time window has lines; an export is refused. `demo/connections.ts` holds the
-SQS queues, which are read only. A configuration save answers with its `effects`.
-`test:layout` opens every page against the demo and fails when a read is refused.
-
-**Dependencies.** None added. The demo server uses Node built-ins and Vite's plugin hooks;
-screenshots use the Playwright installed on the machine and are not a project dependency.
+**Dependencies.** None added. Screenshots use the Playwright installed on the machine and are not a project dependency.
 
 **Tests** are named by feature (`features/queries/query-log.test.tsx`), not by review round.
 
@@ -1333,3 +1296,34 @@ and has words for every kind (`features/attention/attention.tsx`).
   evidence copy's time is under its name the same way.
 - **Resolving a selection is one request per alert**, with its progress and how many failed;
   deleting a selection is one request. Core has no bulk resolve (A-9).
+
+## 13. What was agreed for today's console
+
+There is one set of pages, in `src/live`. The demo and the offline file show the same ones. These things were left out or
+moved on purpose, in December 2026. Don't bring them back without a new decision:
+
+- **Alerts are handled one at a time.** No selecting of several, no resolving or deleting in bulk. The search finds an
+  alert's kind too, so there is no filter for it.
+- **No page of their own for DNSSEC results and safety checks.** Problems are alerts, a query shows the latest check of its
+  name, and a bundle has its findings. Settings chooses what each category is checked against; no feed has an exception.
+- **No history of configuration changes** and no comparing of versions. Alerts keep their history and queries their trace.
+- **Overview and System status stay short**: up to four open alerts with a link to all, and charts that give exact figures
+  by pointer and keyboard. No table of figures beside a chart.
+- **A trial is on its profile's Overview**, with counts, Enforce and Stop. Its matches are in Queries.
+- **Temporary allows are shown on the client, while they are active or wait.** Ended ones have no list; the query keeps the
+  reason. One switch in the profile covers names and addresses.
+- **Checking a name** uses the saved profile, or one bundle. No simulator with devices, drafts or live lookups.
+- **Browser lists are published for every bundle that can have one**, without a switch in the profile. Browser integration
+  and IDS integration have the addresses.
+- **A bundle shows no description, source revisions or delivery to each gateway.**
+- **Two inventories, Client Devices and UniFi Devices.** A gateway and its edge are one entry; there is no page for edges or
+  for the topology. Only failed checks of a controller are shown.
+- **The firewall is set on a network, not on a profile**, one network at a time. The grace period after DNS expiry is one
+  setting for all.
+- **The console doesn't install or take back a release on a gateway.** It has the switch for automatic updates; the rest is
+  the edge's command line (`docs/decisions/0250-production-upgrades.md`).
+- **Presets are chosen in the editors.** There is no catalogue of them.
+- **IDs are made by Picket and not shown** where nobody needs them. The global search finds a record by its ID.
+- **Settings is one form without a third navigation column**, and lists have no search box of their own where the global search
+  and the filters find the same.
+- **What only the demo's former pages had** was compared with the live console in January 2027. #3064 lists what was dropped.

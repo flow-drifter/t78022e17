@@ -28,6 +28,12 @@ The account menu chooses the sample data, and what goes wrong. Both can be in th
 | `unreachable` | No request reaches Core. |
 | `slow` | Each answer takes 2.5 seconds. |
 
+## The offline file
+
+`npm run build:console` writes `target/console/Picket.html`: the demo in one file, with script, styles, font and icon inside
+(`offline.config.ts`). Open it from disk or copy it to another machine; it makes no request. A page from disk can't change its
+path, so there the address follows a "#": `Picket.html#/feeds?sample=full` (`src/lib/address.ts`).
+
 ## How it is made
 
 - `routes.ts` types each route by the types generated from Core's OpenAPI document. A route that is missing, or one that
