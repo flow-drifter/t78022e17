@@ -17,6 +17,7 @@ import { encryptedDns } from "../src/features/network/edge-dns";
 import { Settings, Info, ListPlus, BrickWallShield, Network, Wifi, Cable, ArrowUpRight } from "lucide-react";
 import { DeviceArt, deviceKind } from "./art";
 import {
+  DisabledMark,
   AlertIcon,
   AlertLink,
   Choice,
@@ -736,6 +737,7 @@ function DeviceConnectionSection({
         value: (
           <a className="text-link" {...go.link("networks", net.id)}>
             {net.name}
+            {net.enabled === false && <DisabledMark />}
             <ArrowUpRight />
           </a>
         ),
@@ -1130,6 +1132,7 @@ export function NetworkDetails({ n, ctx }: Readonly<{ n: Net; ctx: DetailProps }
           label: "Overview",
           content: <>
             <Identity icon={<div className="emblem"><Network /></div>} title={n.name}>
+              {n.enabled === false && <><DisabledMark /> · </>}
               <GatewayLabel data={data} edge={n.edge} />
             </Identity>
             <InventoryNotice ctx={ctx} edge={n.edge} />

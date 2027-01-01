@@ -13,7 +13,7 @@ import { providerFailure, profileBundles } from "./model";
 import { providerAllowedFormats, providerFixedFile, providerListsFiles, type Entry } from "./catalog";
 import type { DetailProps } from "./inventory";
 import { ActionHint, QuickActions, UnavailableAction } from "./actions";
-import { AlertLink, Choice, ListSearch, Note, Pop } from "./shared";
+import { AlertLink, Choice, DisabledMark, ListSearch, Note, Pop } from "./shared";
 import { DataTable, FilterPanel, SelectPage, limit, toggle } from "./table";
 
 type Props = { item: Entry; ctx: DetailProps };
@@ -424,6 +424,7 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
                 {feed ? (
                   <a className="rule-text blue" title={"Open " + feed.name} {...go.link("feeds", feed.id)}>
                     {escapeControl(path)}
+                    {feed.enabled === false && <DisabledMark />}
                   </a>
                 ) : (
                   escapeControl(path)

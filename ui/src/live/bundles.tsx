@@ -1522,6 +1522,7 @@ function BundleOverviewTab({
                 id={fid}
                 label={escapeControl(f?.name || fid)}
                 meta={refSummary.unassigned_feeds?.includes(fid) ? "Unassigned" : "Block bundle"}
+                disabled={f?.enabled === false}
               />
             );
           })}

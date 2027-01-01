@@ -46,6 +46,7 @@ import {
   Note,
   Panels,
   Section,
+  DisabledMark,
   State,
   Toggle,
   type FactRow,
@@ -73,6 +74,7 @@ import {
   additionalBindingsOf,
   alertNetworkId,
   assignmentStatusBadge,
+  BINDING_STATE_LABELS,
   bindingStateLabel,
   buildUnifiedNetworkRows,
   cleanupOwnershipKind,
@@ -178,9 +180,12 @@ function NetworksTableRow({
   rowLink: (id: string) => LinkProps;
 }>) {
   const bindingsUnavailable = (bindingsPending || bindingsError) && !bindingsHasData;
-  const statusBadge = bindingsUnavailable
+  const badge = bindingsUnavailable
     ? null
     : assignmentStatusBadge(row.primary, row.additional, row.edgeUnifi);
+  const disabled = row.network?.enabled === false;
+  // The mark beside the name says it already.
+  const statusBadge = disabled && badge?.label === BINDING_STATE_LABELS.object_disabled ? null : badge;
   const firewallText = displayedFirewallText(row.policyRow, policyState);
   const label = escapeControl(row.name) + (row.network?.vlan != null ? ` · VLAN ${row.network.vlan}` : "");
 
@@ -190,21 +195,25 @@ function NetworksTableRow({
       link={rowLink(row.key)}
       icon={Network}
       name={
-        <span title={label}>
-          {label}
-          {row.renamed && (
-            <>
-              {" "}
-              <State tone="gray">Renamed</State>
-            </>
-          )}
-          {(row.gatewayRemoved || row.networkAbsent) && (
-            <>
-              {" "}
-              <State tone="amber">{row.gatewayRemoved ? "Gateway removed" : "Not in inventory"}</State>
-            </>
-          )}
-        </span>
+        <>
+          <span title={label}>
+            {label}
+            {row.renamed && (
+              <>
+                {" "}
+                <State tone="gray">Renamed</State>
+              </>
+            )}
+            {(row.gatewayRemoved || row.networkAbsent) && (
+              <>
+                {" "}
+                <State tone="amber">{row.gatewayRemoved ? "Gateway removed" : "Not in inventory"}</State>
+              </>
+            )}
+          </span>
+          {/* Beside the name, which a narrow column cuts off. The space is for a screen reader. */}
+          {disabled && <>{" "}<small><DisabledMark /></small></>}
+        </>
       }
     >
       <td>
@@ -1769,10 +1778,11 @@ function NetworkInspectorIdentityState({
   networksPending: boolean;
 }>) {
   if (network) {
+    const disabled = network.enabled === false;
     return (
       <>
-        <State tone={network.enabled ? "green" : "gray"}>{network.enabled ? "Enabled" : "Disabled"}</State>
-        {network.vlan != null && <> · VLAN {network.vlan}</>}
+        {disabled && <DisabledMark />}
+        {network.vlan != null && <>{disabled && " · "}VLAN {network.vlan}</>}
       </>
     );
   }

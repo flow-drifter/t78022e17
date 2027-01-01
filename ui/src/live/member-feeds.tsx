@@ -7,7 +7,7 @@ import type { BundleFeed, FeedDef, FeedStatus, FormatInfo } from "@/api/types";
 import { feedSource, sum } from "@/features/feeds/state";
 import { label as termLabel, options, RULE_TYPE, TIER } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { Choice, editMark, HeaderLink, ListSearch, Toggle } from "../../console/primitives";
+import { Choice, DisabledMark, editMark, HeaderLink, ListSearch, Toggle } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { useView } from "../../console/view-state";
 import { type BundleTier, memberTier, sameBundleFeeds } from "./bundle-helpers";
@@ -233,7 +233,7 @@ export function MemberFeeds({ saved, current, picket, compatible, purpose, forma
     ].filter(Boolean).join(" · ");
     const title = (
       <>
-        <strong>{name}</strong>
+        <span><strong>{name}</strong>{feed.enabled === false && <DisabledMark />}</span>
         {about && <small>{about}</small>}
       </>
     );

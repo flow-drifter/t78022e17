@@ -11,6 +11,7 @@ import { merge3Together } from "@/lib/merge";
 import { secretNameOf, secretReference } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
 import {
+  DisabledMark,
   Choice,
   FactList,
   Identity,
@@ -810,7 +811,6 @@ function QueueSubscribersSection({
             const pStatus = statusByProvider.get(subId);
             const checkPending = !pStatus && providerStatusesPending && !providerStatusesError;
             const check = subscriberCheckBadge(pStatus);
-            const disabled = provider?.enabled === false;
             return (
               <li key={subId}>
                 <div className="row">
@@ -818,12 +818,7 @@ function QueueSubscribersSection({
                     <a className="text-link" {...go.link("providers", subId)}>
                       {escapeControl(provider?.name || subId)}
                     </a>
-                    {provider && (
-                      <>
-                        {" "}
-                        <State tone={disabled ? "gray" : "green"}>{disabled ? "Disabled" : "Enabled"}</State>
-                      </>
-                    )}
+                    {provider?.enabled === false && <DisabledMark />}
                   </span>
                   {checkPending ? (
                     <Loading layout="text">Loading check status…</Loading>

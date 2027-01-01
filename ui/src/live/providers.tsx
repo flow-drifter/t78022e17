@@ -60,6 +60,7 @@ import { generateEntityId } from "@/lib/ids";
 import { BARE_IPS, CHECK_TRIGGER, DOMAINS_AS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
+  DisabledMark,
   Action,
   ActionHint,
   Choice,
@@ -1575,6 +1576,7 @@ function ProviderOverviewTab({
             id={f.id ?? ""}
             label={escapeControl(f.name || f.id || "")}
             meta={feedFormatLabel(f.format)}
+            disabled={f.enabled === false}
           />
         ))}
         {feedPage.pager}
@@ -2746,6 +2748,7 @@ function ProviderFilesTab({
                 )}
                 <div className="under">
                   <State tone={st.tone}>{st.label}</State>
+                  {feeds.some((x) => x.id === f.feed && x.enabled === false) && <DisabledMark />}
                   {pendingItem && (
                     <State tone={pendingItem.reopened ? "amber" : "blue"}>
                       {pendingItem.reopened ? "Reopened" : "Pending review"}

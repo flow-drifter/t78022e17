@@ -808,20 +808,21 @@ function AlertRelatedSection({
   const linkTitles = collectRelatedLinkTitles({ a, lookup, failedProvider, network, device, profile, recorded, relatedFeeds, plugin, waiting, waitingPage });
   if (!linkTitles.length) return null;
   const related = { go, showType: linkTitles.length > 1 };
+  const disabledProviders = new Set(data.providers.filter((p) => p.values.enabled === "No").map((p) => p.id));
   return (
     <Section title={linkTitles.length === 1 ? linkTitles[0] : "Related items"}>
       {plugin && <LinkRow {...related} page="plugins" id={plugin} label={escapeControl(data.plugins.find((p) => p.module === plugin)?.name ?? plugin)} icon={<Puzzle />} />}
       {waiting.map((p) => (
-        <LinkRow key={p.id} {...related} page={waitingPage} id={p.id} label={escapeControl(p.name)} icon={waitingPage === "lookups" ? <Globe /> : <CloudDownload />} />
+        <LinkRow key={p.id} {...related} page={waitingPage} id={p.id} label={escapeControl(p.name)} disabled={disabledProviders.has(p.id)} icon={waitingPage === "lookups" ? <Globe /> : <CloudDownload />} />
       ))}
       {lookup && <LinkRow {...related} page="lookups" id={lookup.id} label={lookup.name} icon={<Globe />} />}
       {failedProvider && (
-        <LinkRow {...related} page="providers" id={failedProvider.id} label={failedProvider.name} icon={<CloudDownload />} />
+        <LinkRow {...related} page="providers" id={failedProvider.id} label={failedProvider.name} disabled={disabledProviders.has(failedProvider.id)} icon={<CloudDownload />} />
       )}
       {feed && <FeedLink feed={feed} {...related} />}
       {bundle && <LinkRow {...related} page="bundles" id={bundle.id} label={bundle.name} icon={<Layers />} />}
       {edge && <LinkRow {...related} page="unifi" id={edge.gatewayId} label={<GatewayLabel data={data} edge={edge.id} />} />}
-      {network && <LinkRow {...related} page="networks" id={network.id} label={network.name} meta="Network" icon={<Network />} />}
+      {network && <LinkRow {...related} page="networks" id={network.id} label={network.name} meta="Network" disabled={network.enabled === false} icon={<Network />} />}
       {device && <LinkRow {...related} page="clients" id={device.id} label={<DeviceLabel device={device} />} />}
       {profile && (
         <LinkRow

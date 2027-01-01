@@ -777,7 +777,7 @@ function RelatedNamedEntity({
   go,
 }: Readonly<{
   id: string | undefined;
-  items: readonly { id?: string; name?: string }[] | undefined;
+  items: readonly { id?: string; name?: string; enabled?: boolean }[] | undefined;
   page: "unifi" | "profiles" | "bundles" | "feeds";
   meta: string;
   icon: ReactNode;
@@ -786,7 +786,7 @@ function RelatedNamedEntity({
   if (!id) return null;
   const found = items?.find((item) => item.id === id);
   if (found?.id) {
-    return <LinkRow go={go} page={page} id={found.id} label={page === "profiles" ? <ProfileName id={found.id} /> : escapeControl(found.name || found.id)} meta={meta} icon={icon} />;
+    return <LinkRow go={go} page={page} id={found.id} label={page === "profiles" ? <ProfileName id={found.id} /> : escapeControl(found.name || found.id)} meta={meta} disabled={found.enabled === false} icon={icon} />;
   }
   if (items === undefined) return null;
   return (

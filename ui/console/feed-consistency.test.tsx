@@ -10,6 +10,7 @@ import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import * as simulator from "../demo/api";
+import { AlertInspector } from "./alerts";
 import { ProviderOverview, ProviderFiles } from "./providers";
 import { BUILD_MS } from "../demo/seed";
 import { FEED_STATE, feedState } from "../src/features/feeds/state";
@@ -117,6 +118,28 @@ describe("provider files and checks", () => {
     render(<ProviderFiles item={item} ctx={makeCtx({ demo, data })} editing={false} />);
     fireEvent.change(screen.getByLabelText("Search files"), { target: { value: file } });
     expect(screen.getByText("Ignored")).toBeInTheDocument();
+  });
+
+  it("marks the file of a disabled feed, also one that a bundle has", () => {
+    const demo = session();
+    demo.editFeed("hagezi-adblock-ultimate", { enabled: false });
+    const data = demo.read();
+    render(<ProviderFiles item={data.providers.find((p) => p.id === "hagezi")!} ctx={makeCtx({ demo, data })} editing={false} />);
+    const row = (file: string) => screen.getByText(file).closest("tr");
+    expect(row("adblock/ultimate.txt")).toHaveTextContent(/ultimate\.txt DisabledIn use$/);
+    expect(row("adblock/tif.txt")).toHaveTextContent(/tif\.txtIn use$/);
+  });
+
+  it.each([
+    ["failed", { kind: "feed_provider_down", feed_provider: "hagezi", details: {} }],
+    ["waiting", { kind: "plugin_missing", details: { module: "lists", reason: "its file is missing", count: 1, providers: [{ id: "hagezi", name: "HaGeZi" }] } }],
+  ])("marks a disabled provider that an alert names as %s", (_, more) => {
+    const demo = session();
+    const data = demo.read();
+    const providers = data.providers.map((p) => ({ ...p, values: { ...p.values, enabled: p.id === "hagezi" ? "No" : "Yes" } }));
+    const alert = { ...data.alerts[0]!, feed: null, feed_provider: null, edge: null, bundle: null, ...more };
+    render(<AlertInspector alert={alert} ctx={makeCtx({ demo, data: { ...data, providers } })} />);
+    expect(screen.getByRole("link", { name: /^HaGeZi/ })).toHaveTextContent(/Disabled$/);
   });
 
   it.each(["inspector", "Files"])("keeps selection intact when deletion from %s is refused", (route) => {

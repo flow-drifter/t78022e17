@@ -17,7 +17,7 @@ export function presetTitleIn(presets: ReadonlyArray<{ id: string; title: string
 
 export function useNamed(kind: EntityKind, id: string) {
   const query = useEntities(kind);
-  const items = query.data as ReadonlyArray<{ id?: string; name?: string }> | undefined;
+  const items = query.data as ReadonlyArray<{ id?: string; name?: string; enabled?: boolean }> | undefined;
   return { query, found: items?.find((item) => item.id === id) };
 }
 

@@ -90,6 +90,7 @@ export interface FinderResult {
   detail: string;
   severity?: "critical" | "warning" | "info";
   state?: string;
+  disabled?: boolean;
   setting?: LiveSettingHit;
   /** Shows every match of the page in the search itself. */
   all?: true;
@@ -1147,7 +1148,7 @@ function collectAlertFinderResults(
 }
 
 /** Records whose name or ID matches come first. Another one names what matched. */
-function collectNamedFinderResults<T extends { id?: string; name?: string }>(
+function collectNamedFinderResults<T extends { id?: string; name?: string; enabled?: boolean }>(
   items: readonly T[] | undefined,
   page: Page,
   detail: string,
@@ -1161,7 +1162,7 @@ function collectNamedFinderResults<T extends { id?: string; name?: string }>(
     const id = item.id ?? "";
     if (!id) continue;
     const name = item.name || id;
-    const result: FinderResult = { page, id, name: escapeControl(name), detail };
+    const result: FinderResult = { page, id, name: escapeControl(name), detail, disabled: item.enabled === false };
     if (matches(name) || matches(id)) {
       named.push(result);
       continue;
@@ -1200,6 +1201,7 @@ function collectNetworkFinderResults(data: FinderData, needle: string): FinderRe
       id: row.key,
       name: escapeControl(row.name),
       detail: "Network · " + escapeControl(row.gatewayLabel),
+      disabled: row.network?.enabled === false,
     };
     if ([row.name, row.networkId].some((v) => v.toLowerCase().includes(needle))) named.push(result);
     else if (networkSearchTokens(row, profiles, protection).some((v) => v.toLowerCase().includes(needle))) related.push(result);

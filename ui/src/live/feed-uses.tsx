@@ -70,7 +70,7 @@ export function FeedUsesSummary({ feed, go }: Readonly<{ feed: FeedDef & { id: s
   const profiles = new Map(useEntities("profiles").data?.map((p) => [p.id, p]));
   const bundles = new Map(useEntities("bundles").data?.map((b) => [b.id, b.name]));
   const providers = new Map(useEntities("lookup-providers").data?.map((p) => [p.id, p.name]));
-  const sources = new Map(useEntities("feed-providers").data?.map((p) => [p.id, p.name]));
+  const source = useEntities("feed-providers").data?.find((p) => p.id === feed.provider);
   const uses = query.data;
   const { rows, effective } = uses
     ? feedRelations(uses, (id) => profiles.get(id)?.name || id, (id) => bundles.get(id) || id)
@@ -85,8 +85,9 @@ export function FeedUsesSummary({ feed, go }: Readonly<{ feed: FeedDef & { id: s
           page="providers"
           id={feed.provider}
           icon={<CloudDownload size={16} />}
-          label={escapeControl(sources.get(feed.provider) || feed.provider)}
+          label={escapeControl(source?.name || feed.provider)}
           meta="Feed provider"
+          disabled={source?.enabled === false}
         />
       )}
       {query.isPending && <Loading rows={6}>Loading what uses this feed…</Loading>}

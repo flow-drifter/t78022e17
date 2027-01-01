@@ -934,7 +934,7 @@ export function EdgeDetails({ edge, ctx }: Readonly<Props>) {
         <Section title="Networks">
           <RelatedList noun="networks">
             {networks.map((n) => (
-              <LinkRow key={n.id} go={ctx.go} page="networks" id={n.id} label={n.name} icon={<icons.networks />} />
+              <LinkRow key={n.id} go={ctx.go} page="networks" id={n.id} label={n.name} disabled={n.enabled === false} icon={<icons.networks />} />
             ))}
           </RelatedList>
         </Section>

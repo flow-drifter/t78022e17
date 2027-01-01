@@ -23,6 +23,7 @@ import {
   Shuffle,
 } from "lucide-react";
 import {
+  DisabledMark,
   Identity,
   LinkRow,
   ListSearch,
@@ -36,6 +37,7 @@ export {
   AlertIcon,
   Choice,
   ClearErrorContext,
+  DisabledMark,
   FactList,
   Identity,
   InheritedField,
@@ -361,6 +363,7 @@ export function FeedIdentity({ feed, total, go }: Readonly<{ feed: Feed; total: 
   const { provider } = feed;
   return (
     <Identity icon={<FeedIcon feed={feed} large />} title={`${fmt(total)} active ${total === 1 ? "record" : "records"}`}>
+      {feed.enabled === false && <><DisabledMark /> · </>}
       {provider ? (
         <a className="text-link" title="View feed provider" {...go.link("providers", provider)}>
           {feedSource(feed)} <ArrowUpRight aria-hidden />
@@ -382,7 +385,7 @@ export function FeedCategory({ category = "mixed" }: Readonly<{ category: Feed["
 }
 
 export function FeedLink({ feed, go, showType }: Readonly<{ feed: Feed; go: Go; showType?: boolean }>) {
-  return <LinkRow go={go} showType={showType} page="feeds" id={feed.id} label={feed.name} icon={<FeedIcon feed={feed} />} />;
+  return <LinkRow go={go} showType={showType} page="feeds" id={feed.id} label={feed.name} disabled={feed.enabled === false} icon={<FeedIcon feed={feed} />} />;
 }
 
 export function AlertLink({ alert, go }: { alert?: Alert; go: Go }) {

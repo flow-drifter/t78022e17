@@ -38,7 +38,7 @@ import { handleFinderInputKey, showFirstResult } from "../../console/finder-inpu
 import { isComposingKey } from "../../console/keyboard";
 import { icons } from "../../console/icons";
 import { HeadingActions, HeadingTools, SaveDock, ShellOverlayContext, UnreachableShown, useShellOverlay } from "../../console/overlay-context";
-import { AlertIcon, LinkRow, Note, Panels, Section, Toggle } from "../../console/primitives";
+import { AlertIcon, DisabledMark, LinkRow, Note, Panels, Section, Toggle } from "../../console/primitives";
 import {
   cleanLiveFilters,
   CREATE_ID,
@@ -191,7 +191,7 @@ function LiveFinderRow({
         <Icon size={16} />
       )}
       <span>{result.name}</span>
-      <small>{result.detail}</small>
+      <small>{result.detail}{result.disabled && <> ·<DisabledMark /></>}</small>
     </a>
   );
 }

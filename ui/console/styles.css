@@ -2917,10 +2917,12 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   flex: 0 1 auto;
   min-width: 0;
 }
+/* It wraps rather than push the name out. */
 .matches small {
   flex: none;
+  max-width: 50%;
   margin-left: auto;
-  white-space: nowrap;
+  text-align: right;
 }
 .matches .query-action,
 .matches .query-action svg {
@@ -5153,9 +5155,9 @@ input[type="number"]::-webkit-outer-spin-button {
   top: 0;
   z-index: 1;
 }
-.trial-name { display: flex; gap: 6px; align-items: center; }
-.trial-name .name { min-width: 0; }
-.trial-name small {
+.marked-name { display: flex; gap: 6px; align-items: center; }
+.marked-name .name { min-width: 0; }
+.marked-name small {
   padding: 1px 6px;
   border-radius: 5px;
   color: var(--blue);

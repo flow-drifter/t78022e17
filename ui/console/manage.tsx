@@ -1513,6 +1513,7 @@ function CatalogOverview({ page, item, ctx }: Readonly<Props>) {
               label={r.name}
               go={go}
               showType
+              disabled={r.values.enabled === "No"}
               icon={createElement(icons[area])}
             />
           ))}
