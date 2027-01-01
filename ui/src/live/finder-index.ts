@@ -28,6 +28,7 @@ import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
 import { formatOptionKeys } from "@/lib/feed-formats";
 import { isIpAddress } from "@/lib/ip";
 import { hasOwnLookupForm } from "@/lib/plugins";
+import { secretNameOf } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
 import { pageMatchesFinder } from "../../console/finder-input";
 import { deviceKind } from "../../console/art";
@@ -70,6 +71,7 @@ export interface LiveSettingHit {
   id?: string;
   name: string;
   field: string;
+  tab?: ResourceSettingSpec["tab"];
   fallback?: string;
   aliases: string;
   detail: string;
@@ -82,7 +84,7 @@ export interface FinderResult {
   id?: string;
   search?: string;
   filters?: LiveFilters;
-  tab?: "Settings";
+  tab?: "Settings" | "Feeds";
   field?: string;
   detail: string;
   severity?: "critical" | "warning" | "info";
@@ -114,7 +116,7 @@ export interface FinderData {
   queues?: SqsQueueDef[];
   plugins?: PluginView[];
   lookupModules?: Pick<LookupModuleInfo, "id" | "name">[];
-  downloadModules?: { id: string; name?: string | null }[];
+  downloadModules?: { id: string; name?: string | null; lists_files?: boolean }[];
   settings?: SettingsView;
 }
 
@@ -250,7 +252,21 @@ interface ResourceSettingSpec {
   page: Page;
   field: string;
   aliases: string;
+  /** What to call it where `field`, the control that it opens on, says something else. */
+  name?: string;
+  /** The tab that it is, where it has one of its own. */
+  tab?: "Feeds";
 }
+
+interface RecordSettingSpec<T> extends ResourceSettingSpec {
+  /** Whether the record's form has it. */
+  when?: (record: T, data: FinderData) => boolean;
+}
+
+const settingsOf = <T>(
+  page: Page,
+  ...rows: [field: string, aliases: string, when?: RecordSettingSpec<T>["when"]][]
+): RecordSettingSpec<T>[] => rows.map(([field, aliases, when]) => ({ page, field, aliases, when }));
 
 const FEED_COMMON_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "feeds", field: "Enabled", aliases: "feed active status" },
@@ -286,7 +302,12 @@ const PROFILE_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "profiles", field: "Profile name", aliases: "profile" },
   { page: "profiles", field: "DNS name", aliases: "profile doh dot hostname" },
   { page: "profiles", field: "Profile colour", aliases: "profile color" },
+  { page: "profiles", field: "Block bundles", aliases: "profile lists feeds" },
+  { page: "profiles", field: "Allow bundles", aliases: "profile lists feeds exceptions" },
+  { page: "profiles", field: "Trial bundles", aliases: "profile lists feeds test" },
   { page: "profiles", field: "Upstream group", aliases: "profile dns forwarding" },
+  { page: "profiles", field: "Forward zones", aliases: "profile dns forwarding" },
+  { page: "profiles", field: "Lookup providers", aliases: "profile lookups phase before answering after answering" },
   { page: "profiles", field: "Query log", aliases: "profile logging privacy" },
   { page: "profiles", field: "Block response", aliases: "profile blocked queries nxdomain zero ip" },
   { page: "profiles", field: "Custom block IPv4 address", aliases: "profile block response custom ip" },
@@ -298,11 +319,13 @@ const PROFILE_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "profiles", field: "Private reverse lookups", aliases: "profile ptr reverse dns" },
   { page: "profiles", field: "Temporary allows", aliases: "profile temporary access permits" },
   { page: "profiles", field: "Lookup time budget (ms)", aliases: "profile lookup timeout" },
+  { page: "profiles", field: "Feed categories that alert", aliases: "profile traffic alerts" },
   { page: "profiles", field: "Lookup alert scope", aliases: "profile traffic alerts" },
 ];
 
 const NETWORK_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "networks", field: "Default profile", aliases: "network profile dns assignment" },
+  { page: "networks", field: "Additional profiles", aliases: "network profile doh dot named" },
   { page: "networks", field: "Destination firewall", aliases: "network firewall monitor enforce" },
   { page: "networks", field: "Admit entries from DNS answers", aliases: "network firewall destination" },
   { page: "networks", field: "Firewall scope", aliases: "network firewall granularity global all devices gateway" },
@@ -337,8 +360,10 @@ const EDGE_SETTINGS: readonly ResourceSettingSpec[] = [
 
 const DEVICE_ASSIGNMENT_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "clients", field: "Default profile", aliases: "client dns profile assignment" },
+  { page: "clients", field: "Additional profiles", aliases: "client profile doh dot named" },
   { page: "clients", field: "Client name", aliases: "client rename alias unifi" },
   { page: "unifi", field: "Default profile", aliases: "device dns profile assignment" },
+  { page: "unifi", field: "Additional profiles", aliases: "device profile doh dot named" },
   { page: "unifi", field: "UniFi device name", aliases: "device rename unifi" },
 ];
 
@@ -373,6 +398,12 @@ const LOOKUP_DNS_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "lookups", field: "Query type", aliases: "dns lookup query type qtype" },
 ];
 
+const LOOKUP_RULES_SETTING: ResourceSettingSpec = {
+  page: "lookups",
+  field: "Verdict rules",
+  aliases: "dns lookup order conditions response code nxdomain",
+};
+
 const LOOKUP_HTTP_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "lookups", field: "HTTP method", aliases: "http lookup method get post" },
   { page: "lookups", field: "URL template", aliases: "http lookup url endpoint" },
@@ -386,6 +417,116 @@ const LOOKUP_ROUTE_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "lookups", field: "DNS group", aliases: "http lookup direct dns group" },
   { page: "lookups", field: "Trust store", aliases: "http lookup tls trust store ca" },
 ];
+
+const decides = ({ purpose }: BundleDef) => purpose !== "ids" && purpose !== "ignore";
+const blocks = ({ purpose = "block" }: BundleDef) => purpose === "block";
+const BUNDLE_SETTINGS: readonly RecordSettingSpec<BundleDef>[] = [
+  { page: "bundles", field: "Feeds", name: "Source feeds", tab: "Feeds", aliases: "bundle members lists rule types storage tier" },
+  ...settingsOf<BundleDef>(
+    "bundles",
+    ["Memory cap (MiB)", "bundle memory limit", blocks],
+    ["Ignore bundle", "bundle ignore exceptions", blocks],
+    ["Pattern budget (MiB)", "bundle memory wildcards regular expressions", decides],
+  ),
+];
+
+const fromModule = (...modules: string[]) => ({ module }: FeedProviderDef) => modules.includes(module ?? "");
+const addsFiles = ({ module, files }: FeedProviderDef, { downloadModules }: FinderData) =>
+  Boolean(files?.length || downloadModules?.find(({ id }) => id === module)?.lists_files);
+const PROVIDER_SETTINGS = settingsOf<FeedProviderDef>(
+  "providers",
+  ["Enabled", "feed provider active status"],
+  ["Repository owner", "github source", fromModule("github")],
+  ["Repository name", "github source", fromModule("github")],
+  ["GitLab server", "gitlab source url", fromModule("gitlab")],
+  ["Project path", "gitlab source", fromModule("gitlab")],
+  ["Branch", "github gitlab source", fromModule("github", "gitlab")],
+  ["Folder", "gitlab source", fromModule("gitlab")],
+  ["Credential secret", "github gitlab token authorization header", fromModule("github", "gitlab", "http", "misp")],
+  ["Suricata version", "emerging threats source", fromModule("emerging_threats")],
+  ["Mirror base URL", "emerging threats source", fromModule("emerging_threats")],
+  ["CSV URL", "alphamountain source", fromModule("alphamountain_threat_1000")],
+  ["Minimum risk score (0–10)", "alphamountain source", fromModule("alphamountain_threat_1000")],
+  ["Download URL", "http source", fromModule("http")],
+  ["Archive format", "http source zip", fromModule("http")],
+  ["MISP base URL", "misp source", fromModule("misp")],
+  ["Attribute types", "misp source", fromModule("misp")],
+  ["IDS-flagged attributes only", "misp source to_ids", fromModule("misp")],
+  ["Published events only", "misp source", fromModule("misp")],
+  ["Proxy", "feed provider egress route"],
+  ["Trust store", "feed provider tls ca"],
+  ["Check schedule", "feed provider trigger dynamic cron how often jitter sqs queue backstop interval"],
+  ["Files to add", "feed provider add feeds automatically patterns", addsFiles],
+);
+
+const encrypted = ({ protocol }: UpstreamDef) => protocol === "dot" || protocol === "doh";
+const UPSTREAM_SETTINGS = settingsOf<UpstreamDef>(
+  "upstreams",
+  ["Preset", "upstream preset"],
+  ["Protocol", "upstream dot doh udp tcp"],
+  ["IP address", "upstream server"],
+  ["Port", "upstream server"],
+  ["TLS hostname", "upstream certificate sni", encrypted],
+  ["DoH path", "upstream https url", ({ protocol }) => protocol === "doh"],
+  ["Trust store", "upstream tls ca", encrypted],
+  ["DNS provider", "upstream operator", ({ preset }) => !preset],
+);
+
+const GROUP_SETTINGS = settingsOf<UpstreamGroupDef>(
+  "groups",
+  ["Preset", "upstream group preset"],
+  ["Add upstream", "upstream group extra upstreams members servers"],
+  ["Selection strategy", "upstream group failover fastest"],
+  ["Optimistic mode", "upstream group expired answers"],
+  ["Outbound proxy", "upstream group route egress"],
+);
+
+const ZONE_SETTINGS = settingsOf<ForwardZoneDef>(
+  "zones",
+  ["DNS zone", "forward zone domain"],
+  ["Upstream group", "forward zone servers"],
+  ["While the group is down", "forward zone fallback servfail"],
+);
+
+const STORE_SETTINGS = settingsOf<TrustStoreDef>(
+  "stores",
+  ["Include Mozilla roots", "trust store public ca"],
+  ["Additional CA certificates (PEM)", "trust store pem"],
+);
+
+const overTls = ({ protocol }: ProxyDef) => protocol === "https" || protocol === "mtls_tunnel";
+const byCertificate = ({ protocol }: ProxyDef) => protocol === "mtls_tunnel";
+const byPassword = ({ protocol, authentication }: ProxyDef) => protocol !== "mtls_tunnel" && Boolean(authentication);
+const PROXY_SETTINGS = settingsOf<ProxyDef>(
+  "proxies",
+  ["Protocol", "proxy https http socks5 mtls tunnel"],
+  ["IP address and port", "proxy endpoint"],
+  ["Reachable from Core", "proxy route"],
+  ["Gateway access", "proxy route gateways edges"],
+  ["Authentication", "proxy username password login", (proxy) => !byCertificate(proxy)],
+  ["Password secret", "proxy login", byPassword],
+  ["Client certificate (PEM)", "proxy mtls", byCertificate],
+  ["Client private key", "proxy mtls secret", byCertificate],
+  ["TLS server name", "proxy sni certificate", overTls],
+  ["Trust store", "proxy tls ca", overTls],
+);
+
+const SECRET_SETTINGS = settingsOf<SecretView>(
+  "secrets",
+  ["Display name", "secret label", ({ source }) => source === "local"],
+  ["Rotate secret value", "secret change password token key", ({ source }) => source === "local"],
+);
+
+const fromSecret = ({ access_key_id }: SqsQueueDef) => Boolean(secretNameOf(access_key_id));
+const QUEUE_SETTINGS = settingsOf<SqsQueueDef>(
+  "queues",
+  ["Queue URL", "sqs queue aws"],
+  ["Access key ID source", "sqs queue aws credentials"],
+  ["Access key ID", "sqs queue aws credentials", (queue) => !fromSecret(queue)],
+  ["Access key ID secret", "sqs queue aws credentials", fromSecret],
+  ["Secret access key", "sqs queue aws credentials"],
+  ["Proxy", "sqs queue route egress"],
+);
 
 const ALL_SYSTEM_DESCRIPTORS: readonly SettingDescriptor[] = [
   ...LIVE_SETTINGS_FIELDS.map(
@@ -422,6 +563,16 @@ const ALL_RESOURCE_SPECS: readonly ResourceSettingSpec[] = [
   ...LOOKUP_DNS_SETTINGS,
   ...LOOKUP_HTTP_SETTINGS,
   ...LOOKUP_ROUTE_SETTINGS,
+  LOOKUP_RULES_SETTING,
+  ...BUNDLE_SETTINGS,
+  ...PROVIDER_SETTINGS,
+  ...UPSTREAM_SETTINGS,
+  ...GROUP_SETTINGS,
+  ...ZONE_SETTINGS,
+  ...STORE_SETTINGS,
+  ...PROXY_SETTINGS,
+  ...SECRET_SETTINGS,
+  ...QUEUE_SETTINGS,
 ];
 
 export const LIVE_INDEXED_SETTINGS = {
@@ -461,8 +612,9 @@ function addResourceSetting(
   }
   map.set(key, {
     page: spec.page,
-    name: spec.field,
+    name: spec.name ?? spec.field,
     field: spec.field,
+    tab: spec.tab,
     aliases: spec.aliases,
     detail: `${pages[spec.page]} ›`,
     targets: [target],
@@ -501,6 +653,22 @@ function specsForFeed(feed: FeedDef): ResourceSettingSpec[] {
     if (spec && feed.modes?.[modeKey]?.mode === "aggregate") specs.push(spec);
   }
   return specs;
+}
+
+/** The settings of a kind whose records have nothing but a name and an ID to tell them apart. */
+function addRecordSettingHits<T>(
+  map: Map<string, LiveSettingHit>,
+  data: FinderData,
+  specs: readonly RecordSettingSpec<T>[],
+  records: readonly T[] | undefined,
+  nameOf: (record: T) => { id?: string; name?: string | null },
+): void {
+  for (const record of records ?? []) {
+    const { id, name } = nameOf(record);
+    if (!id) continue;
+    const shown = specs.filter(({ when }) => when?.(record, data) ?? true);
+    addResourceSpecs(map, shown, { id, name: escapeControl(name || id) });
+  }
 }
 
 function addFeedSettingHits(map: Map<string, LiveSettingHit>, feeds: readonly FeedDef[]): void {
@@ -553,9 +721,10 @@ function addNetworkSettingHits(
     const policyRow = policyByNet.get(key);
     const assignable = network.enabled && network.purpose !== "wan";
     const hasBindings = boundNetworks.has(key);
-    const specs = NETWORK_SETTINGS.filter((spec) =>
-      spec.field === "Default profile" ? assignable || hasBindings : networkSettingVisible(spec.field, policyRow),
-    );
+    const specs = NETWORK_SETTINGS.filter((spec) => {
+      if (spec.field === "Default profile") return assignable || hasBindings;
+      return spec.field === "Additional profiles" ? hasBindings : networkSettingVisible(spec.field, policyRow);
+    });
     addResourceSpecs(map, specs, {
       id: key,
       name: escapeControl(network.name || network.id),
@@ -637,6 +806,7 @@ function specsForLookupProvider(provider: LookupProviderDef): ResourceSettingSpe
   if (!hasOwnLookupForm(provider.module)) return [...LOOKUP_COMMON_SETTINGS, ...LOOKUP_ROUTE_SETTINGS];
   const specs: ResourceSettingSpec[] = [...LOOKUP_COMMON_SETTINGS, ...LOOKUP_BUILT_IN_SETTINGS];
   if (hasLookupSelfTest(provider)) specs.push(...LOOKUP_SELFTEST_SETTINGS);
+  if (lookupDnsRuleIds(provider).length > 0) specs.push(LOOKUP_RULES_SETTING);
   if (provider.module === "dns") specs.push(...LOOKUP_DNS_SETTINGS);
   else specs.push(...LOOKUP_HTTP_SETTINGS, ...LOOKUP_ROUTE_SETTINGS);
   return specs;
@@ -673,6 +843,23 @@ function buildResourceSettingHits(data: FinderData): LiveSettingHit[] {
   addClientSettingHits(map, data.unifiClients ?? [], edgeNames);
   addUnifiDeviceSettingHits(map, data.unifiDevices ?? [], edges, edgeNames);
   addLookupSettingHits(map, data.lookups ?? [], moduleNames(data));
+  const itself = <T>(record: T) => record;
+  addRecordSettingHits(map, data, BUNDLE_SETTINGS, data.bundles, itself);
+  addRecordSettingHits(map, data, PROVIDER_SETTINGS, data.providers, itself);
+  // The members of a group's preset are set in the group.
+  addRecordSettingHits(map, data, UPSTREAM_SETTINGS, data.upstreams?.filter(({ owner }) => !owner), itself);
+  addRecordSettingHits(map, data, GROUP_SETTINGS, data.groups, itself);
+  addRecordSettingHits(map, data, ZONE_SETTINGS, data.zones, ({ id, zone }) => ({ id, name: zone }));
+  addRecordSettingHits(map, data, STORE_SETTINGS, data.stores, itself);
+  addRecordSettingHits(map, data, PROXY_SETTINGS, data.proxies, itself);
+  addRecordSettingHits(map, data, SECRET_SETTINGS, data.secrets, (secret) => ({ id: secret.name, name: secretDisplayName(secret) }));
+  addRecordSettingHits(map, data, QUEUE_SETTINGS, data.queues, itself);
+
+  // Without another profile, or a zone, there is nothing to choose.
+  if ((data.profiles?.length ?? 0) < 2) {
+    for (const page of ["clients", "unifi", "networks"]) map.delete(`${page}:Additional profiles`);
+  }
+  if (!data.zones?.length) map.delete("profiles:Forward zones");
 
   return [...map.values()];
 }
@@ -1058,8 +1245,8 @@ export function collectChosenSettingTargets(chosen: LiveSettingHit, objectTerm: 
       out.push({
         page: chosen.page,
         id: target.id,
-        tab: "Settings",
-        field: slug,
+        tab: chosen.tab ?? "Settings",
+        field: chosen.tab ? undefined : slug,
         name: target.name,
         detail: target.detail ? `${pages[chosen.page]} · ${target.detail}` : pages[chosen.page],
       });

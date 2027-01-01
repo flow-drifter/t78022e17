@@ -893,6 +893,15 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
       unifi: `${read("edges.tsx")}\n${read("unifi-writes.tsx")}`,
       clients: read("unifi-writes.tsx"),
       lookups: `${read("lookups.tsx")}\n${read("lookup-editor.tsx")}`,
+      bundles: read("bundles.tsx"),
+      providers: `${read("providers.tsx")}\n${read("provider-source.tsx")}\n${read("provider-trigger.tsx")}`,
+      upstreams: read("upstreams.tsx"),
+      groups: read("upstreams.tsx"),
+      zones: read("zones.tsx"),
+      stores: read("trust-stores.tsx"),
+      proxies: read("proxies.tsx"),
+      secrets: read("secrets.tsx"),
+      queues: read("queues.tsx"),
     };
 
     const dynamicFeedModeLabels = new Set([
