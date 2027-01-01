@@ -1,4 +1,4 @@
-import { focusManager } from "@tanstack/react-query";
+import { focusManager, onlineManager } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as http from "@/api/http";
@@ -785,6 +785,25 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     } finally {
       focusManager.setFocused(undefined);
     }
+  });
+
+  it("says that Follow waits while the browser is offline", async () => {
+    setupDiagApi([
+      { method: "GET", path: "/diagnostics/sources", body: [coreSource()] },
+      { method: "GET", path: "/diagnostics/core", body: { items: [diagRow("r1", "2026-12-19T11:55:00Z", "first entry")], next_cursor: null, gap: null } },
+    ]);
+    window.history.replaceState(null, "", "/diagnostics");
+    render(<LiveApp queryClient={makeQueryClient()} />);
+    await screen.findByText("first entry");
+    onlineManager.setOnline(false);
+    try {
+      fireEvent.click(screen.getByRole("switch", { name: "Follow" }));
+      expect(await screen.findByText("Follow resumes when the browser is back online.")).toBeInTheDocument();
+      expect(screen.getByText("first entry")).toBeInTheDocument();
+    } finally {
+      act(() => onlineManager.setOnline(true));
+    }
+    await waitFor(() => expect(screen.queryByText("Follow resumes when the browser is back online.")).toBeNull());
   });
 
   it.each([["one page", false], ["several pages", true]])("says when a Follow read stalls and goes on with the next, with %s loaded", async (_name, older) => {

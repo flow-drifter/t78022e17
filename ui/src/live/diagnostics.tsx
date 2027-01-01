@@ -618,6 +618,7 @@ function DiagnosticsLogTable({
   error,
   isFetchNextPageError,
   isFetching,
+  isPaused,
   loadingMore,
   hasNextPage,
   scrollRef,
@@ -635,6 +636,7 @@ function DiagnosticsLogTable({
   error: unknown;
   isFetchNextPageError: boolean;
   isFetching: boolean;
+  isPaused: boolean;
   loadingMore: boolean;
   hasNextPage: boolean;
   scrollRef: RefObject<HTMLDivElement | null>;
@@ -664,6 +666,14 @@ function DiagnosticsLogTable({
             </Note>
           ))}
         </div>
+      )}
+
+      {follow && isPaused && (
+        <output className="log-gap">
+          <Note severity="warning" title="Follow cannot refresh offline">
+            <p>Follow resumes when the browser is back online.</p>
+          </Note>
+        </output>
       )}
 
       {topError && (
@@ -915,8 +925,9 @@ function LiveDiagnosticsStream({
       error={list.error}
       isFetchNextPageError={list.isFetchNextPageError}
       loadingMore={list.isFetchingNextPage}
-      isFetching={list.isFetching}
+      isPaused={list.isPaused}
       hasNextPage={list.hasNextPage}
+      isFetching={list.isFetching}
       scrollRef={scrollRef}
       onRetry={() => {
         if (rows.length === 0) pinnedFromRef.current.delete(scopeKey);
