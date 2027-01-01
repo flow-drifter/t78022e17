@@ -38,6 +38,7 @@ import {
 import { capitalise, toggle, type FilterGroup, type FilterKind } from "../../console/table";
 import { nextTimeRowIndex, relativeTime, timestamp } from "../../console/time";
 import { FilterChips, FilterMenu, type FilterChip } from "./filter-menu";
+import { followRead } from "./follow-read";
 import { ListCount, Loading } from "./loading";
 import { NoteRetry, ReadErrorNote, useAlreadyShown } from "./read-note";
 
@@ -851,7 +852,8 @@ function LiveDiagnosticsStream({
     (cursor: string | undefined, signal: AbortSignal) => {
       const { from, updated } = resolvePageFrom(pinnedFromRef.current, scopeKey, filter.window, follow, cursor);
       if (updated) onDisplayFromChange(from);
-      return fetchDiagnosticsPage(sourceRef, filter, processName, from, cursor, signal);
+      const read = (readSignal: AbortSignal) => fetchDiagnosticsPage(sourceRef, filter, processName, from, cursor, readSignal);
+      return follow ? followRead(signal, read) : read(signal);
     },
     [sourceRef, filter, processName, follow, scopeKey, onDisplayFromChange],
   );
@@ -872,7 +874,8 @@ function LiveDiagnosticsStream({
     prevFollowRef.current = follow;
     if (wasFollowing || !follow) return;
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
-    refreshPagedLists(qc, { queryKey, exact: true });
+    // A read from before may take as long as it needs, and Follow would wait for it.
+    void qc.cancelQueries({ queryKey, exact: true }).then(() => refreshPagedLists(qc, { queryKey, exact: true }));
   }, [follow, qc, queryKey]);
 
   const streamKind = classifyStreamStatus(list.error, list.data !== undefined);

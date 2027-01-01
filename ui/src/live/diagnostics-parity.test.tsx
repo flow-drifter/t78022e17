@@ -786,6 +786,63 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     }
   });
 
+  it.each([["one page", false], ["several pages", true]])("says when a Follow read stalls and goes on with the next, with %s loaded", async (_name, older) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(new Date("2026-12-19T12:00:00.000Z"));
+    let stalled = false;
+    let newest = "first entry";
+    const signals: AbortSignal[] = [];
+    setupDiagApi([
+      { method: "GET", path: "/diagnostics/sources", body: [coreSource()] },
+      {
+        method: "GET",
+        path: "/diagnostics/core",
+        body: (c: Call) => {
+          if (c.query.get("cursor") === "p2") return { items: [diagRow("r0", "2026-12-19T11:50:00Z", "older entry")], next_cursor: null, gap: null };
+          const first = diagRow("r1", "2026-12-19T11:55:00Z", "first entry");
+          const items = newest === "first entry" ? [first] : [diagRow("r2", "2026-12-19T11:59:00Z", newest), first];
+          return { items, next_cursor: "p2", gap: null };
+        },
+      },
+    ]);
+    const answered = globalThis.fetch;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      if (!stalled || !new URL(req.url).pathname.endsWith("/diagnostics/core")) return answered(input, init);
+      signals.push(req.signal);
+      return new Promise<Response>((_, reject) => {
+        req.signal.addEventListener("abort", () => reject(new DOMException("The operation was aborted.", "AbortError")));
+      });
+    });
+    window.history.replaceState(null, "", "/diagnostics");
+    const qc = makeQueryClient();
+    render(<LiveApp queryClient={qc} />);
+    expect(await screen.findByText("first entry")).toBeInTheDocument();
+    if (older) {
+      fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+      expect(await screen.findByText("older entry")).toBeInTheDocument();
+    }
+
+    // A read from before Follow stalls too: Follow doesn't wait for it.
+    stalled = true;
+    void qc.refetchQueries({ queryKey: ["diagnostics"] });
+    await waitFor(() => expect(signals).toHaveLength(1));
+    fireEvent.click(screen.getByRole("switch", { name: "Follow" }));
+    await waitFor(() => expect(signals[0]?.aborted).toBe(true));
+    await act(() => vi.advanceTimersByTimeAsync(20_000));
+    expect(signals).toHaveLength(2);
+    expect(screen.queryByText("Could not load diagnostics")).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(11_000));
+    expect(await screen.findByText(/did not finish answering within 30 seconds/)).toBeInTheDocument();
+    expect(screen.getByText("first entry")).toBeInTheDocument();
+
+    stalled = false;
+    newest = "newest entry";
+    await act(() => vi.advanceTimersByTimeAsync(40_000));
+    expect(await screen.findByText("newest entry")).toBeInTheDocument();
+    expect(screen.queryByText(/did not finish answering/)).toBeNull();
+  });
+
   it("reads the loaded pages again before Load more reads the next page while a failed refresh stands (#1519)", async () => {
     focusManager.setFocused(true);
     const cursorsRequested: Array<string | null> = [];

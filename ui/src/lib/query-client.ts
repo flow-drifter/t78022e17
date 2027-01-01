@@ -14,6 +14,8 @@ export function makeQueryClient(opts: { retry?: boolean } = {}) {
             : (count, e) => {
                 // A 501 and 4xx client errors won't change on retry; network blips and 5xx get two more tries.
                 if (isNotAvailable(e)) return false;
+                // A read that was given up (live/follow-read.ts): the next one comes by itself.
+                if (e instanceof ApiError && e.code === "stalled") return false;
                 if (e instanceof ApiError && e.status >= 400 && e.status < 500) return false;
                 return count < 2;
               },
