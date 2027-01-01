@@ -388,6 +388,54 @@ describe("duplicating a feed provider", () => {
   });
 });
 
+describe("duplicating a forward zone", () => {
+  const home = { id: "home", zone: "home.arpa", group: "lan", fallback: "default" };
+  const routes = [
+    list("/forward-zones", [home, { id: "lab-example", zone: "example.net", group: "lan", fallback: "none" }]),
+    list("/upstream-groups", [{ id: "lan", name: "LAN", upstreams: [] }]),
+    list("/profiles", [{ id: "kids", name: "Kids", upstream_group: "lan", forward_zones: ["home"] }]),
+  ];
+
+  it("keeps the group and the fallback, and asks for the domain", async () => {
+    const api = open("/forward-zones/home/settings", "forward-zones", routes);
+    await duplicate("forward zone");
+    const form = within(await panel("Duplicate forward zone"));
+    expect(window.location.pathname).toBe("/forward-zones/home/duplicate");
+    expect(form.getByLabelText("DNS zone")).toHaveValue("");
+    expect(form.getByLabelText("ID")).toHaveValue("");
+    expect(form.getByText(/Profiles that use home\.arpa keep the original\./)).toBeInTheDocument();
+    create("Create forward zone");
+    expect(await screen.findByText("Enter a DNS zone, such as home.arpa or 2.0.192.in-addr.arpa.")).toBeInTheDocument();
+    expect(api.writes()).toEqual([]);
+
+    // The ID comes from the domain, and is free.
+    fireEvent.change(form.getByLabelText("DNS zone"), { target: { value: "lab.example" } });
+    expect(form.getByLabelText("ID")).toHaveValue("lab-example-2");
+    fireEvent.change(form.getByLabelText("DNS zone"), { target: { value: "2.0.192.in-addr.arpa" } });
+    create("Create forward zone");
+    expect(await screen.findByText("Forward zone duplicated")).toBeInTheDocument();
+    expect(api.posts).toEqual([{ id: "2-0-192-in-addr-arpa", zone: "2.0.192.in-addr.arpa", group: "lan", fallback: "default" }]);
+    // No profile is changed.
+    expect(api.writes()).toHaveLength(1);
+    await waitFor(() => expect(window.location.pathname).toBe("/forward-zones/2-0-192-in-addr-arpa"));
+  });
+
+  it("takes the original's domain too, which another profile can send elsewhere", async () => {
+    const api = open("/forward-zones/home/duplicate", "forward-zones", [list("/forward-zones", [{ ...home, id: "home-arpa" }]), ...routes]);
+    // The address names a zone that isn't there.
+    expect(await screen.findByText("Forward zone not found")).toBeInTheDocument();
+    expect(api.writes()).toEqual([]);
+    cleanup();
+
+    const again = open("/forward-zones/home-arpa/duplicate", "forward-zones", [list("/forward-zones", [{ ...home, id: "home-arpa" }]), ...routes]);
+    const form = within(await panel("Duplicate forward zone"));
+    fireEvent.change(form.getByLabelText("DNS zone"), { target: { value: "home.arpa" } });
+    create("Create forward zone");
+    expect(await screen.findByText("Forward zone duplicated")).toBeInTheDocument();
+    expect(again.posts).toMatchObject([{ id: "home-arpa-2", zone: "home.arpa" }]);
+  });
+});
+
 describe("duplicating a profile", () => {
   it("suggests a name and an ID that are free", async () => {
     const kids = { id: "kids", name: "Kids", upstream_group: "cloudflare" };
