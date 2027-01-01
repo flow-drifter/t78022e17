@@ -45,8 +45,9 @@ impl Handler for Proxy {
     }
 
     fn refuse_delete(before: &Model, id: &str) -> CoreResult<()> {
-        let named =
-            |kind: &str, ids: Vec<&str>| (!ids.is_empty()).then(|| format!("{kind} {}", ids.join(", ")));
+        let named = |kind: &str, names: Vec<&str>| {
+            (!names.is_empty()).then(|| format!("{kind} {}", names.join(", ")))
+        };
         let uses = |p: &Option<String>| p.as_deref() == Some(id);
         let users: Vec<String> = [
             named(
@@ -55,7 +56,7 @@ impl Handler for Proxy {
                     .feed_providers
                     .values()
                     .filter(|p| uses(&p.proxy))
-                    .map(|p| p.id.as_str())
+                    .map(|p| p.name.as_str())
                     .collect(),
             ),
             named(
@@ -64,7 +65,7 @@ impl Handler for Proxy {
                     .sqs_queues
                     .values()
                     .filter(|q| uses(&q.proxy))
-                    .map(|q| q.id.as_str())
+                    .map(|q| q.name.as_str())
                     .collect(),
             ),
             named(
@@ -73,7 +74,7 @@ impl Handler for Proxy {
                     .upstream_groups
                     .values()
                     .filter(|g| uses(&g.proxy))
-                    .map(|g| g.id.as_str())
+                    .map(|g| g.name.as_str())
                     .collect(),
             ),
             named(
@@ -82,7 +83,7 @@ impl Handler for Proxy {
                     .lookup_providers
                     .values()
                     .filter(|p| crate::config::shared::provider_proxy(p) == Some(id))
-                    .map(|p| p.id.as_str())
+                    .map(|p| p.name.as_str())
                     .collect(),
             ),
         ]
@@ -93,7 +94,8 @@ impl Handler for Proxy {
             Ok(())
         } else {
             Err(CoreError::Conflict(format!(
-                "proxy {id:?} is used by {}",
+                "proxy {:?} is used by {}",
+                before.proxies.get(id).map_or(id, |p| &p.name),
                 users.join("; ")
             )))
         }

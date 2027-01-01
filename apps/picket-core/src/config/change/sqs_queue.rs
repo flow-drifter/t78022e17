@@ -40,13 +40,14 @@ impl Handler for SqsQueue {
             .feed_providers
             .values()
             .filter(|p| p.sqs_queue() == Some(id))
-            .map(|p| p.id.as_str())
+            .map(|p| p.name.as_str())
             .collect();
         if users.is_empty() {
             Ok(())
         } else {
             Err(CoreError::Conflict(format!(
-                "SQS queue {id:?} is used by feed providers {}",
+                "SQS queue {:?} is used by feed providers {}",
+                before.sqs_queues.get(id).map_or(id, |q| &q.name),
                 users.join(", ")
             )))
         }
