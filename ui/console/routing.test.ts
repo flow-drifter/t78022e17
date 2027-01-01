@@ -84,6 +84,24 @@ describe("console routes, links, and icon registry", () => {
     expect(readLiveRoute({ pathname: "/alerts/42", search })).not.toHaveProperty("copy");
   });
 
+  it("has an address for the copy of each record that can be duplicated", () => {
+    for (const [path, page] of [
+      ["profiles", "profiles"],
+      ["upstream-groups", "groups"],
+      ["upstreams", "upstreams"],
+      ["bundles", "bundles"],
+      ["lookup-providers", "lookups"],
+      ["feed-providers", "providers"],
+      ["forward-zones", "zones"],
+      ["proxies", "proxies"],
+    ] as const) {
+      const address = `/${path}/kids/duplicate`;
+      const copy = readLiveRoute({ pathname: address, search: "" });
+      expect(copy).toMatchObject({ page, id: "kids", tab: "Duplicate" });
+      expect(livePathOf(copy)).toBe(address);
+    }
+  });
+
   it("round-trips live routes across all pages, tabs, encoded IDs, and search, and rejects unknown or Object.prototype keys", () => {
     expect(readLiveRoute({ pathname: "/", search: "" })).toEqual({ page: "overview", search: "" });
     expect(readLiveRoute({ pathname: "/alerts///", search: "?q=edge+offline" })).toEqual({
@@ -218,20 +236,6 @@ describe("console routes, links, and icon registry", () => {
       const parsed = readLiveRoute({ pathname: bad, search: "" });
       expect(parsed.notFound, bad).toBe(bad);
       expect(parsed.page, bad).toBe("overview");
-    }
-    for (const [path, page] of [
-      ["profiles", "profiles"],
-      ["upstream-groups", "groups"],
-      ["upstreams", "upstreams"],
-      ["bundles", "bundles"],
-      ["lookup-providers", "lookups"],
-      ["feed-providers", "providers"],
-      ["forward-zones", "zones"],
-    ] as const) {
-      const address = `/${path}/kids/duplicate`;
-      const copy = readLiveRoute({ pathname: address, search: "" });
-      expect(copy).toMatchObject({ page, id: "kids", tab: "Duplicate" });
-      expect(livePathOf(copy)).toBe(address);
     }
 
     // Live Queries zoom bounds, multi-decision, lookup_provider, and exclude_device round-trip in URL params.
