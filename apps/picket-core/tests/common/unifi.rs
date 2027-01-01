@@ -144,9 +144,23 @@ pub const CHILD: &str = "02:00:00:00:00:21";
 /// `guest` (10.9.0.0/24), which has none. `lan`'s clients may also name the `additional` ones.
 pub async fn assign(c: &Core, edge: &FakeEdge, profile: &str, additional: &[&str]) {
     connect(c, &edge.id).await;
+    let read = assigned_read(c, profile);
+    let (st, v) = post_read(c, edge, &read).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+    let network = |object: &str, profile: &str, additional: bool| json!({"object": object, "profile": profile, "additional": additional});
+    for object in ["lan", "iot", "vpn"] {
+        bind(c, edge, network(object, profile, false)).await;
+    }
+    for p in additional {
+        bind(c, edge, network("lan", p, true)).await;
+    }
+}
+
+/// The read that [`assign`] posts.
+pub fn assigned_read(c: &Core, profile: &str) -> Value {
     let net = |id: &str, purpose: &str, subnet: &str| json!({"id": id, "name": id, "purpose": purpose, "subnets": [subnet], "enabled": true});
     let at = picket_api::time::format_micros(&c.state.clock.now());
-    let read = json!({
+    json!({
         "read_id": "assigned", "started_at": at, "observed_at": at, "clock_synced": true, "complete": true,
         "capabilities": {"groups": true, "tags": true, "adoption": true},
         "site": {
@@ -165,14 +179,5 @@ pub async fn assign(c: &Core, edge: &FakeEdge, profile: &str, additional: &[&str
             "groups": [{"id": "g-child", "name": format!("Picket:Default:{profile}"), "members": [CHILD]}],
             "tags": []
         }
-    });
-    let (st, v) = post_read(c, edge, &read).await;
-    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
-    let network = |object: &str, profile: &str, additional: bool| json!({"object": object, "profile": profile, "additional": additional});
-    for object in ["lan", "iot", "vpn"] {
-        bind(c, edge, network(object, profile, false)).await;
-    }
-    for p in additional {
-        bind(c, edge, network("lan", p, true)).await;
-    }
+    })
 }
