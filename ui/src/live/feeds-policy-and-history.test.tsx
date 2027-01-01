@@ -826,7 +826,8 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
       expect(screen.queryByRole("button", { name: "Reset Unreadable lines (%) to default" })).not.toBeInTheDocument();
 
       fireEvent.change(input, { target: { value: "3" } });
-      fireEvent.blur(input);
+      // Really left, as by a user's click: a save gives the focus back to the field that had it, and there the field stays.
+      act(() => input.blur());
       await pass();
       expect(input).toBeInTheDocument();
       expect(input.value).toBe("3");
