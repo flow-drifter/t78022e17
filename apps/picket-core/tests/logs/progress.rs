@@ -8,7 +8,7 @@
 use crate::common;
 
 use common::bundles::{build, get, manual_feed, put_entity, save};
-use common::logs::{Setup, ts};
+use common::logs::{Setup, answer_record, error_wire, ts};
 use jiff::Timestamp;
 use picket_core::logs::analysis::{self, FailPoint};
 use picket_core::logs::partition::{hour_key, hour_start, partition_file_name};
@@ -509,7 +509,7 @@ async fn a_listed_name_its_upstream_blocked_raises_no_alert() {
     };
     let mut alias = answer("alias", "A", "NOERROR", json!(["0.0.0.0"]));
     alias["cname"] = json!(["blocked.example"]);
-    let lines = vec![
+    let mut lines = vec![
         answer("blocked", "A", "NOERROR", json!(["0.0.0.0"])),
         answer("blocked", "AAAA", "NOERROR", json!(["::"])),
         answer("blocked", "HTTPS", "REFUSED", json!([])),
@@ -522,6 +522,18 @@ async fn a_listed_name_its_upstream_blocked_raises_no_alert() {
         answer("text", "TXT", "NOERROR", json!([])),
         answer("missing", "HTTPS", "NXDOMAIN", json!([])),
     ];
+    // A denial by which the upstream says that it blocked the name.
+    let mut denied = answer("denied", "A", "NXDOMAIN", json!([]));
+    let (id, reply) = answer_record(
+        "b-up",
+        1_000,
+        then,
+        &error_wire("denied.example", 3, &[(17, b"")]),
+    );
+    denied["answer_id"] = json!(id);
+    denied["received_at"] = json!(ts(then));
+    denied["age_s"] = json!(0);
+    lines.extend([reply, denied]);
     s.post(lines).await;
     s.drain().await;
     analysis::drain_retro(&s.c.state).await.unwrap();
@@ -529,16 +541,18 @@ async fn a_listed_name_its_upstream_blocked_raises_no_alert() {
         &s.c,
         "f-sec",
         "||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n\
-         ||blocked.example^\n||reached.example^\n||text.example^\n||missing.example^\n",
+         ||blocked.example^\n||reached.example^\n||text.example^\n||missing.example^\n\
+         ||denied.example^\n",
     )
     .await;
     let hits = analysis::drain_retro(&s.c.state).await.unwrap();
-    assert_eq!(hits, 11, "each counts as a match");
+    assert_eq!(hits, 12, "each counts as a match");
     for (name, count) in [
         ("blocked", None),
         ("reached", Some(1)),
         ("text", Some(1)),
         ("missing", Some(1)),
+        ("denied", None),
     ] {
         let key = picket_core::alerts::category_answered_key(
             picket_core::alerts::AnsweredBy::Feed("f-sec"),

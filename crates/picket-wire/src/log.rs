@@ -88,7 +88,9 @@ impl Preview {
 /// Whether an answer without an error, to a query of type `qtype`, led the client nowhere, as when its
 /// upstream blocks the name: `0.0.0.0` or `::` and no other address (`addrs`, HTTPS/SVCB hints included)
 /// or target. An HTTPS or SVCB answer without any counts as well: the A and AAAA answers beside it tell.
-/// The one rule for what raises `category_answered`, on the edge and core.
+/// The one rule for what raises `category_answered`, on the edge and core; where Core reads the whole
+/// answer, one that says it blocks the name ([`ede_code::is_filtered`](crate::types::ede_code::is_filtered))
+/// raises none either.
 pub fn leads_nowhere(qtype: u16, addrs: impl IntoIterator<Item = IpAddr>, has_target: bool) -> bool {
     let mut addrs = addrs.into_iter().peekable();
     if has_target {
