@@ -820,23 +820,24 @@ function ExistingRuleNotice({
 }
 
 function TargetScopePicker({
-  choices,
-  selectedName,
+  choices = [],
+  selected,
   onSelect,
 }: Readonly<{
   choices: readonly PermanentRuleTargetChoice[] | undefined;
-  selectedName: string;
-  onSelect: (name: string) => void;
+  selected: PermanentRuleTargetChoice;
+  onSelect: (choice: PermanentRuleTargetChoice) => void;
 }>) {
-  if (!choices || choices.length < 2) return null;
+  const options = choices.some((c) => c.name === selected.name) ? choices : [selected, ...choices];
+  if (options.length < 2) return null;
   return (
     <div className="rule-destination">
       <span>Rule scope</span>
       <Choice
         label="Rule scope"
-        value={selectedName}
-        onChange={onSelect}
-        options={choices.map((c) => ({ value: c.name, label: c.label }))}
+        value={selected.name}
+        onChange={(name) => onSelect(options.find((c) => c.name === name) ?? selected)}
+        options={options.map((c) => ({ value: c.name, label: c.label }))}
       />
     </div>
   );
@@ -1080,8 +1081,8 @@ function PermanentRuleDialogBody({
   action,
   contextNote,
   targetChoices,
-  selectedTargetName,
-  onSelectTargetName,
+  selectedTarget,
+  onSelectTarget,
   expiresAt,
   sourceExpired,
   feedExpire,
@@ -1105,8 +1106,8 @@ function PermanentRuleDialogBody({
   action: Action;
   contextNote?: string;
   targetChoices?: readonly PermanentRuleTargetChoice[];
-  selectedTargetName: string;
-  onSelectTargetName: (name: string) => void;
+  selectedTarget: PermanentRuleTargetChoice;
+  onSelectTarget: (choice: PermanentRuleTargetChoice) => void;
   expiresAt: string | null | undefined;
   sourceExpired: boolean;
   feedExpire: string | undefined;
@@ -1132,7 +1133,7 @@ function PermanentRuleDialogBody({
         <small>{ruleType === "ip" ? "IPv4 address" : "Includes subdomains"} · Permanent (no expiry)</small>
         <code className="rule">{escapeControl(line)}</code>
       </div>
-      <TargetScopePicker choices={targetChoices} selectedName={selectedTargetName} onSelect={onSelectTargetName} />
+      <TargetScopePicker choices={targetChoices} selected={selectedTarget} onSelect={onSelectTarget} />
       {contextNote && <p>{contextNote}</p>}
       {expiresAt && (
         <p>
@@ -1205,18 +1206,15 @@ function resolveRuleTarget(
   name: string,
   literalRule: string | undefined,
   targetChoices: readonly PermanentRuleTargetChoice[] | undefined,
-  selectedTarget: string | null,
+  selectedTarget: PermanentRuleTargetChoice | null,
   action: Action,
 ) {
-  const chosen = selectedTarget ? targetChoices?.find((c) => c.name === selectedTarget) : undefined;
-  const activeTarget = chosen ?? targetChoices?.[0];
-  const effectiveRawName = activeTarget?.name ?? name;
-  const cleanName = effectiveRawName.replace(/\.$/, "");
+  const target = selectedTarget ?? targetChoices?.[0] ?? { name, label: escapeControl(name), literalRule };
+  const cleanName = target.name.replace(/\.$/, "");
   const safe = ruleSafe(cleanName);
   const ruleType = ruleTypeForTarget(cleanName);
-  const effectiveLiteral = activeTarget ? activeTarget.literalRule : literalRule;
-  const line = effectiveLiteral || ruleFor(action, cleanName);
-  return { effectiveRawName, cleanName, safe, ruleType, line };
+  const line = target.literalRule || ruleFor(action, cleanName);
+  return { target, cleanName, safe, ruleType, line };
 }
 
 function useExistingFeedRuleCheck(
@@ -1278,10 +1276,11 @@ export function LivePermanentRule({
   const [opened, setOpened] = useState(false);
   const [choosing, setChoosing] = useState(false);
   const [reviewed, setReviewed] = useState<ReviewedSnapshot | null>(null);
-  const [selectedTarget, setSelectedTarget] = useState<string | null>(null);
+  // Set while the dialog is open: a new hit can take the name off the alert's list, and the rule must not change with it.
+  const [selectedTarget, setSelectedTarget] = useState<PermanentRuleTargetChoice | null>(null);
   const [comment, setComment] = useState("");
 
-  const { effectiveRawName, cleanName, safe, ruleType, line } = resolveRuleTarget(
+  const { target, cleanName, safe, ruleType, line } = resolveRuleTarget(
     name,
     literalRule,
     targetChoices,
@@ -1397,7 +1396,7 @@ export function LivePermanentRule({
         setOpened(true);
         setComment("");
         setChoosing(false);
-        setSelectedTarget(null);
+        setSelectedTarget(target);
         pinChoice(choices[0]);
       }}
       onOpenChange={(open) => {
@@ -1438,8 +1437,8 @@ export function LivePermanentRule({
         action={action}
         contextNote={contextNote}
         targetChoices={targetChoices}
-        selectedTargetName={effectiveRawName}
-        onSelectTargetName={setSelectedTarget}
+        selectedTarget={target}
+        onSelectTarget={setSelectedTarget}
         expiresAt={expiresAt}
         sourceExpired={sourceExpired}
         feedExpire={feedExpire}
