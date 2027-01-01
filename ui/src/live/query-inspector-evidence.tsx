@@ -809,7 +809,7 @@ function RelatedAlertStatus({
         {dnssec.exactTruncatedAt !== null && (
           <p>Only the newest {fmt(dnssec.exactTruncatedAt)} validations for this answer ID were checked.</p>
         )}
-        <a className="text-link" {...go.link("alerts", undefined, "", undefined, undefined, { area: "traffic" })}>
+        <a className="text-link" {...go.link("alerts", undefined, "", undefined, undefined, { area: "traffic", state: "all" })}>
           Browse traffic alerts
         </a>
       </Note>

@@ -1040,7 +1040,7 @@ describe("bounded related-alert verification", () => {
     search(100, () => ({ items: [alert], next_cursor: null }));
     expect(await screen.findByText(/only the newest 100 validations/i)).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Verified fallback alert/ })).not.toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Browse traffic alerts" })).toHaveAttribute("href", "/alerts?area=traffic");
+    expect(screen.getByRole("link", { name: "Browse traffic alerts" })).toHaveAttribute("href", "/alerts?state=all&area=traffic");
   });
 
   it("does not substitute a newer answer for an exact match beyond the search limit", async () => {
@@ -1084,7 +1084,7 @@ describe("bounded related-alert verification", () => {
     });
     if (more) {
       expect(await screen.findByText("Related alert search incomplete")).toBeInTheDocument();
-      expect(screen.getByRole("link", { name: "Browse traffic alerts" })).toHaveAttribute("href", "/alerts?area=traffic");
+      expect(screen.getByRole("link", { name: "Browse traffic alerts" })).toHaveAttribute("href", "/alerts?state=all&area=traffic");
     } else {
       await screen.findByText("No related alerts verified.");
       expect(screen.queryByText("Related alert search incomplete")).not.toBeInTheDocument();

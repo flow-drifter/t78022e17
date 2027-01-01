@@ -1097,14 +1097,14 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
     expect(await screen.findByText("Match item bundle")).toBeInTheDocument();
     expect(screen.getByText("Match item lookup")).toBeInTheDocument();
     const showAll = await screen.findByRole("link", { name: /Show matches in Alerts/ });
-    expect(showAll).toHaveAttribute("href", "/alerts?q=Match+item");
+    expect(showAll).toHaveAttribute("href", "/alerts?q=Match+item&state=all");
     // Open alerts take priority in the top-5 preview; narrowing to the page-2 resolved alert still finds it.
     fireEvent.change(searchBox, { target: { value: "Match item alert 0" } });
     expect(await screen.findByText("Resolved alert")).toBeInTheDocument();
     fireEvent.change(searchBox, { target: { value: "Match item" } });
     fireEvent.click(await screen.findByRole("link", { name: /Show matches in Alerts/ }));
     expect(await screen.findByRole("heading", { name: "Alerts" })).toBeInTheDocument();
-    expect(window.location.pathname + window.location.search).toBe("/alerts?q=Match+item");
+    expect(window.location.pathname + window.location.search).toBe("/alerts?q=Match+item&state=all");
   });
 
   it("uses a single roving tab stop for live diagnostics timestamps and syncs filters to the URL", async () => {
