@@ -6,6 +6,7 @@
 **/node_modules
 /ui/dist/
 /ui/dist-demo/
+/ui/dist-old-demo/
 /browser-extension/dist/
 /ui/coverage/
 /junit-results/

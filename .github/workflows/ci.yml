@@ -251,8 +251,9 @@ jobs:
               - apps/picket-core/src/web/protect.rs
               # console-badge.test.ts runs it.
               - apps/picket-unifi-guard/nginx/console-badge.js
-              # The demo's alerts name the minimum versions.
+              # The demo's alerts name the minimum versions, and its feeds come from Core's presets.
               - packaging/firmware.json
+              - apps/picket-core/data/feed-presets.json
               - .node-version
               - '!**/*.{md,rst,adoc}'
             # Browser verification of the freshly built UI embedded in picket-core (#1085).
@@ -1572,6 +1573,7 @@ jobs:
           npm run build
           junit=(--test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit '--test-reporter-destination={junit}')
           ../scripts/ci-repeat.sh layout node --test "${junit[@]}" scripts/layout.test.mjs
+          ../scripts/ci-repeat.sh demo node --test "${junit[@]}" scripts/demo.test.mjs
           npm run build:console
           for check in console/verify*.mjs; do
             ../scripts/ci-repeat.sh "console-$(basename "$check" .mjs)" node --test "${junit[@]}" "$check"

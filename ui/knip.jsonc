@@ -2,8 +2,8 @@
 {
   // What CI or a person starts by path. The console, the demo and the tests are found from the
   // Vite and Vitest configuration.
-  "entry": ["console/verify*.mjs", "scripts/{capture-w5,check-coverage}.mjs"],
-  "project": ["{build,console,demo,dev,scripts,src}/**/*.{ts,tsx,mjs}"],
+  "entry": ["console/verify*.mjs", "simulator/main.tsx", "scripts/{capture-w5,check-coverage}.mjs"],
+  "project": ["{build,console,demo,dev,scripts,simulator,src}/**/*.{ts,tsx,mjs}"],
   // Generated from core's OpenAPI document, whole.
   "ignore": ["src/api/schema.d.ts"],
   "ignoreExportsUsedInFile": true
