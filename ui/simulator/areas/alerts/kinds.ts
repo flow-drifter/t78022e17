@@ -261,7 +261,7 @@ export function alertExamples(subjects: Subjects, now: number): Record<string, (
     release_invalid: () => plain("", "critical", `The edge release ${RELEASE} bundled with core fails its signature check`, { version: RELEASE, failures: ["aarch64: no trusted signature for edge release manifest"] }),
     core_disk_low: () => plain("", "warning", "Little free space for core's data or logs", { free_bytes: 1_610_612_736, total_bytes: CORE_DISK, directory: "/data", logs_paused: false, logs_pause_below_bytes: 536_870_912 }),
     ui_auth_failures: () => plain("198.51.100.77", "warning", "Repeated failed UI sign-ins from 198.51.100.77", { ip: "198.51.100.77", failures: 10, window: "10m" }),
-    alert_evidence_full: () => plain("", "warning", "Alert evidence is over 80 % of alerts.evidence_total_mib", { used_bytes: 109_051_904, total_bytes: 134_217_728 }),
+    alert_evidence_full: () => plain("", "warning", "Alert evidence is over 80 % of its space", { used_bytes: 109_051_904, total_bytes: 134_217_728 }),
     lookup_provider_auth_failed: () => plain(quad9.id, "warning", `Lookup provider ${quad9.name} credentials failed`, {
       provider: quad9.id, failed_on_core: true, failed_on_edges: [home.id], retry_at: iso(Math.round((now + HOUR) / MINUTE) * MINUTE),
     }),
