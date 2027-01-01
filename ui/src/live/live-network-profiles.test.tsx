@@ -724,7 +724,8 @@ describe("live console #997 and #998 flows", () => {
 
     // Settings tab flags conflicting default profiles and blocks saving until resolved.
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
-    expect(await screen.findByText("Conflicting default profiles")).toBeInTheDocument();
+    const conflict = (await screen.findByText("Conflicting default profiles")).closest(".note");
+    expect(conflict).toHaveTextContent(/groups \((Home, Kids|Kids, Home)\)/);
     fireEvent.click(screen.getByRole("combobox", { name: "Additional profiles" }));
     const home = await screen.findByRole("option", { name: "Home" });
     fireEvent.pointerDown(home);

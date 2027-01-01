@@ -33,6 +33,7 @@ import { relativeTime } from "../../console/time";
 import { Field } from "./field";
 import type { Rename } from "./inspector-shell";
 import { sameStringList } from "./helpers";
+import { nameIn } from "./entity-name";
 import { NONE_PROFILE, NONE_PROFILE_LABEL } from "./network-model";
 import { profileChoice, ProfileLabel, ProfileName, ProfileNames } from "./profile-label";
 import { useLiveSession } from "./provider";
@@ -1042,11 +1043,13 @@ function isProfileDraftDirty(
 
 function ConflictingDefaultProfilesNote({
   savedProfiles,
+  profiles,
   noun,
   collection,
   noneDefaultLabel,
 }: Readonly<{
   savedProfiles: readonly string[];
+  profiles: readonly ProfileDef[];
   noun: string;
   collection: string;
   noneDefaultLabel: string;
@@ -1056,7 +1059,7 @@ function ConflictingDefaultProfilesNote({
     <Note severity="warning" title="Conflicting default profiles">
       <p>
         This {noun} currently belongs to multiple <code>Picket:Default:*</code> {collection} (
-        {savedProfiles.map((p) => escapeControl(p)).join(", ")}). Choose one default profile
+        {savedProfiles.map((p) => escapeControl(nameIn(profiles, p))).join(", ")}). Choose one default profile
         {noneDefaultLabel === NONE_PROFILE_LABEL ? " or None" : `, None or ${noneDefaultLabel}`} before saving changes.
       </p>
     </Note>
@@ -1267,6 +1270,7 @@ function UnifiProfileAssignmentSection({
     <Section title={isGateway ? "Gateway’s own profiles" : "Profiles"}>
       <ConflictingDefaultProfilesNote
         savedProfiles={savedProfiles}
+        profiles={profiles}
         noun={copy.noun}
         collection={copy.collection}
         noneDefaultLabel={copy.noneDefaultLabel}

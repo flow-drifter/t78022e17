@@ -2,6 +2,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
+import fixtures from "@/test/fixtures/core.json";
 import { mockApi, reply, type Route } from "@/test/mock-api";
 import { LiveApp } from "./app";
 
@@ -62,14 +63,17 @@ it("names the gateway of each network and device that uses a profile", async () 
       body: [{
         profile: "kids",
         bindings: [{ ...binding, id: "b1", edge: "e1" }, { ...binding, id: "b2", edge: "e-gone" }],
-        members: [{ edge: "e1", kind: "client", id: "c1", mac: "02:00:00:00:00:01", name: "Tablet", role: "default" }],
-        objects: [{ edge: "e1", kind: "client_group", role: "default", state: "missing" }],
+        members: [
+          { edge: "e1", kind: "client_group", id: "c1", mac: "02:00:00:00:00:01", name: "Tablet", role: "profile" },
+          { edge: "e1", kind: "client_group", id: "c2", mac: "02:00:00:00:00:02", name: "Laptop", role: "allow" },
+        ],
+        objects: [{ edge: "e1", kind: "client_group", role: "profile", state: "missing" }],
       }],
     },
   ]);
-  expect(await screen.findByText("Attic gateway · Default")).toBeInTheDocument();
+  expect(await screen.findAllByText("Attic gateway · Default")).toHaveLength(2);
   expect(screen.getByText("e-gone · Default")).toBeInTheDocument();
-  expect(screen.getByText("Attic gateway · default")).toBeInTheDocument();
+  expect(screen.getByText("Attic gateway · Additional (named)")).toBeInTheDocument();
   expect(screen.getByText("Attic gateway · Client group")).toBeInTheDocument();
 });
 
@@ -120,4 +124,26 @@ describe("a preset", () => {
     await waitFor(async () => expect(await cell("First")).toHaveTextContent(/^Quad9 DNS$/));
     expect(await cell("Second")).toHaveTextContent(/^Custom$/);
   });
+});
+
+it("names Picket's default DNSSEC group in Settings", async () => {
+  const settings = fixtures["/settings"];
+  open("/settings", [
+    { method: "GET", path: "/settings", body: { ...settings, stored: ["dnssec.group"], settings: { ...settings.settings, dnssec: { ...settings.settings.dnssec, group: "own" } } } },
+    { method: "GET", path: "/upstream-groups", body: list({ id: "cloudflare", name: "Cloudflare DNS", upstreams: [] }, { id: "own", name: "Own DNS", upstreams: [] }) },
+  ]);
+  expect(await screen.findByTitle("Reset to Picket default · Cloudflare DNS")).toBeInTheDocument();
+});
+
+it("shows a lookup provider's category as the Feeds list does", async () => {
+  open("/lookup-providers", [{ method: "GET", path: "/lookup-providers", body: list({ id: "risk", name: "Risk", module: "dns", category: "security" }) }]);
+  const row = (await screen.findByText("Risk")).closest("tr")!;
+  expect(row).toHaveTextContent("Security");
+  expect(row).not.toHaveTextContent("security");
+});
+
+it("says gateways for a proxy that Core can't reach", async () => {
+  const proxy = { id: "px", name: "Site proxy", protocol: "https", address: "192.0.2.10:443", reachable_from: { core: false, edges: "all" } };
+  open("/proxies", [{ method: "GET", path: "/proxies", body: list(proxy) }]);
+  expect((await screen.findByText("Site proxy")).closest("tr")).toHaveTextContent("Gateways only");
 });

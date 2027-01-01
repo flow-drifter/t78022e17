@@ -118,7 +118,7 @@ export function LiveProxiesPage({
       { column: "name", name: "Proxy", value: (p) => p.name || p.id },
       { column: "protocol", name: "Protocol", className: "col-secondary", value: (p) => protocolLabel(p.protocol) },
       { column: "address", name: "Address", value: (p) => p.address },
-      { column: "reach", name: "Reachable from", className: "col-secondary", value: (p) => `${p.reachable_from?.core !== false ? "Core" : "Edges only"} ${edgeReachLabel(p.reachable_from)}` },
+      { column: "reach", name: "Reachable from", className: "col-secondary", value: (p) => `${p.reachable_from?.core !== false ? "Core" : "Gateways only"} ${edgeReachLabel(p.reachable_from)}` },
     ],
     route,
   );
@@ -154,7 +154,7 @@ export function LiveProxiesPage({
           <td className="col-secondary">
             <span className="row">
               <span>
-                {p.reachable_from?.core !== false ? "Core" : "Edges only"} · {edgeReachLabel(p.reachable_from)}
+                {p.reachable_from?.core !== false ? "Core" : "Gateways only"} · {edgeReachLabel(p.reachable_from)}
               </span>
               {alertsForProxy(openAlerts, p.id).length > 0 && <State tone="amber">Unreachable</State>}
             </span>
