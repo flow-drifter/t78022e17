@@ -1258,7 +1258,10 @@ export interface LookupHealth {
 
 const LOOKUP_BARS = 48;
 
-/** The middle of the steps' medians, each counted as often as it had calls. */
+/**
+ * The middle of the steps' medians, each counted as often as it had calls. Core times its self-tests too, which are no
+ * lookups, so its steps without a lookup have to be left out, and its median over the whole range can't be taken.
+ */
 function medianOfSteps(steps: readonly { ms: number | null; calls: number }[]): number | null {
   const timed = steps.flatMap(({ ms, calls }) => (ms !== null && calls > 0 ? [{ ms, calls }] : [])).sort((a, b) => a.ms - b.ms);
   let left = timed.reduce((sum, { calls }) => sum + calls, 0) / 2;
@@ -1275,7 +1278,8 @@ export function buildLookupHealth(
   provider: string,
   range: { from: number; to: number },
 ): LookupHealth {
-  const lines = indexSeries(chart.series, ({ labels }) => labels.provider === undefined || labels.provider === provider);
+  const ofProvider = ({ labels }: ChartLine) => labels.provider === undefined || labels.provider === provider;
+  const lines = indexSeries(chart.series, ofProvider);
   const gateway = gatewayLookups(provider);
   const clippedFrom = clippedStart(chart.range);
   const steps = chartIntervals(chart, range, { completedOnly: true, now: range.to, includeClippedStart: clippedFrom !== undefined }).map(({ time, end }) => {
@@ -1318,7 +1322,8 @@ export function buildLookupHealth(
     const all = steps.map((step) => step[of]);
     const hits = all.reduce((sum, step) => sum + step.hits, 0);
     const asked = all.reduce((sum, step) => sum + step.misses, hits);
-    return { hitRate: asked > 0 ? (100 * hits) / asked : null, ms: medianOfSteps(all) };
+    const wholeRange = () => chart.series.find((line) => line.name === gateway.ms && ofProvider(line))?.overall ?? null;
+    return { hitRate: asked > 0 ? (100 * hits) / asked : null, ms: of === "core" ? medianOfSteps(all) : wholeRange() };
   };
   return {
     points,

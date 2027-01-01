@@ -11611,6 +11611,14 @@
           "name": {
             "type": "string"
           },
+          "overall": {
+            "description": "A percentile over all steps that lie in the range as a whole, which the percentiles of the steps don't give.\nNull for other series.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "points": {
             "description": "`[step start (Unix s), value or null]`.",
             "items": {
