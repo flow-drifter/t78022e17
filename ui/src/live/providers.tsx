@@ -1618,8 +1618,9 @@ function addedFormat(file: ProviderFile, chosen: ReadonlyMap<string, FeedFormat>
   return chosen.get(file.file) ?? fileAutoFormat(file);
 }
 
-function fileFormatBadge(file: ProviderFile): string {
-  if (file.confirmed_format) return `${feedFormatLabel(file.confirmed_format)} (confirmed)`;
+/** What is known of a file's format. Nothing for one that wasn't probed yet. */
+function fileFormatText(file: ProviderFile): string {
+  if (file.confirmed_format) return feedFormatLabel(file.confirmed_format);
   if (file.detect_outcome === "detected" && file.detected_format) {
     return `${feedFormatLabel(file.detected_format)} (detected)`;
   }
@@ -1631,7 +1632,7 @@ function fileFormatBadge(file: ProviderFile): string {
   if (file.detect_outcome === "unrecognized") return "Unrecognized (manual format required)";
   if (file.detect_outcome === "unsupported") return `Not supported: ${escapeControl(file.detect_error ?? "")}`;
   if (file.detect_outcome === "error") return "Probe error";
-  return "Not probed";
+  return "";
 }
 
 function describeFeedTemplateObject(obj: Record<string, unknown>): string[] {
@@ -1669,7 +1670,8 @@ function describeFileTemplate(
   return parts.length > 0 ? parts.join(", ") : null;
 }
 
-function fileStateLabel(file: ProviderFile): { label: string; tone: string } {
+function fileStateLabel(file: ProviderFile, pending?: PendingFeed): { label: string; tone: string } {
+  if (pending) return pending.reopened ? { label: "Reopened", tone: "amber" } : { label: "Pending review", tone: "blue" };
   if (file.feed) return { label: "Feed", tone: "green" };
   if (file.excluded) return { label: "Excluded", tone: "gray" };
   if (file.no_feed === "provider_cap") return { label: "Provider cap", tone: "amber" };
@@ -1971,7 +1973,7 @@ function ProviderFileActions({
         {offersFormat.map((f) => (
             <div key={f.file} className="field">
               <span>
-                {escapeControl(f.file)} · <small>{fileFormatBadge(f)}</small>
+                {escapeControl(f.file)} · <small>{fileFormatText(f) || "Not probed"}</small>
               </span>
               <Choice
                 label={`Format for ${f.file}`}
@@ -2392,6 +2394,7 @@ function ProviderFilesTab({
     statusFilter === "all"
       ? "No files discovered yet. Run Check now to fetch the listing."
       : `No files ${where}match the selected status filter.`;
+  const tickedCount = items.filter((f) => selectedMap.has(f.file)).length;
   const liveByPath = useMemo(() => new Map(items.map((f) => [f.file, f])), [items]);
   const chosen = useMemo(
     () => Array.from(selectedMap.values(), (saved) => liveByPath.get(saved.file) ?? saved),
@@ -2452,15 +2455,13 @@ function ProviderFilesTab({
     return prev.review.selected.size > 0 ? prev.sourceVersion : null;
   }
 
-  function toggleFile(file: ProviderFile) {
+  function tickFiles(files: readonly ProviderFile[], on: boolean) {
     onFilesStateChange((prev) => {
       const next = new Map(prev.selectedMap);
       const nextMissing = new Set(prev.missingFiles);
-      if (next.has(file.file)) {
-        next.delete(file.file);
-        nextMissing.delete(file.file);
-      } else {
-        next.set(file.file, file);
+      for (const file of files) {
+        if (on) next.set(file.file, file);
+        else next.delete(file.file);
         nextMissing.delete(file.file);
       }
       return {
@@ -2475,6 +2476,9 @@ function ProviderFilesTab({
       };
     });
   }
+
+  const toggleFile = (file: ProviderFile) => tickFiles([file], !selectedMap.has(file.file));
+  const toggleShown = () => tickFiles(items, tickedCount < items.length);
 
   function dropSelected(paths: Iterable<string>) {
     onFilesStateChange((prev) => {
@@ -2730,38 +2734,43 @@ function ProviderFilesTab({
       {batchError && chosen.length === 0 && <Note severity="warning">{batchError}</Note>}
 
       <div className="grid-scroll" ref={grid}>
-        <RecordTable label="Provider files" heading="File" selectable>
+        <RecordTable
+          label="Provider files"
+          columns={["File", "Status"]}
+          selection={{
+            label: "Select all files shown",
+            checked: items.length > 0 && tickedCount === items.length,
+            some: tickedCount > 0,
+            toggle: toggleShown,
+          }}
+        >
           {items.map((f) => {
-            const st = fileStateLabel(f);
-            const checked = selectedMap.has(f.file);
-            const pendingItem = f.feed ? pendingByFeedId.get(f.feed) : undefined;
+            const st = fileStateLabel(f, f.feed ? pendingByFeedId.get(f.feed) : undefined);
+            const format = fileFormatText(f);
+            const leftOutBy = f.excluded && (f.excluded_by.filter(hasUnescapedStar).map(escapeControl).join(", ") || "name");
             return (
               <RecordRow
                 key={f.file}
-                selection={{ label: `Select ${f.file}`, checked, toggle: () => toggleFile(f) }}
+                selection={{ label: `Select ${f.file}`, checked: selectedMap.has(f.file), toggle: () => toggleFile(f) }}
+                status={feeds.some((x) => x.id === f.feed && x.enabled === false) ? <DisabledMark /> : <State tone={st.tone}>{st.label}</State>}
               >
-                <code>{escapeControl(f.file)}</code>
-                {f.feed && (
-                  <a className="text-link" {...go.link("feeds", f.feed)}>
-                    {/* Many feeds are named after their file, which is said above. */}
-                    {nameIn(feeds, f.feed) === f.file ? "Open feed" : escapeControl(nameIn(feeds, f.feed))}
-                  </a>
+                <strong>{escapeControl(f.file)}</strong>
+                {(f.feed || format) && (
+                  <small>
+                    {f.feed && (
+                      <a className="text-link" {...go.link("feeds", f.feed)}>
+                        {/* Many feeds are named after their file, which is said above. */}
+                        {nameIn(feeds, f.feed) === f.file ? "Open feed" : escapeControl(nameIn(feeds, f.feed))}
+                      </a>
+                    )}
+                    {f.feed && format && " · "}
+                    {format}
+                  </small>
                 )}
-                <div className="under">
-                  <State tone={st.tone}>{st.label}</State>
-                  {feeds.some((x) => x.id === f.feed && x.enabled === false) && <DisabledMark />}
-                  {pendingItem && (
-                    <State tone={pendingItem.reopened ? "amber" : "blue"}>
-                      {pendingItem.reopened ? "Reopened" : "Pending review"}
-                    </State>
-                  )}
-                  <span>{fileFormatBadge(f)}</span>
-                </div>
-                {f.excluded && f.excluded_by.length > 0 && (
-                  <div className="under">
-                    {f.feed ? "Excluded from future selection by" : "Excluded by"}{" "}
-                    {f.excluded_by.map(escapeControl).join(", ")}
-                  </div>
+                {leftOutBy && (
+                  <small>
+                    {f.feed ? "New feeds left out by" : "Left out by"} {leftOutBy}
+                  </small>
                 )}
               </RecordRow>
             );

@@ -4583,7 +4583,8 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 .record-actions {
   display: flex;
-  gap: 6px;
+  align-items: center;
+  gap: 12px;
   grid-column: 2 / -1;
   justify-self: end;
 }
@@ -4641,58 +4642,77 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 .grid.records .record-selection {
   width: 32px;
-  vertical-align: top;
 }
 .record-selection input {
   width: 16px;
   height: 16px;
-  margin: 9px 3px 0;
+  margin: 0 3px;
   accent-color: var(--blue-fill);
   cursor: pointer;
 }
-.record-content > .under {
-  margin-top: 0;
+.checkbox-row input {
+  cursor: pointer;
 }
-.record-content > .under > span + span {
-  border-left: 1px solid var(--edge);
-  padding-left: 7px;
+.record-content > strong {
+  font-weight: 530;
+}
+.record-content > small {
+  color: var(--muted);
+}
+.record-content > small .text-link {
+  display: inline;
+}
+.grid.records .record-status {
+  width: 92px;
+}
+.grid.records td.record-status {
+  overflow-wrap: break-word;
+}
+.grid.records td.record-status::first-letter {
+  text-transform: uppercase;
+}
+.grid.records .record-open {
+  width: 30px;
+}
+.record-open svg {
+  margin-left: auto;
+}
+.record-entry {
+  position: relative;
 }
 .feed-entry {
-  display: flex;
-  align-items: center;
-  gap: 9px;
+  display: grid;
+  gap: 2px;
   width: 100%;
-  min-height: 42px;
-  margin-block: -8px;
   padding-block: 8px;
   text-align: left;
 }
-.feed-entry[aria-expanded="true"] {
-  margin-bottom: 0;
-}
-.feed-entry > span {
-  flex: 1;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.feed-entry code {
-  display: block;
+/* The whole row opens it. */
+.feed-entry::after {
+  content: "";
+  position: absolute;
+  inset: 0;
 }
 .feed-entry small {
-  max-width: 30%;
-  text-transform: capitalize;
+  color: var(--muted);
 }
-.feed-entry:is(:hover, [aria-expanded="true"]) {
+.record-entry:has(.feed-entry:is(:hover, [aria-expanded="true"])) :is(code, .record-open) {
   color: var(--blue);
 }
-.feed-entry[aria-expanded="true"] svg {
+.record-entry:has([aria-expanded="true"]) .record-open svg {
   transform: rotate(180deg);
 }
-.feed-entry-details .facts {
+.record-entry:has([aria-expanded="true"]) td {
+  border-bottom: 0;
+}
+.record-details .facts {
   margin: 0 0 8px;
 }
-.feed-entry-details .facts > div + div {
+.record-details .facts > div + div {
   margin-top: 4px;
+}
+.grid.records .record-details td {
+  padding-block: 2px 12px;
 }
 .record-content {
   display: grid;

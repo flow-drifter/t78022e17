@@ -34,8 +34,8 @@ const cutNames = (page) => page.locator("main.workspace:not(:has(.grid.queries))
 /** What doesn't fit on a page, and controls that don't look like one. */
 const misplaced = async (page) => [
   ...(await layoutBoundsViolations(page)),
-  // A file input, which has no name here, has the pointer on its button. The boxes of discovered feeds lack it today.
-  ...(await controlsWithoutPointer(page)).filter((control) => !/^<input> (?:$|Select discovered feed )/.test(control)).map((control) => `no pointer on ${control}`),
+  // A file input, which has no name here, has the pointer on its button.
+  ...(await controlsWithoutPointer(page)).filter((control) => control !== "<input> ").map((control) => `no pointer on ${control}`),
 ];
 
 /**

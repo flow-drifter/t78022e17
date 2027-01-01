@@ -2016,7 +2016,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     ["manual-block", "dns", "badfilter", "muted"],
     ["manual-block", "browser", "block", "red"],
     ["manual-allow", "ip", "allow", "green"],
-  ])("colors %s %s %s consistently in the record and details", async (feed, ruleType, effect, tone) => {
+  ])("colors %s %s %s by what it does", async (feed, ruleType, effect, tone) => {
     const entry = {
       id: 1, key: "example", raw: "demo.example", rule_type: ruleType, effect, source: "manual",
       kind: "name", first_run: 1, first_seen_at: "2026-11-24T00:00:00Z", last_seen_at: "2026-11-24T00:00:00Z",
@@ -2025,9 +2025,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     mockApi([{ method: "GET", path: `/feeds/${feed}/entries`, body: { items: [entry], next_cursor: null } }]);
     renderLive(`/feeds/${feed}/records`);
     const toggle = await screen.findByRole("button", { name: /demo\.example/ });
-    expect(within(toggle).getByText(effect)).toHaveClass(tone);
-    fireEvent.click(toggle);
-    expect(screen.getByText("Type · Effect").nextElementSibling?.querySelector("span")).toHaveClass(tone);
+    expect(within(toggle.closest("tr")!).getByText(effect)).toHaveClass(tone);
   });
 
   it("discovers Suricata original signatures on first open, separates mixed extracted/original views, and resets cursors (#1277)", async () => {
@@ -2181,8 +2179,8 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     const onlyView = renderLive("/feeds/sig-only/records");
     expect(await screen.findByText(/sid:2000001/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /sid:2000001/ }));
-    expect(screen.getByText("Type · Effect").nextElementSibling).toHaveTextContent("suricata · alert");
-    expect(within(screen.getByRole("button", { name: /sid:2000001/ })).getByText("alert")).toHaveClass("muted");
+    expect(screen.getByText("Type").nextElementSibling).toHaveTextContent(/suricata/i);
+    expect(screen.getByRole("cell", { name: "alert" })).toHaveClass("muted");
     expect(screen.queryByRole("button", { name: /Allow permanently/ })).not.toBeInTheDocument();
     expect(screen.queryByText("No matching records.")).not.toBeInTheDocument();
     onlyView.unmount();
@@ -2199,9 +2197,8 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
 
     fireEvent.click(screen.getByRole("button", { name: "View original signatures" }));
     expect(await screen.findByText(/sid:2000002/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /sid:2000002.*disabled/ }));
-    expect(screen.getByText("Type · Effect").nextElementSibling).toHaveTextContent("suricata · disabled by its publisher");
-    expect(screen.getByText("disabled by its publisher")).toHaveClass("muted");
+    fireEvent.click(screen.getByRole("button", { name: /sid:2000002/ }));
+    expect(screen.getByText("Disabled by").nextElementSibling).toHaveTextContent("Its publisher");
     const suriCall = api.calls.find(
       (c) => c.method === "GET" && c.path === "/feeds/sig-mixed/entries" && c.query.get("rule_type") === "suricata",
     );

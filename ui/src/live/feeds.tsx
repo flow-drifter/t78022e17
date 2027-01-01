@@ -1556,27 +1556,21 @@ function entryEffect({ effect, ignores }: EntryView) {
 
 function FeedEntryDetails({
   entry,
-  comment,
   feed,
   reach,
   edit,
   go,
 }: Readonly<{
   entry: EntryView;
-  comment: string;
   feed: FeedDef & { id: string };
   reach: RuleReach;
   edit?: EditRule;
   go: Go;
 }>) {
   const allowName = entry.permanent_allow_eligible ? entry.permanent_allow_name : undefined;
-  const effect = entry.disabled ? "disabled by its publisher" : escapeControl(entryEffect(entry));
   const rows: FactRow[] = [
-    ...(comment ? [{ label: "Comment", value: escapeControl(comment) }] : []),
-    {
-      label: "Type · Effect",
-      value: <>{escapeControl(entry.rule_type)} · <span className={feedEffectTone(entry)}>{effect}</span></>,
-    },
+    ...(entry.disabled ? [{ label: "Disabled by", value: "Its publisher" }] : []),
+    { label: "Type", value: RULE_TYPE[entry.rule_type]?.label ?? escapeControl(entry.rule_type) },
     { label: "Kind", value: escapeControl(entry.kind) },
     { label: "Source", value: escapeControl(entry.source) },
     { label: "First seen", value: relativeTime(entry.first_seen_at) },
@@ -1627,7 +1621,7 @@ function FeedEntryTable({
 }>) {
   const [expanded, setExpanded] = useState<string | null>(null);
   return (
-    <RecordTable label="Feed records" heading="Rule · Effect">
+    <RecordTable label="Feed records" columns={["Rule", "Effect"]} expandable>
       {items.map((entry) => {
         const key = `${entry.rule_type}:${entry.id}:${entry.key}`;
         const open = expanded === key;
@@ -1637,6 +1631,7 @@ function FeedEntryTable({
           <RecordEntry
             key={key}
             text={escapeControl(rule)}
+            detail={comment && escapeControl(comment)}
             status={effect}
             tone={feedEffectTone(entry)}
             open={open}
@@ -1644,7 +1639,6 @@ function FeedEntryTable({
           >
             <FeedEntryDetails
               entry={entry}
-              comment={comment}
               feed={feed}
               reach={entry.rule_type === "ip" ? ipReach : dnsReach}
               edit={edit}
@@ -1873,7 +1867,7 @@ function FeedTransferMenu({
 }>) {
   const busy = exporter.activeKind !== null;
   return (
-    <Pop label="Import / export" triggerRef={triggerRef} buttonClass="action secondary" trigger="Import / export">
+    <Pop label="Import / export" triggerRef={triggerRef} buttonClass="text-link" trigger="Import / export">
       <div className="record-files">
         <Popover.Close className="action secondary" onClick={onImport}>
           <Upload /> Import
@@ -1932,22 +1926,18 @@ function DisabledRules({
         <ReadErrorNote title="Could not load records" error={file.error} inCard onRetry={() => void file.refetch()} />
       )}
       <div className="grid-scroll">
-        <RecordTable label="Disabled rules" heading="Rule">
+        <RecordTable label="Disabled rules" columns={["Rule", "Effect"]} expandable>
           {rules.slice(start, start + ENTRIES_PAGE_LIMIT).map(({ text, line, rule, comment }) => (
             <RecordEntry
               key={line}
               text={escapeControl(rule)}
+              detail={comment && escapeControl(comment)}
               status="disabled"
               tone="muted"
               open={expanded === line}
               onToggle={() => setExpanded(expanded === line ? null : line)}
             >
-              <FactList
-                rows={[
-                  ...(comment ? [{ label: "Comment", value: escapeControl(comment) }] : []),
-                  { label: "Line in the file", value: fmt(line) },
-                ]}
-              />
+              <FactList rows={[{ label: "Line in the file", value: fmt(line) }]} />
               <div className="line-tools">
                 <RuleAction change="enable" feed={feed} status={status} raw={text} line={line} onSaved={onSaved} />
                 <RuleAction change="remove" feed={feed} status={status} raw={text} line={line} onSaved={onSaved} />
@@ -2067,16 +2057,16 @@ function FeedRecordsTab({
         />
         <div className="record-actions">
           {!feed.provider && (
-            <button type="button" className="action secondary" onClick={(e) => openEditor({ kind: "file" }, e.currentTarget)}>
+            <button type="button" className="text-link" onClick={(e) => openEditor({ kind: "file" }, e.currentTarget)}>
               Edit as text
             </button>
           )}
+          <FeedTransferMenu triggerRef={transferButton} exporter={exporter} onImport={() => importHandle.open(null)} />
           {hasLines && (
             <button type="button" className="action secondary" onClick={(e) => openEditor({ kind: "add" }, e.currentTarget)}>
               <Plus size={15} /> Add
             </button>
           )}
-          <FeedTransferMenu triggerRef={transferButton} exporter={exporter} onImport={() => importHandle.open(null)} />
         </div>
       </div>
       {!feed.provider && (

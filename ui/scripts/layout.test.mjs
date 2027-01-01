@@ -4487,7 +4487,7 @@ async function installRecordTableFixtures(page) {
   return live;
 }
 
-test("provider file paths and feed links share the row width above status and format", async (t) => {
+test("provider files name their feed and format below the path, beside the status", async (t) => {
   const page = await browser.newPage();
   t.after(() => page.close());
   await installRecordTableFixtures(page);
@@ -4499,13 +4499,12 @@ test("provider file paths and feed links share the row width above status and fo
   await page.evaluate(() => document.fonts.ready);
   for (const width of [320, 399, 1280]) {
     await page.setViewportSize({ width, height: 844 });
-    const path = await row.locator("code").boundingBox();
+    const path = await row.locator("strong").boundingBox();
     const link = await feed.boundingBox();
     const status = await row.getByText("Feed", { exact: true }).boundingBox();
-    const format = await row.getByText(/detected/).boundingBox();
-    assert.ok(link.width >= (await table.boundingBox()).width - 44, "only the checkbox and gutters use extra space");
-    assert.ok(link.y >= path.y + path.height);
-    assert.ok(Math.min(status.y, format.y) >= link.y + link.height);
+    assert.ok(link.y >= path.y + path.height - 1);
+    assert.ok(status.x >= Math.max(path.x + path.width, link.x + link.width), `${width}: the status has its own column`);
+    assert.equal(await row.getByText(/detected/).count(), 1);
     assert.ok(await row.evaluate((el) => [...el.cells].every((cell) => cell.scrollWidth <= cell.clientWidth)));
   }
 });
@@ -4563,13 +4562,14 @@ test("live record tables keep row 1 interactive and headers sticky across themes
       assert.ok(search.y + search.height <= filter.y && filter.x + filter.width <= (await tools.getByRole("button", { name: "Edit as text" }).boundingBox()).x, `${tag}: controls fit`);
       assert.ok(Math.abs(filter.y + filter.height / 2 - menu.y - menu.height / 2) < 2, `${tag}: Import / export aligned with type`);
 
-      const rows = page.getByRole("table", { name: "Feed records" }).locator("tbody tr");
+      const records = page.getByRole("table", { name: "Feed records" });
+      const rows = records.locator("tbody tr");
       const wrapped = await rows.nth(1).locator("code").evaluate((el) =>
         el.scrollWidth <= el.clientWidth + 1 && el.clientHeight > parseFloat(getComputedStyle(el).lineHeight),
       );
       assert.ok(wrapped, `${tag}: full rule wraps in place`);
       const toggle = rows.first().getByRole("button", { name: /ad-1.example/ });
-      const allow = rows.first().getByRole("button", { name: /Allow permanently/ });
+      const allow = records.getByRole("button", { name: /Allow permanently/ });
       assert.equal(await allow.count(), 0);
       await press(toggle);
       await press(allow);
@@ -4579,11 +4579,11 @@ test("live record tables keep row 1 interactive and headers sticky across themes
       await allowDialog.waitFor({ state: "detached" });
 
       // 3. An opened rule has Edit and Remove within reach of a finger.
-      await press(rows.first().getByRole("button", { name: "Edit", exact: true }));
+      await press(records.getByRole("button", { name: "Edit", exact: true }));
       await page.getByRole("dialog", { name: "Edit rule" }).waitFor();
       await press(page.locator(".action-panel").getByRole("button", { name: "Close details" }));
       await page.locator(".action-panel").waitFor({ state: "detached" });
-      await press(rows.first().getByRole("button", { name: "Remove", exact: true }));
+      await press(records.getByRole("button", { name: "Remove", exact: true }));
       await page.getByRole("dialog", { name: "Remove this rule?" }).waitFor();
       await press(page.getByRole("button", { name: "Cancel" }));
 
@@ -4594,7 +4594,7 @@ test("live record tables keep row 1 interactive and headers sticky across themes
       const entry = findings.getByRole("button").first();
       await press(entry);
       assert.equal(await entry.getAttribute("aria-expanded"), "true");
-      const firstFindingLink = findings.locator("tbody tr").first().getByRole("link").first();
+      const firstFindingLink = findings.locator("tbody").getByRole("link").first();
       await press(firstFindingLink);
       await page.waitForURL(liveURL + "/feeds/manual-block/records");
     }

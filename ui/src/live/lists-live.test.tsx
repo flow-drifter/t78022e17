@@ -1628,7 +1628,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
 
     // 3. Reloading MISP Files preserves confirmed/detected/error badges and Plain-only restriction.
     const reloaded = renderLive("/feed-providers/misp-main/files");
-    expect(await screen.findAllByText("Plain domains (confirmed)")).toHaveLength(2);
+    expect(await screen.findAllByText(/Plain domains$/)).toHaveLength(2);
     expect(screen.getByText("Plain domains (detected)")).toBeInTheDocument();
     expect(screen.getByText("Probe error")).toBeInTheDocument();
     fireEvent.click(screen.getByLabelText("Select Failing Event"));

@@ -408,16 +408,16 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     window.history.replaceState(null, "", "/feed-providers/ex/files");
     const first = render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
 
-    // 1. Excluded paths show "Excluded" + matching pattern, never "Available".
+    // 1. Excluded paths show "Excluded", and whether their name or a pattern does it, never "Available".
     const table = await screen.findByRole("table", { name: "Provider files" });
     const ignoredRow = within(table).getByText("lists/ignored.txt").closest("tr")!;
     expect(within(ignoredRow).getByText("Excluded")).toBeVisible();
-    expect(within(ignoredRow).getByText(/Excluded by lists\/ignored\.txt/)).toBeVisible();
+    expect(within(ignoredRow).getByText("Left out by name")).toBeVisible();
     expect(within(ignoredRow).queryByText("Available")).toBeNull();
 
     const globRow = within(table).getByText("lists/old.bak").closest("tr")!;
     expect(within(globRow).getByText("Excluded")).toBeVisible();
-    expect(within(globRow).getByText(/Excluded by lists\/\*\.bak/)).toBeVisible();
+    expect(within(globRow).getByText(/Left out by lists\/\*\.bak/)).toBeVisible();
 
     // 2. Settings lists what is ignored; a pattern goes there.
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
