@@ -1213,6 +1213,30 @@ describe("what the search finds besides a record's name and ID", () => {
   });
 });
 
+it("shows every matching setting, which the whole search has ten of", async () => {
+  mockApi([]);
+  renderLive("/overview");
+  await screen.findByRole("heading", { name: "Overview", level: 1 });
+  const many = buildFinderResults("dns", {}, "settings");
+  expect(many.length).toBeGreaterThan(10);
+  const found = buildFinderResults("dns", {});
+  expect(found.filter((r) => many.some((m) => m.page === r.page && m.name === r.name))).toHaveLength(10);
+  expect(found).toContainEqual(expect.objectContaining({ page: "settings", name: `Show all ${many.length} matching settings`, all: true }));
+  await openFinder("dns");
+  const dialog = screen.getByRole("dialog", { name: "Search Picket" });
+  fireEvent.click(await within(dialog).findByRole("button", { name: /^Show all \d+ matching settings/ }));
+  expect(within(dialog).queryByRole("button", { name: /^Show all/ })).toBeNull();
+  expect(dialog.querySelectorAll(".matches :is(a, button)").length).toBeGreaterThan(10);
+});
+
+it("offers the lookup time budget only for a profile with a lookup before answering", () => {
+  const profile = (id: string, timing: string) => ({ id, name: id, upstream_group: "g", lookup_providers: [{ provider: "p", timing }] });
+  const targets = (...profiles: object[]) =>
+    buildFinderResults("lookup time budget", { profiles }).find((r) => r.setting)?.setting?.targets?.map((t) => t.id);
+  expect(targets(profile("late", "after_answer"))).toBeUndefined();
+  expect(targets(profile("late", "after_answer"), profile("sync", "before_answer"))).toEqual(["sync"]);
+});
+
 it("shows every match of one page in the search, and goes back", async () => {
   const items = Array.from({ length: 8 }, (_, i) => ({ id: `f${i}`, name: `Partner list ${i}` }));
   mockApi([
