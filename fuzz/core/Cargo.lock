@@ -2175,7 +2175,6 @@ version = "1.0.6"
 dependencies = [
  "anyhow",
  "async-trait",
- "bytes",
  "http",
  "jiff",
  "percent-encoding",
@@ -2185,6 +2184,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "url",
 ]
 
@@ -2201,7 +2201,6 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "tokio",
  "url",
 ]
 
@@ -2248,8 +2247,10 @@ name = "picket-git"
 version = "1.0.6"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64 0.23.1",
  "bytes",
+ "flate2",
  "hex",
  "http",
  "jiff",
@@ -2259,6 +2260,7 @@ dependencies = [
  "sha1 0.11.0",
  "thiserror",
  "tokio",
+ "tracing",
  "url",
 ]
 

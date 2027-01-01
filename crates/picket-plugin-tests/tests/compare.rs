@@ -18,6 +18,7 @@ use picket_download::{
     CheckOutcome, ConfigDescription, CooldownGate, Ctx, DownloadModule, FileCheck, LastRun,
     ModuleDescription, NewFiles, SqsAttribute, SqsDelivery, SqsMessage, WaitSlot,
 };
+use picket_git::testkit::{Git, asked, plain};
 use picket_provider_sdk::Clock;
 use picket_provider_sdk::testkit::{
     ManualClock, MemoryStore, Reply, ReplyBody, Seen, Staging, TestClient, TestServer, gzip, tar,
@@ -264,54 +265,44 @@ async fn http() {
     assert!(log.contains("b.example"), "{log}");
 }
 
-/// Git's hash of a file.
-fn blob(text: &str) -> String {
-    use sha1::Digest;
-    let mut hash = sha1::Sha1::new();
-    hash.update(format!("blob {}\0{text}", text.len()).as_bytes());
-    hex::encode(hash.finalize())
-}
-
-/// A repository with a commit at every second step, and a rate limit at the fifth.
+/// A repository with a commit at every second step. At the fifth, git can't be read, by when the last good check is so old
+/// that the lists come from the other server.
 fn repository(seen: &Seen, step: usize) -> Reply {
-    let head = (step / 2 + 1).to_string().repeat(40);
-    let files = [
-        ("adblock/pro.txt", format!("||n{}.example^\n", step / 2)),
-        ("hosts/pro.txt", "0.0.0.0 same.example\n".to_owned()),
-    ];
-    let json = |v: Value| Reply::ok(v.to_string()).header("content-type", "application/json");
-    let path = seen.path.trim_start_matches("/repos").trim_start_matches("/o/r/");
-    match seen.host.as_str() {
-        "github.com" => Reply::ok(format!("{:04x}{head} refs/heads/main\n0000", 4 + 40 + 17)),
-        "api.github.com" if step == 4 => Reply::status(403)
-            .header("x-ratelimit-remaining", "0")
-            .header("x-ratelimit-reset", "1797771600"),
-        "api.github.com" if path == "commits" => {
-            let date = format!("2026-12-{:02}T00:00:00Z", 10 + step);
-            json(json!([{"sha": head, "parents": [{"sha": "p"}], "commit": {"committer": {"date": date}}}]))
-        }
-        "api.github.com" => {
-            let entry = |(path, text): &(&str, String)| json!({"path": path, "type": "blob", "mode": "100644", "sha": blob(text)});
-            let tree: Vec<Value> = files.iter().map(entry).collect();
-            json(json!({"sha": head, "tree": tree, "truncated": false}))
-        }
-        _ => files
-            .iter()
-            .find(|(p, _)| path == format!("{head}/{p}"))
-            .map_or_else(|| Reply::status(404), |(_, text)| Reply::ok(text.clone())),
+    if seen.host == "raw.githubusercontent.com" {
+        let list = seen.path == "/o/r/refs/heads/main/adblock/pro.txt";
+        return if list {
+            Reply::ok("||n2.example^\n")
+        } else {
+            Reply::status(404)
+        };
     }
+    if step == 4 {
+        return Reply::status(503);
+    }
+    let changed = format!("||n{}.example^\n", step / 2);
+    let files = plain(&[
+        ("adblock/pro.txt", changed.as_str()),
+        ("hosts/pro.txt", "0.0.0.0 same.example\n"),
+    ]);
+    let mut git = Git::default();
+    let time = 1_796_860_800 + i64::try_from(step / 2).unwrap() * 86_400;
+    let head = git.branch(&files, &[time], false, "");
+    Reply::ok(match asked(&seen.body) {
+        Some(_) => git.fetch(&seen.body),
+        None => Git::refs(&head, &["main"]).into_bytes(),
+    })
 }
 
 #[tokio::test]
 async fn github() {
-    let module = picket_download_github::Module;
-    let hosts = ["github.com", "api.github.com", "raw.githubusercontent.com"];
+    let module = picket_download_github::Module::default();
+    let hosts = ["github.com", "raw.githubusercontent.com"];
     let config = json!({"owner": "o", "repo": "r", "branch": "main", "token": "ghp_x"});
     let mut one = step(config.clone(), &["adblock/pro.txt", "hosts/pro.txt", "gone.txt"]);
     one.select = vec!["adblock/*".into()];
     let log = same(&module, &hosts, repository, &vec![one; 5]).await;
     assert!(
-        log.contains("||n1.example^") && log.contains("rate limited"),
+        log.contains("||n1.example^") && log.contains("||n2.example^") && log.contains(" full "),
         "{log}"
     );
 

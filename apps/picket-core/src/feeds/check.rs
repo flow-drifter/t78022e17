@@ -10,8 +10,8 @@
 //! 2. **The module's `check()`** runs in the light lane, keyed by module (its share), with the
 //!    provider's state, the config's `${secret:name}` references resolved just before the call
 //!    (errors redacted of every secret value used), and the `files` patterns as `select`. For
-//!    feeds without a warm start in their epoch, the same job reads `history()` first
-//!    (feed-scheduling.md §6), a few per check. The time in which files download doesn't count towards
+//!    feeds without a warm start in their epoch, the same job then reads `history()`, a few per check: after
+//!    the lists, so that it can't hold them back. The time in which files download doesn't count towards
 //!    its deadline ([`within`]). An edit of the provider's source, disabling or deleting it ends the
 //!    job, and nothing is recorded ([`join`]).
 //! 3. **The provider:** the check is recorded (`feed_provider_checks`, with its cause); the
@@ -96,9 +96,9 @@ pub const MAX_CHECK_DEADLINE: Duration = Duration::from_secs(60 * 60);
 pub const LONGEST_CHECK: Duration = Duration::from_secs(3 * 60 * 60);
 /// How often a check with files of its own looks at the free space.
 const ROOM_EVERY: Duration = Duration::from_secs(1);
-/// The longest the warm-start history of one file may take (it pages the commits API).
+/// The longest the warm-start history of one file may take.
 const HISTORY_DEADLINE: Duration = Duration::from_secs(120);
-/// Feeds whose warm start one check reads (each pages the commits API; GitHub's quota).
+/// Feeds whose warm start one check reads.
 pub const WARM_PER_CHECK: usize = 5;
 /// The longest error text a check record keeps.
 const MAX_ERROR: usize = 500;
@@ -523,32 +523,26 @@ impl Reader {
         // The module's work on blocking threads hears of the check's end, however it ends.
         let _ended = ctx.cancel.clone().drop_guard();
         let ctx = with_slot(ctx, slot, m);
-        let (warm, files): (Vec<String>, Vec<String>) = asked.warm.iter().cloned().unzip();
-        let read = read_history(m, &ctx, &cfg, &files).await;
+        let check = m.check(&ctx, &cfg, asked.state.as_ref(), &asked.checks, &asked.select);
         let mut reading = Reading {
-            history: warm.into_iter().zip(read).collect(),
-            outcome: Ok(ProviderCheck::default()),
+            history: vec![],
+            outcome: within(&ctx, room, limits, check).await,
             incomplete: None,
             cooldown: None,
             new_history: HashMap::new(),
         };
-        // Where the history hit a rate limit or no route, the check would too. The module is paused like after
-        // a rate-limited check.
-        let stopped = match reading.history.last() {
-            Some((_, Err(CheckError::RateLimited { until }))) => {
-                Some(CheckError::RateLimited { until: *until })
-            }
-            Some((_, Err(CheckError::RouteUnavailable(why)))) => {
-                Some(CheckError::RouteUnavailable(why.clone()))
-            }
-            _ => None,
-        };
-        if let Some(e) = stopped {
-            reading.outcome = Err(e);
-            return reading;
+        // After the lists, so that what only the schedule needs holds none of them back. What isn't read in time, or
+        // while the server wants a pause, is left to the next check.
+        if !matches!(reading.outcome, Err(CheckError::RateLimited { .. })) {
+            let (warm, files): (Vec<String>, Vec<String>) = asked.warm.iter().cloned().unzip();
+            let of_checked = async {
+                let read = read_history(m, &ctx, &cfg, &files).await;
+                warm.into_iter().zip(read).collect()
+            };
+            reading.history = tokio::time::timeout_at(limits.ends, of_checked)
+                .await
+                .unwrap_or_default();
         }
-        let check = m.check(&ctx, &cfg, asked.state.as_ref(), &asked.checks, &asked.select);
-        reading.outcome = within(&ctx, room, limits, check).await;
         if let Ok(pc) = &reading.outcome {
             let asked = asked.checks.iter().map(|c| c.file.clone()).collect();
             let read = new_history(m, &ctx, &cfg, &pc.files, &asked);
@@ -1207,12 +1201,17 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
         };
         let Some(b) = befores.get(&feed) else { continue };
         let sgen = b.source.as_ref().and_then(|s| s.source_gen);
+        // Of a feed that was checked before its history could be read, the changes since then are recorded already.
+        let began = match b.st.last_ok_at {
+            Some(_) => epoch_began(state, &feed).await?,
+            None => None,
+        };
         match r.map_err(redact) {
-            Ok(times) => warm_start(state, &pdef, def, sgen, now, &times).await,
+            Ok(times) => warm_start(state, &pdef, def, sgen, now, began, &times).await,
             Err(CheckError::RateLimited { .. } | CheckError::RouteUnavailable(_)) => {}
             Err(e) => {
                 tracing::info!(feed = %feed, error = %e, "no warm start: the history can't be read");
-                warm_start(state, &pdef, def, sgen, now, &[]).await;
+                warm_start(state, &pdef, def, sgen, now, began, &[]).await;
             }
         }
     }
@@ -1993,7 +1992,7 @@ async fn finish_feeds(
     for (a, f) in &added {
         if let Some(times) = &f.history {
             let source_gen = a.before.source.as_ref().and_then(|s| s.source_gen);
-            warm_start(state, pdef, &a.def, source_gen, a.at, times).await;
+            warm_start(state, pdef, &a.def, source_gen, a.at, None, times).await;
         }
     }
     let checked = feeds
@@ -3610,24 +3609,54 @@ fn void(state: &SharedState, provider: &str) {
     state.feeds.retry_at(provider, state.clock.now() + VOID_RETRY);
 }
 
+/// The start of a feed's epoch, and the first good check in it.
+#[derive(Clone, Copy)]
+struct Began {
+    epoch: Timestamp,
+    first: Timestamp,
+}
+
+async fn epoch_began(state: &SharedState, feed: &str) -> Result<Option<Began>> {
+    let feed = feed.to_owned();
+    state
+        .db
+        .read(move |c| {
+            let (epoch, first): (Option<String>, Option<String>) = c.query_row(
+                "SELECT s.epoch_at, min(c.t) FROM feed_checks c JOIN feed_state s ON s.feed_id = c.feed_id
+                 WHERE c.feed_id = ?1 AND c.ok = 1 AND c.method <> 'bootstrap' AND c.t >= s.epoch_at",
+                [feed],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let at = |t: Option<String>| crate::util::parse_ts(&t?);
+            let began = at(epoch).zip(at(first));
+            Ok::<_, anyhow::Error>(began.map(|(epoch, first)| Began { epoch, first }))
+        })
+        .await
+}
+
 /// Records a feed's warm start for its epoch (feed-scheduling.md §6), read in the check's
 /// light-lane job: each change becomes an exact change time, between two `bootstrap` checks (the
 /// start of the span read, and now) so the span counts as observed, and the staleness reference
 /// is frozen from the warm-started model (§8). A module without history (`http`) starts from
 /// the provider's other feeds at ⅕ weight instead.
+///
+/// `began`: if the epoch has had a good check before this. The history then ends at that one, and the model takes the
+/// checks since then after it.
 async fn warm_start(
     state: &SharedState,
     pdef: &FeedProviderDef,
     def: &FeedDef,
     source_gen: Option<i64>,
     now: Timestamp,
+    began: Option<Began>,
     times: &[ChangeTime],
 ) {
     let feed = def.id.as_str();
+    let until = began.map_or(now, |b| b.first);
     let mut exact: Vec<Timestamp> = times
         .iter()
         .filter_map(|t| match t {
-            ChangeTime::Exact(x) if *x < now => Some(*x),
+            ChangeTime::Exact(x) if *x < until => Some(*x),
             _ => None,
         })
         .collect();
@@ -3669,12 +3698,14 @@ async fn warm_start(
             .await;
         return;
     }
-    let span_start = if exact.len() >= crate::modules::download::github::HISTORY_CHANGES {
+    let span_start = if exact.len() >= picket_provider_sdk::download::HISTORY_CHANGES {
         picket_api::time::saturating_sub(exact[0], jiff::SignedDuration::from_secs(1))
     } else {
-        now - jiff::SignedDuration::from_hours(24 * (crate::modules::download::github::HISTORY_DAYS))
+        until - jiff::SignedDuration::from_hours(24 * (picket_provider_sdk::download::HISTORY_DAYS))
     };
-    let end = now - jiff::SignedDuration::from_millis(1);
+    let end = until - jiff::SignedDuration::from_millis(1);
+    // What is older than the epoch isn't replayed.
+    let end = began.map_or(end, |b| end.max(b.epoch));
     let a = CheckRecord {
         feed: feed.to_string(),
         at: span_start,
@@ -3754,7 +3785,9 @@ async fn warm_start(
             store::insert_check(&tx, &b2)?;
             store::set_warm_started(&tx, &f, now)?;
             store::set_warm_span(&tx, &f, Some(span_start))?;
-            if let Some(r) = &reference {
+            // A change since then has left a newer one.
+            let newer = began.is_some() && store::load_state(&tx, &f)?.stale_ref.is_some();
+            if let Some(r) = reference.as_ref().filter(|_| !newer) {
                 store::set_stale_ref(&tx, &f, Some(&r.to_json()))?;
             }
             tx.commit()?;
@@ -3764,6 +3797,9 @@ async fn warm_start(
         .await;
     if !matches!(r, Ok(true)) {
         return;
+    }
+    if began.is_some() {
+        state.feeds.rebuild_learner(state, feed, &pdef.id).await;
     }
     tracing::info!(feed = %feed, changes = exact.len(), "warm-started the feed's schedule from its history");
 }

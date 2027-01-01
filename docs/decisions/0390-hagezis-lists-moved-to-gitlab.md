@@ -42,6 +42,8 @@ it had, as a setting of its own.
 
 ## Few requests
 
+*Since [0470](0470-lists-over-git-instead-of-the-hosts-apis.md) the module asks git alone.*
+
 gitlab.com documents 60 requests an hour for an address without a token. Git requests don't count towards it (its
 [rate limits](https://docs.gitlab.com/user/gitlab_com/rate_limits/), read on 31 December 2026). Two `http` providers
 that ask for the lists' addresses every two minutes would use that up. `gitlab` asks git for the branch's head, and

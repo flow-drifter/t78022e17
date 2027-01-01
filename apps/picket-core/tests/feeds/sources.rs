@@ -107,6 +107,13 @@ impl Places {
         n
     }
 
+    /// The lists downloaded from the backup since the last call.
+    fn downloads(&self) -> usize {
+        let n = self.github().downloads(&self.srv.seen()).len();
+        self.srv.clear();
+        n
+    }
+
     fn options(&self) -> StartOptions {
         let mut feed_http = picket_download::testkit::http_options(&self.srv);
         feed_http.idle_timeout = self.idle;
@@ -312,7 +319,7 @@ async fn a_source_that_fails_for_a_day() {
     let since = backup_since(&c).await;
     assert!(since.is_some());
     assert_eq!(blocks(&c), "one.example");
-    assert_eq!(places.asked("raw.githubusercontent.com"), 0, "the same lists");
+    assert_eq!(places.downloads(), 0, "the same lists");
     assert!(!open(&c, "feed_provider_down").await);
     let status = send(&c, Method::GET, "/feed-providers/hagezi/status", &Value::Null).await;
     let backup = &status["backup"];

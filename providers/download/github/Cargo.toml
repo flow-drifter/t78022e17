@@ -14,7 +14,6 @@ picket-git.workspace = true
 picket-provider-sdk.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
-bytes.workspace = true
 http.workspace = true
 jiff.workspace = true
 percent-encoding.workspace = true
@@ -22,9 +21,9 @@ schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+picket-git = { workspace = true, features = ["testkit"] }
 picket-provider-sdk = { workspace = true, features = ["testkit"] }
-hex.workspace = true
-sha1.workspace = true

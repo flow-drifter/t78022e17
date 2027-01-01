@@ -2599,29 +2599,32 @@ impl Feeds {
             })
             .unwrap_or_default();
         for (id, provider) in feeds {
-            let (f, p) = (id.clone(), provider.clone());
-            let clock = state.clock.clone();
-            let loaded = state
-                .db
-                .read(move |c| {
-                    let obs = schedule::epoch_observations(c, &f, clock.now(), clock.wrong_after())?;
-                    let k = store::load_provider_state(c, &p)?.k;
-                    Ok::<_, anyhow::Error>((obs, k))
-                })
-                .await;
-            let Ok((obs, k)) = loaded else { continue };
-            let l = tokio::task::spawn_blocking(move || Learner::replay(&obs))
-                .await
-                .unwrap_or_default();
-            if let Ok(mut m) = self.learners.lock() {
-                let prev_chosen = m.get(&id).and_then(|l| l.k_chosen_at);
-                let mut l = l;
-                if let Some(k) = k.filter(|k| (0.1..=50.0).contains(k)) {
-                    l.k = k;
-                }
-                l.k_chosen_at = prev_chosen;
-                m.insert(id, l);
+            self.rebuild_learner(state, &id, &provider).await;
+        }
+    }
+
+    /// Loads one feed's learner, as [`Self::rebuild_learners`] does.
+    pub(crate) async fn rebuild_learner(&self, state: &SharedState, feed: &str, provider: &str) {
+        let (f, p) = (feed.to_owned(), provider.to_owned());
+        let clock = state.clock.clone();
+        let loaded = state
+            .db
+            .read(move |c| {
+                let obs = schedule::epoch_observations(c, &f, clock.now(), clock.wrong_after())?;
+                let k = store::load_provider_state(c, &p)?.k;
+                Ok::<_, anyhow::Error>((obs, k))
+            })
+            .await;
+        let Ok((obs, k)) = loaded else { return };
+        let mut l = tokio::task::spawn_blocking(move || Learner::replay(&obs))
+            .await
+            .unwrap_or_default();
+        if let Ok(mut m) = self.learners.lock() {
+            l.k_chosen_at = m.get(feed).and_then(|l| l.k_chosen_at);
+            if let Some(k) = k.filter(|k| (0.1..=50.0).contains(k)) {
+                l.k = k;
             }
+            m.insert(feed.to_owned(), l);
         }
     }
 

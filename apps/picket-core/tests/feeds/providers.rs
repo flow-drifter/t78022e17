@@ -384,19 +384,16 @@ async fn discovery_review_cap_exclude_and_a_head_move() {
         !feed_ids(&c).contains(&"hz-adblock-tif".to_string()),
         "an excluded file never comes back"
     );
-    let raws: Vec<String> = srv
-        .seen()
-        .iter()
-        .filter(|s| s.host == "raw.githubusercontent.com")
-        .map(|s| s.path.clone())
-        .collect();
     assert_eq!(
-        raws,
-        vec![format!("/o/r/{}/adblock/pro.txt", github::head(3))],
+        repo.lock().unwrap().downloads(&srv.seen()),
+        ["adblock/pro.txt"],
         "only the changed file is downloaded"
     );
     assert_eq!(
-        srv.seen().iter().filter(|s| s.host == "github.com").count(),
+        srv.seen()
+            .iter()
+            .filter(|s| !picket_git::testkit::asked(&s.body).is_some())
+            .count(),
         1,
         "one ls-refs per check"
     );
@@ -425,24 +422,22 @@ async fn discovery_review_cap_exclude_and_a_head_move() {
     assert_eq!(v["feeds_added"], json!(["hz-hosts-tif"]));
 }
 
-/// A GitLab folder too large for a listing: the file named in full gets its feed, and the alert for the
+/// A project too large for a listing: the file named in full gets its feed, and the alert for the
 /// pattern stays, as nothing says which files it selects.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_named_file_in_a_folder_too_large_for_a_listing() {
-    let names: Vec<String> = (0..2100).map(|i| format!("l{i:04}.txt")).collect();
-    let files: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "a.example\n")).collect();
-    let fake = std::sync::Arc::new(std::sync::Mutex::new(common::gitlab::GitLab::new(
-        "some/lists",
-        &files,
-    )));
+async fn a_named_file_in_a_project_too_large_for_a_listing() {
+    let files = [("l1.txt", "a.example\n"), ("l2.txt", "b.example\n")];
+    let mut project = common::gitlab::GitLab::new("some/lists", &files);
+    project.bloated = true;
+    let fake = std::sync::Arc::new(std::sync::Mutex::new(project));
     let srv = TestServer::start(&["gitlab.com"], common::gitlab::handler(&fake)).await;
     let c = core_with(Some(&srv), None).await;
     let (st, v) = post(
         &c,
         "/feed-providers",
         json!({"id": "big", "name": "Big", "module": "gitlab", "config": {"project": "some/lists"},
-               "files": [{"match": "l2050.txt", "feed": {"format": "plain"}},
-                         {"match": "l1*.txt", "feed": {"format": "plain"}}]}),
+               "files": [{"match": "l2.txt", "feed": {"format": "plain"}},
+                         {"match": "**/*.txt", "feed": {"format": "plain"}}]}),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
@@ -450,12 +445,12 @@ async fn a_named_file_in_a_folder_too_large_for_a_listing() {
         c.state.feeds.provider_feeds("big").len() == 1 && !c.state.feeds.is_checking("big")
     })
     .await;
-    assert_eq!(get_json(&c, "/feeds/big-l2050").await["file"], "l2050.txt");
+    assert_eq!(get_json(&c, "/feeds/big-l2").await["file"], "l2.txt");
     let alert = alert_state(&c, "feed_provider_listing_incomplete:big").await;
     assert_eq!(alert.as_deref(), Some("open"));
 }
 
-/// providers.md §3, core.md §9: a truncated tree whose walk can't finish gives no listing and
+/// A repository with too many files and folders gives no listing and
 /// raises `feed_provider_listing_incomplete` for a provider whose `files` holds globs, resolved
 /// once a listing finishes; a provider with globs and no enabled feed keeps listing hourly.
 #[tokio::test(flavor = "multi_thread")]
@@ -464,7 +459,7 @@ async fn an_unfinished_listing_raises_listing_incomplete_until_one_finishes() {
     {
         let mut r = repo.lock().unwrap();
         r.set(1, &[("lists/a.txt", "a.example\n")]);
-        r.truncated = true;
+        r.too_large = true;
     }
     let c = core_with(Some(&srv), None).await;
     let (st, v) = post(
@@ -497,9 +492,8 @@ async fn an_unfinished_listing_raises_listing_incomplete_until_one_finishes() {
     );
     let ps = get_json(&c, "/feed-providers/big/status").await;
     assert_eq!(ps["listing_incomplete"], true);
-    // FP13: the tree at a commit never changes, so a check at the same head doesn't walk it
-    // again (an unfinishable walk costs its requests once per head, not at every check), and
-    // the alert stays open.
+    // The files at a commit never change, so a check at the same head doesn't ask for them
+    // again, and the alert stays open.
     let pchecks = || async {
         q_i64(
             &c,
@@ -515,19 +509,15 @@ async fn an_unfinished_listing_raises_listing_incomplete_until_one_finishes() {
         pchecks().await > before && !c.state.feeds.is_checking("big")
     })
     .await;
-    let trees = srv
-        .seen()
-        .iter()
-        .filter(|s| s.host == "api.github.com" && s.path.contains("/git/trees/"))
-        .count();
-    assert_eq!(trees, 0, "no walk again at the same head");
+    let lists = srv.seen().iter().filter(|s| github::lists(s)).count();
+    assert_eq!(lists, 0, "not asked again at the same head");
     assert_eq!(
         alert_state(&c, "feed_provider_listing_incomplete:big")
             .await
             .as_deref(),
         Some("open")
     );
-    // A new head whose tree isn't truncated: the next listing finishes and resolves it.
+    // A new head within the limits: the next listing finishes and resolves it.
     {
         let mut r = repo.lock().unwrap();
         r.set(
@@ -538,7 +528,7 @@ async fn an_unfinished_listing_raises_listing_incomplete_until_one_finishes() {
 ",
             )],
         );
-        r.truncated = false;
+        r.too_large = false;
     }
     check_provider(&c, "big").await;
     wait_until("the listing", || async {
@@ -1730,20 +1720,14 @@ async fn misp_single_event_refusal_reaches_and_updates_feed_down_alert() {
 }
 
 /// FP3 (providers.md §2 Listing, feeds.md §3 "Editing a feed provider"): `files` edited while a
-/// check lists for the old selection (a tree too large for one answer, walked only where the old
-/// patterns reach): the check stores neither its provider state nor its limited listing, so the
-/// reset the edit made holds, and the next check lists for the new selection and adds its feed.
+/// check lists for the old selection: the check stores neither its provider state nor its listing, so
+/// the next check lists for the new selection and adds its feed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_files_edit_during_a_check_lists_for_the_new_selection() {
     let (srv, repo) = github::fake().await;
     {
         let mut r = repo.lock().unwrap();
-        r.set(
-            1,
-            &[("lists/a.txt", "a.example\n"), ("other/b.txt", "b.example\n")],
-        );
-        r.truncated = true;
-        r.walkable = true;
+        r.set(1, &[("lists/a.txt", "a.example\n")]);
     }
     let c = core_with(Some(&srv), None).await;
     let (st, v) = post(
@@ -1759,7 +1743,7 @@ async fn a_files_edit_during_a_check_lists_for_the_new_selection() {
     })
     .await;
     settle(&c, "w").await;
-    // A head move makes the next check list; its tree answers are slow.
+    // A head move makes the next check list; its answer is slow.
     {
         let mut r = repo.lock().unwrap();
         r.set(
@@ -1775,7 +1759,7 @@ async fn a_files_edit_during_a_check_lists_for_the_new_selection() {
     srv.clear();
     check_provider(&c, "w").await;
     wait_until("the listing in flight", || async {
-        srv.seen().iter().any(|s| s.path.contains("/git/trees/"))
+        srv.seen().iter().any(github::lists)
     })
     .await;
     // The selection broadens while it runs.
@@ -1797,8 +1781,8 @@ async fn a_files_edit_during_a_check_lists_for_the_new_selection() {
 }
 
 /// Q6 (feeds.md §3: editing `files` or `exclude` applies them at once; providers.md §2): after a
-/// walk that couldn't finish (no listing, its head not walked again for a while), a selection
-/// edit resets the provider's state, so the next check lists the new selection at once.
+/// repository over a limit (no listing, its head not read again for a while), a selection
+/// edit resets the provider's state, so the next check lists at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_selection_edit_after_a_failed_walk_lists_again_at_once() {
     let (srv, repo) = github::fake().await;
@@ -1809,8 +1793,7 @@ async fn a_selection_edit_after_a_failed_walk_lists_again_at_once() {
         let refs: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         let mut r = repo.lock().unwrap();
         r.set(1, &refs);
-        r.truncated = true;
-        r.walkable = true;
+        r.too_large = true;
     }
     let c = core_with(Some(&srv), None).await;
     let (st, v) = post(
@@ -1829,6 +1812,7 @@ async fn a_selection_edit_after_a_failed_walk_lists_again_at_once() {
             && !c.state.feeds.is_checking("w")
     })
     .await;
+    repo.lock().unwrap().too_large = false;
     let mut p = get_json(&c, "/feed-providers/w").await;
     p["files"] = json!([{"match": "dir0/*.txt", "feed": {"format": "plain"}}]);
     let (st, v) = put(&c, "/feed-providers/w", p).await;
@@ -1855,7 +1839,7 @@ async fn a_selection_edit_after_a_failed_walk_lists_again_at_once() {
     .await;
 }
 
-/// A walk that can't finish raises `feed_provider_listing_incomplete` also while a selected file
+/// A repository over a limit raises `feed_provider_listing_incomplete` also while a selected file
 /// of the stored listing has a detected format but no feed, here past the provider's cap.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_past_the_cap_does_not_hide_an_unfinished_listing() {
@@ -1913,16 +1897,11 @@ async fn a_file_past_the_cap_does_not_hide_an_unfinished_listing() {
     {
         let mut r = repo.lock().unwrap();
         r.set(2, FILES);
-        r.truncated = true;
+        r.too_large = true;
     }
     srv.clear();
     check().await;
-    let walked = srv
-        .seen()
-        .iter()
-        .filter(|s| s.path.contains("/git/trees/"))
-        .count();
-    assert!(walked >= 50, "the walk ran out of its budget: {walked} requests");
+    assert!(srv.seen().iter().any(github::lists));
     assert_eq!(alert_state(&c, KEY).await.as_deref(), Some("open"));
     // The stored listing's selection is applied again, for the feed there is room for now: no listing
     // finished.
@@ -1934,15 +1913,15 @@ async fn a_file_past_the_cap_does_not_hide_an_unfinished_listing() {
     {
         let mut r = repo.lock().unwrap();
         r.set(3, FILES);
-        r.truncated = false;
+        r.too_large = false;
     }
     check().await;
     assert_eq!(alert_state(&c, KEY).await.as_deref(), Some("resolved"));
 }
 
 /// Z2 (feeds.md §3: `files` and `exclude` edits apply at once; providers.md §2): a provider
-/// keeps an older head's whole listing while a walk at the new head couldn't finish (its retry
-/// delay running). A selection edit then ends that delay, so the next check walks the new head
+/// keeps an older head's whole listing while the new head is over a limit (its retry
+/// delay running). A selection edit then ends that delay, so the next check reads the new head
 /// for the new selection instead of applying it to the obsolete listing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_selection_edit_retries_a_failed_walk_despite_an_older_whole_listing() {
@@ -1969,8 +1948,7 @@ async fn a_selection_edit_retries_a_failed_walk_despite_an_older_whole_listing()
         let refs: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         let mut r = repo.lock().unwrap();
         r.set(2, &refs);
-        r.truncated = true;
-        r.walkable = true;
+        r.too_large = true;
     }
     check_provider(&c, "w").await;
     wait_until("the failed walk at the new head", || async {
@@ -1981,6 +1959,7 @@ async fn a_selection_edit_retries_a_failed_walk_despite_an_older_whole_listing()
             && !c.state.feeds.is_checking("w")
     })
     .await;
+    repo.lock().unwrap().too_large = false;
     let mut p = get_json(&c, "/feed-providers/w").await;
     p["files"] = json!([{"match": "dir59/*.txt", "feed": {"format": "plain"}}]);
     let (st, v) = put(&c, "/feed-providers/w", p).await;
@@ -1996,7 +1975,7 @@ async fn a_selection_edit_retries_a_failed_walk_despite_an_older_whole_listing()
     settle(&c, "w").await;
     assert!(
         c.state.feeds.def("w-dir59-a").is_some(),
-        "the new selection was applied to the obsolete listing: no walk at the new head"
+        "the new selection was applied to the obsolete listing: the new head wasn't read"
     );
 }
 
@@ -3424,15 +3403,9 @@ async fn a_repositorys_files_are_downloaded_once_when_their_format_is_detected()
     })
     .await;
     settle(&c, "g").await;
-    let mut raw: Vec<String> = srv
-        .seen()
-        .iter()
-        .filter(|s| s.host == "raw.githubusercontent.com")
-        .map(|s| s.path.clone())
-        .collect();
-    raw.sort();
-    let path = |f: &str| format!("/o/r/{}/{f}", github::head(1));
-    assert_eq!(raw, [path("l/a.txt"), path("l/b.txt")]);
+    let mut files = repo.lock().unwrap().downloads(&srv.seen());
+    files.sort();
+    assert_eq!(files, ["l/a.txt", "l/b.txt"]);
     for id in ["g-l-a", "g-l-b"] {
         let warm = "SELECT count(*) FROM feed_changes WHERE feed_id = ?1 AND origin = 'history'";
         assert_eq!(q_i64(&c, warm, id).await, 1, "{id}");

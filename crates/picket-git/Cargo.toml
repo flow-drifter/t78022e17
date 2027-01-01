@@ -1,6 +1,6 @@
 [package]
 name = "picket-git"
-description = "What the download modules for git hosts share: ls-refs, paths, branches, blob ids"
+description = "What the download modules for git hosts share: a check over git, packs, paths, branches, blob ids"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,11 +9,17 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# A fake repository with git's own objects, for the tests of the modules and of Core.
+testkit = []
+
 [dependencies]
 picket-provider-sdk.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
 base64.workspace = true
 bytes.workspace = true
+flate2.workspace = true
 hex.workspace = true
 http.workspace = true
 jiff.workspace = true
@@ -22,4 +28,8 @@ serde_json.workspace = true
 sha1.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 url.workspace = true
+
+[dev-dependencies]
+picket-provider-sdk = { workspace = true, features = ["testkit"] }

@@ -130,8 +130,8 @@ domain.workspace = true
 picket-wire.workspace = true
 
 [dev-dependencies]
-# Git blob hashes in the GitHub test fixture.
-sha1.workspace = true
+# The fakes of GitHub and GitLab.
+picket-git = { workspace = true, features = ["testkit"] }
 allocation-counter.workspace = true
 # The other implementation of DEFLATE, which the edge has.
 miniz_oxide.workspace = true

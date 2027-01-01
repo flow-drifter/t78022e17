@@ -5,43 +5,21 @@
 //!   (`${secret:name}`), sent with the git, REST and raw requests to GitHub's hosts only (never
 //!   across a redirect). **File:** a path in the repository; `files` holds globs.
 //!   **Location:** `https://github.com/<o>/<r>/`. **Lists files:** yes.
-//! - **Check:** one git smart-HTTP protocol v2 `ls-refs` POST (no API quota; sees a push within
-//!   about a second). A file whose own `state.head` is the current head → `Unchanged`; every
-//!   other file (new, newly enabled, failed or missing last time) is resolved at the head.
-//! - **Files not yet checked at the head, and the listing when `listed_head` isn't the head:**
-//!   one `GET /git/trees/<head>?recursive=1` gives every blob's SHA and the listing (blobs only;
-//!   symlinks and submodules left out). A truncated tree is walked again without `recursive`,
-//!   from the root down only into directories a `select` pattern or a feed's path can reach, in
-//!   at most [`WALK_BUDGET`] requests, giving a listing limited to what `select` reaches
-//!   (`whole: false`); a file still unresolved takes the contents API. The walk is bounded in
-//!   total too: [`MAX_WALK_ENTRIES`] entries and [`MAX_WALK_BYTES`] of answers across its
-//!   requests. A walk that can't finish gives no listing and reports it
-//!   ([`Ctx::listing_incomplete`]); the provider state remembers the head it failed at, and
-//!   until the head moves or [`WALK_RETRY`] passes, checks don't read the tree for a listing
-//!   again (the files not yet checked at the head take the contents API), so an unfinishable walk
-//!   costs its requests once per head and not at every check (GitHub's 60 requests an hour
-//!   without a token); the tree at a commit never changes, so the same head would fail the same
-//!   way. `feed_provider_listing_incomplete` stays raised meanwhile. A file absent from its
-//!   directory's complete tree or from a finished walk, or a `404` from `contents`, is `Missing`;
-//!   a partial listing never makes a file `Missing`. The provider state keeps the files a tree
-//!   proved absent ([`MissingAt`]), so they cost no request until the head moves. A `404` isn't
-//!   kept: GitHub also answers it for a commit it doesn't serve yet or a token that can't read
-//!   the contents.
-//! - **Changed files:** the commits API (`sha=<head>`, `path=<path>`, `since=<last check − 1 d>`)
-//!   gives exact change times; the download goes by commit, never by branch
-//!   (`raw.githubusercontent.com/<o>/<r>/<head>/<path>`), verified against git's blob hash
-//!   `sha1("blob <len>\0" + body)`; a mismatch fails that file's check.
-//! - **The account of a preset's repository** ([`Known`]): one request for the repository before anything is
-//!   read at a new head. The API is then asked for the repository by its number, and each download is
-//!   checked against the blob id that gives, so nothing can come from whoever takes the name meanwhile.
+//! - **Check:** over git alone ([`picket_git::check`]), which counts towards no limit of GitHub's API: that one allows 60
+//!   requests an hour for an address without a token.
+//! - **The account of a preset's repository** ([`Known`]): the address of its picture at github.com has its number,
+//!   and the repository's page there leads elsewhere if it belongs to another one. Neither is an API request. The API is
+//!   asked only if these two don't say that it is the account expected.
 //! - `version` = the blob SHA; `updated_at` = the newest commit time touching the path; file
 //!   `state` = `{head, blob}`; provider `state` = `{listed_head, walk_failed, missing}`.
-//! - **Rate limits:** HTTP 429, or 403 with a rate-limit header, is `RateLimited` until
-//!   `Retry-After` or `x-ratelimit-reset`, kept whole however long past an hour (held to
-//!   [`dates::MAX_COOLDOWN`] against a bad header), which pauses every `github` check
-//!   (the module is the pause scope: one API quota). Every request goes through
-//!   [`Ctx::send_with`]: none goes out while the module is paused.
-//! - `history()` pages through the commits API for one path (the warm start).
+//! - **Rate limits:** after an HTTP 429, or a 403 with a rate-limit header, git isn't asked before `Retry-After` or
+//!   `x-ratelimit-reset` ([`Module`] remembers it, for requests with and without a token). It pauses no check in Core, as
+//!   the lists can be read without git meanwhile.
+//! - **When git fails** for half an hour, but the repository may still be there: the lists that the provider has are read from
+//!   `raw.githubusercontent.com` by the branch's name, without exact times and without new files. Not those of a preset,
+//!   as nothing says whose they are then. That server keeps a file for five minutes, so it can't bring back one that is
+//!   older than the last good check.
+//! - `history()`: the change times of one path, for the warm start.
 //! - **Adding a feed by URL** ([`parse_url`]): `raw.githubusercontent.com/<o>/<r>/<branch>/<path>`,
 //!   `cdn.jsdelivr.net/gh/<o>/<r>@latest/<path>` (the default branch; jsDelivr caches for up to
 //!   12 h) and a file's page on github.com. Tags are never followed; `<o>.github.io` is `http`.
@@ -54,48 +32,30 @@
     )
 )]
 
+use picket_git::check::{Host, Repository};
 pub use picket_git::{
     FileState, MAX_PATH, MissingAt, ProviderState, WALK_RETRY, WalkFailed, check_branch, check_path,
     git_blob_sha1, pktline,
 };
-use picket_git::{Known, Remote, not_there, sha_ok};
+use picket_git::{Known, NotThere, OtherAccount, Remote, not_there};
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
-use picket_provider_sdk::download::http::{HttpClient, Req, Resp};
+use picket_provider_sdk::download::http::{HttpClient, OnRedirect, Req, Resp};
 use picket_provider_sdk::download::{
-    ChangeTime, CheckError, CheckOutcome, Ctx, DownloadModule, FileCheck, Listing, Normalized, ProviderCheck,
-    StagedFile, config_of, dates, glob, is_secret_ref, parse_config, schema_of,
+    ChangeTime, CheckError, CheckOutcome, Ctx, DownloadModule, FileCheck, Normalized, ProviderCheck,
+    config_of, dates, glob, is_secret_ref, parse_config, schema_of,
 };
 use picket_provider_sdk::time;
 
-/// The largest commits-API page read.
-const MAX_COMMITS: usize = 4 << 20;
-/// The largest contents-API answer read (it carries files up to 1 MB as base64).
-const MAX_CONTENTS: usize = 6 << 20;
-/// The largest trees-API answer read (GitHub's recursive limit is 100,000 entries, 7 MB).
-pub const MAX_TREE: usize = 16 << 20;
-/// The most entries one tree answer may hold.
-pub const MAX_TREE_ENTRIES: usize = 200_000;
-/// The most requests a truncated tree's walk may take (providers.md §3).
-pub const WALK_BUDGET: usize = 50;
-/// The most entries a walk keeps across its requests (policy choice: one recursive tree's
-/// worth), so 50 answers can't add up past core's peak RAM (README §2 Bounded, core.md §3).
-pub const MAX_WALK_ENTRIES: usize = MAX_TREE_ENTRIES;
-/// The most bytes a walk reads and keeps across its requests (policy choice): the answers' bytes
-/// plus, for each entry it keeps, its full path (directory prefix included) and SHA, so the
-/// paths a walk builds can't add up past core's peak RAM however short the names in the answers
-/// are (README §2 Bounded).
-pub const MAX_WALK_BYTES: u64 = 32 << 20;
-/// Warm start: how far back, and how many changes (feed-scheduling.md §6).
-pub use picket_provider_sdk::download::{HISTORY_CHANGES, HISTORY_DAYS};
-const HISTORY_PAGES: u32 = 10;
+/// The largest answer of the repos API read.
+const MAX_REPOSITORY: usize = 1 << 20;
+/// How long git may fail before the lists are read without it.
+const SPARE_AFTER: SignedDuration = SignedDuration::from_mins(30);
 
 const GIT_HOST: &str = "https://github.com";
 const API_HOST: &str = "https://api.github.com";
@@ -119,9 +79,6 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     pub known: Option<Known>,
-    /// The repository's number, once [`Module::known_account`] has read it.
-    #[serde(skip)]
-    number: Option<u64>,
 }
 
 fn check_name(what: &str, s: &str) -> Result<(), String> {
@@ -309,8 +266,7 @@ pub fn rate_limit_until(resp: &Resp, now: Timestamp) -> Option<Timestamp> {
 
 /// A repository, as far as its account goes.
 #[derive(Deserialize)]
-struct Repository {
-    id: u64,
+struct Answer {
     owner: Owner,
 }
 
@@ -319,224 +275,18 @@ struct Owner {
     id: u64,
 }
 
-#[derive(Deserialize)]
-struct CommitItem {
-    #[serde(default)]
-    parents: Vec<serde::de::IgnoredAny>,
-    commit: CommitInner,
-}
-
-#[derive(Deserialize)]
-struct CommitInner {
-    #[serde(default)]
-    committer: Option<Person>,
-    #[serde(default)]
-    author: Option<Person>,
-}
-
-#[derive(Deserialize)]
-struct Person {
-    #[serde(default)]
-    date: Option<String>,
-}
-
-/// One commit from the commits API: its time and whether it is a root commit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Commit {
-    pub time: Timestamp,
-    pub root: bool,
-}
-
-/// Reads a commits-API page (at most 100 items).
-pub fn parse_commits(body: &[u8]) -> Result<Vec<Commit>, String> {
-    let items: Vec<CommitItem> = serde_json::from_slice(body)
-        .map_err(|_| "the commits API answered something that isn't a commit list".to_string())?;
-    Ok(items
-        .into_iter()
-        .take(100)
-        .filter_map(|c| {
-            let d = c
-                .commit
-                .committer
-                .and_then(|p| p.date)
-                .or_else(|| c.commit.author.and_then(|p| p.date))?;
-            let time = time::parse(&d).ok()?;
-            Some(Commit {
-                time,
-                root: c.parents.is_empty(),
-            })
-        })
-        .collect())
-}
-
-/// Reads a contents-API answer: the blob SHA of a file.
-pub fn parse_blob_sha(body: &[u8]) -> Result<String, String> {
-    let v: Value = serde_json::from_slice(body)
-        .map_err(|_| "the contents API answered something that isn't JSON".to_string())?;
-    if v.is_array() {
-        return Err("the path is a directory, not a file".into());
-    }
-    if v.get("type").and_then(Value::as_str) != Some("file") {
-        return Err("the path isn't a file".into());
-    }
-    let sha = v.get("sha").and_then(Value::as_str).unwrap_or_default();
-    if sha_ok(sha) {
-        Ok(sha.to_ascii_lowercase())
-    } else {
-        Err("the contents API gave no blob SHA".into())
-    }
-}
-
-#[derive(Deserialize)]
-struct TreeAnswer {
-    #[serde(default)]
-    truncated: bool,
-    tree: Vec<TreeItem>,
-}
-
-#[derive(Deserialize)]
-struct TreeItem {
-    path: String,
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default)]
-    sha: String,
-    #[serde(default)]
-    mode: String,
-}
-
-/// One entry of a trees-API answer: a file (blob) or a directory (tree), with its SHA.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TreeEntry {
-    pub path: String,
-    pub dir: bool,
-    pub sha: String,
-}
-
-/// A trees-API answer: blobs and directories (symlinks and submodules left out) and whether
-/// GitHub cut it short.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Tree {
-    pub entries: Vec<TreeEntry>,
-    pub truncated: bool,
-}
-
-/// Reads a trees-API answer (untrusted: bounded, never panicking). Entry paths are checked as
-/// repository paths; entries with another type (a submodule's `commit`), symlinks (mode
-/// `120000`) and bad paths are left out.
-pub fn parse_tree(body: &[u8]) -> Result<Tree, String> {
-    let a: TreeAnswer = serde_json::from_slice(body)
-        .map_err(|_| "the trees API answered something that isn't a tree".to_string())?;
-    if a.tree.len() > MAX_TREE_ENTRIES {
-        return Err(format!("the tree has more than {MAX_TREE_ENTRIES} entries"));
-    }
-    let entries = a
-        .tree
-        .into_iter()
-        .filter(|e| sha_ok(&e.sha) && check_path(&e.path).is_ok())
-        .filter_map(|e| match e.kind.as_str() {
-            "blob" if e.mode != "120000" => Some(TreeEntry {
-                path: e.path,
-                dir: false,
-                sha: e.sha.to_ascii_lowercase(),
-            }),
-            "tree" => Some(TreeEntry {
-                path: e.path,
-                dir: true,
-                sha: e.sha.to_ascii_lowercase(),
-            }),
-            _ => None,
-        })
-        .collect();
-    Ok(Tree {
-        entries,
-        truncated: a.truncated,
-    })
-}
-
-/// One commits-API request.
-#[derive(Clone, Copy)]
-struct CommitsQuery<'a> {
-    path: &'a str,
-    sha: Option<&'a str>,
-    since: Option<Timestamp>,
-    per_page: u32,
-    page: u32,
-}
-
-/// Where a file stands at the head.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Found {
-    Blob(String),
-    Missing,
-    /// The listing couldn't say (a partial walk): the contents API decides.
-    Unknown,
-}
-
-/// Keeps the entries of directory `dir`'s answer that a truncated tree's walk uses: files with a
-/// valid path, and directories `reach` says a pattern or a feed's path can reach, counting each
-/// kept entry's full path and SHA in `walked_bytes`. False when the walk went over its budget
-/// inside the answer.
-fn take_entries(
-    dir: &str,
-    entries: Vec<TreeEntry>,
-    reach: &dyn Fn(&[&str]) -> bool,
-    walked_bytes: &mut u64,
-    queue: &mut VecDeque<(String, String)>,
-    blobs: &mut BTreeMap<String, String>,
-) -> bool {
-    for e in entries {
-        let full = if dir.is_empty() {
-            e.path
-        } else {
-            format!("{dir}/{}", e.path)
-        };
-        // No file path can be longer than MAX_PATH: such an entry is never kept, and a
-        // directory with no room for `/<name>` below it isn't walked.
-        let keep = if e.dir {
-            full.len() + 2 <= MAX_PATH && reach(&full.split('/').collect::<Vec<_>>())
-        } else {
-            check_path(&full).is_ok()
-        };
-        if !keep {
-            continue;
-        }
-        *walked_bytes += (full.len() + e.sha.len()) as u64;
-        if *walked_bytes > MAX_WALK_BYTES || blobs.len() + queue.len() >= MAX_WALK_ENTRIES {
-            return false;
-        }
-        if e.dir {
-            queue.push_back((full, e.sha));
-        } else {
-            blobs.insert(full, e.sha);
-        }
-    }
-    true
-}
-
-/// What a truncated tree's walk kept.
-struct Walk {
-    /// Path → blob SHA of every file kept.
-    blobs: BTreeMap<String, String>,
-    /// The directories whose whole answer was read.
-    complete_dirs: BTreeSet<String>,
-    /// Whether the walk reached every directory it could.
-    finished: bool,
-    /// Answer bytes read.
-    bytes: u64,
-}
-
-/// What resolving files at the head found.
-struct Resolved {
-    found: HashMap<String, Found>,
-    listing: Option<Listing>,
-    bytes: u64,
-    /// The tree was truncated and its walk couldn't finish.
-    walk_failed: bool,
+/// The number in the address that github.com has for an account's picture.
+fn account_of(picture: &str) -> Option<u64> {
+    let url = Url::parse(picture).ok()?;
+    let path = url.path().strip_prefix("/u/")?;
+    (url.host_str() == Some("avatars.githubusercontent.com")).then(|| path.parse().ok())?
 }
 
 #[derive(Default)]
-pub struct Module;
+pub struct Module {
+    /// Until when GitHub wants no git requests: without a token, and with one.
+    held: [std::sync::Mutex<Option<Timestamp>>; 2],
+}
 
 fn token_of(c: &Config) -> Option<&str> {
     c.token.as_deref().filter(|t| !t.is_empty())
@@ -544,15 +294,6 @@ fn token_of(c: &Config) -> Option<&str> {
 
 fn failed(msg: impl std::fmt::Display) -> CheckError {
     CheckError::Failed(anyhow::anyhow!("{msg}"))
-}
-
-/// A `404` from the REST API for a commit of the repository. `ls-refs` may have found it just
-/// before: the API can lag behind it.
-fn api_not_found(c: &Config, api: &str) -> CheckError {
-    failed(format!(
-        "the {api} API answered HTTP 404 for GitHub repository {}/{}: it doesn't exist, was moved or is private, or GitHub doesn't serve this commit yet",
-        c.owner, c.repo
-    ))
 }
 
 /// Where git finds a repository, with the login a token needs.
@@ -595,470 +336,203 @@ pub async fn default_branch(
         .ok_or_else(|| failed("the repository's HEAD names no branch"))
 }
 
-impl Module {
-    /// The branch head: one `ls-refs`.
-    async fn head(&self, ctx: &Ctx, c: &Config, token: Option<&str>) -> Result<String, CheckError> {
-        remote(&c.owner, &c.repo, token)?
-            .head(ctx, c.branch.as_deref(), rate_limit_until)
-            .await
+/// A provider's repository at GitHub.
+struct Hub<'a> {
+    module: &'a Module,
+    config: Config,
+    repository: Repository,
+}
+
+impl<'a> Hub<'a> {
+    fn new(module: &'a Module, config: Config) -> Result<Self, CheckError> {
+        checked(&config).map_err(failed)?;
+        let repository = Repository {
+            remote: remote(&config.owner, &config.repo, token_of(&config))?,
+            branch: config.branch.clone(),
+            folder: None,
+            known: config.known,
+            // Core would pause every check of this module.
+            cooldown: |_, _| None,
+        };
+        Ok(Self {
+            module,
+            config,
+            repository,
+        })
     }
 
-    /// A GET to the REST API: the body, `None` for a 404, rate limits and other statuses
-    /// handled.
-    async fn rest(
+    /// Until when GitHub wants no git requests with this login.
+    fn hold(&self) -> std::sync::MutexGuard<'_, Option<Timestamp>> {
+        let login = usize::from(token_of(&self.config).is_some());
+        let held = self.module.held[login].lock();
+        held.unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Where a page of github.com leads, without going there. `None`: nowhere, it is the page.
+    async fn page(&self, ctx: &Ctx, path: &str) -> Result<Option<String>, CheckError> {
+        let url = Url::parse(&format!("{GIT_HOST}/{path}")).map_err(failed)?;
+        let req = Req::get(url).on_redirect(OnRedirect::Return);
+        let resp = ctx.send_with(req, |_, _| None).await?;
+        let (status, to) = (resp.status.as_u16(), resp.header("location").map(str::to_owned));
+        resp.discard();
+        match status {
+            200 => Ok(None),
+            300..=399 if to.is_some() => Ok(to),
+            _ => Err(failed(format!("github.com answered HTTP {status}"))),
+        }
+    }
+
+    /// Whether the account with the number has the owner's name, and the repository of that name is its own. A repository
+    /// that it gave to somebody else, or that moved with a new name of its owner, leads there.
+    async fn is_of(&self, ctx: &Ctx, account: u64) -> Result<bool, CheckError> {
+        let Config { owner, repo, .. } = &self.config;
+        let picture = self.page(ctx, &format!("{owner}.png")).await?;
+        Ok(picture.as_deref().and_then(account_of) == Some(account)
+            && self.page(ctx, &format!("{owner}/{repo}")).await?.is_none())
+    }
+
+    /// The lists of `feeds` as the branch's name gives them, or `None` if there is none. Those that git said are
+    /// `missing` are.
+    async fn by_branch(
         &self,
         ctx: &Ctx,
-        url: Url,
-        token: Option<&str>,
-        max: usize,
-    ) -> Result<Option<bytes::Bytes>, CheckError> {
-        let mut req = Req::get(url)
-            .header("accept", "application/vnd.github+json")?
-            .header("x-github-api-version", "2022-11-28")?;
-        if let Some(tok) = token {
-            req = req.credential("authorization", &format!("Bearer {tok}"))?;
-        }
-        let resp = ctx.send_with(req, rate_limit_until).await?;
-        if resp.status == http::StatusCode::NOT_FOUND {
-            resp.discard();
-            return Ok(None);
-        }
-        if resp.status != http::StatusCode::OK {
-            return Err(failed(format!(
-                "the GitHub API answered HTTP {}",
-                resp.status.as_u16()
-            )));
-        }
-        Ok(Some(ctx.bytes_limited(resp, max).await?))
-    }
-
-    fn api_url(c: &Config, tail: &[&str], query: &[(&str, &str)]) -> Result<Url, CheckError> {
-        let mut u = Url::parse(API_HOST).map_err(|_| failed("bad API URL"))?;
-        {
-            let mut segs = u.path_segments_mut().map_err(|_| failed("bad API URL"))?;
-            match c.number {
-                Some(n) => segs.clear().push("repositories").push(&n.to_string()),
-                None => segs.clear().push("repos").push(&c.owner).push(&c.repo),
-            };
-            for s in tail {
-                segs.push(s);
-            }
-        }
-        if !query.is_empty() {
-            u.query_pairs_mut().extend_pairs(query);
-        }
-        Ok(u)
-    }
-
-    /// Refuses a preset's repository that belongs to another account, or whose account can't be read.
-    async fn known_account(&self, ctx: &Ctx, c: &mut Config) -> Result<(), CheckError> {
-        let Some(known) = c.known else { return Ok(()) };
-        let what = format!("GitHub repository {}/{}", c.owner, c.repo);
-        let url = Self::api_url(c, &[], &[])?;
-        let body = self
-            .rest(ctx, url, token_of(c), MAX_COMMITS)
-            .await?
-            .ok_or_else(|| {
-                not_there(format!(
-                    "{what} not found: it doesn't exist, was moved or is private"
-                ))
-            })?;
-        let repository: Repository = serde_json::from_slice(&body)
-            .map_err(|_| failed(format!("{what}: the repos API doesn't say whose it is")))?;
-        known.check(&what, repository.owner.id)?;
-        c.number = Some(repository.id);
-        Ok(())
-    }
-
-    async fn commits(
-        &self,
-        ctx: &Ctx,
-        c: &Config,
-        q: CommitsQuery<'_>,
-        token: Option<&str>,
-    ) -> Result<Vec<Commit>, CheckError> {
-        let since_s = q.since.map(|s| time::format_secs(&s));
-        let per_page_s = q.per_page.to_string();
-        let page_s = q.page.to_string();
-        let mut query: Vec<(&str, &str)> = vec![("path", q.path), ("per_page", per_page_s.as_str())];
-        if let Some(s) = q.sha {
-            query.push(("sha", s));
-        }
-        if let Some(s) = &since_s {
-            query.push(("since", s.as_str()));
-        }
-        if q.page > 1 {
-            query.push(("page", page_s.as_str()));
-        }
-        let url = Self::api_url(c, &["commits"], &query)?;
-        let body = self
-            .rest(ctx, url, token, MAX_COMMITS)
-            .await?
-            .ok_or_else(|| api_not_found(c, "commits"))?;
-        parse_commits(&body).map_err(failed)
-    }
-
-    /// One trees-API answer: `recursive` from the head, or one directory's own entries.
-    async fn tree(
-        &self,
-        ctx: &Ctx,
-        c: &Config,
-        sha: &str,
-        recursive: bool,
-        token: Option<&str>,
-    ) -> Result<(Tree, u64), CheckError> {
-        let query: &[(&str, &str)] = if recursive { &[("recursive", "1")] } else { &[] };
-        let url = Self::api_url(c, &["git", "trees", sha], query)?;
-        let body = self
-            .rest(ctx, url, token, MAX_TREE)
-            .await?
-            .ok_or_else(|| api_not_found(c, "trees"))?;
-        let n = body.len() as u64;
-        Ok((parse_tree(&body).map_err(failed)?, n))
-    }
-
-    /// The contents API for one file at the head: its blob, or `Missing` on a 404.
-    async fn contents(
-        &self,
-        ctx: &Ctx,
-        c: &Config,
-        head: &str,
-        path: &str,
-        token: Option<&str>,
-    ) -> Result<Found, CheckError> {
-        let mut tail = vec!["contents"];
-        tail.extend(path.split('/'));
-        let url = Self::api_url(c, &tail, &[("ref", head)])?;
-        match self.rest(ctx, url, token, MAX_CONTENTS).await? {
-            None => Ok(Found::Missing),
-            Some(body) => Ok(Found::Blob(parse_blob_sha(&body).map_err(failed)?)),
-        }
-    }
-
-    /// Checks the files not yet checked at `head` (`todo`: each one's index in `feeds` and its
-    /// state), from what resolving them found, into `results`. After a rate limit, the files
-    /// left get it without a request.
-    #[expect(clippy::too_many_arguments, reason = "one check's inputs")]
-    async fn check_files(
-        &self,
-        ctx: &Ctx,
-        c: &Config,
-        head: &str,
-        token: Option<&str>,
         feeds: &[FileCheck],
-        todo: &[(usize, Option<FileState>)],
-        r: &Resolved,
-        results: &mut [Option<Result<CheckOutcome, CheckError>>],
-    ) {
-        let mut limited: Option<Timestamp> = None;
-        for (i, fs) in todo {
-            let f = &feeds[*i];
-            if let Some(until) = limited {
-                results[*i] = Some(Err(CheckError::RateLimited { until }));
-                continue;
-            }
-            let found = match r.found.get(&f.file).cloned().unwrap_or(Found::Unknown) {
-                Found::Unknown => match self.contents(ctx, c, head, &f.file, token).await {
-                    Ok(x) => x,
-                    Err(e) => {
-                        if let CheckError::RateLimited { until } = &e {
-                            limited = Some(*until);
-                        }
-                        results[*i] = Some(Err(e));
-                        continue;
-                    }
-                },
-                x => x,
+        missing: &[String],
+    ) -> Option<Vec<(String, Result<CheckOutcome, CheckError>)>> {
+        let mut files = Vec::new();
+        for f in feeds {
+            let read = if missing.contains(&f.file) {
+                Err(CheckError::Missing)
+            } else {
+                self.file_by_branch(ctx, f).await
             };
-            let out = match found {
-                Found::Missing | Found::Unknown => Err(CheckError::Missing),
-                Found::Blob(blob) if fs.as_ref().is_some_and(|s| s.blob == blob) => {
-                    Ok(CheckOutcome::Unchanged {
-                        state: serde_json::to_value(FileState {
-                            head: head.to_owned(),
-                            blob,
-                        })
-                        .ok(),
-                        observed: vec![],
-                        bytes: 1024 + r.bytes / (todo.len() as u64).max(1),
-                        method: "tree",
-                    })
-                }
-                Found::Blob(blob) => self.changed(ctx, c, head, f, &blob, token).await,
-            };
-            if let Err(CheckError::RateLimited { until }) = &out {
-                limited = Some(*until);
-            }
-            results[*i] = Some(out);
+            files.push((f.file.clone(), read));
         }
+        files.iter().any(|(_, r)| r.is_ok()).then_some(files)
     }
 
-    /// The bounded walk of a truncated tree (providers.md §3): from the root, only into
-    /// directories a pattern or a feed's path can reach, within the budget.
-    async fn walk(
-        &self,
-        ctx: &Ctx,
-        c: &Config,
-        head: &str,
-        token: Option<&str>,
-        paths: &[&str],
-        select: &[String],
-    ) -> Result<Walk, CheckError> {
-        let mut bytes = 0u64;
-        // Truncated: walk from the root, only into directories a pattern or a feed's path can
-        // reach, within the budget.
-        let reach = |dir: &[&str]| -> bool {
-            let joined = dir.join("/");
-            select.iter().any(|p| glob::may_reach(p, dir))
-                || paths.iter().any(|p| {
-                    p.strip_prefix(joined.as_str())
-                        .is_some_and(|r| r.starts_with('/'))
-                })
-        };
-        let mut queue: VecDeque<(String, String)> = VecDeque::from([(String::new(), head.to_string())]);
-        let mut requests = 0usize;
-        let mut complete_dirs: BTreeSet<String> = BTreeSet::new();
-        let mut blobs: BTreeMap<String, String> = BTreeMap::new();
-        let mut finished = true;
-        // Answer bytes read, plus each kept entry's full path and SHA (MAX_WALK_BYTES).
-        let mut walked_bytes = 0u64;
-        while let Some((dir, sha)) = queue.pop_front() {
-            if requests >= WALK_BUDGET
-                || walked_bytes >= MAX_WALK_BYTES
-                || blobs.len() + queue.len() >= MAX_WALK_ENTRIES
-            {
-                finished = false;
-                break;
-            }
-            requests += 1;
-            let (t, n) = self.tree(ctx, c, &sha, false, token).await?;
-            bytes += n;
-            walked_bytes += n;
-            if t.truncated {
-                finished = false;
-            }
-            if !take_entries(&dir, t.entries, &reach, &mut walked_bytes, &mut queue, &mut blobs) {
-                // Over budget inside an answer: this directory isn't complete, and the walk
-                // can't finish.
-                finished = false;
-                break;
-            }
-            if !t.truncated {
-                complete_dirs.insert(dir);
-            }
-        }
-        if !queue.is_empty() {
-            finished = false;
-        }
-        Ok(Walk {
-            blobs,
-            complete_dirs,
-            finished,
-            bytes,
-        })
-    }
-
-    /// Resolves `paths` at `head`, and the listing when `list` (providers.md §3): one recursive
-    /// tree, or a bounded walk of a truncated one, then the contents API for what a partial walk
-    /// left unresolved.
-    #[expect(clippy::too_many_arguments, reason = "one listing request's inputs")]
-    async fn resolve(
-        &self,
-        ctx: &Ctx,
-        c: &Config,
-        head: &str,
-        token: Option<&str>,
-        paths: &[&str],
-        select: &[String],
-        list: bool,
-    ) -> Result<Resolved, CheckError> {
-        let (tree, mut bytes) = self.tree(ctx, c, head, true, token).await?;
-        let mut found: HashMap<String, Found> = HashMap::new();
-        if !tree.truncated {
-            {
-                let blobs: HashMap<&str, &str> = tree
-                    .entries
-                    .iter()
-                    .filter(|e| !e.dir)
-                    .map(|e| (e.path.as_str(), e.sha.as_str()))
-                    .collect();
-                for p in paths {
-                    let f = blobs
-                        .get(p)
-                        .map_or(Found::Missing, |s| Found::Blob((*s).to_string()));
-                    found.insert((*p).to_string(), f);
-                }
-            }
-            // The listing takes the answer's paths over rather than copying them.
-            let listing = list.then(|| Listing {
-                files: tree
-                    .entries
-                    .into_iter()
-                    .filter(|e| !e.dir)
-                    .map(|e| e.path)
-                    .collect(),
-                whole: true,
-                adds: false,
-            });
-            return Ok(Resolved {
-                found,
-                listing,
-                bytes,
-                walk_failed: false,
-            });
-        }
-        // The truncated answer is of no further use: it goes before the walk adds its own.
-        drop(tree);
-        let walk = self.walk(ctx, c, head, token, paths, select).await?;
-        bytes += walk.bytes;
-        let Walk {
-            blobs,
-            complete_dirs,
-            finished,
-            ..
-        } = walk;
-        for p in paths {
-            let parent = p.rsplit_once('/').map_or("", |(d, _)| d);
-            let f = match blobs.get(*p) {
-                Some(s) => Found::Blob(s.clone()),
-                // A finished walk read every directory on the way to `p`.
-                None if finished || complete_dirs.contains(parent) => Found::Missing,
-                None => Found::Unknown,
-            };
-            found.insert((*p).to_string(), f);
-        }
-        let listing = if finished {
-            // The listing takes the kept paths over rather than copying them.
-            list.then(|| Listing {
-                files: blobs.into_keys().collect(),
-                whole: false,
-                adds: false,
-            })
-        } else {
-            ctx.listing_incomplete(format!(
-                "the repository's tree is truncated and walking the directories `files` can reach takes more than {WALK_BUDGET} requests, {MAX_WALK_ENTRIES} entries or {} MiB of answers and paths",
-                MAX_WALK_BYTES >> 20
-            ));
-            None
-        };
-        Ok(Resolved {
-            found,
-            listing,
-            bytes,
-            walk_failed: !finished,
-        })
-    }
-
-    /// Downloads a file at `head` (never by branch) and checks its blob hash.
-    async fn download(
-        &self,
-        ctx: &Ctx,
-        c: &Config,
-        head: &str,
-        path: &str,
-        blob: &str,
-        token: Option<&str>,
-    ) -> Result<StagedFile, CheckError> {
-        let mut u = Url::parse(RAW_HOST).map_err(|_| failed("bad raw URL"))?;
+    async fn file_by_branch(&self, ctx: &Ctx, f: &FileCheck) -> Result<CheckOutcome, CheckError> {
+        let c = &self.config;
+        let mut url = Url::parse(RAW_HOST).map_err(|_| failed("bad raw URL"))?;
         {
-            let mut segs = u.path_segments_mut().map_err(|_| failed("bad raw URL"))?;
-            segs.clear().push(&c.owner).push(&c.repo).push(head);
-            for s in path.split('/') {
-                segs.push(s);
-            }
+            let mut parts = url.path_segments_mut().map_err(|()| failed("bad raw URL"))?;
+            parts.clear().extend([&c.owner, &c.repo]);
+            match &c.branch {
+                Some(b) => parts.extend(["refs", "heads"]).extend(b.split('/')),
+                None => parts.push("HEAD"),
+            };
+            parts.extend(f.file.split('/'));
         }
-        let mut req = Req::get(u);
-        if let Some(tok) = token {
-            req = req.credential("authorization", &format!("Bearer {tok}"))?;
+        let mut req = Req::get(url);
+        if let Some(token) = token_of(c) {
+            req = req.credential("authorization", &format!("Bearer {token}"))?;
         }
-        let resp = ctx.send_with(req, rate_limit_until).await?;
-        if resp.status == http::StatusCode::NOT_FOUND {
-            resp.discard();
-            return Err(CheckError::Missing);
-        }
+        let resp = ctx.send_with(req, |_, _| None).await?;
         if resp.status != http::StatusCode::OK {
+            let status = resp.status.as_u16();
             return Err(failed(format!(
-                "raw.githubusercontent.com answered HTTP {}",
-                resp.status.as_u16()
+                "raw.githubusercontent.com answered HTTP {status}"
             )));
         }
         let file = ctx.stage(resp).await?;
-        let p = file.path().to_path_buf();
-        let got = tokio::task::spawn_blocking(move || git_blob_sha1(&p))
+        let path = file.path().to_path_buf();
+        let blob = tokio::task::spawn_blocking(move || git_blob_sha1(&path))
             .await
             .map_err(|e| failed(format!("hashing failed: {e}")))?
             .map_err(|e| failed(format!("cannot hash the download: {e}")))?;
-        if blob.len() == 40 && got != blob {
-            return Err(failed(format!(
-                "the download doesn't match git's blob hash ({got} ≠ {blob})"
-            )));
-        }
-        Ok(file)
-    }
-
-    /// One file whose blob at the head differs from its last: its commits and its download.
-    async fn changed(
-        &self,
-        ctx: &Ctx,
-        c: &Config,
-        head: &str,
-        f: &FileCheck,
-        blob: &str,
-        token: Option<&str>,
-    ) -> Result<CheckOutcome, CheckError> {
-        // Commits since the file's last known change (and the provider's last check), a day of
-        // slack for clocks; a first check reads only the newest commit, for `updated_at`.
-        let (since, per_page) = match &f.last {
-            Some(l) => {
-                let lo = ctx.last_ok.map_or(l.updated_at, |t| t.min(l.updated_at));
-                // `lo` is a remote commit time: saturate at the start of the range.
-                let since = time::saturating_sub(lo, jiff::SignedDuration::from_hours(24));
-                (Some(since), 100)
-            }
-            None => (None, 1),
-        };
-        let q = CommitsQuery {
-            path: &f.file,
-            sha: Some(head),
-            since,
-            per_page,
-            page: 1,
-        };
-        let commits = self.commits(ctx, c, q, token).await?;
-        let newest = commits.iter().map(|x| x.time).max();
-        if let Some(older) = Known::older(c.known.as_ref(), f, blob, newest) {
-            return Ok(older);
-        }
-        let file = self.download(ctx, c, head, &f.file, blob, token).await?;
         let bytes = file.size() + 4096;
-        let mut change_times: Vec<ChangeTime> = match &f.last {
-            Some(l) => commits
-                .iter()
-                .filter(|x| x.time > l.updated_at)
-                .map(|x| ChangeTime::Exact(x.time))
-                .collect(),
-            None => vec![],
-        };
-        if change_times.is_empty()
-            && f.last.is_some()
-            && let Some(lo) = ctx.last_ok
-        {
-            change_times.push(ChangeTime::Interval { lo, hi: ctx.now });
+        if f.last.as_ref().is_some_and(|l| l.version == blob) {
+            return Ok(CheckOutcome::unchanged(bytes, BY_BRANCH));
         }
-        let state = serde_json::to_value(FileState {
-            head: head.to_string(),
-            blob: blob.to_string(),
-        })
-        .unwrap_or(Value::Null);
+        // No commit is known, so that git looks at the file again once it works.
+        let state = FileState {
+            head: String::new(),
+            blob: blob.clone(),
+        };
         Ok(CheckOutcome::Changed {
-            updated_at: newest.unwrap_or(ctx.now),
-            version: blob.to_string(),
-            state,
-            change_times,
+            updated_at: ctx.now,
+            version: blob,
+            state: serde_json::to_value(state).unwrap_or(Value::Null),
+            change_times: ctx
+                .last_ok
+                .map(|lo| ChangeTime::Interval { lo, hi: ctx.now })
+                .into_iter()
+                .collect(),
             file,
             bytes,
-            method: "download",
+            method: BY_BRANCH,
         })
+    }
+}
+
+/// The method of a list that was read without git: the whole file, compared by its hash.
+const BY_BRANCH: &str = "full";
+
+#[async_trait::async_trait]
+impl Host for Hub<'_> {
+    fn repository(&self) -> &Repository {
+        &self.repository
+    }
+
+    fn held(&self, now: Timestamp) -> Option<CheckError> {
+        let until = self.hold().filter(|until| *until > now)?;
+        let until = time::format_secs(&until);
+        Some(failed(format!("GitHub wants no more git requests until {until}")))
+    }
+
+    fn answered(&self, resp: &Resp, now: Timestamp) {
+        // Requests can be under way at once, and their answers give different times.
+        let mut hold = self.hold();
+        *hold = (*hold).max(rate_limit_until(resp, now));
+    }
+
+    async fn account(&self, ctx: &Ctx) -> Result<u64, CheckError> {
+        let c = &self.config;
+        if let Some(Known { account, .. }) = c.known
+            && self.is_of(ctx, account).await.unwrap_or(false)
+        {
+            return Ok(account);
+        }
+        let what = &self.repository.remote.what;
+        let mut req =
+            Req::get(Url::parse(&format!("{API_HOST}/repos/{}/{}", c.owner, c.repo)).map_err(failed)?)
+                .header("accept", "application/vnd.github+json")?
+                .header("x-github-api-version", "2022-11-28")?;
+        if let Some(token) = token_of(c) {
+            req = req.credential("authorization", &format!("Bearer {token}"))?;
+        }
+        // The API's limit is none of git's: it holds back this check alone.
+        let resp = ctx.send_with(req, |_, _| None).await?;
+        match resp.status.as_u16() {
+            200 => {}
+            404 => {
+                return Err(not_there(format!(
+                    "{what} not found: it doesn't exist, was moved or is private"
+                )));
+            }
+            status => {
+                return Err(failed(format!(
+                    "{what}: whose it is can't be read, as the GitHub API answered HTTP {status}"
+                )));
+            }
+        }
+        let body = ctx.bytes_limited(resp, MAX_REPOSITORY).await?;
+        let answer: Answer = serde_json::from_slice(&body)
+            .map_err(|_| failed(format!("{what}: the repos API doesn't say whose it is")))?;
+        Ok(answer.owner.id)
+    }
+}
+
+/// Why git failed for the whole check, if the repository may be there all the same.
+fn git_failed(outcome: &Result<ProviderCheck, CheckError>) -> Option<String> {
+    let why = |e: &CheckError| match e {
+        CheckError::Failed(e) if !e.is::<NotThere>() && !e.is::<OtherAccount>() => Some(format!("{e:#}")),
+        _ => None,
+    };
+    match outcome {
+        Err(e) => why(e),
+        Ok(pc) if pc.files.iter().any(|(_, r)| r.is_ok()) => None,
+        Ok(pc) => pc.files.iter().find_map(|(_, r)| why(r.as_ref().err()?)),
     }
 }
 
@@ -1133,163 +607,39 @@ impl DownloadModule for Module {
         feeds: &[FileCheck],
         select: &[String],
     ) -> Result<ProviderCheck, CheckError> {
-        let mut c: Config = config_of(cfg)?;
-        checked(&c).map_err(failed)?;
-        let token = c.token.clone().filter(|t| !t.is_empty());
-        let token = token.as_deref();
-        let pstate: ProviderState = state
-            .and_then(|s| serde_json::from_value(s.clone()).ok())
-            .unwrap_or_default();
-        let head = self.head(ctx, &c, token).await?;
-        let mut results: Vec<Option<Result<CheckOutcome, CheckError>>> = feeds.iter().map(|_| None).collect();
-        let mut todo: Vec<(usize, Option<FileState>)> = Vec::new();
-        let mut new_state = pstate.clone();
-        if new_state.missing.head != head {
-            new_state.missing = MissingAt {
-                head: head.clone(),
-                files: BTreeSet::new(),
-            };
+        let hub = Hub::new(self, config_of(cfg)?)?;
+        let outcome = picket_git::check::check(ctx, &hub, state, feeds, select).await;
+        let since = ctx.last_ok.map(|ok| ctx.now.duration_since(ok));
+        let spare = hub.config.known.is_none() && since.is_some_and(|t| t >= SPARE_AFTER);
+        let Some(why) = git_failed(&outcome).filter(|_| spare && !ctx.cancel.is_cancelled()) else {
+            return outcome;
+        };
+        let mut pc = outcome.unwrap_or_else(|_| ProviderCheck {
+            state: state.cloned().unwrap_or(Value::Null),
+            ..ProviderCheck::default()
+        });
+        let missing = pc
+            .files
+            .iter()
+            .filter(|(_, r)| matches!(r, Err(CheckError::Missing)));
+        let missing: Vec<String> = missing.map(|(file, _)| file.clone()).collect();
+        let Some(files) = hub.by_branch(ctx, feeds, &missing).await else {
+            return Err(failed(why));
+        };
+        tracing::warn!(provider = %ctx.provider_id, error = %why, "git can't be read: lists downloaded by the branch's name");
+        ctx.listing_incomplete(format!(
+            "git can't be read, so the lists were downloaded by the branch's name, without new files and exact times: {why}"
+        ));
+        // So that the next check over git lists the files, which ends what Core says of this.
+        if let Some(state) = pc.state.as_object_mut() {
+            state.remove("listed_head");
         }
-        for (i, f) in feeds.iter().enumerate() {
-            let fs: Option<FileState> = f
-                .last
-                .as_ref()
-                .and_then(|l| serde_json::from_value(l.state.clone()).ok());
-            if fs.as_ref().is_some_and(|s| s.head == head) {
-                results[i] = Some(Ok(CheckOutcome::unchanged(1024, "ls-refs")));
-            } else if new_state.missing.files.contains(&f.file) {
-                results[i] = Some(Err(CheckError::Missing));
-            } else {
-                todo.push((i, fs));
-            }
-        }
-        // A walk that couldn't finish at this head isn't tried again before WALK_RETRY: no tree
-        // request for a listing, and the files not yet checked at the head go straight to the
-        // contents API (providers.md §3; README §2 Bounded).
-        let backoff = pstate
-            .walk_failed
-            .as_ref()
-            .is_some_and(|w| w.head == head && ctx.now - w.at < WALK_RETRY);
-        let list = pstate.listed_head.as_deref() != Some(head.as_str()) && !backoff;
-        let mut listing = None;
-        if !todo.is_empty() || list {
-            self.known_account(ctx, &mut c).await?;
-            let paths: Vec<&str> = todo.iter().map(|(i, _)| feeds[*i].file.as_str()).collect();
-            let resolved = if backoff {
-                Ok(Resolved {
-                    found: HashMap::new(),
-                    listing: None,
-                    bytes: 0,
-                    walk_failed: false,
-                })
-            } else {
-                self.resolve(ctx, &c, &head, token, &paths, select, list).await
-            };
-            match resolved {
-                Err(e) => {
-                    // The head's tree couldn't be read: every file not yet checked at the head
-                    // fails with it; the files checked at it keep their `Unchanged`.
-                    let msg = e.to_string();
-                    for (i, _) in &todo {
-                        results[*i] = Some(Err(match &e {
-                            CheckError::RateLimited { until } => CheckError::RateLimited { until: *until },
-                            CheckError::Missing => CheckError::Missing,
-                            CheckError::NothingDownloaded => CheckError::NothingDownloaded,
-                            CheckError::RouteUnavailable(why) => CheckError::RouteUnavailable(why.clone()),
-                            CheckError::OverDownloadLimit(over) => CheckError::OverDownloadLimit(*over),
-                            CheckError::Failed(_) => failed(&msg),
-                        }));
-                    }
-                    if !results.iter().any(|r| matches!(r, Some(Ok(_)))) {
-                        // Nothing in the check succeeded: the provider's check failed as a whole.
-                        return Err(e);
-                    }
-                    return Ok(ProviderCheck {
-                        state: serde_json::to_value(&new_state).unwrap_or(Value::Null),
-                        state_after_edit: new_state.after_edit(),
-                        files: feeds
-                            .iter()
-                            .zip(results)
-                            .map(|(f, r)| (f.file.clone(), r.unwrap_or_else(|| Err(failed("no result")))))
-                            .collect(),
-                        ..Default::default()
-                    });
-                }
-                Ok(r) => {
-                    if r.listing.is_some() {
-                        new_state.listed_head = Some(head.clone());
-                        new_state.walk_failed = None;
-                    } else if r.walk_failed && list {
-                        new_state.walk_failed = Some(WalkFailed {
-                            head: head.clone(),
-                            at: ctx.now,
-                        });
-                    }
-                    let gone = r.found.iter().filter(|(_, f)| **f == Found::Missing);
-                    new_state.missing.files.extend(gone.map(|(path, _)| path.clone()));
-                    self.check_files(ctx, &c, &head, token, feeds, &todo, &r, &mut results)
-                        .await;
-                    listing = r.listing;
-                }
-            }
-        }
-        Ok(ProviderCheck {
-            state: serde_json::to_value(&new_state).unwrap_or(Value::Null),
-            state_after_edit: new_state.after_edit(),
-            files: feeds
-                .iter()
-                .zip(results)
-                .map(|(f, r)| (f.file.clone(), r.unwrap_or_else(|| Err(failed("no result")))))
-                .collect(),
-            listing,
-            ..Default::default()
-        })
+        Ok(ProviderCheck { files, ..pc })
     }
 
     async fn history(&self, ctx: &Ctx, cfg: &Value, file: &str) -> anyhow::Result<Vec<ChangeTime>> {
-        let mut c: Config = serde_json::from_value(cfg.clone())?;
-        checked(&c).map_err(|e| anyhow::anyhow!(e))?;
-        check_path(file).map_err(|e| anyhow::anyhow!(e))?;
-        self.known_account(ctx, &mut c).await?;
-        let token = token_of(&c);
-        let since = ctx.now - jiff::SignedDuration::from_hours(24 * (HISTORY_DAYS));
-        let mut out = Vec::new();
-        for page in 1..=HISTORY_PAGES {
-            let q = CommitsQuery {
-                path: file,
-                sha: c.branch.as_deref(),
-                since: Some(since),
-                per_page: 100,
-                page,
-            };
-            let commits = match self.commits(ctx, &c, q, token).await {
-                Ok(c) => c,
-                // Core pauses the module on it (providers.md §2): the error carries it.
-                Err(e @ CheckError::RateLimited { .. }) => return Err(anyhow::Error::new(e)),
-                Err(CheckError::Failed(e)) => return Err(e),
-                Err(
-                    e @ (CheckError::Missing
-                    | CheckError::NothingDownloaded
-                    | CheckError::RouteUnavailable(_)
-                    | CheckError::OverDownloadLimit(_)),
-                ) => {
-                    return Err(anyhow::Error::new(e));
-                }
-            };
-            let n = commits.len();
-            // Root commits are history rewrites, not changes (feed-scheduling.md §6).
-            out.extend(
-                commits
-                    .into_iter()
-                    .filter(|c| !c.root && c.time >= since)
-                    .map(|c| ChangeTime::Exact(c.time)),
-            );
-            if out.len() >= HISTORY_CHANGES || n < 100 {
-                break;
-            }
-        }
-        out.truncate(HISTORY_CHANGES);
-        Ok(out)
+        let hub = Hub::new(self, config_of(cfg)?)?;
+        picket_git::check::history(ctx, &hub, file).await
     }
 }
 
