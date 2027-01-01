@@ -159,23 +159,18 @@ function isToggle(child: ReactNode): child is ReactElement<ComponentProps<typeof
 
 export function InheritedField({
   label,
-  headingIcon: Icon,
   resetLabel,
   help,
   description,
   source = "Picket default",
-  optional,
   baseline,
   reset,
   children,
   inline = false,
 }: Readonly<{
   label: string;
-  headingIcon?: LucideIcon;
   resetLabel?: string;
   source?: string;
-  /** Marks a box that may stay empty and has no default to show. */
-  optional?: boolean;
   description?: string;
   help?: string;
   baseline?: string;
@@ -189,20 +184,13 @@ export function InheritedField({
   const id = useId();
   const items = Children.toArray(children);
   const toggle = items.some(isToggle);
-  const caption = <SettingLabel label={label} help={help} htmlFor={toggle ? id : undefined} optional={optional} />;
+  const caption = <SettingLabel label={label} help={help} htmlFor={toggle ? id : undefined} />;
   const { unit } = settingCaption(label);
   const resetTitle = formatResetTitle(source, baseline, unit);
   return (
     <fieldset className={"inherited-field" + (inline || toggle ? " edge-field" : "")} aria-label={label + " · " + status}>
-      <div className={Icon ? "field-source section-title" : "field-source"}>
-        {Icon ? (
-          <h3>
-            <Icon size={16} aria-hidden />
-            {caption}
-          </h3>
-        ) : (
-          caption
-        )}
+      <div className="field-source">
+        {caption}
         {description && <small className="field-description">{description}</small>}
         <span className="field-status">
           <small className={reset ? "blue" : "muted"} title={status}>
@@ -239,7 +227,6 @@ export type Dependency = {
   page: "groups" | "proxies" | "secrets" | "stores" | "queues";
   select: (id: string) => void;
   trigger: React.RefObject<HTMLButtonElement | null>;
-  unifi?: boolean;
   coreRequired?: boolean;
   edgesRequired?: boolean;
   encrypted?: boolean;
@@ -280,7 +267,7 @@ function anchorRect(trigger: Element, y?: number): DOMRect {
  * Keeps an open list of several choices where it opened and as high as it was. Each choice changes the
  * field and what is above it, and each letter typed the length of the list, under the next tap.
  */
-export function useSteadyList() {
+function useSteadyList() {
   const trigger = useRef<HTMLButtonElement>(null);
   const held = useRef<{ rect: DOMRect; width: number; height: number } | null>(null);
   const [anchor] = useState(() => ({
@@ -747,7 +734,6 @@ type ListSearchProps = Omit<
 > & {
   label: string;
   value: string;
-  icon?: boolean;
   onChange?: (e: ListSearchChangeEvent) => void;
 };
 
@@ -782,7 +768,6 @@ export function ListSearch({
   label,
   className,
   value,
-  icon = true,
   onChange,
   ...props
 }: Readonly<ListSearchProps>) {
@@ -867,7 +852,7 @@ export function ListSearch({
 
   return (
     <label className={className ? "source-search " + className : "source-search"}>
-      {icon && <Search />}
+      <Search />
       <input
         key={inputKey}
         type="search"
@@ -1023,14 +1008,6 @@ export function Note({
   );
 }
 
-function linkType(page: Page) {
-  if (page === "unifi") return "Gateway";
-  if (page === "clients") return "Client";
-  if (page === "queries") return "Query";
-  const name = newKind(page);
-  return name && name.charAt(0).toUpperCase() + name.slice(1);
-}
-
 type LinkRowContent = {
   label: ReactNode;
   meta?: ReactNode;
@@ -1047,8 +1024,7 @@ export function LinkRow({
   tab,
   filters,
   label,
-  showType,
-  meta = showType ? linkType(page) : undefined,
+  meta,
   disabled,
   icon,
 }: Readonly<LinkRowContent & {
@@ -1058,7 +1034,6 @@ export function LinkRow({
   search?: string;
   tab?: NonNullable<Parameters<Go["link"]>[3]>;
   filters?: LiveFilters;
-  showType?: boolean;
 }>) {
   return (
     <LinkRowAnchor link={go.link(page, id, search, tab, undefined, filters)} icon={icon} label={label} meta={meta} disabled={disabled} />
@@ -1099,7 +1074,7 @@ function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   return value !== null && (typeof value === "object" || typeof value === "function") && "then" in value && typeof value.then === "function";
 }
 
-export type ActionProps = {
+type ActionProps = {
   label: string;
   hint?: string;
   title: string;

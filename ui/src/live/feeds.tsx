@@ -1921,7 +1921,6 @@ function DisabledRules({
       <Pagination
         noun="records"
         count={rules.length}
-        total={rules.length}
         start={start}
         setPage={setPage}
         pageSize={ENTRIES_PAGE_LIMIT}

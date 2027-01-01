@@ -7,7 +7,6 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { StaleEntity, useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries";
 import type { ProfileDef } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
-import { enforceTrial } from "./model";
 import { T, core, puts } from "./testing";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -67,7 +66,7 @@ describe("writes to one profile", () => {
     });
     await waitFor(() => expect(hold.held()).toBe(true), T);
     act(() => {
-      enforce = result.current.mutateAsync({ id: "kids", body: enforceTrial(base, "block-new")!, base }).catch((e: unknown) => e);
+      enforce = result.current.mutateAsync({ id: "kids", body: { ...base, trial_bundles: [], block: [...(base.block ?? []), "block-new"] }, base }).catch((e: unknown) => e);
     });
     // Enforce waits its turn: it reads the profile only after the save's PUT has landed.
     await sleep(150);

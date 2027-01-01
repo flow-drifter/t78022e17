@@ -4,7 +4,7 @@ import { DEFAULT_PRESET_HOURS, parseRangeSearchOptional, writeRangeSearch, type 
 
 export { queryTime, windowTime } from "./time-span";
 
-export const catalogPages = {
+const catalogPages = {
   providers: "Feed providers",
   lookups: "Lookup providers",
   upstreams: "Upstreams",
@@ -16,10 +16,7 @@ export const catalogPages = {
   queues: "SQS queues",
 } as const;
 
-export type Area = keyof typeof catalogPages;
-export const isArea = (page: string): page is Area => Object.hasOwn(catalogPages, page);
-
-export const creation = {
+const creation = {
   unifi: "gateway",
   profiles: "profile",
   feeds: "feed",
@@ -63,10 +60,6 @@ export const pages = {
 } as const;
 
 export type Page = keyof typeof pages;
-export type List = Exclude<
-  Page,
-  "admin" | "diagnostics" | "overview" | "settings" | "health" | "browser" | "ids" | "ca" | "backup"
->;
 
 export const LIVE_FILTER_KEYS = [
   "state",
@@ -163,7 +156,7 @@ export function viewKeys(page: Page, id: string | undefined, tab = "Overview"): 
   return (VIEW_KEYS as Partial<Record<Page, Partial<Record<string, readonly ViewKey[]>>>>)[page]?.[tab] ?? [];
 }
 
-export function readView(params: URLSearchParams, keys: readonly ViewKey[]): ViewState | undefined {
+function readView(params: URLSearchParams, keys: readonly ViewKey[]): ViewState | undefined {
   const found = keys.flatMap((key) => {
     const value = params.get(addressKey(key));
     return value ? [[key, value]] : [];
@@ -171,7 +164,7 @@ export function readView(params: URLSearchParams, keys: readonly ViewKey[]): Vie
   return found.length > 0 ? (Object.fromEntries(found) as ViewState) : undefined;
 }
 
-export function writeView(params: URLSearchParams, keys: readonly ViewKey[], view: ViewState | undefined) {
+function writeView(params: URLSearchParams, keys: readonly ViewKey[], view: ViewState | undefined) {
   for (const key of keys) {
     const value = view?.[key];
     if (value) params.set(addressKey(key), value);
@@ -221,29 +214,12 @@ export const sections: [string, Page[]][] = [
 export const phoneLinks: Page[] = ["overview", "queries", "alerts", "clients", "unifi"];
 export const moreLinks = groups.flatMap(([, items]) => items).filter((p) => !phoneLinks.includes(p));
 
-export const titles: Record<List, string> = {
-  ...catalogPages,
-  clients: "Client details",
-  unifi: "Device details",
-  networks: "Network details",
-  queries: "Query details",
-  alerts: "Alert details",
-  profiles: "Profile details",
-  feeds: "Feed details",
-  bundles: "Bundle details",
-  plugins: "Plugin details",
-};
-
 export function isManagement(page: Page): boolean {
   return sections.some(([, items]) => items.includes(page));
 }
 
 export function shouldResetManageMode(from: Page, to: Page): boolean {
   return from !== to && (!isManagement(from) || !isManagement(to));
-}
-
-export function hasTable(page: Page): page is List {
-  return Object.hasOwn(titles, page);
 }
 
 export const routeModes = new Map<string, string>([
@@ -265,7 +241,6 @@ export const routeModes = new Map<string, string>([
 export const tabPaths = new Map<string, string>([...routeModes].map(([path, label]) => [label, path]));
 
 export const alertTone = { critical: "red", warning: "amber", info: "blue" } as const;
-export const severityRank = { critical: 3, warning: 2, info: 1 } as const;
 
 export const names: Record<string, string> = {
   allow: "Allowed",
@@ -293,12 +268,6 @@ export function age(t?: string | number | null, at = Date.now()): string {
   if (minutes < 60) span = `${minutes}m`;
   else if (minutes < 1440) span = `${Math.floor(minutes / 60)}h`;
   return ms > at ? `in ${span}` : `${span} ago`;
-}
-
-export function memory(b: number): string {
-  if (b === 0) return "0 MB";
-  if (b < 10000) return "<0.01 MB";
-  return (b / 1e6).toFixed(2) + " MB";
 }
 
 // Let the browser handle new tabs, new windows and the link context menu.
@@ -392,7 +361,7 @@ export function cleanLiveFilters(raw?: LiveFilters): LiveFilters | undefined {
 const CHOICE_KEYS: Partial<Record<Page, LiveFilterKey>> = { diagnostics: "edge", ids: "bundle" };
 
 /** What the address calls the keys that the page or its view uses itself. No filter is read from them. */
-export function ownKeys(page: Page, view: readonly ViewKey[]): ReadonlySet<string> {
+function ownKeys(page: Page, view: readonly ViewKey[]): ReadonlySet<string> {
   const choice = CHOICE_KEYS[page];
   return new Set([...view, ...(choice ? [choice] : [])].map(addressKey));
 }
@@ -489,7 +458,7 @@ function routeQueryState(
   };
 }
 
-/** What an address says besides its search, filters and view. The console and its demo share it. */
+/** What an address says besides its search, filters and view. */
 export type RoutePath = { page: Page; id?: string; tab?: string; field?: string; copy?: string };
 
 /** The panel that adds a record to the page's list. Core gives no new record the id `new`, nor a feed `import`. */
@@ -505,7 +474,7 @@ function readChoice(page: Page, key: LiveFilterKey, params: URLSearchParams): Ro
 }
 
 /** Undefined when no page has the address. */
-export function readPath(pathname: string, params: URLSearchParams): RoutePath | undefined {
+function readPath(pathname: string, params: URLSearchParams): RoutePath | undefined {
   const segments = trimSlashes(pathname).split("/").map(decodeSegment);
   const [first, second, third, fourth] = segments;
   const page = first ? PAGE_BY_PATH.get(first) : "overview";
@@ -644,7 +613,7 @@ function queryOf(params: URLSearchParams): string {
 }
 
 /** Writes what a page of `CHOICE_KEYS` shows. Diagnostics shows Core's log without a choice. */
-export function writeChoice(params: URLSearchParams, page: Page, id: string | undefined) {
+function writeChoice(params: URLSearchParams, page: Page, id: string | undefined) {
   const choice = CHOICE_KEYS[page];
   const chosen = page === "diagnostics" ? gatewayOf(id) : id;
   if (choice && chosen) params.set(addressKey(choice), chosen);
@@ -688,7 +657,7 @@ function pathSegments({ page, id, tab, field, copy }: RoutePath): (string | unde
 }
 
 /** The path of a route, with its id as it is. */
-export function writePath(route: RoutePath): string {
+function writePath(route: RoutePath): string {
   const parts = pathSegments(route).filter((s): s is string => Boolean(s));
   return "/" + parts.map((segment) => readable(encodeURIComponent(segment))).join("/");
 }

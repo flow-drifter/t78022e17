@@ -144,25 +144,6 @@ function nextChartIndex(key: string, current: number, length: number): number | 
   return null;
 }
 
-function MiniChartBars({
-  points,
-  summary,
-  peak,
-}: Readonly<{ points: readonly ChartPoint[]; summary: string; peak: number }>) {
-  return (
-    <figure className="bars mini" aria-label={summary} title={summary}>
-      <ChartBuckets
-        points={points}
-        buckets={points.map((p) => (
-          <div key={`${p.time}-${p.end ?? ""}`} className="bucket">
-            <BarStack peak={peak} values={p.parts} />
-          </div>
-        ))}
-      />
-    </figure>
-  );
-}
-
 function ChartTooltipPoint({ point, unit }: Readonly<{ point: ChartPoint; unit: string }>) {
   return (
     <>
@@ -349,7 +330,6 @@ export function ChartBars({
   points,
   summary,
   unit,
-  mini = false,
   empty,
   peak,
   threshold,
@@ -360,7 +340,6 @@ export function ChartBars({
   points: readonly ChartPoint[];
   summary: string;
   unit: string;
-  mini?: boolean;
   empty?: string;
   peak?: number;
   threshold?: ChartThreshold;
@@ -379,7 +358,6 @@ export function ChartBars({
   const activeRange = activeSelection?.range ?? zoom?.range;
   const dataMax = Math.max(peak ?? 1, ...activePoints.map((p) => p.total ?? 0));
   const showThreshold =
-    !mini &&
     threshold !== undefined &&
     threshold.value > 0 &&
     dataMax > 0 &&
@@ -387,7 +365,6 @@ export function ChartBars({
   const max = showThreshold ? Math.max(dataMax, threshold.value) : dataMax;
   const first = activePoints[0];
   if (!first) return <p>Data unavailable</p>;
-  if (mini) return <MiniChartBars points={activePoints} summary={summary} peak={max} />;
 
   const effectiveHover = hover === null ? null : Math.min(activePoints.length - 1, hover);
   const anchor = activeSelection?.anchor ?? null;

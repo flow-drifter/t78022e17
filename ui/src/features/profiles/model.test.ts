@@ -1,7 +1,7 @@
 // A profile's model (features/profiles/model.ts): values and the paths set here, the checks core
 // makes, the moves between the trial and the block list, and what a trial records.
 import { describe, expect, it } from "vitest";
-import type { BundleDef, LookupProviderDef, ProfileDef } from "@/api/types";
+import type { ProfileDef } from "@/api/types";
 import { mergeIntents, overlapsOf } from "@/features/lists/inherit";
 import {
   COLOURS,
@@ -9,7 +9,6 @@ import {
   nextColour,
   bodyOf,
   copyOf,
-  enforceTrial,
   fieldOf,
   hiddenWhy,
   isSet,
@@ -18,8 +17,6 @@ import {
   profileBlockedWarnings,
   profileWarnings,
   soundValues,
-  stopTrial,
-  trialChoices,
   trialCoverage,
   validateProfile,
   valueWords,
@@ -257,14 +254,6 @@ describe("what a save sends", () => {
 });
 
 describe("trial and block list", () => {
-  it("enforces by moving the bundle from the trial list to the end of the block list", () => {
-    const p = { block: ["a"], trial_bundles: ["t", "u"], name: "x" };
-    expect(enforceTrial(p, "t")).toEqual({ block: ["a", "t"], trial_bundles: ["u"], name: "x" });
-    expect(enforceTrial(p, "nope")).toBeNull();
-    expect(stopTrial(p, "u")).toEqual({ block: ["a"], trial_bundles: ["t"], name: "x" });
-    expect(stopTrial(p, "nope")).toBeNull();
-  });
-
   it("moves a row one place, and leaves the list alone at its ends", () => {
     const l = ["a", "b", "c"];
     expect(moved(l, 2, -1)).toEqual(["a", "c", "b"]);
@@ -272,31 +261,11 @@ describe("trial and block list", () => {
     expect(moved(l, 2, 1)).toBe(l);
   });
 
-  it("offers a trial only of regular block bundles the profile does not block with, outside its before-answering lookup scopes", () => {
-    const bundles: BundleDef[] = [
-      { id: "blocked", purpose: "block" },
-      { id: "free", purpose: "block" },
-      { id: "scoped", purpose: "block" },
-      { id: "by-provider", purpose: "block" },
-      { id: "allow", purpose: "allow" },
-      { id: "on-trial", purpose: "block" },
-      { id: "generated-trial", purpose: "block", trial_profile: "other" },
-    ];
-    const providers = [{ id: "q9", scope: { include_bundles: ["by-provider"], exclude_bundles: [] } }] as unknown as LookupProviderDef[];
-    const v = base({ block: ["blocked"], trial_bundles: ["on-trial"], lookup_providers: [{ provider: "q9", timing: "before_answer", exclude_bundles: ["scoped"] }] });
-    expect(trialChoices(v, bundles, providers).map((c) => [c.bundle.id, c.blocked])).toEqual([
-      ["blocked", "already blocks for this profile"],
-      ["free", null],
-      ["scoped", "in the scope of the before-answering lookup q9"],
-      ["by-provider", "in the scope of the before-answering lookup q9"],
-    ]);
-    // Enforces Core's 64-bundle trial cap in validateProfile.
+  it("refuses more bundles on trial than Core takes", () => {
     const tooMany = base({ trial_bundles: Array.from({ length: 65 }, (_, i) => `t-${i}`) });
     expect(validateProfile(tooMany, ctx).trial_bundles).toMatch(/at most 64/i);
-    // Asked after answering, the lookup runs on core: its scope does not need the bundle on an edge.
-    const later = base({ lookup_providers: [{ provider: "q9", timing: "after_answer", exclude_bundles: ["scoped"] }] });
-    expect(trialChoices(later, bundles, providers).find((c) => c.bundle.id === "scoped")?.blocked).toBeNull();
   });
+
 });
 
 describe("what a change warns of", () => {
@@ -328,8 +297,7 @@ describe("what a change warns of", () => {
     // The form was opened with t on trial. Elsewhere t was enforced; here the block list was reordered.
     const opened = { id: "kids", name: "Kids", block: ["a", "b"], trial_bundles: ["t"] };
     const mine = { ...opened, block: ["b", "a"] };
-    const theirs = { ...opened, ...enforceTrial(opened, "t"), name: "Children" };
-    expect(theirs).toMatchObject({ block: ["a", "b", "t"], trial_bundles: [] });
+    const theirs = { ...opened, block: ["a", "b", "t"], trial_bundles: [], name: "Children" };
     // t is not left out of both lists.
     expect(mergeIntents(opened, mine, theirs, PROFILE_LAYERS)).toEqual({ ...mine, name: "Children" });
     expect(overlapsOf(opened, mine, theirs, PROFILE_LAYERS)).toEqual(["block", "trial_bundles"]);
