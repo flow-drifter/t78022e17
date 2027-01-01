@@ -420,8 +420,8 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     expect(screen.getByRole("button", { name: /Duplicate profile/i })).toBeEnabled();
 
     fireEvent.click(screen.getByRole("button", { name: /Duplicate profile/i }));
-    const idInput = await screen.findByLabelText<HTMLInputElement>("Profile ID");
-    expect(idInput.value).toBe("kids-copy-2");
+    await screen.findByRole("button", { name: "Create profile" });
+    expect(screen.queryByLabelText("Profile ID")).not.toBeInTheDocument();
     expect(firstSections()).toEqual(["Duplicate profile", "Filtering bundles", "DNS routing & lookups"]);
     expect(screen.getByLabelText<HTMLInputElement>("DNS name").value).toBe("kids-copy-2");
 
@@ -922,7 +922,7 @@ describe("live profile named encrypted DNS endpoints (#1068)", () => {
     // Duplicate draft does not show a saved Encrypted DNS section before creation.
     fireEvent.click(within(inspector).getByRole("tab", { name: "Settings" }));
     fireEvent.click(within(inspector).getByRole("button", { name: /Duplicate profile/i }));
-    await screen.findByLabelText("Profile ID");
+    await screen.findByRole("button", { name: "Create profile" });
     expect(screen.queryByRole("heading", { name: "Encrypted DNS" })).not.toBeInTheDocument();
   });
 
@@ -1123,7 +1123,6 @@ describe("live profile creation routes and a stored ID 'new' (#1064)", () => {
 
     expect(firstSections()).toEqual(["New profile", "Filtering bundles", "DNS routing & lookups"]);
     fireEvent.change(within(inspector).getByLabelText("Profile name"), { target: { value: "New" } });
-    expect(within(inspector).getByLabelText<HTMLInputElement>("Profile ID").value).toBe("new-2");
     expect(within(inspector).getByLabelText<HTMLInputElement>("DNS name").value).toBe("new-2");
 
     fireEvent.click(within(inspector).getByRole("button", { name: "Create profile" }));
@@ -1182,7 +1181,6 @@ describe("live profile creation routes and a stored ID 'new' (#1064)", () => {
     const backOverview = await within(inspector).findByRole("tabpanel", { name: "Overview" });
     expect(within(backOverview).getByRole("heading", { name: "New Renamed" })).toBeInTheDocument();
     expect(within(backOverview).getByText("new", { selector: ".identity code" })).toBeInTheDocument();
-    expect(within(inspector).queryByLabelText("Profile ID")).not.toBeInTheDocument();
 
     window.history.back();
     await waitFor(() => expect(window.location.pathname).toBe("/profiles"));
@@ -1204,7 +1202,6 @@ describe("live profile creation routes and a stored ID 'new' (#1064)", () => {
     inspector = await screen.findByRole("complementary", { name: "Details" });
     const reloadedPanel = await within(inspector).findByRole("tabpanel", { name: "Settings" });
     expect((await within(reloadedPanel).findByLabelText<HTMLInputElement>("Profile name")).value).toBe("New Renamed");
-    expect(within(reloadedPanel).queryByLabelText("Profile ID")).not.toBeInTheDocument();
     reloadedSettings.unmount();
 
     // Direct load/reload of /profiles/new opens the creation form even when a profile with ID "new" exists.
@@ -1212,7 +1209,7 @@ describe("live profile creation routes and a stored ID 'new' (#1064)", () => {
     const reloadedCreate = renderLive("/profiles/new");
     inspector = await screen.findByRole("complementary", { name: "Details" });
     expect(await within(inspector).findByText("New profile", { selector: "strong" })).toBeInTheDocument();
-    expect(within(inspector).getByLabelText<HTMLInputElement>("Profile ID").value).toBe("");
+    expect(within(inspector).getByLabelText<HTMLInputElement>("DNS name").value).toBe("");
     reloadedCreate.unmount();
   });
 });

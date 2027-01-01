@@ -1131,7 +1131,7 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   // 8. Duplicate profile with fresh ID and verify persistence across reload.
   await page.goto(core.adminUrl + "/profiles/work/settings");
   await page.getByRole("button", { name: /Duplicate profile/i }).click();
-  assert.equal(await page.getByLabel("Profile ID", { exact: true }).inputValue(), "work-copy");
+  assert.equal(await page.getByLabel("DNS name", { exact: true }).inputValue(), "work-copy");
   await page.getByRole("button", { name: "Create profile" }).click();
   await page.getByText("Profile duplicated", { exact: true }).waitFor();
   await page.waitForURL(/\/profiles\/work-copy$/);

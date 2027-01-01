@@ -23,19 +23,19 @@ describe("the columns of a list", () => {
 
   it("switches any but the first column off, keeps the choice, and Reset brings them back", async () => {
     const { menu, unmount } = await openMenu();
-    const names = ["ID", "Queries", "Upstream group", "Temporary allows", "Assignments"];
+    const names = ["Queries", "Upstream group", "Temporary allows", "Assignments"];
     expect(menu.getAllByRole("switch").map((s) => s.getAttribute("aria-label"))).toEqual(names);
-    fireEvent.click(menu.getByRole("switch", { name: "ID" }));
+    fireEvent.click(menu.getByRole("switch", { name: "Queries" }));
     expect(table()).toHaveClass("hide-2");
-    expect(JSON.parse(localStorage.getItem(KEY) ?? "null")).toEqual(["ID"]);
+    expect(JSON.parse(localStorage.getItem(KEY) ?? "null")).toEqual(["Queries"]);
     unmount();
 
     const again = await openMenu();
-    const id = again.menu.getByRole("switch", { name: "ID" });
-    expect(id).not.toBeChecked();
+    const queries = again.menu.getByRole("switch", { name: "Queries" });
+    expect(queries).not.toBeChecked();
     expect(screen.getByRole("button", { name: "Columns" })).toHaveClass("selected");
     fireEvent.click(again.menu.getByRole("button", { name: "Reset" }));
-    expect(id).toBeChecked();
+    expect(queries).toBeChecked();
     expect(table().className).not.toContain("hide-");
     expect(localStorage.getItem(KEY)).toBeNull();
   });
@@ -47,7 +47,7 @@ describe("the columns of a list", () => {
     });
     const { menu } = await openMenu();
     expect(table().className).not.toContain("hide-");
-    fireEvent.click(menu.getByRole("switch", { name: "ID" }));
+    fireEvent.click(menu.getByRole("switch", { name: "Queries" }));
     await waitFor(() => expect(table().className).toContain("hide-"));
   });
 });
