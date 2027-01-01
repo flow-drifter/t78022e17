@@ -444,7 +444,7 @@ async fn review_one(
                         .feeds
                         .get(&id)
                         .ok_or_else(|| crate::error::CoreError::NotFound(format!("no feed {id:?}")))?;
-                    let mut body = crate::config::feed_live::feed_body(f);
+                    let mut body = crate::config::feed_live::feed_body(f)?;
                     body["enabled"] = Value::Bool(false);
                     Ok(Op::Update(id, body))
                 })

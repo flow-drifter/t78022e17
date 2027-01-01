@@ -1984,17 +1984,11 @@ fn check_base(
     Ok(())
 }
 
-/// `edge`'s intent with its network policies as `f` leaves them.
+/// `edge`'s intent with `policy` in its network policies, or without it where it is the default.
 fn edge_body(
     def: &crate::config::model::EdgeDef,
     policy: &picket_api::unifi_nat::NetworkPolicy,
-) -> serde_json::Value {
-    let mut body = def.stored.clone().unwrap_or_else(|| serde_json::json!({}));
-    if let (Some(b), serde_json::Value::Object(m)) =
-        (body.as_object_mut(), crate::config::edge_live::managed_of(def))
-    {
-        b.extend(m);
-    }
+) -> CoreResult<serde_json::Value> {
     let mut list = def.settings.unifi.networks.clone();
     let off = policy.is_default();
     match list.iter().position(|p| p.network == policy.network) {
@@ -2005,11 +1999,7 @@ fn edge_body(
         None if off => {}
         None => list.push(policy.clone()),
     }
-    if !body.get("unifi").is_some_and(serde_json::Value::is_object) {
-        body["unifi"] = serde_json::json!({});
-    }
-    body["unifi"]["networks"] = serde_json::to_value(&list).unwrap_or_default();
-    body
+    crate::config::edge_live::with_networks(def, &list)
 }
 
 async fn put_network_policy(
@@ -2041,7 +2031,7 @@ async fn put_network_policy(
                     .get(&edge)
                     .ok_or_else(|| CoreError::NotFound(format!("no edge {edge:?}")))?;
                 check_base(def, &policy.network, &base)?;
-                Ok(crate::config::Op::Update(edge.clone(), edge_body(def, &policy)))
+                Ok(crate::config::Op::Update(edge.clone(), edge_body(def, &policy)?))
             },
             move |tx, _| {
                 // In the same transaction: the controller is still the one the body was read under.
@@ -2275,7 +2265,7 @@ pub fn routes() -> Routes {
             )
             .body::<NetworkPolicyBody>()
             .ok::<super::nat::PolicyRow>()
-            .err("409", "`no_controller`, `controller_changed` (read again), `no_snapshot` (only the default policy is taken before the first complete read), `object_missing` (only the default policy is taken for a network gone from the read), `network_disabled`, `network_routed`, `intent_changed` (the stored policy isn't `base` any more: read it again). Nothing changed.")
+            .err("409", "`no_controller`, `controller_changed` (read again), `no_snapshot` (only the default policy is taken before the first complete read), `object_missing` (only the default policy is taken for a network gone from the read), `network_disabled`, `network_routed`, `intent_changed` (the stored policy isn't `base` any more: read it again), `intent_unreadable` (the gateway's stored settings can't be read: save it whole first). Nothing changed.")
             .err("422", "`invalid`: an unknown edge or a malformed network id; or the edge's config checks (`too_many`, …). Nothing changed."),
             put_network_policy,
         )

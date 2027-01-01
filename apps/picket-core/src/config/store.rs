@@ -70,21 +70,7 @@ fn opt_json<T: DeserializeOwned>(what: &str, s: Option<String>) -> Option<T> {
     r.ok().flatten()
 }
 
-/// A stored intent: `None` for SQL NULL; text that doesn't parse is kept as a JSON string, so it
-/// never resolves (the row keeps its last definition) and is never rewritten as something else.
-fn intent_json(s: Option<String>) -> Option<Value> {
-    let s = s?;
-    match serde_json::from_str::<Value>(&s) {
-        Ok(Value::Null) => None,
-        Ok(v) => Some(v),
-        Err(e) => {
-            tracing::warn!(error = %e, "a stored intent can't be read; keeping the last definition");
-            Some(Value::String(s))
-        }
-    }
-}
-
-/// A profile's or an edge's `intent_json` (#71): an object is its intent. SQL NULL is none, and
+/// A stored intent (`intent_json`, of any kind that has one): an object is its intent. SQL NULL is none, and
 /// the definition counts every field it holds as set (`stored_of`). Anything else (JSON `null`,
 /// an array, a scalar, text that doesn't parse) is unreadable: kept as its own text, as a `Value::String`, so
 /// the entity runs with its last definition, the row keeps it, and no view or write starts from
@@ -167,7 +153,7 @@ fn feed_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FeedDef> {
         modes: json("feed modes", r.get(8)?),
         rule_policy: json("feed rule_policy", r.get(9)?),
         update_gates: json("feed update_gates", r.get(10)?),
-        stored: intent_json(r.get(11)?),
+        stored: object_intent(r.get(11)?),
     })
 }
 
@@ -455,7 +441,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 operator: r.get(8)?,
                 preset: opt_json("upstream preset", r.get(9)?),
                 owner: None,
-                stored: intent_json(r.get(10)?),
+                stored: object_intent(r.get(10)?),
                 block_page_ips: opt_json("upstream block page addresses", r.get(11)?).unwrap_or_default(),
             })
         })?;
@@ -526,7 +512,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 exclude: opt_json("group exclude", r.get(6)?).unwrap_or_default(),
                 members: vec![],
                 system,
-                stored: intent_json(r.get(7)?),
+                stored: object_intent(r.get(7)?),
                 owned_last: opt_json("group owned members", r.get(8)?).unwrap_or_default(),
             })
         })?;
@@ -584,8 +570,8 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 trust_store: r.get(10)?,
                 preset: opt_json("feed provider preset", r.get(11)?),
                 // SQL NULL: a row written without an intent (adopted); text that doesn't read is
-                // kept as it is, so the provider keeps its definition (`intent_json`).
-                stored: intent_json(r.get(12)?),
+                // kept as it is, so the provider keeps its definition (`object_intent`).
+                stored: object_intent(r.get(12)?),
             })
         })?;
         for p in rows {
@@ -727,15 +713,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 last_self_test: r
                     .get::<_, Option<String>>(17)?
                     .and_then(|s| serde_json::from_str(&s).ok()),
-                // SQL NULL: a row written without an intent (adopted). Text that doesn't read is
-                // kept as it is (a string, which never resolves), so the provider keeps its
-                // definition and nothing overwrites the intent with adopted overrides.
-                stored: r.get::<_, Option<String>>(18)?.map(|s| {
-                    serde_json::from_str(&s).unwrap_or_else(|e| {
-                        tracing::warn!(error = %e, "a lookup provider's stored intent doesn't read; keeping its last definition");
-                        Value::String(s)
-                    })
-                }),
+                stored: object_intent(r.get(18)?),
             })
         })?;
         for p in rows {
@@ -857,7 +835,7 @@ pub fn write_upstream(tx: &Transaction<'_>, u: &UpstreamDef) -> Result<()> {
             u.trust_store,
             operator,
             u.preset.as_ref().map(to_json).transpose()?,
-            to_json(&super::net_live::stored_of_upstream(u))?,
+            intent_text(&u.stored, || super::net_live::stored_of_upstream(u))?,
             to_json(&u.block_page_ips)?
         ],
     )?;
@@ -918,7 +896,7 @@ pub fn write_group(tx: &Transaction<'_>, g: &UpstreamGroupDef) -> Result<()> {
             to_json(&g.upstreams)?,
             g.preset.as_ref().map(to_json).transpose()?,
             to_json(&g.exclude)?,
-            to_json(&super::net_live::stored_of_group(g))?,
+            intent_text(&g.stored, || super::net_live::stored_of_group(g))?,
             to_json(&super::net_live::owned(g))?,
             g.proxy
         ],
@@ -959,7 +937,7 @@ pub fn write_feed(tx: &Transaction<'_>, f: &FeedDef) -> Result<()> {
             to_json(&f.modes)?,
             to_json(&f.rule_policy.resolved(f.is_manual()))?,
             to_json(&f.update_gates)?,
-            to_json(&super::feed_live::stored_of_feed(f))?,
+            intent_text(&f.stored, || super::feed_live::stored_of_feed(f))?,
             f.picket as i64
         ],
     )?;
@@ -999,7 +977,7 @@ pub fn write_feed_provider(
             p.proxy,
             p.trust_store,
             p.preset.as_ref().map(to_json).transpose()?,
-            to_json(&super::feed_live::stored_of_provider(p))?,
+            intent_text(&p.stored, || super::feed_live::stored_of_provider(p))?,
             plugin_identity,
             plugin_answer,
             waits,
@@ -1112,7 +1090,7 @@ pub fn write_provider(
             p.cache_generation,
             p.preset.as_ref().map(to_json).transpose()?,
             p.last_self_test.as_ref().map(to_json).transpose()?,
-            to_json(&super::live::stored_of(p))?,
+            intent_text(&p.stored, || super::live::stored_of(p))?,
             p.trust_store,
             p.proxy,
             p.dns_group,

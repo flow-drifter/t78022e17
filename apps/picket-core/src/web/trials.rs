@@ -216,12 +216,7 @@ async fn run(
                     "this profile changed since its settings were read: read it again and act on what it holds now".into(),
                 ));
             }
-            if p.stored.as_ref().is_some_and(|stored| !stored.is_object()) {
-                return Err(CoreError::ConflictCode(
-                    "intent_unreadable",
-                    format!("profile {profile:?}'s stored settings can't be read; save it whole first"),
-                ));
-            }
+            crate::config::unreadable::check(p.stored.as_ref(), "profile")?;
             let (mut block, mut trial) = (p.edge.block.clone(), p.trial_bundles.clone());
             let set_trial = SaveOpts {
                 set_trial_profile: true,

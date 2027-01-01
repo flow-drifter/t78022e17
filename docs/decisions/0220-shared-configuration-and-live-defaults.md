@@ -488,7 +488,8 @@ an array, a scalar) has no view
 is: what it sets here isn't
 known, so no form, copy, trial action or read-modify-write starts from it and drops what it sets;
 `GET` still serves the definition it runs with, and a save of a whole intent replaces the
-unreadable one. A row with no recorded intent (SQL NULL) is readable, as above. An intent of `{}`
+unreadable one. The same holds for upstreams, upstream groups, lookup providers, feed providers and
+feeds (#3094), and for a change to one network's policy, which is part of an edge's intent. A row with no recorded intent (SQL NULL) is readable, as above. An intent of `{}`
 sets nothing and is valid. An edge's `overlay_budget_mib: null`
 set here (the platform's budget, as the definition reads it) is kept through later saves.
 

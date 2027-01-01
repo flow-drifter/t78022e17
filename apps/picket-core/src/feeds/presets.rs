@@ -744,7 +744,7 @@ fn provider_step(
         return Ok((ProviderStep::Present, false));
     }
     // Its intent with the files back (#70): what it inherits stays inherited.
-    let body = crate::config::feed_live::provider_body(&next);
+    let body = crate::config::feed_live::provider_body(&next)?;
     crate::config::store::apply_selected(
         tx,
         now,
@@ -869,7 +869,7 @@ pub async fn install(state: &SharedState, id: &str, actor: Actor) -> CoreResult<
                             .ok_or_else(|| CoreError::NotFound(format!("no feed {id:?}")))?;
                         let mut next = cur.clone();
                         next.name = name;
-                        Ok(Op::Update(id, crate::config::feed_live::feed_body(&next)))
+                        Ok(Op::Update(id, crate::config::feed_live::feed_body(&next)?))
                     })
                     .await?;
             }
@@ -1127,7 +1127,7 @@ mod tests {
                 p.exclude = p.files.iter().map(|f| f.pattern.clone()).collect();
                 Ok(Op::Update(
                     "emerging-threats".into(),
-                    crate::config::feed_live::provider_body(&p),
+                    crate::config::feed_live::provider_body(&p).unwrap(),
                 ))
             })
             .await
@@ -1196,7 +1196,7 @@ mod tests {
                 }));
                 Ok(Op::Update(
                     "emerging-threats".into(),
-                    crate::config::feed_live::provider_body(&p),
+                    crate::config::feed_live::provider_body(&p).unwrap(),
                 ))
             })
             .await
@@ -1231,7 +1231,7 @@ mod tests {
                 p.exclude = vec!["rules/*".into()];
                 Ok(Op::Update(
                     "emerging-threats".into(),
-                    crate::config::feed_live::provider_body(&p),
+                    crate::config::feed_live::provider_body(&p).unwrap(),
                 ))
             })
             .await
@@ -1308,7 +1308,7 @@ mod tests {
                 }
                 Ok(Op::Update(
                     "emerging-threats".into(),
-                    crate::config::feed_live::provider_body(&p),
+                    crate::config::feed_live::provider_body(&p).unwrap(),
                 ))
             })
             .await

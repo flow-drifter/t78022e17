@@ -2917,7 +2917,7 @@ async fn add_file_to(
                     // What it inherits stays inherited.
                     Ok(crate::config::Op::Update(
                         id,
-                        crate::config::feed_live::provider_body(&p),
+                        crate::config::feed_live::provider_body(&p)?,
                     ))
                 },
                 move |tx, _| {
@@ -3879,7 +3879,7 @@ fn apply_provider_files_tx(
         }
     }
 
-    let p_body = crate::config::feed_live::provider_body(&prospective.p_next);
+    let p_body = crate::config::feed_live::provider_body(&prospective.p_next)?;
     let mut outcome = crate::config::store::apply_selected(
         tx,
         ctx.now,
@@ -4292,7 +4292,7 @@ async fn add_by_url(
                         stored: Some(serde_json::json!({"config": { "url": key }})),
                         ..Default::default()
                     };
-                    let v = crate::config::feed_live::provider_body(&p);
+                    let v = crate::config::feed_live::provider_body(&p)?;
                     let outcome = s
                         .config
                         .apply(

@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::config::EntityKind;
 use crate::config::live::View;
-use crate::config::{feed_live, layers};
+use crate::config::{feed_live, layers, unreadable};
 use crate::state::SharedState;
 use crate::web::error::{ApiError, ApiJson, ApiPath, ApiResult};
 use crate::web::openapi::{Components, Op, Routes};
@@ -31,6 +31,7 @@ async fn provider_resolved(
         .feed_providers
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such feed provider"))?;
+    unreadable::check(p.stored.as_ref(), "feed provider")?;
     let mut v = feed_live::provider_view(
         &m.modules,
         &feed_live::managed_of_provider(p),
@@ -89,6 +90,7 @@ async fn feed_resolved(State(s): State<SharedState>, ApiPath(id): ApiPath<String
         .feeds
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such feed"))?;
+    unreadable::check(f.stored.as_ref(), "feed")?;
     let mut v = feed_live::feed_view(&feed_live::managed_of_feed(f), &feed_live::stored_of_feed(f));
     if feed_live::running_feed_definition(f).is_err() {
         v.effective = serde_json::to_value(f).unwrap_or_default();
@@ -131,6 +133,7 @@ pub fn routes() -> Routes {
                 "The provider's stored intent (its own fields and overrides), what it inherits from the code defaults and its feed preset, the definition it runs with, each field's source, and the layers (#70)",
                 "feeds",
             )
+            .err("409", unreadable::NO_VIEW)
             .ok::<View>(),
             provider_resolved,
         )
@@ -152,6 +155,7 @@ pub fn routes() -> Routes {
                 "The feed's stored intent (its own fields and the parsing settings and update gates it sets), what it inherits from the code defaults, the definition it runs with, and each setting's source (#70)",
                 "feeds",
             )
+            .err("409", unreadable::NO_VIEW)
             .ok::<View>(),
             feed_resolved,
         )

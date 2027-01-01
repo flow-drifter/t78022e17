@@ -41,6 +41,8 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::error::CoreResult;
+
 use super::layers::{self, Resolved, with_managed};
 use super::live::{Layer, View};
 use super::model::{
@@ -235,9 +237,10 @@ pub fn stored_of_provider(p: &FeedProviderDef) -> Value {
 
 /// What a save of `p` sends: its own fields and its stored overrides. Code that changes a
 /// provider's own fields (its `files`, say) saves this, so nothing it inherits becomes an
-/// override.
-pub fn provider_body(p: &FeedProviderDef) -> Value {
-    with_managed(&stored_of_provider(p), &managed_of_provider(p))
+/// override. Overrides that can't be read are refused ([`super::unreadable::check`]).
+pub fn provider_body(p: &FeedProviderDef) -> CoreResult<Value> {
+    super::unreadable::check(p.stored.as_ref(), "feed provider")?;
+    Ok(with_managed(&stored_of_provider(p), &managed_of_provider(p)))
 }
 
 /// The definition resolved from its intent (or, without one, from every field it holds) with
@@ -661,8 +664,9 @@ pub fn stored_of_feed(f: &FeedDef) -> Value {
 }
 
 /// What a save of `f` sends: its own fields and its stored overrides (see [`provider_body`]).
-pub fn feed_body(f: &FeedDef) -> Value {
-    with_managed(&stored_of_feed(f), &managed_of_feed(f))
+pub fn feed_body(f: &FeedDef) -> CoreResult<Value> {
+    super::unreadable::check(f.stored.as_ref(), "feed")?;
+    Ok(with_managed(&stored_of_feed(f), &managed_of_feed(f)))
 }
 
 /// The definition resolved from its intent (or, without one, from every setting it holds) with
@@ -894,7 +898,7 @@ mod tests {
         .unwrap();
         def.files
             .push(crate::config::model::FileSelect::new("a.txt".into(), None));
-        let body = provider_body(&def);
+        let body = provider_body(&def).unwrap();
         assert!(body.get("config").is_none() && body.get("trigger").is_none());
         assert_eq!(body["preset"], json!({"id": "hagezi"}));
         assert_eq!(body["files"][0]["match"], "a.txt");
@@ -1181,7 +1185,7 @@ mod tests {
         let s = stored_of_feed(&f);
         assert_eq!(s["update_gates"]["max_change_ratio"], 0.5);
         assert_eq!(s["rule_policy"]["redirects"], "keep", "a manual feed's");
-        let body = feed_body(&f);
+        let body = feed_body(&f).unwrap();
         assert_eq!(body["id"], "f");
         assert!(body.get("stored").is_none());
     }

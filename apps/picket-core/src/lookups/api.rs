@@ -1482,6 +1482,7 @@ async fn resolved(
         .lookup_providers
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such lookup provider"))?;
+    crate::config::unreadable::check(p.stored.as_ref(), "lookup provider")?;
     let stored = crate::config::live::stored_of(p);
     let mut v = crate::config::live::view(&m.modules, &crate::config::live::managed_of(p), &stored);
     // A preset that no longer builds, or an intent this release can't resolve (a setting it
@@ -1596,6 +1597,7 @@ pub fn routes() -> Routes {
                 "The provider's stored intent (managed fields and overrides), what it inherits from the code defaults and its preset, the definition it runs with, each field's source, and the layers with their revisions (#12)",
                 "lookups",
             )
+            .err("409", crate::config::unreadable::NO_VIEW)
             .ok::<crate::config::live::View>(),
             resolved,
         )

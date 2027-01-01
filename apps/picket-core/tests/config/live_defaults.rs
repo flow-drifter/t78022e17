@@ -681,6 +681,100 @@ async fn an_unreadable_profile_intent_gives_no_view_and_edge_drafts_follow_core_
     assert_eq!(v["effective"]["overlay_budget_mib"], 16);
 }
 
+/// Settings that can't be read give no view for any other kind with live defaults either: what was written
+/// there could be a credential, and a form that started without them would drop them. The record still runs with
+/// its last definition, and a save of a whole one replaces them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_settings_give_no_view_and_a_whole_save_replaces_them() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    let kinds = [
+        (
+            "upstreams",
+            "upstreams",
+            json!({"id": "up", "name": "Up", "protocol": "dot", "ip": "192.0.2.53", "port": 853, "tls_host": "dns.example", "operator": "own"}),
+        ),
+        (
+            "upstream-groups",
+            "upstream_groups",
+            json!({"id": "up-group", "name": "Group", "upstreams": ["up"]}),
+        ),
+        (
+            "lookup-providers",
+            "lookup_providers",
+            json!({"id": "look", "name": "Look", "module": "http_json", "config": {"url": "https://intel.example/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}}}),
+        ),
+        (
+            "feed-providers",
+            "feed_providers",
+            json!({"id": "lists", "name": "Lists", "module": "http", "config": {"url": "https://lists.example/a.txt"}}),
+        ),
+        (
+            "feeds",
+            "feeds",
+            json!({"id": "own", "name": "Own", "format": "adblock", "modes": {"ip": {"mode": "drop"}}}),
+        ),
+    ];
+    for (path, table, body) in &kinds {
+        ok(&c, Method::POST, &format!("/{path}"), body.clone()).await;
+        let id = body["id"].as_str().unwrap();
+        let before = get(&c, &format!("/{path}/{id}")).await.1;
+        for raw in [
+            r#"{"config": {"api_key": "in-clear-7391""#,
+            r#"["in-clear-7391"]"#,
+            "null",
+        ] {
+            let sql = format!("UPDATE {table} SET intent_json = ?1 WHERE id = ?2");
+            let (raw, of) = (raw.to_owned(), id.to_owned());
+            c.state
+                .db
+                .write(move |db| Ok::<_, anyhow::Error>(db.execute(&sql, [raw, of])?))
+                .await
+                .unwrap();
+            let (st, v) = get(&c, &format!("/{path}/{id}/resolved")).await;
+            assert!(!v.to_string().contains("in-clear-7391"), "{path}: {v}");
+            assert_eq!(st, StatusCode::CONFLICT, "{path}: {v}");
+            assert_eq!(v["error"]["code"], "intent_unreadable", "{path}: {v}");
+            assert_eq!(get(&c, &format!("/{path}/{id}")).await.1, before, "{path}");
+            ok(&c, Method::PUT, &format!("/{path}/{id}"), body.clone()).await;
+            let v = ok(&c, Method::GET, &format!("/{path}/{id}/resolved"), Value::Null).await;
+            assert_eq!(v["stored"]["name"], body["name"], "{path}: {v}");
+        }
+    }
+    // A start keeps both the definition and the text.
+    let wanted = [
+        ("upstreams", "up", "null"),
+        ("upstream_groups", "up-group", "[1]"),
+        ("lookup_providers", "look", "null"),
+        ("feed_providers", "lists", "null"),
+        ("feeds", "own", "{broken"),
+    ];
+    c.state
+        .db
+        .write(move |db| {
+            for (table, id, raw) in wanted {
+                let sql = format!("UPDATE {table} SET intent_json = ?1 WHERE id = ?2");
+                db.execute(&sql, [raw, id])?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let c = restarted(c).await;
+    for ((path, _, body), (table, id, raw)) in kinds.iter().zip(wanted) {
+        let (st, v) = get(&c, &format!("/{path}/{id}/resolved")).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{path}: {v}");
+        assert_eq!(get(&c, &format!("/{path}/{id}")).await.1["name"], body["name"]);
+        let sql = format!("SELECT intent_json FROM {table} WHERE id = ?1");
+        let kept = c
+            .state
+            .db
+            .read(move |db| Ok::<_, anyhow::Error>(db.query_row(&sql, [id], |r| r.get::<_, String>(0))?))
+            .await
+            .unwrap();
+        assert_eq!(kept, raw, "{path}: never rewritten");
+    }
+}
+
 /// #71 review: an edge whose `intent_json` is a JSON array gives no view (`409`), not a view of its
 /// managed fields alone; it keeps its last settings through a restart; a save of a whole intent
 /// repairs it.

@@ -3267,8 +3267,8 @@ async fn settle_bare_ips(fc: &FeedCtx<'_>, file: &StagedFile) -> Result<()> {
             let next = feed_live::resolve_feed_definition(&next).map_err(crate::error::CoreError::Invalid)?;
             config::write_feed(tx, &next)?;
             let diff = crate::config::journal::diff(
-                Some(&feed_live::feed_body(&before)),
-                Some(&feed_live::feed_body(&next)),
+                Some(&feed_live::feed_body(&before)?),
+                Some(&feed_live::feed_body(&next)?),
             );
             crate::config::journal::record(tx, clock.now(), None, "system", EntityKind::Feed, &id, &diff)?;
             Ok(())

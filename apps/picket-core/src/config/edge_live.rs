@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use super::layers::{self, Resolved};
 use super::live::{Layer, View};
 use super::model::EdgeDef;
+use crate::error::CoreResult;
 
 /// The edge's own top-level fields.
 pub const MANAGED: &[&str] = &["id", "name", "key", "created_at", "unifi"];
@@ -93,6 +94,17 @@ pub fn stored_of(e: &EdgeDef) -> Value {
         return s.clone();
     }
     split(&serde_json::to_value(e).unwrap_or_else(|_| json!({}))).1
+}
+
+/// `e`'s intent, as a body carries it, with `networks` as its UniFi network policies.
+pub fn with_networks(e: &EdgeDef, networks: &[picket_api::unifi_nat::NetworkPolicy]) -> CoreResult<Value> {
+    super::unreadable::check(e.stored.as_ref(), "edge")?;
+    let mut body = e.stored.clone().unwrap_or_else(|| json!({}));
+    if let (Some(b), Value::Object(managed)) = (body.as_object_mut(), managed_of(e)) {
+        b.extend(managed);
+    }
+    layers::put(&mut body, "unifi.networks", Some(json!(networks)));
+    Ok(body)
 }
 
 /// The edge resolved from its intent with this release's defaults.
