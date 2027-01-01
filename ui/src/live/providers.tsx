@@ -1046,9 +1046,8 @@ export function LiveProvidersPage({
       });
 
   const awaitingStatuses = reviewBlocked && statusesQuery.isPending;
-  const emptyMessage = reviewBlocked
-    ? "Provider statuses could not be loaded. Retry above to filter by review state."
-    : "No feed providers configured.";
+  let emptyMessage = providers.length > 0 ? "No matching feed providers." : "No feed providers configured.";
+  if (reviewBlocked) emptyMessage = "Provider statuses could not be loaded. Retry above to filter by review state.";
 
   const list = sortedList(
     visible,

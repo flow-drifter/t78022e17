@@ -153,6 +153,15 @@ export function PageReadGap({ error, children }: Readonly<{ error: unknown; chil
   );
 }
 
+/** Says why a list shows IDs: the records whose names stand in its rows can't be read. */
+export function NamesReadNote({
+  query,
+  noun,
+}: Readonly<{ query: Parameters<typeof PageReadNote>[0]["query"] & { data: unknown }; noun: string }>) {
+  if (query.data !== undefined) return null;
+  return <PageReadNote query={query} title={`Could not load ${noun} names`} prefix="The IDs are shown instead: " />;
+}
+
 /** A list page's notice while one of its reads fails. */
 export function PageReadNote({
   query,
