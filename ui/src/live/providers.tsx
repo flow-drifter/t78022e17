@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { nextOrder, readOrder } from "@/api/order";
+import { useOpenAlerts } from "@/api/queries/alerts";
 import { useReferences, useSecrets } from "@/api/queries/core";
 import {
   invalidateConfig,
@@ -103,6 +104,7 @@ import {
   type ProviderCopy,
 } from "./duplicate";
 import { FIELD_HELP } from "./field-help";
+import { FailedCheckNote, failedCheckAlert, lastFailure } from "./failed-check";
 import { Field } from "./field";
 import {
   composeProviderSettingsSave,
@@ -1392,6 +1394,7 @@ function ProviderOverviewTab({
   onOpenReview: () => void;
 }>) {
   const checksQuery = useProviderChecks(provider.id);
+  const openAlerts = useOpenAlerts().data;
   const feedsQuery = useEntities("feeds");
 
   const { statusQuery } = check;
@@ -1481,6 +1484,16 @@ function ProviderOverviewTab({
         </Note>
       )}
 
+      {badge.label === "Failing" && status && (
+        <FailedCheckNote
+          failed={status.last_check}
+          error={lastFailure(checks[0], status.last_check)}
+          lastOk={status.last_ok}
+          kept={status.feeds.length > 0 ? "Its feeds keep the records they have." : undefined}
+          alert={failedCheckAlert(openAlerts, provider.id)}
+          go={go}
+        />
+      )}
       <PartialListingNotice status={status} />
       <BackupSourceNotice backup={status?.backup} />
 

@@ -102,6 +102,7 @@ import {
 import { applicableModesForFeed, type FeedModeKey, FeedSettingsTab, MODE_LABELS } from "./feed-settings";
 import { FeedUsesSummary } from "./feed-uses";
 import { FIELD_HELP } from "./field-help";
+import { FailedCheckNote, failedCheckAlert } from "./failed-check";
 import { Field } from "./field";
 import { asRecord, decisionTone } from "./helpers";
 import { ListFilters } from "./filter-menu";
@@ -1124,6 +1125,8 @@ function manualSavedFileValue(status: FeedStatus | undefined) {
   );
 }
 
+const activeTotal = (status: FeedStatus) => sum(status.totals) + status.original_signatures;
+
 function activeEntriesLabel(status: FeedStatus | undefined): string {
   if (!status) return "—";
   const total = fmt(sum(status.totals));
@@ -1138,7 +1141,6 @@ function feedSourceRows(feed: FeedDef, status: FeedStatus | undefined): FactRow[
   return [
         ...(feed.file ? [{ label: "Provider file", value: escapeControl(feed.file) }] : []),
         { label: "Last check", value: status?.last_check ? relativeTime(status.last_check) : "—" },
-        ...(status?.last_error ? [{ label: "Last error", value: escapeControl(status.last_error) }] : []),
         { label: "Last download", value: status?.last_download ? timestamp(status.last_download) : "—" },
         { label: "Next check", value: status?.next_check ? timestamp(status.next_check) : "—" },
       ];
@@ -1431,6 +1433,17 @@ function FeedOverviewTab({
       )}
 
       {actionError && <Note severity="warning">{actionError}</Note>}
+
+      {state === "failing" && status && (
+        <FailedCheckNote
+          failed={status.last_check}
+          error={status.last_error}
+          lastOk={status.last_ok}
+          kept={activeTotal(status) > 0 ? "The feed keeps the records it has." : "The feed has no records yet."}
+          alert={failedCheckAlert(openAlertsQuery.data, feed.provider, feed.id)}
+          go={go}
+        />
+      )}
 
       {isManual && status?.manual_retry_at && (
         <Note severity="warning" title="Manual save retry scheduled">
