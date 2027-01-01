@@ -67,7 +67,6 @@ import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";
 import { Loading, LoadingCards, loadingPanels } from "./loading";
 import { isLookupProviderSync } from "./dns-groups";
-import { lookupDnsRuleIds } from "./finder-index";
 import {
   asRecord,
   asString,
@@ -1510,11 +1509,9 @@ export function LiveLookupsPage({
 
 function loadingModuleCards(provider: LookupProviderDef): [string, number][] {
   if (!hasOwnLookupForm(provider.module)) return [["Plugin settings", 3]];
-  return [
-    provider.module === "http_json" ? ["HTTP JSON request", 6] : ["DNS lookup configuration", 3],
-    // A rule has eight fields.
-    ["Verdict rules", 8 * Math.max(1, lookupDnsRuleIds(provider).length)],
-  ];
+  if (provider.module === "http_json") return [["HTTP JSON request", 6]];
+  // The rules are folded.
+  return [["DNS lookup configuration", 3], ["Verdict rules", 0]];
 }
 
 /** The provider's name, module and state, and what it waits for. */
@@ -1830,8 +1827,9 @@ export function LiveLookupInspector({
           cards={[
             ["Lookup provider settings", 2],
             ...loadingModuleCards(provider),
-            ["Timeouts & failure handling", 5],
-            ["Verdict cache lifetimes", 4],
+            // These two are folded.
+            ["Timeouts & failure handling", 0],
+            ["Verdict cache lifetimes", 0],
             ["Scope", 3],
           ]}
         >

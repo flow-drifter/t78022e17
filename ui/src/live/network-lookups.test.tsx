@@ -3445,3 +3445,102 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     expect(postBodies[1]?.id).not.toBe("legacy-dns");
   });
 });
+
+describe("the folded settings of a lookup provider", () => {
+  const group = (title: string) => screen.getByText(title, { selector: ".group-heading" }).closest("details")!;
+  const summary = (title: string) => group(title).querySelector("summary")!.textContent;
+  const apply = () => fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+  const rule = (id: string) => ({ id: id.repeat(32), verdict: "block", reason: "", when: { rcode: ["NXDOMAIN"] } });
+
+  function open(stored: Record<string, unknown>, routes: Route[] = []) {
+    const provider = { id: "fold", name: "Folded", ...stored };
+    const module = stored.module as "dns" | "http_json";
+    mockApi([
+      ...routes,
+      { method: "GET", path: "/lookup-providers", pure: true, body: { items: [{ ...provider, cache_generation: "g1" }], next_cursor: null } },
+      ...dnsLookupSupportRoutes("fold", { cacheGeneration: "g1", withGroup: true }),
+      { method: "GET", path: "/lookup-providers/fold/resolved", pure: true, body: defaultResolvedLookupView(module, provider) },
+    ]);
+    renderLive("/lookup-providers/fold/settings");
+  }
+
+  it("says how many rules there are and what is overridden, and keeps every setting", async () => {
+    open({
+      module: "dns",
+      preset: { id: "quad9", params: {} },
+      retries: false,
+      fail_mode: "closed",
+      cache: { block_ttl_s: 60 },
+      config: { servers: { group: "g-dns" }, rules: [rule("a"), rule("b")] },
+    });
+    expect(await screen.findByLabelText("Background timeout (ms)")).not.toBeVisible();
+    for (const title of ["Verdict rules", "Timeouts & failure handling", "Verdict cache lifetimes"]) expect(group(title)).not.toHaveAttribute("open");
+    expect(summary("Verdict rules")).toBe("Verdict rules2 rules · Overridden");
+    expect(summary("Timeouts & failure handling")).toBe("Timeouts & failure handling2 overridden");
+    expect(summary("Verdict cache lifetimes")).toBe("Verdict cache lifetimes1 overridden");
+
+    const inside = {
+      "Verdict rules": [screen.getByRole("combobox", { name: "Rule 2 verdict" }), screen.getByText("Add rule"), screen.getByText("Reset rules to preset")],
+      "Timeouts & failure handling": [
+        ...["Before-answer timeout (ms)", "Background timeout (ms)"].map((label) => screen.getByLabelText(label)),
+        screen.getByRole("combobox", { name: "Failure mode" }),
+        screen.getByRole("switch", { name: "Retry failed before-answer checks" }),
+      ],
+      "Verdict cache lifetimes": [/Block verdict/, /Clean verdict/, /Unknown verdict/, /Error cache/].map((label) => screen.getByLabelText(label, { selector: "input" })),
+    };
+    for (const [title, controls] of Object.entries(inside)) {
+      fireEvent.click(group(title).querySelector("summary")!);
+      for (const control of controls) expect(group(title)).toContainElement(control);
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Reset rules to preset" }));
+    expect(summary("Verdict rules")).not.toContain("Overridden");
+  });
+
+  it("opens only the groups with a wrong value, and they stay open while it is corrected", async () => {
+    open({ module: "dns", config: { servers: { group: "g-dns" }, rules: [rule("a")] } });
+    const timeout = await screen.findByLabelText("Background timeout (ms)");
+    // Without a preset, the rules are only the provider's own.
+    expect(summary("Verdict rules")).toBe("Verdict rules1 rule");
+    expect(screen.queryByText("Reset rules to preset")).not.toBeInTheDocument();
+    fireEvent.change(timeout, { target: { value: "0" } });
+    fireEvent.change(screen.getByLabelText("Error cache lifetime (seconds)"), { target: { value: "-1" } });
+    apply();
+    await waitFor(() => expect(timeout).toBeVisible());
+    expect(group("Verdict cache lifetimes")).toHaveAttribute("open");
+    expect(group("Verdict rules")).not.toHaveAttribute("open");
+    fireEvent.change(timeout, { target: { value: "50" } });
+    expect(timeout).toBeVisible();
+  });
+
+  it("opens for what Core refuses in a rule", async () => {
+    const message = 'rules[0]: when.cname_suffix[0]: not a name: "a..b"';
+    const issue = { severity: "error", entity: "lookup_provider", id: "fold", field: "config", code: "bad_config", message };
+    open({ module: "dns", config: { servers: { group: "g-dns" }, rules: [rule("a")] } }, [
+      { method: "PUT", path: "/lookup-providers/fold", refuses: true, body: () => reply(422, { error: { code: "invalid", message: "invalid", issues: [issue] } }) },
+    ]);
+    fireEvent.change(await screen.findByLabelText("Rule 1 CNAME suffix"), { target: { value: "a..b" } });
+    apply();
+    expect(await screen.findByText(message, { selector: ".field-error" })).toBeVisible();
+  });
+
+  it("stays open in the form of a new provider once a change takes the error away", async () => {
+    mockApi([{ method: "GET", path: "/lookup-providers", body: { items: [], next_cursor: null } }, ...dnsLookupSupportRoutes("none", { withGroup: true })]);
+    renderLive("/lookup-providers/new");
+    const timeout = await screen.findByLabelText("Background timeout (ms)");
+    expect(timeout).not.toBeVisible();
+    fireEvent.change(timeout, { target: { value: "0" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create provider" }));
+    await waitFor(() => expect(timeout).toBeVisible());
+    fireEvent.change(timeout, { target: { value: "50" } });
+    expect(screen.queryByText(/Background timeout \(ms\) must be/)).not.toBeInTheDocument();
+    expect(timeout).toBeVisible();
+  });
+
+  it("has the two groups but no rules for HTTP", async () => {
+    open({ module: "http_json", after_answer_timeout_ms: 500, config: { method: "GET", url: "https://api.example/{name}", headers: {} } });
+    expect(await screen.findByLabelText("Background timeout (ms)")).not.toBeVisible();
+    expect(summary("Timeouts & failure handling")).toBe("Timeouts & failure handling1 overridden");
+    expect(summary("Verdict cache lifetimes")).toBe("Verdict cache lifetimes");
+    expect(screen.queryByText("Verdict rules")).not.toBeInTheDocument();
+  });
+});

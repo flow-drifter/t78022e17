@@ -1,5 +1,5 @@
 import { useContext, useMemo, useState, type ReactNode } from "react";
-import { Plus, X } from "lucide-react";
+import { Database, ListChecks, Plus, Timer, X } from "lucide-react";
 import { useSecrets } from "@/api/queries/core";
 import type {
   BundleDef,
@@ -31,11 +31,12 @@ import {
   Note,
   Section,
   SettingInput,
+  SettingsGroup,
   Toggle,
   editMark,
   type Dependency,
 } from "../../console/primitives";
-import type { LinkProps } from "../../console/routes";
+import { countLabel, type LinkProps } from "../../console/routes";
 import { Schedule } from "../../console/schedule";
 import {
   PLAIN_DNS_LOOKUP_WARNING,
@@ -1311,29 +1312,33 @@ function DnsRulesEditor({
     fieldErrors["config.rules"] ??
     (fieldErrors.config && /\b(?:rules|ede)\b/i.test(fieldErrors.config) ? fieldErrors.config : undefined);
 
+  // Without a preset, the rules are only the provider's own.
+  const resettable = overridden && canReset;
+
   function updateRules(next: DnsRuleDraft[]) {
     clearError?.();
     onChange(next);
   }
 
   return (
-    <Section
+    <SettingsGroup
       title="Verdict rules"
-      action={
-        overridden && canReset ? (
-          <button
-            type="button"
-            className="text-link"
-            onClick={() => {
-              clearError?.();
-              onReset();
-            }}
-          >
-            Reset rules to preset
-          </button>
-        ) : undefined
-      }
+      icon={ListChecks}
+      summary={countLabel(rules.length, "rule") + (resettable ? " · Overridden" : "")}
+      open={rulesError ? true : undefined}
     >
+      {resettable && (
+        <button
+          type="button"
+          className="text-link"
+          onClick={() => {
+            clearError?.();
+            onReset();
+          }}
+        >
+          Reset rules to preset
+        </button>
+      )}
       <p>Checked in order; first rule whose conditions all match wins. DNS rules carry readable match reasons without manual scores.</p>
       <div ref={listRef} tabIndex={-1}>
         {rules.map((rule, i) => (
@@ -1375,7 +1380,7 @@ function DnsRulesEditor({
           <Plus size={14} /> Add rule
         </button>
       )}
-    </Section>
+    </SettingsGroup>
   );
 }
 
@@ -2269,10 +2274,23 @@ function LookupPolicySections({
   // A plugin is asked after the answer only.
   const beforeAnswer = hasOwnLookupForm(draft.module);
   const resetFor = (path: readonly string[]) => (hasNested(draft.stored, path) ? () => onResetStored(path) : undefined);
+  /** What a folded group says of the values set here in place of the inherited ones. */
+  const overriddenIn = (paths: readonly (readonly string[])[]) => {
+    const count = paths.filter((path) => hasNested(draft.stored, path)).length;
+    return count > 0 ? `${count} overridden` : undefined;
+  };
 
   return (
     <>
-      <Section title="Timeouts & failure handling">
+      <SettingsGroup
+        title="Timeouts & failure handling"
+        icon={Timer}
+        summary={overriddenIn([
+          ["after_answer_timeout_ms"],
+          ...(beforeAnswer ? [["before_answer_timeout_ms"], ["fail_mode"], ["retries"]] : []),
+        ])}
+        open={beforeError || afterError || timeoutsError ? true : undefined}
+      >
         {beforeAnswer && (
           <>
             <Note title="Before-answer budget">
@@ -2355,9 +2373,14 @@ function LookupPolicySections({
             </p>
           </>
         )}
-      </Section>
+      </SettingsGroup>
 
-      <Section title="Verdict cache lifetimes">
+      <SettingsGroup
+        title="Verdict cache lifetimes"
+        icon={Database}
+        summary={overriddenIn(CACHE_TTL_FIELDS.map(({ key }) => ["cache", key]))}
+        open={cacheSectionError || CACHE_TTL_FIELDS.some(({ key }) => fieldErrors[`cache.${key}`]) ? true : undefined}
+      >
         <p className="hint">
           Valid range: 0–2,592,000 seconds (up to 30 days). Enter 0 to disable caching for a verdict; use Reset to
           restore the inherited default.
@@ -2387,7 +2410,7 @@ function LookupPolicySections({
           );
         })}
         <FieldError message={cacheSectionError} />
-      </Section>
+      </SettingsGroup>
 
       <Section title="Scope">
         {defaultsLoading && (
