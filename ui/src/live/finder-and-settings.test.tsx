@@ -656,12 +656,10 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
 
     fireEvent.click(within(popup).getByRole("button", { name: "Back to search" }));
     expect((searchInput as HTMLInputElement).value).toBe("change limit");
-    for (const [query, name] of [["unreadable lines", /Unreadable lines/i], ["browser rules", /^Browser rules/i]] as const) {
-      fireEvent.change(searchInput, { target: { value: query } });
-      fireEvent.click(await within(popup).findByRole("button", { name }));
-      expect(within(popup).queryByText("Manual list")).not.toBeInTheDocument();
-      fireEvent.click(within(popup).getByRole("button", { name: "Back to search" }));
-    }
+    fireEvent.change(searchInput, { target: { value: "browser rules" } });
+    fireEvent.click(await within(popup).findByRole("button", { name: /^Browser rules/i }));
+    expect(within(popup).queryByText("Manual list")).not.toBeInTheDocument();
+    fireEvent.click(within(popup).getByRole("button", { name: "Back to search" }));
     fireEvent.change(searchInput, { target: { value: "change limit" } });
 
     fireEvent.click(await within(popup).findByRole("button", { name: /Change limit \(%\)/i }));

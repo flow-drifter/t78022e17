@@ -259,14 +259,8 @@ const FEED_COMMON_SETTINGS: readonly ResourceSettingSpec[] = [
 ];
 
 const FEED_DOWNLOAD_SETTINGS: readonly ResourceSettingSpec[] = [
-  { page: "feeds", field: "Unreadable lines (%)", aliases: "update thresholds gates parse errors" },
   { page: "feeds", field: "Change limit (%)", aliases: "update thresholds gates change ratio" },
-  { page: "feeds", field: "Changes always allowed", aliases: "update thresholds gates change allowance" },
   { page: "feeds", field: "Confirmation delay", aliases: "update thresholds gates confirm after" },
-  { page: "feeds", field: "Large drop (%)", aliases: "update thresholds gates drop ratio" },
-  { page: "feeds", field: "Large drop applies from", aliases: "update thresholds gates drop min entries" },
-  { page: "feeds", field: "Fewest entries", aliases: "update thresholds gates min entries" },
-  { page: "feeds", field: "Most entries", aliases: "update thresholds gates max entries" },
 ];
 
 const FEED_MODE_SETTINGS: readonly ResourceSettingSpec[] = [
