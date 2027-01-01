@@ -42,6 +42,9 @@ test("the full sample has every kind, and more than a page", async () => {
   const alerts = await listOf(core);
   const kinds = new Set(alerts.map((a) => a.kind));
   expect(catalogue.map((k) => k.kind).filter((k) => !kinds.has(k))).toEqual([]);
+  const open = new Set(alerts.filter((a) => a.state === "open").map((a) => a.kind));
+  // A repair is over when its alert is raised.
+  expect([...kinds].filter((k) => !open.has(k))).toEqual(["dns_redirect_repaired"]);
   const { body: first } = await core.get<Alerts>("/alerts");
   const { body: second } = await core.get<Alerts>(`/alerts?cursor=${first.next_cursor}`);
   expect([...first.items, ...second.items].map((a) => a.id)).toEqual(alerts.slice(0, 200).map((a) => a.id));

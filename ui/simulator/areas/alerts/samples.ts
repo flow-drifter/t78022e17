@@ -210,7 +210,9 @@ function many(core: Core, known: ReadonlySet<string>): Past[] {
   const kinds = Object.keys(alertExamples(subjects, startedAt)).filter((kind) => !known.has(kind));
   const clients = world.devices.filter((d) => d.edge === EDGE_HOME && d.active && d.name.startsWith("Workstation")).slice(1, 101);
   const manual = config.feeds.list().filter((f) => !f.provider && !f.picket && !f.system).slice(0, 60);
-  const bundles = config.bundles.list().filter((b) => !b.system && (b.purpose ?? "block") === "block").slice(0, 60);
+  // A build that fails now has its alert already, and Core keeps one for each key.
+  const fails = (id = "") => core.areas.lists.state.builds.get(id)?.failed;
+  const bundles = config.bundles.list().filter((b) => !b.system && (b.purpose ?? "block") === "block" && !fails(b.id)).slice(0, 60);
   return [
     ...kinds.flatMap((kind, i) => {
       const at = startedAt - (i + 1) * 8 * MINUTE;

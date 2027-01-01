@@ -84,12 +84,13 @@ function ofCertificates(core: Core): Standing[] {
     if (left > 30 * DAY) return [];
     const fingerprint = "SHA256:" + hash(`certificate:${c.subject}:${c.not_before}`);
     const [verb, severity] = left > 0 ? ["expires", "warning"] as const : ["expired", "critical"] as const;
+    const kind = `trust_store_certificate_${left > 0 ? "expiring" : "expired"}`;
     return [{
-      kind: `trust_store_certificate_${left > 0 ? "expiring" : "expired"}`, severity, title: `Trust store ${name}: certificate ${c.subject} ${verb} on ${c.not_after.slice(0, 10)}`,
-      dedupe_key: `trust_store_certificate:${id}:${fingerprint}`, since: core.startedAt - 9 * DAY,
+      kind, severity, title: `Trust store ${name}: certificate ${c.subject} ${verb} on ${c.not_after.slice(0, 10)}`,
+      dedupe_key: `${kind}:${id}:${fingerprint}`, since: core.startedAt - 9 * DAY,
       details: {
         trust_store: id, trust_store_name: name, subject: c.subject, issuer: c.issuer, not_after: c.not_after, fingerprint,
-        used_by: referencesOf(core, "trust_store", id).used_by.map(({ kind, id: user, name: title }) => ({ kind, id: user, name: title })),
+        used_by: referencesOf(core, "trust_store", id).used_by.map(({ kind: of, id: user, name: title }) => ({ kind: of, id: user, name: title })),
       },
     }];
   }));
