@@ -226,7 +226,9 @@ describe("provider background checks, unread/incomplete status, SQS details, and
       const panel = inspectorPanel();
       expect(within(panel).getByText("Failing")).toBeInTheDocument();
       expect(within(panel).getByText("Archive expands too far")).toBeInTheDocument();
-      expect(within(panel).getByText(/expanded size exceeds 64 MiB limit/)).toBeInTheDocument();
+      // In the note and in the history of checks.
+      expect(within(panel).getAllByText(/expanded size exceeds 64 MiB limit/)).toHaveLength(2);
+      expect(within(panel).getByText(/^A check last worked /)).toBeInTheDocument();
     });
   });
 

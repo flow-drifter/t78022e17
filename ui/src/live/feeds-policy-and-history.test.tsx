@@ -590,18 +590,20 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
       {
         method: "GET",
         path: "/feeds/big/status",
-        body: baseFeedStatus({ feed: "big", name: "Big", file: "big.txt", failures: 1, last_error: error }),
+        body: baseFeedStatus({ feed: "big", name: "Big", file: "big.txt", failures: 1, last_error: error, last_check: "2026-12-19T15:00:00Z", last_ok: "2026-12-19T14:00:00Z" }),
       },
       { method: "GET", path: "/feeds/big/resolved", pure: true, body: () => makeResolvedView(feed, feed) },
       { method: "GET", path: "/feeds/big/summaries", body: [] },
       { method: "GET", path: "/feeds/big/entries", body: { items: [], next_cursor: null } },
       { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
       { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/alerts", body: { items: [{ id: 31, kind: "feed_down", feed: "big", feed_provider: "gh-lists", area: "health", type: "operational", severity: "warning", state: "open", title: "Failing", details: {} }], next_cursor: null } },
     ]);
 
     renderLive("/feeds/big");
-    expect(await screen.findByText("Last error")).toBeInTheDocument();
-    expect(screen.getByText(error)).toBeInTheDocument();
+    expect(await screen.findByText(error)).toBeInTheDocument();
+    expect(screen.getByText(/The feed keeps the records it has\./)).toHaveTextContent(/A check last worked/);
+    expect(await screen.findByRole("link", { name: "View alert" })).toHaveAttribute("href", "/alerts/31");
   });
 
   const manualEffective = (s: FeedDef): FeedDef => ({
