@@ -187,9 +187,7 @@ function checkBundle(core: Core, next: BundleDef, before: BundleDef | undefined)
     if (!feed) throw invalid("bundle", id, `feeds[${i}]`, `feed "${m.feed}" doesn't exist`, "unknown_feed");
     if (feed.format === "misp-warninglist" && next.purpose !== "reference") throw invalid("bundle", id, `feeds[${i}]`, `"${feed.name}" is a MISP warninglist, which only a reference bundle takes`, "reference_only");
   }
-  const own = { ...next };
-  delete own.revision;
-  return { ...keepPicket(own, before), trial_profile: before?.trial_profile ?? null };
+  return { ...keepPicket(next, before), trial_profile: before?.trial_profile ?? null };
 }
 
 const content = (b: BundleDef) => JSON.stringify({ ...b, name: "", description: "" });
@@ -207,7 +205,6 @@ const entity = entityRoutes("bundles", {
     stateOf(core).builds.delete(gone.id ?? "");
     return undefined;
   },
-  shown: (core, b) => ({ ...b, revision: core.config.bundles.revision(b.id ?? "") }),
 });
 
 /** The broad blocks that members make effective which the bundle doesn't have yet. */

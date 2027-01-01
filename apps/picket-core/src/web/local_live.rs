@@ -29,7 +29,7 @@ async fn profile_resolved(
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such profile"))?;
     let revision = profile_live::revision(p);
-    let mut v = saved(EntityKind::Profile, p.stored.as_ref(), Some(revision), || {
+    let mut v = saved(EntityKind::Profile, p.stored.as_ref(), revision, || {
         profile_live::view(&profile_live::managed_of(p), &profile_live::stored_of(p))
     })?;
     // An intent this release can't resolve leaves the last definition running: `effective`
@@ -47,7 +47,7 @@ async fn edge_resolved(State(s): State<SharedState>, ApiPath(id): ApiPath<String
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such edge"))?;
     let revision = edge_live::revision(e);
-    let mut v = saved(EntityKind::Edge, e.stored.as_ref(), Some(revision), || {
+    let mut v = saved(EntityKind::Edge, e.stored.as_ref(), revision, || {
         edge_live::view(&edge_live::managed_of(e), &edge_live::stored_of(e))
     })?;
     if edge_live::running_definition(e).is_err() {

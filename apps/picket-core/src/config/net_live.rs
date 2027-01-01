@@ -298,6 +298,17 @@ pub fn stored_of_group(g: &UpstreamGroupDef) -> Value {
     v
 }
 
+/// The revision of an upstream's stored intent and definition, as one read gives them: what a save
+/// conditional on that read compares (`SaveOpts::base_revision`, `View.revision`).
+pub fn revision_of_upstream(u: &UpstreamDef) -> [u8; 16] {
+    layers::revision(&stored_of_upstream(u), &layers::body(u))
+}
+
+/// The same of a group ([`revision_of_upstream`]).
+pub fn revision_of_group(g: &UpstreamGroupDef) -> [u8; 16] {
+    layers::revision(&stored_of_group(g), &layers::body(g))
+}
+
 /// The upstream resolved from its intent with this release's defaults and presets; an error when
 /// its preset doesn't build.
 pub fn resolve_upstream_definition(u: &UpstreamDef) -> Result<UpstreamDef, String> {

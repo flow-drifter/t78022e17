@@ -100,7 +100,7 @@ export async function createEntity<K extends EntityKind>(kind: K, body: EntityTy
 
 export interface SaveFlags {
   clear_cached_verdicts?: boolean;
-  /** Profiles, edges, feeds, feed providers, lookup providers and bundles: the revision (`View.revision` or `BundleDef.revision`) the body was composed from. Core refuses the save (`409 intent_changed`) once the entity changed since. */
+  /** The revision the body was composed from: the resolved view's, or the entity's own for a kind without one. Core refuses the save (`409 intent_changed`) once the entity changed since. */
   base_revision?: string;
   /** Bundles: refuse the save (`409 broad_blocks_review`) when it would make broad blocks effective. */
   review_broad?: boolean;
@@ -111,16 +111,11 @@ export async function updateEntity<K extends EntityKind>(
   id: string,
   body: EntityTypes[K],
   flags: SaveFlags = {},
-  /** Throws when the entity is no longer what the body was edited from. Asked before every send: an operator can take long over a review. */
-  check?: () => Promise<void>,
 ): Promise<Outcome> {
-  return noteOutcome(kind, () => withSubdomainsReview(async (accept) => {
-    await check?.();
-    return request<Outcome>("PUT", `/${kind}/${encodeURIComponent(id)}`, {
-      body,
-      query: { ...flags, ...accept },
-    });
-  }));
+  return noteOutcome(kind, () => withSubdomainsReview((accept) => request<Outcome>("PUT", `/${kind}/${encodeURIComponent(id)}`, {
+    body,
+    query: { ...flags, ...accept },
+  })));
 }
 
 export async function deleteEntity(kind: EntityKind, id: string): Promise<Outcome> {

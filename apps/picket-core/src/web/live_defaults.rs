@@ -11,12 +11,12 @@ use crate::config::{EntityKind, layers, unreadable};
 pub(crate) fn saved(
     kind: EntityKind,
     stored: Option<&Value>,
-    revision: Option<[u8; 16]>,
+    revision: [u8; 16],
     view: impl FnOnce() -> View,
 ) -> ApiResult<View> {
     unreadable::check(stored, &kind.as_str().replace('_', " "))?;
     Ok(View {
-        revision: revision.map(layers::revision_hex),
+        revision: Some(layers::revision_hex(revision)),
         ..view()
     })
 }

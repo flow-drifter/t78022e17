@@ -914,187 +914,128 @@ async fn a_save_composed_from_a_read_is_refused_once_the_entity_changed() {
     assert_eq!(e["name"], "e1");
 }
 
-/// Conditional saves (`base_revision`) for feeds and feed providers: resolved views expose a
-/// 32-hex revision that changes when stored intent or definition changes (including pinning a
-/// default value), stale `base_revision` returns `409 intent_changed` without mutating state,
-/// malformed `base_revision` returns `400`, and current `base_revision` succeeds.
-#[tokio::test(flavor = "multi_thread")]
-async fn feed_and_provider_conditional_saves_reject_stale_base_revision() {
+/// The same for every other kind that `PUT /{kind}/{id}` saves. What changes here is a default that is now
+/// set, for a kind with live defaults: its definition stays the same, its revision doesn't.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_kinds_save_is_refused_once_the_entity_changed() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    quad9_group(&c, "preset-group", "dot").await;
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut ca = rcgen::CertificateParams::new(vec!["ca.example".to_string()]).unwrap();
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca = ca.self_signed(&key).unwrap().pem();
+    let kinds = [
+        (
+            "upstreams",
+            json!({"id": "up", "name": "Up", "protocol": "dot", "ip": "192.0.2.53", "port": 853, "tls_host": "dns.example", "operator": "own"}),
+            json!({"path": null}),
+        ),
+        (
+            "upstream-groups",
+            json!({"id": "up-group", "name": "Group", "upstreams": ["up"]}),
+            json!({"proxy": null}),
+        ),
+        (
+            "upstream-groups",
+            json!({"id": "preset-group", "name": "Quad9", "preset": {"id": "quad9", "params": {"transport": "dot"}}}),
+            json!({"proxy": null}),
+        ),
+        (
+            "feed-providers",
+            json!({"id": "lists", "name": "Lists", "module": "http", "config": {"url": "https://lists.example/a.txt"}}),
+            json!({"config": {"url": "https://lists.example/a.txt", "archive": "auto"}}),
+        ),
+        (
+            "feeds",
+            json!({"id": "own", "name": "Own", "format": "plain"}),
+            json!({"format_options": {"strict_hostnames": false}}),
+        ),
+        (
+            "bundles",
+            json!({"id": "set", "name": "Set", "purpose": "block", "feeds": []}),
+            json!({"description": "Theirs"}),
+        ),
+        (
+            "forward-zones",
+            json!({"id": "zone", "zone": "corp.example", "group": "up-group"}),
+            json!({"fallback": "default"}),
+        ),
+        (
+            "proxies",
+            json!({"id": "relay", "name": "Relay", "protocol": "socks5", "address": "192.0.2.10:1080"}),
+            json!({"address": "192.0.2.11:1080"}),
+        ),
+        (
+            "trust-stores",
+            json!({"id": "roots", "name": "Roots", "pem": ca}),
+            json!({"name": "Theirs"}),
+        ),
+        (
+            "sqs-queues",
+            json!({"id": "queue", "name": "Queue", "queue_url": "https://sqs.eu-west-1.amazonaws.com/123456789012/lists",
+                "access_key_id": "${secret:aws_id}", "secret_access_key": "${secret:aws_key}"}),
+            json!({"name": "Theirs"}),
+        ),
+    ];
+    for name in ["aws_id", "aws_key"] {
+        ok(
+            &c,
+            Method::PUT,
+            &format!("/secrets/{name}"),
+            json!({"value": "x"}),
+        )
+        .await;
+    }
+    for (kind, body, theirs) in kinds {
+        let at = format!("/{kind}/{}", body["id"].as_str().unwrap());
+        if body["id"] != "preset-group" {
+            ok(&c, Method::POST, &format!("/{kind}"), body.clone()).await;
+        }
+        // What a form starts from: what the entity stores, with its revision.
+        let live = get(&c, &format!("{at}/resolved")).await.0 == StatusCode::OK;
+        let read = async || {
+            let path = if live {
+                format!("{at}/resolved")
+            } else {
+                at.clone()
+            };
+            let mut v = ok(&c, Method::GET, &path, Value::Null).await;
+            let revision = v["revision"].as_str().expect(kind).to_owned();
+            (if live { v["stored"].take() } else { v }, revision)
+        };
+        let (mine, first) = read().await;
+        assert_eq!(read().await.1, first, "{kind}: a read changes nothing");
+        let definition = get(&c, &at).await.1;
+        let mut changed = mine.clone();
+        for (k, v) in theirs.as_object().unwrap() {
+            changed[k] = v.clone();
+        }
+        ok(&c, Method::PUT, &format!("{at}?base_revision={first}"), changed).await;
+        let (now, second) = read().await;
+        assert_ne!(second, first, "{kind}");
+        if live {
+            assert_eq!(get(&c, &at).await.1, definition, "{kind}: a default set here");
+        }
 
-    // 1. Feed conditional save.
-    ok(
-        &c,
-        Method::POST,
-        "/feeds",
-        json!({
-            "id": "manual-rev",
-            "name": "Manual Rev",
-            "format": "plain",
-            "category": "mixed",
-            "enabled": true
-        }),
-    )
-    .await;
-    let feed_read = ok(&c, Method::GET, "/feeds/manual-rev/resolved", Value::Null).await;
-    let feed_rev = feed_read["revision"].as_str().unwrap().to_string();
-    assert_eq!(feed_rev.len(), 32);
-
-    // Another writer pins `strict_hostnames: false` (equal to the default): revision must move.
-    ok(
-        &c,
-        Method::PUT,
-        "/feeds/manual-rev",
-        json!({
-            "id": "manual-rev",
-            "name": "Manual Rev",
-            "format": "plain",
-            "category": "mixed",
-            "enabled": true,
-            "format_options": {"strict_hostnames": false}
-        }),
-    )
-    .await;
-    let (st, v) = send(
-        &c,
-        Method::PUT,
-        &format!("/feeds/manual-rev?base_revision={feed_rev}"),
-        json!({
-            "id": "manual-rev",
-            "name": "Stale Feed",
-            "format": "plain",
-            "category": "mixed",
-            "enabled": true
-        }),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CONFLICT, "{v}");
-    assert_eq!(v["error"]["code"], "intent_changed");
-    let (_, feed_after) = get(&c, "/feeds/manual-rev").await;
-    assert_eq!(
-        feed_after["name"], "Manual Rev",
-        "stale write must change nothing"
-    );
-
-    let (st, _) = send(
-        &c,
-        Method::PUT,
-        "/feeds/manual-rev?base_revision=not-a-rev",
-        json!({
-            "id": "manual-rev",
-            "name": "Manual Rev",
-            "format": "plain",
-            "category": "mixed",
-            "enabled": true
-        }),
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-
-    let feed_now = ok(&c, Method::GET, "/feeds/manual-rev/resolved", Value::Null).await;
-    let feed_rev2 = feed_now["revision"].as_str().unwrap().to_string();
-    assert_ne!(feed_rev2, feed_rev);
-    ok(
-        &c,
-        Method::PUT,
-        &format!("/feeds/manual-rev?base_revision={feed_rev2}"),
-        json!({
-            "id": "manual-rev",
-            "name": "Fresh Feed",
-            "format": "plain",
-            "category": "mixed",
-            "enabled": true,
-            "format_options": {"strict_hostnames": false}
-        }),
-    )
-    .await;
-    let (_, feed_final) = get(&c, "/feeds/manual-rev").await;
-    assert_eq!(feed_final["name"], "Fresh Feed");
-
-    // 2. Feed provider conditional save.
-    ok(
-        &c,
-        Method::POST,
-        "/feed-providers",
-        json!({
-            "id": "http-rev",
-            "name": "HTTP Rev",
-            "module": "http",
-            "enabled": true,
-            "config": {"url": "https://lists.example/a.txt"}
-        }),
-    )
-    .await;
-    let prov_read = ok(&c, Method::GET, "/feed-providers/http-rev/resolved", Value::Null).await;
-    let prov_rev = prov_read["revision"].as_str().unwrap().to_string();
-    assert_eq!(prov_rev.len(), 32);
-
-    // Another writer changes the URL.
-    ok(
-        &c,
-        Method::PUT,
-        "/feed-providers/http-rev",
-        json!({
-            "id": "http-rev",
-            "name": "HTTP Rev",
-            "module": "http",
-            "enabled": true,
-            "config": {"url": "https://lists.example/b.txt"}
-        }),
-    )
-    .await;
-    let (st, v) = send(
-        &c,
-        Method::PUT,
-        &format!("/feed-providers/http-rev?base_revision={prov_rev}"),
-        json!({
-            "id": "http-rev",
-            "name": "Stale Provider",
-            "module": "http",
-            "enabled": true,
-            "config": {"url": "https://lists.example/c.txt"}
-        }),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CONFLICT, "{v}");
-    assert_eq!(v["error"]["code"], "intent_changed");
-    let (_, prov_after) = get(&c, "/feed-providers/http-rev").await;
-    assert_eq!(prov_after["config"]["url"], "https://lists.example/b.txt");
-    assert_eq!(prov_after["name"], "HTTP Rev");
-
-    let (st, _) = send(
-        &c,
-        Method::PUT,
-        "/feed-providers/http-rev?base_revision=bad",
-        json!({
-            "id": "http-rev",
-            "name": "HTTP Rev",
-            "module": "http",
-            "enabled": true,
-            "config": {"url": "https://lists.example/b.txt"}
-        }),
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-
-    let prov_now = ok(&c, Method::GET, "/feed-providers/http-rev/resolved", Value::Null).await;
-    let prov_rev2 = prov_now["revision"].as_str().unwrap().to_string();
-    assert_ne!(prov_rev2, prov_rev);
-    ok(
-        &c,
-        Method::PUT,
-        &format!("/feed-providers/http-rev?base_revision={prov_rev2}"),
-        json!({
-            "id": "http-rev",
-            "name": "Fresh Provider",
-            "module": "http",
-            "enabled": true,
-            "config": {"url": "https://lists.example/b.txt"}
-        }),
-    )
-    .await;
-    let (_, prov_final) = get(&c, "/feed-providers/http-rev").await;
-    assert_eq!(prov_final["name"], "Fresh Provider");
+        for (query, status) in [
+            (format!("base_revision={first}"), StatusCode::CONFLICT),
+            ("base_revision=nope".into(), StatusCode::BAD_REQUEST),
+            (format!("base={second}"), StatusCode::BAD_REQUEST),
+        ] {
+            let (st, v) = send(&c, Method::PUT, &format!("{at}?{query}"), mine.clone()).await;
+            assert_eq!(st, status, "{kind}: {v}");
+            if st == StatusCode::CONFLICT {
+                assert_eq!(v["error"]["code"], "intent_changed", "{kind}");
+            }
+        }
+        assert_eq!(
+            read().await,
+            (now.clone(), second.clone()),
+            "{kind}: nothing changed"
+        );
+        ok(&c, Method::PUT, &format!("{at}?base_revision={second}"), now).await;
+        assert_eq!(read().await.1, second, "{kind}: saved as it was");
+    }
 }
 
 /// The same for lookup providers. Core changes the cache generation by itself, so a flush is no change here.

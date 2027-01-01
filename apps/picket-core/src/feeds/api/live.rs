@@ -30,18 +30,13 @@ async fn provider_resolved(
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such feed provider"))?;
     let revision = feed_live::provider_revision(p);
-    let mut v = saved(
-        EntityKind::FeedProvider,
-        p.stored.as_ref(),
-        Some(revision),
-        || {
-            feed_live::provider_view(
-                &m.modules,
-                &feed_live::managed_of_provider(p),
-                &feed_live::stored_of_provider(p),
-            )
-        },
-    )?;
+    let mut v = saved(EntityKind::FeedProvider, p.stored.as_ref(), revision, || {
+        feed_live::provider_view(
+            &m.modules,
+            &feed_live::managed_of_provider(p),
+            &feed_live::stored_of_provider(p),
+        )
+    })?;
     // A preset that no longer builds, or an intent this release can't resolve, leaves core
     // running the last definition it resolved: that is what `effective` shows.
     // What core runs when it keeps the last definition (as a load decides it): that is what
@@ -91,7 +86,7 @@ async fn feed_resolved(State(s): State<SharedState>, ApiPath(id): ApiPath<String
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such feed"))?;
     let revision = feed_live::feed_revision(f);
-    let mut v = saved(EntityKind::Feed, f.stored.as_ref(), Some(revision), || {
+    let mut v = saved(EntityKind::Feed, f.stored.as_ref(), revision, || {
         feed_live::feed_view(&feed_live::managed_of_feed(f), &feed_live::stored_of_feed(f))
     })?;
     if feed_live::running_feed_definition(f).is_err() {

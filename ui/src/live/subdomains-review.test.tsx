@@ -28,12 +28,15 @@ function SignedIn() {
   return useLiveSession().signedIn ? <p>signed in</p> : null;
 }
 
-/** Core, which accepts a save that names `opens`: what it lets through by then. */
-async function core(opens = { now: review }) {
-  const answer = (c: Call) =>
-    c.query.get("accept_subdomains") === opens.now.accept
+/** Core, which accepts a save that names `opens`: what it lets through by then. It has the entity at `revision`. */
+async function core(opens: { now: typeof review; revision?: string } = { now: review }) {
+  const answer = (c: Call) => {
+    const base = c.query.get("base_revision");
+    if (base !== null && base !== opens.revision) return reply(409, { error: { code: "intent_changed", message: "changed" } });
+    return c.query.get("accept_subdomains") === opens.now.accept
       ? { revision: 2, warnings: [], effects: [] }
       : reply(409, { error: { code: "subdomains_review", message: "review", details: opens.now } });
+  };
   const api = mockApi([
     { method: "PUT", path: "/bundles/passes", body: answer },
     { method: "POST", path: "/bundles", body: answer },
@@ -72,22 +75,19 @@ describe("the review of the subdomains a save lets through", () => {
     await waitFor(() => expect(screen.queryByText("Let subdomains through?")).toBeNull());
   });
 
-  it("looks again, before it sends the accepted save, whether the entity changed meanwhile", async () => {
-    const sent = await core();
-    let changed = false;
-    const check = async () => {
-      if (changed) throw new Error("changed elsewhere");
-    };
+  it("sends the accepted save on the same read, which Core refuses if the entity changed meanwhile", async () => {
+    const state = { now: review, revision: "r1" };
+    const sent = await core(state);
     let saved: Promise<unknown> = Promise.resolve();
     act(() => {
-      saved = updateEntity("bundles", "passes", body, {}, check);
+      saved = updateEntity("bundles", "passes", body, { base_revision: "r1" });
       saved.catch(() => undefined);
     });
     const accept = await screen.findByRole("button", { name: "Accept and save" });
-    changed = true;
+    state.revision = "r2";
     fireEvent.click(accept);
-    await expect(saved).rejects.toThrow("changed elsewhere");
-    expect(sent()).toEqual([["PUT", null, body]]);
+    await expect(saved).rejects.toMatchObject({ code: "intent_changed" });
+    expect(sent()).toEqual([["PUT", null, body], ["PUT", "a1", body]]);
   });
 
   it("saves nothing when it is cancelled", async () => {

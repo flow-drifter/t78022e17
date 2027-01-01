@@ -215,7 +215,7 @@ pub struct View {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preset_problem: Option<String>,
     /// The revision of what this view was read from, its stored intent and its definition together. Null for a
-    /// draft, and for the kinds without one. A save sent with it (`base_revision`) is refused with
+    /// draft. A save sent with it (`base_revision`) is refused with
     /// `409 intent_changed` if the entity changed since, so nothing written in between is lost.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,

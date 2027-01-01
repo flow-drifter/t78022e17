@@ -1060,7 +1060,7 @@ function UpstreamSettingsForm({
       await saveUpstream.mutateAsync({
         id: upstreamId,
         body,
-        check:
+        compose:
           !overwrite && base !== null
             ? async () => {
                 const current = await unwrap(
@@ -1069,6 +1069,7 @@ function UpstreamSettingsForm({
                 if (!sameJson(comparableUpstreamStored(current.stored), base.stored)) {
                   throw new StaleEntity(current);
                 }
+                return { body, revision: current.revision };
               }
             : undefined,
         over: overwrite ? (current) => overIntent(base?.body, body, current, UPSTREAM_LAYERS) : undefined,
@@ -2481,7 +2482,7 @@ function GroupSettingsForm({
       await saveGroup.mutateAsync({
         id: groupId,
         body,
-        check:
+        compose:
           !overwrite && base !== null
             ? async () => {
                 const current = await unwrap(
@@ -2490,6 +2491,7 @@ function GroupSettingsForm({
                 if (!sameJson(comparableGroupStored(current.stored), base.stored)) {
                   throw new StaleEntity(current);
                 }
+                return { body, revision: current.revision };
               }
             : undefined,
         over: overwrite ? (current) => overIntent(base?.body, body, current, UPSTREAM_GROUP_LAYERS) : undefined,

@@ -1350,10 +1350,7 @@ export type BundleDef = {
     picket_off?: Array<string>;
     purpose?: BundlePurpose;
     /**
-     * Content revision of this bundle definition (32 lowercase hex digits): pass as
-     * `base_revision` to `PUT bundles/{id}` or as `bundle_revision` to trial end operations so a
-     * write is refused (`409`) if the bundle changed since it was read (read-only; ignored on
-     * save).
+     * Revision of this definition (32 lowercase hex digits): pass it as `base_revision` to a `PUT`, or a bundle's as `bundle_revision` to the end of a trial, so that the write is refused (`409`) if anything changed since this read (read-only; ignored on save).
      */
     revision?: string | null;
     /**
@@ -4985,6 +4982,10 @@ export type ForwardZoneDef = {
      */
     group?: string;
     id?: string;
+    /**
+     * Revision of this definition (32 lowercase hex digits): pass it as `base_revision` to a `PUT`, or a bundle's as `bundle_revision` to the end of a trial, so that the write is refused (`409`) if anything changed since this read (read-only; ignored on save).
+     */
+    revision?: string | null;
     /**
      * The DNS zone, e.g. `localdomain` or `1.168.192.in-addr.arpa`.
      */
@@ -9326,6 +9327,10 @@ export type ProxyDef = {
      */
     reachable_from?: ReachableFrom;
     /**
+     * Revision of this definition (32 lowercase hex digits): pass it as `base_revision` to a `PUT`, or a bundle's as `bundle_revision` to the end of a trial, so that the write is refused (`409`) if anything changed since this read (read-only; ignored on save).
+     */
+    revision?: string | null;
+    /**
      * DNS identity on the HTTPS proxy's or mTLS relay's certificate (sent as SNI, never looked
      * up). Omit to verify the address IP.
      */
@@ -11684,6 +11689,10 @@ export type SqsQueueDef = {
      */
     queue_url: string;
     /**
+     * Revision of this definition (32 lowercase hex digits): pass it as `base_revision` to a `PUT`, or a bundle's as `bundle_revision` to the end of a trial, so that the write is refused (`409`) if anything changed since this read (read-only; ignored on save).
+     */
+    revision?: string | null;
+    /**
      * `${secret:name}`.
      */
     secret_access_key: string;
@@ -12354,6 +12363,10 @@ export type TrustStoreDef = {
      * required.
      */
     pem?: string;
+    /**
+     * Revision of this definition (32 lowercase hex digits): pass it as `base_revision` to a `PUT`, or a bundle's as `bundle_revision` to the end of a trial, so that the write is refused (`409`) if anything changed since this read (read-only; ignored on save).
+     */
+    revision?: string | null;
 };
 
 /**
@@ -12910,7 +12923,7 @@ export type View = {
     };
     /**
      * The revision of what this view was read from, its stored intent and its definition together. Null for a
-     * draft, and for the kinds without one. A save sent with it (`base_revision`) is refused with
+     * draft. A save sent with it (`base_revision`) is refused with
      * `409 intent_changed` if the entity changed since, so nothing written in between is lost.
      */
     revision?: string | null;
@@ -18752,7 +18765,15 @@ export type PutForwardZonesData = {
     path: {
         id: string;
     };
-    query?: never;
+    query?: {
+        /**
+         * The `revision` that the body was composed from: the resolved view's (`GET …/{id}/resolved`) for an
+         * upstream or an upstream group, else the one `GET …/{id}` returns. The save is refused with
+         * `409 intent_changed` unless the entity still has it, so nothing written since that read is
+         * lost. Left out, the save is unconditional.
+         */
+        base_revision?: string;
+    };
     url: '/api/ui/v1/forward-zones/{id}';
 };
 
@@ -18762,7 +18783,7 @@ export type PutForwardZonesErrors = {
      */
     401: Error;
     /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `intent_changed`: base_revision no longer matches the entity; read it again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -21366,7 +21387,15 @@ export type PutProxiesData = {
     path: {
         id: string;
     };
-    query?: never;
+    query?: {
+        /**
+         * The `revision` that the body was composed from: the resolved view's (`GET …/{id}/resolved`) for an
+         * upstream or an upstream group, else the one `GET …/{id}` returns. The save is refused with
+         * `409 intent_changed` unless the entity still has it, so nothing written since that read is
+         * lost. Left out, the save is unconditional.
+         */
+        base_revision?: string;
+    };
     url: '/api/ui/v1/proxies/{id}';
 };
 
@@ -21376,7 +21405,7 @@ export type PutProxiesErrors = {
      */
     401: Error;
     /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `intent_changed`: base_revision no longer matches the entity; read it again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -22261,7 +22290,15 @@ export type PutSqsQueuesData = {
     path: {
         id: string;
     };
-    query?: never;
+    query?: {
+        /**
+         * The `revision` that the body was composed from: the resolved view's (`GET …/{id}/resolved`) for an
+         * upstream or an upstream group, else the one `GET …/{id}` returns. The save is refused with
+         * `409 intent_changed` unless the entity still has it, so nothing written since that read is
+         * lost. Left out, the save is unconditional.
+         */
+        base_revision?: string;
+    };
     url: '/api/ui/v1/sqs-queues/{id}';
 };
 
@@ -22271,7 +22308,7 @@ export type PutSqsQueuesErrors = {
      */
     401: Error;
     /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `intent_changed`: base_revision no longer matches the entity; read it again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -22677,7 +22714,15 @@ export type PutTrustStoresData = {
     path: {
         id: string;
     };
-    query?: never;
+    query?: {
+        /**
+         * The `revision` that the body was composed from: the resolved view's (`GET …/{id}/resolved`) for an
+         * upstream or an upstream group, else the one `GET …/{id}` returns. The save is refused with
+         * `409 intent_changed` unless the entity still has it, so nothing written since that read is
+         * lost. Left out, the save is unconditional.
+         */
+        base_revision?: string;
+    };
     url: '/api/ui/v1/trust-stores/{id}';
 };
 
@@ -22687,7 +22732,7 @@ export type PutTrustStoresErrors = {
      */
     401: Error;
     /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `intent_changed`: base_revision no longer matches the entity; read it again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -23626,7 +23671,15 @@ export type PutUpstreamGroupsData = {
     path: {
         id: string;
     };
-    query?: never;
+    query?: {
+        /**
+         * The `revision` that the body was composed from: the resolved view's (`GET …/{id}/resolved`) for an
+         * upstream or an upstream group, else the one `GET …/{id}` returns. The save is refused with
+         * `409 intent_changed` unless the entity still has it, so nothing written since that read is
+         * lost. Left out, the save is unconditional.
+         */
+        base_revision?: string;
+    };
     url: '/api/ui/v1/upstream-groups/{id}';
 };
 
@@ -23636,7 +23689,7 @@ export type PutUpstreamGroupsErrors = {
      */
     401: Error;
     /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `intent_changed`: base_revision no longer matches the entity; read it again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -23931,7 +23984,15 @@ export type PutUpstreamsData = {
     path: {
         id: string;
     };
-    query?: never;
+    query?: {
+        /**
+         * The `revision` that the body was composed from: the resolved view's (`GET …/{id}/resolved`) for an
+         * upstream or an upstream group, else the one `GET …/{id}` returns. The save is refused with
+         * `409 intent_changed` unless the entity still has it, so nothing written since that read is
+         * lost. Left out, the save is unconditional.
+         */
+        base_revision?: string;
+    };
     url: '/api/ui/v1/upstreams/{id}';
 };
 
@@ -23941,7 +24002,7 @@ export type PutUpstreamsErrors = {
      */
     401: Error;
     /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `intent_changed`: base_revision no longer matches the entity; read it again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**

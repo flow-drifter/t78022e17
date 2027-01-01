@@ -2692,7 +2692,7 @@
             "default": "block"
           },
           "revision": {
-            "description": "Content revision of this bundle definition (32 lowercase hex digits): pass as\n`base_revision` to `PUT bundles/{id}` or as `bundle_revision` to trial end operations so a\nwrite is refused (`409`) if the bundle changed since it was read (read-only; ignored on\nsave).",
+            "description": "Revision of this definition (32 lowercase hex digits): pass it as `base_revision` to a `PUT`, or a bundle's as `bundle_revision` to the end of a trial, so that the write is refused (`409`) if anything changed since this read (read-only; ignored on save).",
             "type": [
               "string",
               "null"
@@ -9748,6 +9748,13 @@
           "id": {
             "default": "",
             "type": "string"
+          },
+          "revision": {
+            "description": "Revision of this definition (32 lowercase hex digits): pass it as `base_revision` to a `PUT`, or a bundle's as `bundle_revision` to the end of a trial, so that the write is refused (`409`) if anything changed since this read (read-only; ignored on save).",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "zone": {
             "default": "",
@@ -20021,6 +20028,13 @@
             },
             "description": "Where it can be reached from (#66); default core alone. A save that would run it\nsomewhere outside this is refused."
           },
+          "revision": {
+            "description": "Revision of this definition (32 lowercase hex digits): pass it as `base_revision` to a `PUT`, or a bundle's as `bundle_revision` to the end of a trial, so that the write is refused (`409`) if anything changed since this read (read-only; ignored on save).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "tls_server_name": {
             "description": "DNS identity on the HTTPS proxy's or mTLS relay's certificate (sent as SNI, never looked\nup). Omit to verify the address IP.",
             "type": [
@@ -25225,6 +25239,13 @@
             "description": "`https://sqs.<region>.amazonaws.com/<12-digit account>/<queue name>`.",
             "type": "string"
           },
+          "revision": {
+            "description": "Revision of this definition (32 lowercase hex digits): pass it as `base_revision` to a `PUT`, or a bundle's as `bundle_revision` to the end of a trial, so that the write is refused (`409`) if anything changed since this read (read-only; ignored on save).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "secret_access_key": {
             "description": "`${secret:name}`.",
             "type": "string"
@@ -26585,6 +26606,13 @@
             "default": "",
             "description": "`-----BEGIN CERTIFICATE-----` blocks only (anything else is refused): up to 256\ncertificates, at most 64 KiB; at least one unless `mozilla_roots` is on. The CA flag isn't\nrequired.",
             "type": "string"
+          },
+          "revision": {
+            "description": "Revision of this definition (32 lowercase hex digits): pass it as `base_revision` to a `PUT`, or a bundle's as `bundle_revision` to the end of a trial, so that the write is refused (`409`) if anything changed since this read (read-only; ignored on save).",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -27849,7 +27877,7 @@
             "type": "object"
           },
           "revision": {
-            "description": "The revision of what this view was read from, its stored intent and its definition together. Null for a\ndraft, and for the kinds without one. A save sent with it (`base_revision`) is refused with\n`409 intent_changed` if the entity changed since, so nothing written in between is lost.",
+            "description": "The revision of what this view was read from, its stored intent and its definition together. Null for a\ndraft. A save sent with it (`base_revision`) is refused with\n`409 intent_changed` if the entity changed since, so nothing written in between is lost.",
             "type": [
               "string",
               "null"
@@ -37912,6 +37940,16 @@
             }
           },
           {
+            "description": "The `revision` that the body was composed from: the resolved view's (`GET …/{id}/resolved`) for an\nupstream or an upstream group, else the one `GET …/{id}` returns. The save is refused with\n`409 intent_changed` unless the entity still has it, so nothing written since that read is\nlost. Left out, the save is unconditional.",
+            "in": "query",
+            "name": "base_revision",
+            "required": false,
+            "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/UiMutationHeader"
           },
           {
@@ -37943,7 +37981,14 @@
             "$ref": "#/components/responses/Unauthenticated"
           },
           "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`intent_changed`: base_revision no longer matches the entity; read it again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -42159,6 +42204,16 @@
             }
           },
           {
+            "description": "The `revision` that the body was composed from: the resolved view's (`GET …/{id}/resolved`) for an\nupstream or an upstream group, else the one `GET …/{id}` returns. The save is refused with\n`409 intent_changed` unless the entity still has it, so nothing written since that read is\nlost. Left out, the save is unconditional.",
+            "in": "query",
+            "name": "base_revision",
+            "required": false,
+            "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/UiMutationHeader"
           },
           {
@@ -42190,7 +42245,14 @@
             "$ref": "#/components/responses/Unauthenticated"
           },
           "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`intent_changed`: base_revision no longer matches the entity; read it again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -43554,6 +43616,16 @@
             }
           },
           {
+            "description": "The `revision` that the body was composed from: the resolved view's (`GET …/{id}/resolved`) for an\nupstream or an upstream group, else the one `GET …/{id}` returns. The save is refused with\n`409 intent_changed` unless the entity still has it, so nothing written since that read is\nlost. Left out, the save is unconditional.",
+            "in": "query",
+            "name": "base_revision",
+            "required": false,
+            "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/UiMutationHeader"
           },
           {
@@ -43585,7 +43657,14 @@
             "$ref": "#/components/responses/Unauthenticated"
           },
           "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`intent_changed`: base_revision no longer matches the entity; read it again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -44232,6 +44311,16 @@
             }
           },
           {
+            "description": "The `revision` that the body was composed from: the resolved view's (`GET …/{id}/resolved`) for an\nupstream or an upstream group, else the one `GET …/{id}` returns. The save is refused with\n`409 intent_changed` unless the entity still has it, so nothing written since that read is\nlost. Left out, the save is unconditional.",
+            "in": "query",
+            "name": "base_revision",
+            "required": false,
+            "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/UiMutationHeader"
           },
           {
@@ -44263,7 +44352,14 @@
             "$ref": "#/components/responses/Unauthenticated"
           },
           "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`intent_changed`: base_revision no longer matches the entity; read it again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -45694,6 +45790,16 @@
             }
           },
           {
+            "description": "The `revision` that the body was composed from: the resolved view's (`GET …/{id}/resolved`) for an\nupstream or an upstream group, else the one `GET …/{id}` returns. The save is refused with\n`409 intent_changed` unless the entity still has it, so nothing written since that read is\nlost. Left out, the save is unconditional.",
+            "in": "query",
+            "name": "base_revision",
+            "required": false,
+            "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/UiMutationHeader"
           },
           {
@@ -45725,7 +45831,14 @@
             "$ref": "#/components/responses/Unauthenticated"
           },
           "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`intent_changed`: base_revision no longer matches the entity; read it again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -46143,6 +46256,16 @@
             }
           },
           {
+            "description": "The `revision` that the body was composed from: the resolved view's (`GET …/{id}/resolved`) for an\nupstream or an upstream group, else the one `GET …/{id}` returns. The save is refused with\n`409 intent_changed` unless the entity still has it, so nothing written since that read is\nlost. Left out, the save is unconditional.",
+            "in": "query",
+            "name": "base_revision",
+            "required": false,
+            "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/UiMutationHeader"
           },
           {
@@ -46174,7 +46297,14 @@
             "$ref": "#/components/responses/Unauthenticated"
           },
           "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`intent_changed`: base_revision no longer matches the entity; read it again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"

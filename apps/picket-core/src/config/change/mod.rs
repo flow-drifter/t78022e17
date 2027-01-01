@@ -49,7 +49,7 @@ use super::system;
 use super::validate::{self, Issue, Severity};
 use crate::error::{CoreError, CoreResult};
 
-pub(crate) use bundle::{revision as bundle_revision, revision_of_value as bundle_revision_value};
+pub(crate) use bundle::revision as bundle_revision;
 use feed_provider::invalidate_provider_route;
 
 /// Who made a change (for the journal).
@@ -96,8 +96,8 @@ pub enum Op {
 pub struct SaveOpts {
     /// Lookup providers: **Clear cached verdicts on save**; only `Some(true)` clears them.
     pub clear_cached_verdicts: Option<bool>,
-    /// The revision a read-modify-write was composed from (`BundleDef.revision` for bundles, else
-    /// `View.revision`), for the kinds that have one ([`Handler::revision`]). The save is
+    /// The revision a read-modify-write was composed from (`View.revision`, or the entity's own
+    /// `revision` for a kind without live defaults; [`Handler::revision`]). The save is
     /// refused (`409 intent_changed`) unless the entity still has it, so nothing written between
     /// that read and this save is lost.
     pub base_revision: Option<[u8; 16]>,
@@ -266,9 +266,10 @@ pub(crate) trait Handler {
     const PRESETS: bool = false;
 
     /// The revision of the entity as last read, for a save conditional on it
-    /// ([`SaveOpts::base_revision`]); none for a kind without one.
-    fn revision(_m: &Model, _id: &str) -> Option<[u8; 16]> {
-        None
+    /// ([`SaveOpts::base_revision`]): its definition's, which a read returns with it
+    /// ([`EntityKind::returns_revision`]). A kind with live defaults has its intent in it too.
+    fn revision(m: &Model, id: &str) -> Option<[u8; 16]> {
+        m.entity_value(Self::KIND, id).map(|v| super::layers::digest(&v))
     }
 
     /// The definition a create or replace body asks for: the wire shape, live-default
@@ -435,8 +436,14 @@ pub(crate) fn invalid(msg: impl Into<String>) -> CoreError {
 }
 
 /// A body as the kind's definition.
-pub(crate) fn parse<T: DeserializeOwned>(kind: EntityKind, v: Value) -> CoreResult<T> {
+pub(crate) fn parse<T: DeserializeOwned>(kind: EntityKind, mut v: Value) -> CoreResult<T> {
     object(kind, &v)?;
+    // Read-only: a body made from a read may carry it back.
+    if kind.returns_revision()
+        && let Some(o) = v.as_object_mut()
+    {
+        o.remove("revision");
+    }
     serde_json::from_value(v).map_err(|e| invalid(format!("invalid {}: {e}", kind.as_str())))
 }
 

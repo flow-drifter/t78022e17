@@ -1486,7 +1486,7 @@ async fn resolved(
     let mut v = crate::web::live_defaults::saved(
         crate::config::EntityKind::LookupProvider,
         p.stored.as_ref(),
-        Some(revision),
+        revision,
         || {
             let stored = crate::config::live::stored_of(p);
             crate::config::live::view(&m.modules, &crate::config::live::managed_of(p), &stored)

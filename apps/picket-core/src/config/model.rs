@@ -310,6 +310,7 @@ pub enum AllEdges {
 /// A named outbound proxy. A literal address bootstraps without DNS.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = with_revision)]
 pub struct ProxyDef {
     pub id: String,
     pub name: String,
@@ -334,6 +335,16 @@ pub struct ProxyDef {
     /// somewhere outside this is refused.
     #[serde(default)]
     pub reachable_from: ReachableFrom,
+}
+
+/// The revision that a read returns with a definition (`store::for_ui`), for the API's schema.
+fn with_revision(schema: &mut schemars::Schema) {
+    if let Some(p) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        p.insert("revision".into(), serde_json::json!({
+            "type": ["string", "null"],
+            "description": "Revision of this definition (32 lowercase hex digits): pass it as `base_revision` to a `PUT`, or a bundle's as `bundle_revision` to the end of a trial, so that the write is refused (`409`) if anything changed since this read (read-only; ignored on save).",
+        }));
+    }
 }
 
 fn proxy_address<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::net::SocketAddr, D::Error> {
@@ -460,6 +471,7 @@ mod proxy_secret {
 /// `mozilla_roots` is off (#73). Trust anchors only: never a key or other secret.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = with_revision)]
 pub struct TrustStoreDef {
     pub id: String,
     pub name: String,
@@ -606,6 +618,7 @@ impl Default for UpstreamGroupDef {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
+#[schemars(transform = with_revision)]
 pub struct ForwardZoneDef {
     pub id: String,
     /// The DNS zone, e.g. `localdomain` or `1.168.192.in-addr.arpa`.
@@ -914,6 +927,7 @@ pub struct SqsMatch {
 /// typed or a reference.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = with_revision)]
 pub struct SqsQueueDef {
     pub id: String,
     pub name: String,
@@ -1364,6 +1378,7 @@ pub struct IgnoreChoice {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
+#[schemars(transform = with_revision)]
 pub struct BundleDef {
     pub id: String,
     pub name: String,
@@ -1407,12 +1422,6 @@ pub struct BundleDef {
     #[serde(skip)]
     #[schemars(skip)]
     pub trial_start_revision: Option<[u8; 16]>,
-    /// Content revision of this bundle definition (32 lowercase hex digits): pass as
-    /// `base_revision` to `PUT bundles/{id}` or as `bundle_revision` to trial end operations so a
-    /// write is refused (`409`) if the bundle changed since it was read (read-only; ignored on
-    /// save).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub revision: Option<String>,
 }
 
 impl Default for BundleDef {
@@ -1432,7 +1441,6 @@ impl Default for BundleDef {
             system: false,
             trial_profile: None,
             trial_start_revision: None,
-            revision: None,
         }
     }
 }
@@ -1651,6 +1659,24 @@ impl EntityKind {
             | Self::UpstreamGroup
             | Self::ForwardZone
             | Self::Bundle
+            | Self::Secret
+            | Self::Settings => false,
+        }
+    }
+
+    /// A read returns its revision with the definition (`revision`, [`super::store::for_ui`]): a kind
+    /// without live defaults, which has no resolved view to give it.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub fn returns_revision(self) -> bool {
+        match self {
+            Self::Bundle | Self::Proxy | Self::SqsQueue | Self::TrustStore | Self::ForwardZone => true,
+            Self::Edge
+            | Self::Profile
+            | Self::Upstream
+            | Self::UpstreamGroup
+            | Self::FeedProvider
+            | Self::Feed
+            | Self::LookupProvider
             | Self::Secret
             | Self::Settings => false,
         }
