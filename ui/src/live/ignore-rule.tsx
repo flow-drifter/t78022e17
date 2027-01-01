@@ -32,11 +32,13 @@ export function LiveIgnoreRule({
   const [comment, setComment] = useState("");
 
   const feedName = (id: string) => escapeControl(nameIn(feeds, id));
-  const { data } = preview;
-  let unavailable: string | undefined;
-  if (data) unavailable = ignoreRefusal(data, feedName(target.feed), target.bundle && escapeControl(nameIn(bundles, target.bundle)));
-  else if (preview.error) unavailable = `Could not check this rule: ${escapeControl(errorMessage(preview.error))}`;
-  else unavailable = "Checking this rule…";
+  const { data, error, fetchStatus } = preview;
+  const failed = error ? `Could not check this rule: ${escapeControl(errorMessage(error))}` : undefined;
+  const unavailable = data
+    ? ignoreRefusal(data, feedName(target.feed), target.bundle && escapeControl(nameIn(bundles, target.bundle)))
+    : (failed ?? "Checking this rule…");
+  // What was found before may not hold any more: the entry could be a block where its feed is now.
+  const problem = failed ?? unavailable;
 
   if (unavailable && !opened) {
     return (
@@ -65,7 +67,7 @@ export function LiveIgnoreRule({
       icon={compact ? undefined : <EyeOff />}
       title="Ignore this rule"
       submit="Ignore rule"
-      submitDisabled={!data || Boolean(unavailable) || data.exists || append.isPending}
+      submitDisabled={!data || fetchStatus !== "idle" || Boolean(problem) || data.exists || append.isPending}
       unsaved={comment !== ""}
       onOpen={() => {
         setComment("");
@@ -76,13 +78,13 @@ export function LiveIgnoreRule({
         if (data) await save(data);
       }}
     >
-      {data && !unavailable && <IgnoreCard preview={data} feedName={feedName} comment={comment} onComment={setComment} />}
-      {data && unavailable && (
+      {data && !problem && <IgnoreCard preview={data} feedName={feedName} comment={comment} onComment={setComment} />}
+      {(data || failed) && problem && (
         <Note severity="warning" title="This rule can't be ignored now">
-          <p>{unavailable}</p>
+          <p>{problem}</p>
         </Note>
       )}
-      {!data && <Loading layout="text">Checking this rule…</Loading>}
+      {!data && !failed && <Loading layout="text">Checking this rule…</Loading>}
     </PanelAction>
   );
 }

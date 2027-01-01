@@ -1,4 +1,5 @@
 // Ignoring a provider's rule from a blocked query and from a feed's records.
+import { onlineManager } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { BundleDef, EntryView, FeedDef, IgnorePreview } from "@/api/types";
@@ -61,6 +62,7 @@ describe("the card that ignores a rule", () => {
     expect(fact("Applies to")).toHaveTextContent("3 block bundles");
     expect(screen.queryByText("It stays blocked")).toBeNull();
     fireEvent.change(screen.getByLabelText("Comment (optional)"), { target: { value: "Breaks git" } });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Ignore rule" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Ignore rule" }));
     await waitFor(() => expect(api.calls.find((c) => c.method === "POST")?.body).toEqual({ lines: ["github.com  # Breaks git"] }));
   });
@@ -75,13 +77,63 @@ describe("the card that ignores a rule", () => {
   it("warns when another rule still blocks the name", async () => {
     await openCard(preview({ blocked_by: { feed: "hosts", rule: "0.0.0.0 api.github.com", line: 7, bundle: "block-common" } }));
     expect(screen.getByText("It stays blocked").closest(".note")).toHaveTextContent("0.0.0.0 api.github.com in Hosts list also blocks this name.");
-    expect(screen.getByRole("button", { name: "Ignore rule" })).toBeEnabled();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Ignore rule" })).toBeEnabled());
   });
 
   it("doesn't save what is there already", async () => {
     await openCard(preview({ exists: true }));
     expect(screen.getByText("Already ignored").closest(".note")).toHaveTextContent("github.com is already present in Manual ignore.");
     expect(screen.getByRole("button", { name: "Ignore rule" })).toBeDisabled();
+  });
+});
+
+describe("the preview behind the card", () => {
+  const save = () => screen.getByRole("button", { name: "Ignore rule" });
+  /** The card, opened over a preview of before, while the one it asks for is still on its way. */
+  async function openOver(before: IgnorePreview) {
+    let answer: (body: unknown) => void = () => {};
+    const next = new Promise((resolve) => (answer = resolve));
+    let first = true;
+    const api = await openCard(() => {
+      const body = first ? before : next;
+      first = false;
+      return body;
+    });
+    expect(screen.getByText("Subdomains keep their own rules · Permanent")).toBeInTheDocument();
+    expect(save()).toBeDisabled();
+    return { api, answer: (body: unknown) => answer(body) };
+  }
+
+  it("is asked for again, and nothing is saved by the one of before", async () => {
+    const { answer } = await openOver(preview());
+    answer(preview({ rules: 7 }));
+    await waitFor(() => expect(fact("Skips")).toHaveTextContent("7 rules"));
+    expect(save()).toBeEnabled();
+  });
+
+  it("is waited for while the browser is offline", async () => {
+    show(preview());
+    const button = () => screen.getByRole("button", { name: "Ignore this rule" });
+    await waitFor(() => expect(button()).toHaveAttribute("aria-haspopup", "dialog"));
+    onlineManager.setOnline(false);
+    try {
+      fireEvent.click(button());
+      await screen.findByText("Subdomains keep their own rules · Permanent");
+      expect(save()).toBeDisabled();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+    await waitFor(() => expect(save()).toBeEnabled());
+  });
+
+  it("stops the save and says why when it fails", async () => {
+    const { api, answer } = await openOver(preview());
+    answer(reply(500, { error: { code: "internal", message: "no database" } }));
+    const note = (await screen.findByText("This rule can't be ignored now")).closest(".note");
+    expect(note).toHaveTextContent("Could not check this rule: no database");
+    expect(save()).toBeDisabled();
+    fireEvent.click(save());
+    expect(api.calls.some((c) => c.method === "POST")).toBe(false);
   });
 });
 
