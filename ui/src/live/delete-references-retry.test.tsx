@@ -1,6 +1,6 @@
 // Delete sections refresh references after a refused delete, and offer Retry when a references
 // refetch fails over cached data (#1512).
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { FeedProviderDef, SecretView, SqsQueueDef, TrustStoreDef } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
@@ -245,4 +245,41 @@ describe("Delete sections keep references current (#1512)", () => {
       expect(api.calls.filter((call) => call.method === "DELETE" && call.path === c.deletePath)).toHaveLength(1);
     });
   }
+
+  it("doesn't offer to delete a feed on an old answer, and says when its profiles can't be read", async () => {
+    const unavailable = reply(503, { error: { code: "unavailable", message: "busy" } });
+    let fails: "" | "references" | "profiles" = "";
+    let used: unknown[] = [];
+    mockApi([
+      { path: "/feeds", pure: true, body: { items: [{ id: "ads", name: "Ads", format: "domains", enabled: true }], next_cursor: null } },
+      { path: "/bundles", pure: true, body: { items: [{ id: "blk-1", name: "Main Block", purpose: "block", feeds: [{ feed: "ads" }] }], next_cursor: null } },
+      {
+        path: "/profiles",
+        refuses: true,
+        body: () => (fails === "profiles" ? unavailable : { items: [{ id: "home", name: "Home", block: ["blk-1"] }], next_cursor: null }),
+      },
+      {
+        path: "/references",
+        refuses: true,
+        body: () => (fails === "references" ? unavailable : { kind: "feed", id: "ads", complete: true, used_by: used, uses: [] }),
+      },
+    ]);
+    const { qc } = renderLive("/feeds/ads/settings");
+    const button = () => screen.getByRole("button", { name: "Delete feed" });
+    await waitFor(() => expect(button()).not.toHaveAttribute("aria-disabled"));
+
+    // The feed is in a bundle by now, but the answer shown is the one from before.
+    used = [{ kind: "bundle", id: "blk-1", name: "Main Block", field: "feeds", role: "reference", exists: true }];
+    fails = "references";
+    await act(() => qc.invalidateQueries({ queryKey: ["references"] }));
+    expect(await screen.findByText("Could not check affected bundles")).toBeInTheDocument();
+    expect(button()).toHaveAttribute("aria-disabled", "true");
+
+    fails = "profiles";
+    await act(() => qc.invalidateQueries({ queryKey: ["config", "profiles"] }));
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(button()).not.toHaveAttribute("aria-disabled"));
+    fireEvent.click(button());
+    expect(await screen.findByText(/It will be removed from 1 bundle: Main Block\. Could not check affected profiles\./)).toBeInTheDocument();
+  });
 });
