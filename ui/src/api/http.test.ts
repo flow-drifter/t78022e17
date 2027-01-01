@@ -222,6 +222,19 @@ describe("error mapping", () => {
 });
 
 describe("download stream handling", () => {
+  it.each([
+    [`attachment; filename="Gr__e 100_.txt"; filename*=UTF-8''Gr%C3%B6%C3%9Fe%20100%25.txt`, "Größe 100%.txt"],
+    [`attachment; filename*=UTF-8''a%3Bb.txt; filename="a_b.txt"`, "a;b.txt"],
+    ['attachment; filename="100% sure.txt"', "100% sure.txt"],
+    ["attachment", "fallback.txt"],
+  ])("saves the file of %s as %s", async (header, name) => {
+    const saved = captureDownloads();
+    const { fetchMock } = mockApi();
+    fetchMock.mockResolvedValueOnce(new Response("x", { status: 200, headers: { "content-disposition": header } }));
+    await download("/feeds/f1/export", undefined, "fallback.txt");
+    expect(saved[0]?.name).toBe(name);
+  });
+
   it("reports progress on delayed chunks and saves the complete archive once done", async () => {
     const saved = captureDownloads();
     const { fetchMock } = mockApi();

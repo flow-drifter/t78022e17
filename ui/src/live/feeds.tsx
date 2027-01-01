@@ -1636,7 +1636,7 @@ function exportSizeWarning(size: ExportSize | undefined): string | null {
   return `Large export (${fmt(size.entries)} entries): ${parts.join("; ")}. Exports still download, but reimporting them into Core will be refused unless limits are raised.`;
 }
 
-function useFeedExport(feedId: string) {
+function useFeedExport({ id: feedId, name }: Readonly<{ id: string; name?: string }>) {
   const [activeKind, setActiveKind] = useState<"file" | "json" | null>(null);
   const [progress, setProgress] = useState<{ received: number; total: number | null } | null>(null);
   const [statusMessage, setStatusMessage] = useState("");
@@ -1657,7 +1657,7 @@ function useFeedExport(feedId: string) {
       await download(
         `/feeds/${encodeURIComponent(feedId)}/export`,
         { as: asKind },
-        `${feedId}.${asKind === "json" ? "json" : "txt"}`,
+        `${name || feedId}.${asKind === "json" ? "json" : "txt"}`,
         {
           signal: controller.signal,
           onProgress: (received, total) => setProgress({ received, total }),
@@ -1989,7 +1989,7 @@ function FeedRecordsTab({
     active && ruleType !== "disabled",
   );
   const exportSizeQuery = useFeedExportSize(feed.id, active);
-  const exporter = useFeedExport(feed.id);
+  const exporter = useFeedExport(feed);
 
   const dnsReach = useMemo(() => blockingReachForRuleType(feed, bundles, profiles, "dns"), [feed, bundles, profiles]);
   const ipReach = useMemo(() => blockingReachForRuleType(feed, bundles, profiles, "ip"), [feed, bundles, profiles]);

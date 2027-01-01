@@ -511,9 +511,10 @@ pub async fn export(
             let mut settings = ExportSettings::of(&def, run.as_ref(), &open, signatures);
             let format = settings.format;
             let head = match (as_file, format) {
-                (false, _) => ("application/json", format!("{feed}.json")),
-                (true, FeedFormat::MispWarninglist) => ("application/json", format!("{feed}.json")),
-                (true, _) => ("text/plain; charset=utf-8", format!("{feed}.txt")),
+                (true, f) if f != FeedFormat::MispWarninglist => {
+                    ("text/plain; charset=utf-8", file_name(&def.name, &feed, "txt"))
+                }
+                _ => ("application/json", file_name(&def.name, &feed, "json")),
             };
             head_tx.send(head).map_err(|_| ())?;
             // The accepted version's entries (#185) in (first seen, line, id) order.
@@ -2396,13 +2397,50 @@ pub async fn export_size(state: &SharedState, feed: &str) -> anyhow::Result<Expo
     })
 }
 
-/// The file name a feed exports under (for `Content-Disposition`).
+/// What the name of an exported file takes of a feed's name, in bytes: file systems allow 255.
+const MAX_FILE_STEM: usize = 200;
+
+/// The name of a feed's exported file: the feed's own name as far as a file can have it, or its ID.
+fn file_name(name: &str, id: &str, extension: &str) -> String {
+    let mut stem = String::new();
+    for c in name.chars() {
+        let c = match c {
+            // Not in a name on Windows, or a part of a path.
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            // These turn the order of the characters around, so that the name reads as another one.
+            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '_',
+            c if c.is_whitespace() => ' ',
+            c if c.is_control() => '_',
+            c => c,
+        };
+        if stem.len() + c.len_utf8() > MAX_FILE_STEM {
+            break;
+        }
+        stem.push(c);
+    }
+    // A leading dot hides the file.
+    let stem = stem.trim_matches([' ', '.']);
+    format!("{}.{extension}", if stem.is_empty() { id } else { stem })
+}
+
+/// The `Content-Disposition` of a download. `filename*` (RFC 6266, RFC 8187) has the whole name, and
+/// `filename` an ASCII one for what doesn't read that.
 pub fn disposition(filename: &str) -> String {
-    let safe: String = filename
+    const ENCODED: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_');
+    let ascii: String = filename
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .map(|c| match c {
+            // Some readers would take a `%` for an encoded character.
+            '"' | '\\' | '%' => '_',
+            ' '..='~' => c,
+            _ => '_',
+        })
         .collect();
-    format!("attachment; filename=\"{safe}\"")
+    let whole = percent_encoding::utf8_percent_encode(filename, ENCODED);
+    format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{whole}")
 }
 
 #[cfg(test)]
@@ -2556,7 +2594,48 @@ mod tests {
             read_header("a.example\n".as_bytes()).unwrap().is_none(),
             "a plain list has no header"
         );
-        assert_eq!(disposition("a b\"c.json"), "attachment; filename=\"abc.json\"");
+    }
+
+    #[test]
+    fn an_export_is_named_after_its_feed() {
+        let name = |feed: &str| file_name(feed, "feed-1", "txt");
+        for (feed, file) in [
+            ("My feed", "My feed.txt"),
+            ("a \"b\"/../c\\d", "a _b__.._c_d.txt"),
+            ("../.hidden", "_.hidden.txt"),
+            (" .profile. ", "profile.txt"),
+            ("one\r\nSet-Cookie: x\u{7f}", "one  Set-Cookie_ x_.txt"),
+            ("list\u{202e}gpj", "list_gpj.txt"),
+            ("Größe 日本", "Größe 日本.txt"),
+            ("...", "feed-1.txt"),
+            (" ", "feed-1.txt"),
+        ] {
+            assert_eq!(name(feed), file, "{feed:?}");
+        }
+        // Cut between characters.
+        assert_eq!(name(&"日".repeat(128)), format!("{}.txt", "日".repeat(66)));
+    }
+
+    #[test]
+    fn a_disposition_is_one_header_value_for_every_file_name() {
+        assert_eq!(
+            disposition("Größe 100%.json"),
+            "attachment; filename=\"Gr__e 100_.json\"; filename*=UTF-8''Gr%C3%B6%C3%9Fe%20100%25.json"
+        );
+        for file in [
+            "a\"; filename=\"b",
+            "a\\",
+            "a\r\nb: c",
+            "a'b;c,d\u{0}",
+            "\u{1f600}\u{7f}",
+        ] {
+            let header = disposition(file);
+            assert_eq!(header.matches('"').count(), 2, "{header:?}");
+            assert!(header.bytes().all(|b| (b' '..=b'~').contains(&b)), "{header:?}");
+            let whole = header.split("filename*=UTF-8''").nth(1).unwrap();
+            let read = percent_encoding::percent_decode_str(whole).decode_utf8().unwrap();
+            assert_eq!(read, file);
+        }
     }
 
     /// A header line no export writes: the settings after it would be lost without a word.
