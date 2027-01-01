@@ -3818,11 +3818,12 @@ fn restore_provider(i: &mut Inner, n: usize, id: String, st: &store::ProviderSta
     p.trigger_next = st.next_check_at;
     p.cause = match (st.nudged_at, st.due_cause.as_deref()) {
         // A nudge recorded before a restart: due at once (subject to any persisted SQS
-        // failure retry backoff).
-        (Some(_), _) => Some(Cause::Sqs),
-        // One of the trigger is stored only while a check runs ([`store::check_begins`]): that one is repeated, though
-        // some of its feeds may be recorded and ask for a later time.
-        (None, Some(c)) => {
+        // failure retry backoff). A stored cause of another kind serves it too.
+        (Some(_), None | Some("sqs")) => Some(Cause::Sqs),
+        // One of the trigger is stored while a check runs ([`store::check_begins`]): that one is repeated, though
+        // some of its feeds may be recorded and ask for a later time. For a module that receives messages it stays
+        // after one that missed a file, too.
+        (_, Some(c)) => {
             p.force = true;
             Some(Cause::parse(c))
         }

@@ -385,16 +385,17 @@ async fn sqs_payload_delivery_attributes_failure_backoff_restart_and_full_check_
     assert!(q.lock().unwrap().bad_auth.is_empty());
 }
 
-/// Two feeds that get a new run with each check, both busy when a check comes: each gets the check it
-/// missed, and the checks end, though each finds the other feed busy.
-async fn both_feeds_catch_up(messages: bool) {
-    use picket_core::scheduler::Priority;
-    let (srv, q, _) = servers().await;
-    let time = picket_core::clock::ManualTime::new();
-    let shared = Arc::new(SqsPayloadTestState::default());
+/// A provider `p` of two feeds, each with a new list at every full check, once its first check is done.
+async fn payload_core(
+    srv: &TestServer,
+    q: &Arc<std::sync::Mutex<Queue>>,
+    time: &picket_core::clock::ManualTime,
+    shared: &Arc<SqsPayloadTestState>,
+    min_interval: &str,
+) -> Core {
     let c = common::start_core_with(
         Some(json!({"web": {"tls": "off"}})),
-        payload_opts(&srv, &time, Arc::clone(&shared)),
+        payload_opts(srv, time, Arc::clone(shared)),
     )
     .await;
     q.lock().unwrap().db = Some(c.dir.path().join("core.db"));
@@ -410,13 +411,44 @@ async fn both_feeds_catch_up(messages: bool) {
                 {"match": "group-a.txt", "feed": {"format": "plain"}},
                 {"match": "group-b.txt", "feed": {"format": "plain"}}
             ],
-            "trigger": {"kind": "sqs", "queue": "q", "match": [], "backstop": "1h", "min_interval": "0s"}
+            "trigger": {"kind": "sqs", "queue": "q", "match": [], "backstop": "1h", "min_interval": min_interval}
         }),
     )
     .await;
     reloaded(&c).await;
+    wait_until("the first check", || async {
+        shared.seen.lock().unwrap().len() == 1 && provider_idle(&c)
+    })
+    .await;
+    c
+}
+
+/// "Check now" of a provider whose feeds are all busy.
+async fn left_out_of_check_now(c: &Core) {
+    let asked = "SELECT count(*) FROM feed_provider_checks WHERE cause = 'check_now'";
+    let earlier = q_i64(c, asked).await;
+    check_provider(c, "p").await;
+    wait_until("the \"Check now\" that leaves the feeds out", || async {
+        q_i64(c, asked).await > earlier && !c.state.feeds.is_checking("p")
+    })
+    .await;
+}
+
+/// Two feeds that get a new run with each check, both busy when a check comes: each gets the check it
+/// missed, and the checks end, though each finds the other feed busy. A "Check now" they missed is made up
+/// for in full, also where messages wait, and after a restart.
+async fn both_feeds_catch_up(messages: bool, check_now: bool, restart: Option<&str>) {
+    // A restart with this `min_interval`: a check for the messages has run before it, or still waits.
+    let min_interval = restart.unwrap_or("0s");
+    let waits = min_interval != "0s";
+    let restart = restart.is_some();
+    use picket_core::scheduler::Priority;
+    let (srv, q, _) = servers().await;
+    let time = picket_core::clock::ManualTime::new();
+    let shared = Arc::new(SqsPayloadTestState::default());
+    let opts = || payload_opts(&srv, &time, Arc::clone(&shared));
+    let mut c = payload_core(&srv, &q, &time, &shared, min_interval).await;
     let checks = || shared.seen.lock().unwrap().len();
-    wait_until("the first check", || async { checks() == 1 && provider_idle(&c) }).await;
 
     // The runs of the next check wait, so the one after it finds both feeds busy.
     let gate = Arc::new(tokio::sync::Notify::new());
@@ -438,6 +470,11 @@ async fn both_feeds_catch_up(messages: bool) {
         !c.state.feeds.is_checking("p") && feeds.iter().all(|f| c.state.feeds.is_busy(f))
     })
     .await;
+    if restart && check_now {
+        // The messages come later here, and don't take its place.
+        left_out_of_check_now(&c).await;
+    }
+    let earlier = q_i64(&c, "SELECT max(id) FROM feed_provider_checks").await;
     if messages {
         // Both at once: no more are received while a check is wanted for the first.
         let mut q = q.lock().unwrap();
@@ -451,11 +488,37 @@ async fn both_feeds_catch_up(messages: bool) {
         !c.state.feeds.is_checking("p")
             && feeds.iter().all(|f| c.state.feeds.owed(f).is_some())
             && pending_payload_count(&c, "p").await == pending
+            && (waits || q_i64(&c, "SELECT max(id) FROM feed_provider_checks").await > earlier)
     })
     .await;
+    if check_now && !restart {
+        left_out_of_check_now(&c).await;
+    }
     let last: i64 = q_i64(&c, "SELECT max(id) FROM feed_provider_checks").await;
     let before = checks();
-    gate.notify_one();
+    if restart {
+        c.stop.cancel();
+        let dir = tempfile::tempdir().unwrap();
+        common::snapshot_dir(c.dir.path(), dir.path());
+        let init = c.init.clone();
+        drop(c);
+        c = common::start_core_in(dir, init, opts()).await;
+        if waits {
+            advance_until(
+                &time,
+                Duration::from_secs(61),
+                "the checks after the start",
+                || {
+                    checks() > before
+                        && provider_idle(&c)
+                        && feeds.iter().all(|f| c.state.feeds.owed(f).is_none())
+                },
+            )
+            .await;
+        }
+    } else {
+        gate.notify_one();
+    }
     for feed in feeds {
         let sql = format!(
             "SELECT count(*) FROM feed_checks WHERE feed_id = '{feed}' AND provider_check_id > {last}"
@@ -472,16 +535,112 @@ async fn both_feeds_catch_up(messages: bool) {
             && pending_payload_count(&c, "p").await == 0
     })
     .await;
+    if check_now || restart {
+        let seen = shared.seen.lock().unwrap();
+        assert!(seen[before..].iter().all(Option::is_none), "each is a full check");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn busy_feeds_catch_up_on_a_check() {
-    both_feeds_catch_up(false).await;
+    both_feeds_catch_up(false, false, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn busy_feeds_catch_up_on_messages() {
-    both_feeds_catch_up(true).await;
+    both_feeds_catch_up(true, false, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn busy_feeds_catch_up_in_full_on_a_check_now_while_messages_wait() {
+    both_feeds_catch_up(true, true, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn busy_feeds_catch_up_in_full_after_a_restart() {
+    both_feeds_catch_up(true, true, Some("0s")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn busy_feeds_catch_up_in_full_after_a_restart_while_messages_wait() {
+    both_feeds_catch_up(true, true, Some("1m")).await;
+}
+
+/// The lists of the last full check were read, but Core ended before it had stored them.
+#[tokio::test(flavor = "multi_thread")]
+async fn lists_lost_by_a_restart_are_read_in_full_though_messages_wait() {
+    both_feeds_catch_up(true, false, Some("0s")).await;
+}
+
+/// A full check that fails for one list is made up for in full, though a message that names only the other list
+/// asks for the next check. If that fails too, messages are served alone again: a list that is gone for good
+/// doesn't hold up the others.
+async fn a_failed_check_is_made_up_for(backstop: bool) {
+    let (srv, q, _) = servers().await;
+    let time = picket_core::clock::ManualTime::new();
+    let shared = Arc::new(SqsPayloadTestState::default());
+    let c = payload_core(&srv, &q, &time, &shared, "0s").await;
+    let checks = || shared.seen.lock().unwrap().len();
+    let failed_check = async || {
+        shared.fail_once.store(true, Ordering::Release);
+        if backstop {
+            // In one step: a further one could make the retry due as well.
+            time.advance(Duration::from_secs(61 * 60));
+        } else {
+            check_provider(&c, "p").await;
+        }
+    };
+    failed_check().await;
+    let failing = "SELECT count(*) FROM feed_state WHERE feed_id = 'p-group-a' AND failures > 0";
+    wait_until("the failed check", || async {
+        checks() == 2 && provider_idle(&c) && q_i64(&c, failing).await == 1
+    })
+    .await;
+    q.lock().unwrap().push_body("m1", r#"{"group":"group-b"}"#);
+    wait_until("the next check", || async {
+        checks() > 2 && provider_idle(&c) && pending_payload_count(&c, "p").await == 0
+    })
+    .await;
+    assert!(shared.seen.lock().unwrap()[2].is_none(), "it is a full check");
+    assert_eq!(q_i64(&c, failing).await, 0);
+
+    // After that, a message alone decides again.
+    let before = checks();
+    q.lock().unwrap().push_body("m2", r#"{"group":"group-b"}"#);
+    wait_until("the check for a message", || async {
+        checks() > before && provider_idle(&c) && pending_payload_count(&c, "p").await == 0
+    })
+    .await;
+    assert!(shared.seen.lock().unwrap()[before].is_some());
+
+    failed_check().await;
+    wait_until("the next failed check", || async {
+        checks() == before + 2 && provider_idle(&c) && q_i64(&c, failing).await == 1
+    })
+    .await;
+    shared.fail_once.store(true, Ordering::Release);
+    q.lock().unwrap().push_body("m3", r#"{"group":"group-b"}"#);
+    wait_until("the retry that fails", || async {
+        checks() == before + 3 && provider_idle(&c) && pending_payload_count(&c, "p").await == 1
+    })
+    .await;
+    time.advance(Duration::from_secs(61));
+    wait_until("the check for the message alone", || async {
+        checks() > before + 3
+    })
+    .await;
+    let seen = shared.seen.lock().unwrap();
+    assert!(seen[before + 2].is_none() && seen[before + 3].is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_check_now_is_made_up_for_in_full() {
+    a_failed_check_is_made_up_for(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_backstop_is_made_up_for_in_full() {
+    a_failed_check_is_made_up_for(true).await;
 }
 
 /// The module did its part, but the disk has no room for the list by then: the messages stay for the retry.

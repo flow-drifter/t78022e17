@@ -1283,10 +1283,11 @@ fn record_messages(
                 .collect();
             let (seq, overflow_seq) =
                 insert_pending_messages(tx, p, queue_id, &batch_msgs, seq, overflow_seq)?;
-            // The nudge and payloads are durable before the batch is deleted.
+            // The nudge and payloads are durable before the batch is deleted. A full check that is still to
+            // come stays one.
             tx.execute(
                 "UPDATE feed_provider_state
-                 SET nudged_at = ?2, due_cause = 'sqs', last_nudge_at = ?2,
+                 SET nudged_at = ?2, due_cause = coalesce(due_cause, 'sqs'), last_nudge_at = ?2,
                      last_nudge_message = ?3, nudge_seq = ?4, sqs_overflow_seq = ?5
                  WHERE provider_id = ?1",
                 rusqlite::params![p, nudged_at, last_id, seq, overflow_seq],
