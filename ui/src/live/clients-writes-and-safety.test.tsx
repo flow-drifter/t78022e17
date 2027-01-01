@@ -450,6 +450,18 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     const conflictOv = await findPanel("Overview");
     expect(await within(conflictOv).findByText("Conflicting default profiles")).toBeInTheDocument();
     expect(within(conflictOv).getByText(/Refused — Several profiles of its own/)).toBeInTheDocument();
+    // In the list, a sign beside its profiles says what comes of them: by mouse, by keyboard and to a screen reader.
+    const conflictRow = screen.getByRole("link", { name: "Conflict Phone" }).closest("tr")!;
+    for (const name of ["Home", "Kids"]) expect(within(conflictRow).getByText(name)).toHaveClass("profile");
+    const refused = "Conflicting default profiles. Ordinary DNS is refused.";
+    const sign = within(conflictRow).getByRole("button", { name: refused });
+    act(() => sign.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(refused);
+    act(() => sign.blur());
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+    fireEvent.change(await screen.findByRole("searchbox", { name: "Search client devices" }), { target: { value: "conflicting" } });
+    expect(screen.getByRole("link", { name: "Conflict Phone" })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Living Room TV" })).not.toBeInTheDocument();
     conflictView.unmount();
 
     // 2. Settings starts with the name, as on other resources, then shows what comes from the network.

@@ -50,8 +50,10 @@ import { isIpAddress } from "@/lib/ip";
 import { escapeControl } from "@/lib/text";
 import { DeviceArt } from "../../console/art";
 import { CopyValue } from "../../console/copy";
+import { TouchHint } from "../../console/hint";
 import {
   Action,
+  AlertIcon,
   FactList,
   HeaderLink,
   Identity,
@@ -185,6 +187,30 @@ function EffectiveProfiles({
   return <ProfileNames ids={effective.profileIds} profiles={profiles} />;
 }
 
+/** A client whose UniFi groups give it several default profiles: these, and a sign that says what comes of it. */
+function ConflictingProfiles({
+  effective,
+  groupProfiles,
+  profiles,
+}: Readonly<{ effective: ClientRowContext["effective"]; groupProfiles: readonly string[]; profiles: readonly ProfileDef[] }>) {
+  const ids = effective.profileIds.length > 0 ? effective.profileIds : groupProfiles;
+  let result = "Choose one in the client’s settings.";
+  if (effective.ordinaryRefusal) {
+    result = "Ordinary DNS is refused." + (effective.namedOnly ? " DoH and DoT that name one of its profiles still work." : "");
+  }
+  const hint = `Conflicting default profiles. ${result}`;
+  return (
+    <span className="profile-names with-sign">
+      <TouchHint hint={hint}>
+        <button type="button" title="" aria-label={hint} className="state amber">
+          <AlertIcon severity="warning" size={16} />
+        </button>
+      </TouchHint>
+      {ids.length > 0 ? <ProfileNames ids={ids} profiles={profiles} /> : effective.tableText}
+    </span>
+  );
+}
+
 function queriesText(row: CombinedClientRow): string {
   return row.seen ? `${fmt(row.seen.queries)} (${fmt(row.seen.blocked)} blocked)` : "—";
 }
@@ -227,7 +253,7 @@ function ClientsTableRow({
       </td>
       <td className="col-secondary">
         {effective.hasGroupConflict ? (
-          <State tone="amber">{effective.tableText}</State>
+          <ConflictingProfiles effective={effective} groupProfiles={row.client.profiles} profiles={profiles} />
         ) : (
           <EffectiveProfiles effective={effective} profiles={profiles} />
         )}
