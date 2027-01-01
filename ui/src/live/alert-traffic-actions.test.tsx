@@ -441,6 +441,104 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
     expect(screen.queryByText("Rule scope")).not.toBeInTheDocument();
   });
 
+  describe("on a block that the feed's own exception would prevent", () => {
+    const names = ["shop.example", "www.shop.example"];
+    function open(details: Record<string, unknown>, responseChecks: "skip_after_allow" | "all") {
+      const detail = makeTrafficDetail({
+        id: 206,
+        kind: "possible_overblock",
+        type: "operational",
+        area: "lists",
+        bundle: "b-block",
+        feed: "ads-list",
+        details: {
+          profile: "kids",
+          bundle: "b-block",
+          feed: "ads-list",
+          exception: { text: "@@||shop.example^", line: 2, id: "0123456789abcdef" },
+          block: { text: "||tracker.example^", line: 1 },
+          answers: 2,
+          queries: 0,
+          examples: names.map((name, i) => ({ record: `r-${i}`, at: "2026-12-19T09:00:00Z", name, qtype: "A" })),
+          ...details,
+        },
+      });
+      const api = mockApi([
+        { method: "GET", path: "/alerts", body: { items: [detail.alert], next_cursor: null } },
+        { method: "GET", path: "/alerts/206", body: detail },
+        { method: "GET", path: "/feeds", body: { items: SHARED_FEEDS, next_cursor: null } },
+        { method: "GET", path: "/bundles", body: { items: SHARED_BUNDLES, next_cursor: null } },
+        { method: "GET", path: "/profiles", body: { items: [{ ...SHARED_PROFILES[0], response_checks: responseChecks }], next_cursor: null } },
+        { method: "GET", path: "/feeds/manual-allow/file", body: { content: "", version: "v1" } },
+        {
+          method: "GET",
+          path: "/bundles/b-allow/explain",
+          body: {
+            bundle: "b-allow", name: "x.example", outcome: "none", step: null, built: "same", feed_runs: {},
+            represents: { kind: "current_feeds", head: null, built_at: null }, matches: [], partial: false,
+            rewrite_order_unknown: false, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
+          },
+        },
+      ]);
+      renderLive("/alerts/206");
+      return api;
+    }
+    const alias = { stage: "cname", value: "tracker.example" };
+    const address = { stage: "answer_ip", value: "192.0.2.7" };
+
+    async function openDialog() {
+      const button = await screen.findByRole("button", { name: "Allow permanently" });
+      await waitFor(() => expect(button).toHaveAttribute("aria-haspopup", "dialog"));
+      fireEvent.click(button);
+      return within(await screen.findByRole("dialog"));
+    }
+
+    it.each([
+      ["answer_policy", alias],
+      ["unsupported_exception", alias],
+      ["answer_policy", address],
+      ["unsupported_exception", { stage: "query", value: "shop.example" }],
+    ])("allows the name asked for, which ends the checks of its answer: %s, %o", async (cause, hop) => {
+      const api = open({ cause, hop }, "skip_after_allow");
+      const dialog = await openDialog();
+      expect(await dialog.findByText("@@||shop.example^")).toBeInTheDocument();
+      fireEvent.click(dialog.getByRole("combobox", { name: "Rule scope" }));
+      expect((await screen.findAllByRole("option")).map((o) => o.textContent)).toEqual(names.map((name) => `Exact name · ${name}`));
+      expect(screen.queryByText(/This profile checks every answer/)).toBeNull();
+      // Core is asked whether the rest of the answer stays blocked.
+      await waitFor(() => expect(api.calls.some((c) => c.path.endsWith("/explain"))).toBe(true));
+      const asked = api.calls.find((c) => c.path.endsWith("/explain"));
+      expect(asked?.query.get("answer")).toBe(hop.stage === "query" ? null : hop.value);
+    });
+
+    it.each(["answer_policy", "unsupported_exception"])("allows the blocked values where every answer is checked: %s", async (cause) => {
+      const examples = ["a.ads.example", "192.0.2.7", "a.ads.example"].map((value, i) => ({ record: `r-${i}`, at: "2026-12-19T09:00:00Z", name: `${i}.example`, qtype: "A", value }));
+      // The latest hit, which the first queries don't hold.
+      const api = open({ cause, hop: { stage: "cname", value: "b.ads.example" }, examples }, "all");
+      const dialog = await openDialog();
+      expect(await dialog.findByText("@@||a.ads.example^")).toBeInTheDocument();
+      expect(dialog.getByText("This profile checks every answer. The rest of the answer can still be blocked.")).toBeInTheDocument();
+      fireEvent.click(dialog.getByRole("combobox", { name: "Rule scope" }));
+      expect((await screen.findAllByRole("option")).map((o) => o.textContent)).toEqual(["Exact name · a.ads.example", "Exact name · b.ads.example"]);
+      await waitFor(() => expect(api.calls.some((c) => c.path.endsWith("/explain"))).toBe(true));
+      expect(api.calls.find((c) => c.path.endsWith("/explain"))?.query.get("answer")).toBeNull();
+    });
+
+    it("passes over a name that no rule can be written for", async () => {
+      const examples = [".", "*.shop.example", "www.shop.example"].map((name, i) => ({ record: `r-${i}`, at: "2026-12-19T09:00:00Z", name, qtype: "A" }));
+      open({ cause: "answer_policy", hop: alias, examples }, "skip_after_allow");
+      const dialog = await openDialog();
+      expect(await dialog.findByText("@@||www.shop.example^")).toBeInTheDocument();
+    });
+
+    it.each(["answer_policy", "unsupported_exception"])("offers nothing for an address while every answer is checked: %s", async (cause) => {
+      open({ cause, hop: address }, "all");
+      expect(await screen.findByRole("button", { name: "Resolve" })).toBeInTheDocument();
+      expect(await screen.findByRole("link", { name: /Kids Profile.*Profile/i })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Allow permanently" })).toBeNull();
+    });
+  });
+
   it("never offers the root zone '.' as a block or allow target", async () => {
     const rootDetail = makeTrafficDetail({
       id: 204,

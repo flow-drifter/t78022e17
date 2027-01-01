@@ -112,6 +112,7 @@ import {
   FeedRulesDroppedSection,
   PicketRulesOffSection,
   formatZoneDisplay,
+  OverblockPolicyActions,
   PossibleOverblockSection,
   ResolutionHint,
   SafetyCheckIncompleteSection,
@@ -2523,6 +2524,7 @@ function AlertKindActions({
   onError,
 }: Readonly<{ alert: Alert; flagged: ReadonlySet<string>; onError: (message: string) => void }>) {
   if (alert.kind === "feed_held") return <FeedHeldAlertActions alert={alert} onError={onError} />;
+  if (alert.kind === "possible_overblock") return <OverblockPolicyActions alert={alert} flagged={flagged} />;
   const { rawQueryName, rawDomain } = trafficNames(asRecord(alert.details));
   return <TrafficAlertPolicyActions alert={alert} exactName={rawQueryName} groupedDomain={rawDomain} flagged={flagged} />;
 }
