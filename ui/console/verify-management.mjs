@@ -466,7 +466,7 @@ try {
     assert.notEqual(await fingerprint.innerText(), before);
     page.once("dialog", (dialog) => dialog.dismiss());
     await at(".manage-nav").getByRole("link", { name: "Backup and recovery" }).click();
-    assert.match(page.url(), /#ca$/);
+    assert.match(page.url(), /#lan-ca$/);
     const download = async (label) => {
       const [file] = await Promise.all([page.waitForEvent("download"), btn(label)]);
       return readFile(await file.path(), "utf8");
@@ -474,7 +474,7 @@ try {
     assert.match(await download("Download PEM"), /BEGIN CERTIFICATE/);
     page.once("dialog", (dialog) => dialog.dismiss());
     await at(".manage-nav").getByRole("link", { name: "Backup and recovery" }).click();
-    assert.match(page.url(), /#ca$/);
+    assert.match(page.url(), /#lan-ca$/);
     await btn("I have the root file");
     await nav("Backup and recovery");
     assert.equal(JSON.parse(await download("Download sample")).preview, true);
@@ -1503,14 +1503,14 @@ try {
   for (const width of [320, 600, 728]) {
     await page.setViewportSize({ width, height: 600 });
     for (const route of [
-      "new/unifi",
-      "new/lookups",
-      "new/providers",
-      "new/upstreams",
-      "new/groups",
+      "unifi-devices/new",
+      "lookup-providers/new",
+      "feed-providers/new",
+      "upstreams/new",
+      "upstream-groups/new",
       "settings/retention",
-      "new/bundles",
-      "new/feeds",
+      "bundles/new",
+      "feeds/new",
     ]) {
       await page.goto(new URL("../../target/console/Picket.html#" + route, import.meta.url).href);
       await at(route.startsWith("settings/") ? ".system-settings .inline-edit" : ".inspector .inline-edit").waitFor();
@@ -1538,28 +1538,28 @@ try {
     } else {
       assert.equal(await at(".console.compact").count(), 0);
     }
-    for (const route of [
-      "queries",
-      "alerts",
-      "clients",
-      "unifi",
-      "profiles",
-      "feeds",
-      "networks",
-      "bundles",
-      "providers",
-      "lookups",
-      "upstreams",
-      "groups",
-      "zones",
-      "stores",
-      "proxies",
-      "secrets",
-      "queues",
-      "plugins",
+    for (const [route, grid = route] of [
+      ["queries"],
+      ["alerts"],
+      ["client-devices", "clients"],
+      ["unifi-devices", "unifi"],
+      ["profiles"],
+      ["feeds"],
+      ["networks"],
+      ["bundles"],
+      ["feed-providers", "providers"],
+      ["lookup-providers", "lookups"],
+      ["upstreams"],
+      ["upstream-groups", "groups"],
+      ["forward-zones", "zones"],
+      ["trust-stores", "stores"],
+      ["proxies"],
+      ["secrets"],
+      ["sqs-queues", "queues"],
+      ["plugins"],
     ]) {
       await page.goto(new URL("../../target/console/Picket.html#" + route, import.meta.url).href);
-      const cells = at(".grid." + route + " tbody tr td:first-child");
+      const cells = at(".grid." + grid + " tbody tr td:first-child");
       await cells.first().waitFor();
       assert.equal(await at(".console.compact").count(), compact ? 1 : 0, route + " compact class");
       const cellHeight = (await cells.first().boundingBox()).height;
@@ -1610,7 +1610,7 @@ try {
     );
   }
   console.log("Edited and deleted all twelve user-created resources");
-  await page.goto(new URL("../../target/console/Picket.html#unifi", import.meta.url).href);
+  await page.goto(new URL("../../target/console/Picket.html#unifi-devices", import.meta.url).href);
   for (const fromRequest of [true, false]) {
     await followLink("New gateway");
     if (fromRequest) await choose("Registration", "garage-gateway");
@@ -1844,9 +1844,9 @@ try {
   for (const width of [1366, 710, 390, 320]) {
     await page.setViewportSize({ width, height: 800 });
     let reference;
-    for (const route of ["unifi", "feeds", "clients", "alerts", "bundles", "providers"]) {
+    for (const [route, grid = route] of [["unifi-devices", "unifi"], ["feeds"], ["client-devices", "clients"], ["alerts"], ["bundles"], ["feed-providers", "providers"]]) {
       await page.goto(new URL("../../target/console/Picket.html#" + route, import.meta.url).href);
-      await at(".grid." + route).waitFor();
+      await at(".grid." + grid).waitFor();
       const { y, height } = await at(".toolbar .segments").boundingBox();
       reference ??= { y, height };
       assert.deepEqual({ y, height }, reference, route + " quick filters at " + width);

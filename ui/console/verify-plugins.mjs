@@ -104,7 +104,7 @@ try {
   await page.waitForURL(/#plugins\/new_lists/);
 
   // A provider with it: the form comes from the plugin's own description.
-  await page.locator('.manage-nav a[href="#providers"]').click();
+  await page.locator('.manage-nav a[href="#feed-providers"]').click();
   await page.getByRole("link", { name: "New feed provider" }).click();
   await panelOf(page).getByLabel("Name", { exact: true }).first().fill("New threats");
   await choose(page, "Source", "new_lists · plugin");
@@ -115,7 +115,7 @@ try {
   await choose(page, "Access key", "Partner key");
   await choose(page, "Region", "europe");
   await button(page, "Create feed provider").click();
-  await page.waitForURL(/#providers\/(?!new)/);
+  await page.waitForURL(/#feed-providers\/(?!new)/);
   await panelOf(page).getByRole("tab", { name: "Settings" }).click();
   assert.equal(await panelOf(page).getByLabel("Tags", { exact: true }).inputValue(), "malware\nphishing");
   const region = panelOf(page).getByRole("group", { name: "Region · Overridden" });
@@ -178,17 +178,17 @@ try {
   const lookups = await start("plugins/name_reputation");
   assert.match(await panelOf(lookups).innerText(), /Process[^]*Running[^]*22\.0 MiB[^]*1 since Picket started/i);
   await panelOf(lookups).getByRole("link", { name: "Name reputation" }).click();
-  await lookups.waitForURL(/#lookups\/name-reputation/);
+  await lookups.waitForURL(/#lookup-providers\/name-reputation/);
   await panelOf(lookups).getByRole("tab", { name: "Settings" }).click();
   assert.equal(await panelOf(lookups).getByLabel("Server", { exact: true }).inputValue(), "https://reputation.example");
   assert.equal(await panelOf(lookups).getByText(/Verdict rules|Self-test|Failure mode/).count(), 0);
-  await lookups.goto(base + "#new/lookups");
+  await lookups.goto(base + "#lookup-providers/new");
   await panelOf(lookups).getByLabel("Name", { exact: true }).first().fill("Second opinion");
   await choose(lookups, "Module", "Example reputation · plugin");
   await panelOf(lookups).getByLabel("Server", { exact: true }).fill("https://second.example");
   await choose(lookups, "Access key", "Partner key");
   await button(lookups, "Create lookup provider").click();
-  await lookups.waitForURL(/#lookups\/(?!new)/);
+  await lookups.waitForURL(/#lookup-providers\/(?!new)/);
   await row(lookups, "Second opinion").filter({ hasText: "Example reputation · plugin" }).waitFor();
   await lookups.locator('.manage-nav a[href="#plugins"]').click();
   await row(lookups, "Example reputation").locator("a").first().click();
@@ -207,7 +207,7 @@ try {
   for (const width of [320, 390]) {
     const phone = await start("plugins", { viewport: { width, height: 740 }, ...(process.argv.includes("--firefox") ? {} : { isMobile: true }), hasTouch: true });
     await inside(phone);
-    for (const route of ["plugins/office_lists", "plugins/example_list/settings", "new/plugins", `providers/${EXAMPLE_THREATS}/settings`, "plugins/name_reputation", "lookups/name-reputation/settings"]) {
+    for (const route of ["plugins/office_lists", "plugins/example_list/settings", "plugins/new", `feed-providers/${EXAMPLE_THREATS}/settings`, "plugins/name_reputation", "lookup-providers/name-reputation/settings"]) {
       await phone.goto(base + "#" + route);
       await panelOf(phone).waitFor();
       await inside(phone);

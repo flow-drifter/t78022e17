@@ -116,7 +116,7 @@ try {
     await page.reload();
     await page.locator(".inspector").waitFor();
     assert.ok((await page.getByLabel("Name", { exact: true }).first().inputValue()).includes("Kids"));
-    await page.goto(base + "#new/feeds");
+    await page.goto(base + "#feeds/new");
     await page.locator('.inspector[aria-label="New feed"]').waitFor();
     // Independent upstream group keeps a stable URL slug while focusing the enable toggle until available.
     await find("independent upstream group");

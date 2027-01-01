@@ -39,7 +39,7 @@ try {
     await dialog.waitFor({ state: "hidden" });
   };
 
-  await page.goto(new URL("../../target/console/Picket.html#unifi", import.meta.url).href);
+  await page.goto(new URL("../../target/console/Picket.html#unifi-devices", import.meta.url).href);
   const start = page.url();
   await nav("feeds");
   const feeds = page.url();
@@ -67,11 +67,11 @@ try {
     await page.goForward();
     await page.waitForURL(url);
   }
-  await nav("unifi");
+  await nav("unifi-devices");
   console.log("Cancelled Back and Forward preserve the draft and the entire history");
-  const deviceLabel = at('.sidebar a[href="#unifi"] span');
+  const deviceLabel = at('.sidebar a[href="#unifi-devices"] span');
   const toggleNav = page.getByRole("button", { name: "Toggle navigation" });
-  const manageLabel = at('.manage-nav a[href="#providers"] span');
+  const manageLabel = at('.manage-nav a[href="#feed-providers"] span');
   assert.equal(await toggleNav.getAttribute("aria-expanded"), "false");
   assert.equal(await deviceLabel.isVisible(), false);
   await page.setViewportSize({ width: 600, height: 800 });
@@ -79,12 +79,12 @@ try {
   await toggleNav.tap();
   await click("Manage");
   assert.equal(await deviceLabel.isVisible(), true);
-  await nav("providers");
+  await nav("feed-providers");
   await manageLabel.waitFor();
   await row("HaGeZi");
   const menu = await at(".manage-nav").boundingBox();
   assert.ok(menu.x + menu.width <= (await at(".inspector").boundingBox()).x + 1);
-  await nav("unifi");
+  await nav("unifi-devices");
   await page.setViewportSize({ width: 1366, height: 768 });
   await deviceLabel.waitFor({ state: "hidden" });
   for (const expanded of [false, true]) {
@@ -92,9 +92,9 @@ try {
     await click("Manage");
     await manageLabel.waitFor();
     assert.equal(await deviceLabel.isVisible(), expanded);
-    await nav("providers");
+    await nav("feed-providers");
     assert.equal(await deviceLabel.isVisible(), expanded);
-    await nav("unifi");
+    await nav("unifi-devices");
     assert.equal(await deviceLabel.isVisible(), expanded);
     await click("Toggle navigation");
   }
@@ -159,7 +159,7 @@ try {
       await at(".filter-chips .clear-filter").click();
       assert.ok((await at(".workspace tbody tr").count()) > 0);
     }
-    await nav("unifi");
+    await nav("unifi-devices");
   }
   await nav("profiles");
   await row("Default");
@@ -214,7 +214,7 @@ try {
   await click("Clear all");
   assert.equal(await trial.getAttribute("aria-pressed"), "false");
   await page.reload();
-  await nav("unifi");
+  await nav("unifi-devices");
   console.log("Tablet labels, gateway traffic scopes and trial query links passed");
   await row("Home gateway");
   await click("Flush cache");
@@ -503,7 +503,7 @@ try {
   assert.ok(await exportButton.isDisabled());
   assert.match(await at(".empty").innerText(), /wider time range/);
   await at(".manage-link").click();
-  await nav("lookups");
+  await nav("lookup-providers");
   await row("Quad9");
   assert.match(await at(".inspector").innerText(), /\d\d:\d\d:\d\d.* – .*\d\d:\d\d:\d\d/);
   await click("Reset zoom");
@@ -574,7 +574,7 @@ try {
   await page.waitForURL(copyLink);
   assert.equal(await at(".evidence-record small").innerText(), copyTime);
   await events.first().getByRole("link").click();
-  await page.waitForURL(/#queries\//);
+  await page.waitForURL(/#queries\/(?!new)/);
   assert.equal(await at(".inspector .identity time").first().getAttribute("datetime"), eventTime);
   await page.goBack();
   await page.waitForURL(copyLink);
@@ -614,7 +614,7 @@ try {
     btns.map((b) => ({ text: b.querySelector("small")?.textContent, w: b.clientWidth, sw: b.scrollWidth })),
   );
   assert.ok(figureWidths.every((b) => b.sw <= b.w), JSON.stringify(figureWidths));
-  await nav("clients");
+  await nav("client-devices");
   const conflict = at(".grid tr").filter({ hasText: "Family laptop" }).getByRole("button", { name: "Profile conflict" });
   await conflict.tap();
   const conflictTip = page.getByRole("tooltip").filter({ hasText: "Profile conflict" });

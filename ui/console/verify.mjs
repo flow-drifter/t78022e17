@@ -191,7 +191,7 @@ try {
   await page.getByRole("menuitem", { name: "Log out" }).waitFor();
   await page.keyboard.press("Escape");
   assert.match(await panel(), /Family tablet/);
-  for (const list of ["clients", "unifi", "networks", "queries", "alerts", "profiles", "feeds", "bundles"]) {
+  for (const list of ["client-devices", "unifi-devices", "networks", "queries", "alerts", "profiles", "feeds", "bundles"]) {
     await nav(list);
     if (list === "alerts") assert.equal(await at('button[aria-label="Filter"].selected').count(), 0);
     await button("Filter");
@@ -210,7 +210,7 @@ try {
     if (["networks", "profiles", "bundles"].includes(list)) {
       assert.equal(await at(".filter-group-label").count(), 1, list);
     }
-    if (["networks", "unifi", "alerts", "feeds"].includes(list)) {
+    if (["networks", "unifi-devices", "alerts", "feeds"].includes(list)) {
       assert.equal(await optionSearch.count(), 0, list);
     }
     if (["profiles", "bundles", "queries"].includes(list)) {
@@ -230,7 +230,7 @@ try {
     assert.ok(await at(".list-foot").isVisible());
   }
   // Verify UniFi and SQS casing, warning subtitle search, and resolved alert search.
-  await nav("unifi");
+  await nav("unifi-devices");
   await button("Filter");
   assert.equal(await byLabel("Search UniFi devices").count(), 1);
   await byLabel("Search UniFi devices").fill("Firewall delay");
@@ -241,14 +241,14 @@ try {
   assert.match(await at(".grid tbody").innerText(), /Cabin gateway/);
   await button("Clear all");
   await page.keyboard.press("Escape");
-  await nav("clients");
+  await nav("client-devices");
   await button("Filter");
   await byLabel("Search client devices").fill("Temporary allow refused");
   assert.equal(await at(".grid tbody tr").count(), 1);
   assert.match(await at(".grid tbody").innerText(), /Test VM/);
   await button("Clear all");
   await page.keyboard.press("Escape");
-  await page.goto(base + "#queues");
+  await page.goto(base + "#sqs-queues");
   await button("Filter");
   assert.equal(await byLabel("Search SQS queues").count(), 1);
   assert.match(await at(".list-foot").innerText(), /SQS queue/);
@@ -438,17 +438,17 @@ try {
   assert.deepEqual(await totals(), day);
   await click(".record-changes .text-link");
   assert.equal(await at("h1").innerText(), "Feeds");
-  await nav("clients");
+  await nav("client-devices");
   const attention = page.getByRole("button", { name: /Needs attention/ });
   await attention.click();
   assert.equal(await sensor.count(), 0);
   assert.equal(await laptop.count(), 1);
   await at("tbody tr").filter({ hasText: "Test VM" }).getByText("Temporary allow refused").waitFor();
-  await nav("unifi");
+  await nav("unifi-devices");
   await attention.click();
   await at("tbody tr").filter({ hasText: "Office" }).getByText("Guard not installed").waitFor();
   await at("tbody tr").filter({ hasText: "Home gateway" }).getByText("Firewall delay").waitFor();
-  await nav("clients");
+  await nav("client-devices");
   await row("Lab sensor");
   assert.equal(await at(".inspector .note:visible").count(), 0);
   assert.deepEqual(await at(".inspector .facts .state.gray").allTextContents(), ["Blocked", "Blocked"]);
@@ -723,11 +723,11 @@ try {
   const deviceLinks = at(".inspector .facts a:has(.device-label)");
   assert.deepEqual(await deviceLinks.allInnerTexts(), ["Family tablet", "Home gateway"]);
   await deviceLinks.last().click();
-  assert.match(page.url(), /#unifi\//);
+  assert.match(page.url(), /#unifi-devices\//);
   assert.match(await panel(), /Home gateway/);
   await page.goBack();
   await deviceLinks.first().click();
-  assert.match(page.url(), /#clients\//);
+  assert.match(page.url(), /#client-devices\//);
   assert.match(await panel(), /Family tablet/);
   await page.goBack();
   await byLabel("Close details").click();
@@ -901,7 +901,7 @@ try {
   const initial = await openCount();
   await row("Edge Cabin");
   await at(".inspector .linkrow").filter({ hasText: "Cabin gateway" }).click();
-  assert.match(page.url(), /#unifi\//);
+  assert.match(page.url(), /#unifi-devices\//);
   assert.match(await panel(), /Picket edge/);
   await viewAlert.click();
   assert.match(await panel(), /Edge Cabin is offline/);
@@ -965,7 +965,7 @@ try {
   assert.match(await at(".attention-list").innerText(), /View all 17 alerts/);
   console.log("Alert actions, history and dashboard counts passed.");
   assert.equal(await at('a[href="#edges"]').count(), 0);
-  await nav("unifi");
+  await nav("unifi-devices");
   assert.equal(await at(".grid .bars.mini").count(), 5);
   assert.deepEqual((await headings()).slice(0, 4), ["Name", "Device type", "Picket Guard", "Profiles"]);
   const inventoryRow = (name) => at(".grid tbody tr").filter({ hasText: name }).first();
@@ -1015,7 +1015,7 @@ try {
   await group("Memory");
   assert.equal(await at("[role=dialog]").count(), 0);
   assert.equal(await at(".grid").isVisible(), true);
-  assert.match(page.url(), /#unifi\/[^/]+\/settings\?quick=Gateways$/);
+  assert.match(page.url(), /#unifi-devices\/[^/]+\/settings\?quick=Gateways$/);
   assert.deepEqual(await at(".inspector .tab-label").allTextContents(), ["Overview", "Activity", "Performance", "Settings"]);
   const alias = byLabel("Name");
   await alias.fill("Draft gateway");
@@ -1142,7 +1142,7 @@ try {
   await button("Apply Changes");
   assert.equal(await at(".inline-footer").count(), 0);
   const profileColour = await colours(at("tr[aria-selected=true] .profile"));
-  await nav("clients");
+  await nav("client-devices");
   await row("Family tablet");
   for (const chip of await at("tr[aria-selected=true] .profile").all()) assert.deepEqual(await colours(chip), profileColour);
   await nav("profiles");
@@ -1248,7 +1248,7 @@ try {
   await at(".filter-results button").click();
   assert.equal(await at(".filter-chips button").count(), 2);
   await page.keyboard.press("Escape");
-  await nav("clients");
+  await nav("client-devices");
   await row("Family laptop");
   await tab("Settings");
   await multi.click();
@@ -1391,7 +1391,7 @@ try {
   await confirm("Delete", "Delete bundle");
   assert.equal(await at(".grid").getByText("Kids lists").count(), 0);
   for (const edge of ["Home gateway", "Office", "Cabin gateway"]) {
-    await nav("unifi");
+    await nav("unifi-devices");
     await at(".segments button").filter({ hasText: "Gateways" }).click();
     await row(edge);
     await tab("Settings");
@@ -1400,7 +1400,7 @@ try {
   }
   assert.equal(await at(".grid tbody tr").count(), 0);
   console.log("Edge inheritance, create, rename, edit and delete passed.");
-  await nav("clients");
+  await nav("client-devices");
   await account.click();
   assert.equal(await page.getByText("Display settings").count(), 0);
   assert.equal(await page.getByText("Light theme").count(), 0);
@@ -1413,7 +1413,7 @@ try {
   await confirm("Discard", "Discard update");
   assert.match(await panel(), /Cleared automatically/);
   await selectTheme("Light");
-  await nav("unifi");
+  await nav("unifi-devices");
   for (const [width, left] of [
     [728, true],
     [600, true],
@@ -1432,7 +1432,7 @@ try {
     assert.match(await inventoryRow("Office switch").innerText(), /Switch/);
     assert.ok(await at(".sidebar").evaluate((el) => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight));
     assert.equal(await at(".nav-more").isVisible(), width < 600);
-    assert.ok(await at('.navlink[href="#unifi"]').isVisible());
+    assert.ok(await at('.navlink[href="#unifi-devices"]').isVisible());
   }
   await button("Search Picket");
   await byLabel("Search everywhere").fill("Office switch");
@@ -1450,7 +1450,7 @@ try {
   assert.equal(await mobileNav.getByRole("link", { name: /Safety checks|DNSSEC audit/ }).count(), 0);
   await mobileNav.getByRole("link", { name: "Feed providers" }).click();
   await page.getByRole("heading", { name: "Feed providers", level: 1 }).waitFor();
-  await nav("unifi");
+  await nav("unifi-devices");
   await row("Home gateway");
   await tab("Settings");
   assert.ok(await at(".tab-body:visible").evaluate((el) => el.scrollWidth <= el.clientWidth));
@@ -1458,7 +1458,7 @@ try {
   await page.setViewportSize({ width: 360, height: 720 });
   await byLabel("Close details").click();
   assert.equal(await byLabel("Navigation").count(), 0);
-  await nav("unifi");
+  await nav("unifi-devices");
   await row("Home gateway");
   assert.match(await panel(), /Home gateway/);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 360);
@@ -1474,7 +1474,7 @@ try {
   await filterOverrides.click();
   await button("Cancel");
   assert.match(await panel(), /Home gateway/);
-  assert.match(page.url(), /#unifi\//);
+  assert.match(page.url(), /#unifi-devices\//);
   await tab("Settings");
   assert.equal(await byLabel("Cache size (MiB)").inputValue(), "8");
   await tab("Overview");

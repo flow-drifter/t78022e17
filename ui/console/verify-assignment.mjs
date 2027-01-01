@@ -44,7 +44,7 @@ try {
   try {
     const page = await browser.newPage();
     page.setDefaultTimeout(4000);
-    for (const [list, name] of [["clients", "Family tablet"], ["unifi", "Office switch"]]) {
+    for (const [list, name] of [["client-devices", "Family tablet"], ["unifi-devices", "Office switch"]]) {
       await page.goto(file.href + "#" + list);
       const row = page.getByRole("row").filter({ hasText: name });
       await row.getByRole("button", { name: "No assignment" }).waitFor();
@@ -55,7 +55,7 @@ try {
       await panel.getByText("No assignment", { exact: true }).waitFor();
       assert.doesNotMatch(await panel.innerText(), /Effective protection|DNS is refused/);
       await panel.getByRole("link", { name: "View logs" }).click();
-      assert.ok(page.url().includes(`#diagnostics/core?q=${EDGE_HOME}`));
+      assert.ok(page.url().includes(`#diagnostics?q=${EDGE_HOME}`));
     }
     console.log(engine.name(), "Both inventories retain devices without an assignment.");
   } finally {

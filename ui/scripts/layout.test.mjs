@@ -22,35 +22,35 @@ const FORBIDDEN_DEMO_MARKERS = [
   "Picket · Demo",
 ];
 
-// The demo's name of each page, its title, and its live path where that differs.
+// The path of each page, in the demo too, and its title.
 const ALL_PAGES = [
   ["overview", "Overview"],
   ["queries", "Queries"],
   ["alerts", "Alerts"],
-  ["clients", "Client Devices"],
-  ["unifi", "UniFi Devices"],
+  ["client-devices", "Client Devices"],
+  ["unifi-devices", "UniFi Devices"],
   ["networks", "Networks"],
   ["profiles", "Profiles"],
   ["feeds", "Feeds"],
   ["bundles", "Bundles"],
-  ["providers", "Feed providers", "feed-providers"],
-  ["lookups", "Lookup providers", "lookup-providers"],
-  ["browser", "Browser integration"],
-  ["ids", "IDS integration"],
+  ["feed-providers", "Feed providers"],
+  ["lookup-providers", "Lookup providers"],
+  ["browser-integration", "Browser integration"],
+  ["ids-integration", "IDS integration"],
   ["upstreams", "Upstreams"],
-  ["groups", "Upstream groups", "upstream-groups"],
-  ["zones", "Forward zones", "forward-zones"],
-  ["stores", "Trust stores", "trust-stores"],
-  ["ca", "LAN CA", "lan-ca"],
-  ["health", "System status", "status"],
+  ["upstream-groups", "Upstream groups"],
+  ["forward-zones", "Forward zones"],
+  ["trust-stores", "Trust stores"],
+  ["lan-ca", "LAN CA"],
+  ["status", "System status"],
   ["diagnostics", "Diagnostics"],
   ["settings", "Settings"],
-  ["admin", "Administration"],
+  ["administration", "Administration"],
   ["backup", "Backup and recovery"],
   ["plugins", "Plugins"],
   ["proxies", "Proxies"],
   ["secrets", "Secrets"],
-  ["queues", "SQS queues", "sqs-queues"],
+  ["sqs-queues", "SQS queues"],
 ];
 
 const LIVE_PLUGIN = {
@@ -1781,8 +1781,8 @@ test("live ui/dist checks 27 routes, unavailable pages, prototype safety, stubbe
   assert.ok(live.sockets.length >= 1, "expected live /api/ui/v1/events WebSocket");
 
   // Verify every registered route renders with the right heading, no demo markers, and clean bounds.
-  for (const [slug, heading, livePath = slug] of ALL_PAGES) {
-    const routePath = slug === "diagnostics" ? "/diagnostics/core" : `/${livePath}`;
+  for (const [slug, heading] of ALL_PAGES) {
+    const routePath = `/${slug}`;
     await page.goto(liveURL + routePath);
     await page.getByRole("heading", { name: heading, level: 1 }).waitFor();
     assert.equal(await page.locator("#demo-notice").count(), 0);
@@ -1795,7 +1795,7 @@ test("live ui/dist checks 27 routes, unavailable pages, prototype safety, stubbe
   // Verify Forward zones inspector, creation route, and profile forward-zone editor at desktop width.
   for (const [routePath, heading] of [
     ["/forward-zones/home-lan", "Forward zones"],
-    ["/new/forward-zones", "Forward zones"],
+    ["/forward-zones/new", "Forward zones"],
     ["/profiles/default/settings", "Profiles"],
   ]) {
     await page.goto(liveURL + routePath);
@@ -1995,7 +1995,7 @@ async function verifyLiveQueryPhoneFlow(page, width, { timeout } = {}) {
 
 async function verifyLiveClientPhoneFlow(page, width, { live, timeout } = {}) {
   const waitOpts = timeout ? { state: "visible", timeout } : { state: "visible" };
-  await page.goto(liveURL + "/clients");
+  await page.goto(liveURL + "/client-devices");
   await page.getByRole("heading", { name: "Client Devices", level: 1 }).waitFor(waitOpts);
   const longRow = await assertPopulatedLiveRow(page, {
     rowText: "Engineering Architecture Workstation Primary Display",
@@ -2080,14 +2080,14 @@ async function verifyPopulatedLivePhoneViewport(page, width, live) {
   // 5. Remaining populated live tables and inspectors require concrete rendered data before measuring.
   for (const [routePath, heading, rowText, statusText, requireTime] of [
     ["/alerts", "Alerts", "Workshop gateway offline", "Open", true],
-    ["/unifi", "UniFi Devices", "Workshop Gateway", "Online", true],
+    ["/unifi-devices", "UniFi Devices", "Workshop Gateway", "Online", true],
     ["/bundles", "Bundles", "Core Blocklist", "Built", false],
     ["/upstreams", "Upstreams", "Cloudflare DoT", null, false],
     ["/upstream-groups", "Upstream groups", "Cloudflare", null, false],
     ["/proxies", "Proxies", "Lab Proxy", null, false],
     ["/plugins", "Plugins", "office_lists", "Waiting", false],
     ["/lookup-providers", "Lookup providers", "DNSBL Check", null, false],
-    ["/diagnostics/core", "Diagnostics", "live admin endpoint ready", null, true],
+    ["/diagnostics", "Diagnostics", "live admin endpoint ready", null, true],
   ]) {
     await page.goto(liveURL + routePath);
     await page.getByRole("heading", { name: heading, level: 1 }).waitFor();
@@ -2126,9 +2126,9 @@ async function verifyPopulatedLivePhoneViewport(page, width, live) {
   await inspector.getByRole("button", { name: "Close details" }).tap();
   await inspector.waitFor({ state: "detached" });
 
-  await page.goto(liveURL + "/new/forward-zones");
+  await page.goto(liveURL + "/forward-zones/new");
   await inspector.getByText("New forward zone", { exact: true }).first().waitFor({ state: "visible" });
-  assert.deepEqual(await layoutBoundsViolations(page), [], `live /new/forward-zones at ${width}px`);
+  assert.deepEqual(await layoutBoundsViolations(page), [], `live /forward-zones/new at ${width}px`);
 
   await page.goto(liveURL + "/status");
   await page.getByRole("heading", { name: "System status", level: 1 }).waitFor();
@@ -2141,7 +2141,7 @@ async function verifyPopulatedLivePhoneViewport(page, width, live) {
   await page.getByText("DNSSEC audit").first().waitFor({ state: "visible" });
   assert.deepEqual(await layoutBoundsViolations(page), [], `live /settings at ${width}px`);
 
-  await page.goto(liveURL + "/admin");
+  await page.goto(liveURL + "/administration");
   await page.getByRole("heading", { name: "Administration", level: 1 }).waitFor();
   await page.getByRole("textbox", { name: "Idle timeout" }).waitFor({ state: "visible" });
   assert.deepEqual(await layoutBoundsViolations(page), [], `live /admin at ${width}px`);
@@ -2464,7 +2464,7 @@ test("long names are whole in link rows and on phones, and desktop rows keep one
   for (const [list, name] of [
     ["networks", "td:first-child .name > span:last-child"],
     ["profiles", "td:first-child .profile"],
-    ["zones", "td:nth-child(2) > .record-name"],
+    ["forward-zones", "td:nth-child(2) > .record-name"],
   ]) {
     await demo.goto(demoURL + "#" + list);
     const listed = demo.locator("main.workspace tbody " + name);
@@ -2605,7 +2605,7 @@ test("System status and gateway Performance keep their place when metrics arrive
     });
     for (const [path, scope, slider, charts] of [
       ["/status", ".system-status details[open]", "Host Disk used", 3],
-      ["/unifi/gw-1/performance", "aside.inspector .tab-body:visible", "Router Memory", 4],
+      ["/unifi-devices/gw-1/performance", "aside.inspector .tab-body:visible", "Router Memory", 4],
     ]) {
       arrival = Promise.withResolvers();
       const card = page.locator(scope);
@@ -2684,8 +2684,8 @@ test("live pages align cards, filters and tables to the same gutter as their hea
     ["/overview", ".record-changes"],
     ["/queries", ".toolbar > .decisions"],
     ["/settings", "#settings-retention"],
-    ["/browser", ".browser-integration section"],
-    ["/ids", ".browser-integration section"],
+    ["/browser-integration", ".browser-integration section"],
+    ["/ids-integration", ".browser-integration section"],
   ]) {
     await page.goto(liveURL + path);
     const first = page.locator(content).first();
@@ -2752,10 +2752,10 @@ test("live Overview aligns card edges and spaces header links, including at tabl
     assert.equal(await cards.locator(".section-title a .lucide-arrow-up-right").count(), 2);
   }
   await page.setViewportSize({ width: 768, height: 820 });
-  for (const path of ["/clients", "/profiles"]) {
+  for (const path of ["/client-devices", "/profiles"]) {
     await page.goto(liveURL + path);
     await page.locator("tbody .row-link").first().waitFor();
-    if (path === "/clients") {
+    if (path === "/client-devices") {
       await page.locator(".live-pager").getByText(/active since /).waitFor();
       assert.equal(await page.getByText("Showing retained range").count(), 0);
     }
@@ -2774,7 +2774,7 @@ test("additional profile search keeps multiple choices on networks, clients and 
   fixtures.profiles.push({ id: "visitors", name: "Guest devices", colour: "pink" });
   await installLiveCoreStub(page, { startSignedIn: true, fixtures });
   const inspector = page.locator("aside.inspector");
-  for (const path of ["/networks/gw-1%3Anet-lan", "/clients/gw-1%7Cc-long", "/unifi/gw-1", "/unifi/dev%3Agw-1%3Aap-hall"]) {
+  for (const path of ["/networks/gw-1%3Anet-lan", "/client-devices/gw-1%7Cc-long", "/unifi-devices/gw-1", "/unifi-devices/dev%3Agw-1%3Aap-hall"]) {
     await page.goto(liveURL + path + "/settings");
     const picker = inspector.getByRole("combobox", { name: /^Additional / });
     await picker.tap();
@@ -2789,7 +2789,7 @@ test("additional profile search keeps multiple choices on networks, clients and 
     await picker.locator(".profile.pink").waitFor();
     await picker.tap();
     await page.getByRole("option", { name: "Guest devices", selected: true }).waitFor();
-    if (path.startsWith("/clients")) {
+    if (path.startsWith("/client-devices")) {
       await page.getByRole("option", { name: "Kids", selected: true }).waitFor();
     }
     await page.keyboard.press("Escape");
@@ -2813,7 +2813,7 @@ test("gateway activity reserves chart space, events wrap and settings keep units
   }];
   await installLiveCoreStub(page, { startSignedIn: true, fixtures: { edges } });
   const inspector = page.locator("aside.inspector");
-  await page.goto(liveURL + "/unifi/gw-1/activity");
+  await page.goto(liveURL + "/unifi-devices/gw-1/activity");
   const chart = inspector.locator(".bars");
   await inspector.getByRole("slider", { name: /Gateway DNS activity/ }).waitFor();
   await page.evaluate(() => document.fonts.ready);
@@ -2833,7 +2833,7 @@ test("gateway activity reserves chart space, events wrap and settings keep units
   await inspector.getByRole("slider", { name: /Client DNS requests/ }).waitFor();
   assert.deepEqual(await chart.boundingBox(), before);
 
-  await page.goto(liveURL + "/unifi/gw-1");
+  await page.goto(liveURL + "/unifi-devices/gw-1");
   await inspector.getByText("Operational details").click();
   const timing = inspector.getByText("Offline alert threshold");
   const events = inspector.getByText("Recent gateway events (1)");
@@ -2844,7 +2844,7 @@ test("gateway activity reserves chart space, events wrap and settings keep units
   const panel = inspector.locator(".tab-body:visible");
   assert.ok(await panel.evaluate((el) => el.scrollWidth <= el.clientWidth));
 
-  await page.goto(liveURL + "/unifi/gw-1/settings");
+  await page.goto(liveURL + "/unifi-devices/gw-1/settings");
   const memory = inspector.locator("summary", { hasText: "Memory" });
   await memory.click();
   const name = inspector.getByLabel("Gateway name", { exact: true });
@@ -2885,7 +2885,7 @@ test("Queries reserves space for the chart when rows arrive before totals", asyn
 });
 
 const NEW_HEADER_LINKS = [
-  ["unifi", "New gateway"],
+  ["unifi-devices", "New gateway"],
   ["profiles", "New profile"],
   ["forward-zones", "New forward zone"],
   ["proxies", "New proxy"],
@@ -2902,7 +2902,7 @@ test("live New header links open creation routes by click, Enter and new tab, ke
   await installLiveCoreStub(page, { startSignedIn: true });
   for (const [slug, name] of NEW_HEADER_LINKS) {
     const listURL = liveURL + "/" + slug;
-    const createURL = liveURL + "/new/" + (slug === "unifi" ? "gateway" : slug);
+    const createURL = listURL + "/new";
     for (const width of [1280, 320]) {
       await page.setViewportSize({ width, height: 800 });
       await page.goto(listURL);
@@ -2980,7 +2980,7 @@ test("live cached thumbnails fit primary gateway rows and inspector headers and 
 
   for (const width of [1280, 390]) {
     await page.setViewportSize({ width, height: 844 });
-    await page.goto(liveURL + "/unifi");
+    await page.goto(liveURL + "/unifi-devices");
     const row = page.locator("main.workspace").getByRole("link", { name: "Workshop Gateway", exact: true });
     const rowArt = row.locator("img.device-art");
     await loaded(rowArt);
@@ -3045,7 +3045,7 @@ test("live ui/dist populated Client Devices phone layouts block writes on failed
     });
     live.failUnifiWrites = true;
 
-    await page.goto(liveURL + "/clients");
+    await page.goto(liveURL + "/client-devices");
     await page.getByRole("heading", { name: "Client Devices", level: 1 }).waitFor({ state: "visible" });
     const longRow = await assertPopulatedLiveRow(page, {
       rowText: "Engineering Architecture Workstation Primary Display",
@@ -3103,10 +3103,10 @@ test("live ui/dist empty states fit 320px and 390px phone viewports separately f
     ["/feeds", "Feeds", "No feeds found.", true],
     ["/feed-providers", "Feed providers", "No feed providers configured.", true],
     ["/alerts", "Alerts", "No alerts.", true],
-    ["/clients", "Client Devices", "UniFi lists no client devices yet.", true],
+    ["/client-devices", "Client Devices", "UniFi lists no client devices yet.", true],
     ["/networks", "Networks", "No UniFi networks reported yet. Connect a UniFi controller on a gateway.", true],
-    ["/browser", "Browser integration", "Build unavailable", false],
-    ["/ids", "IDS integration", "Suricata", false],
+    ["/browser-integration", "Browser integration", "Build unavailable", false],
+    ["/ids-integration", "IDS integration", "Suricata", false],
   ];
 
   for (const width of [320, 390]) {
@@ -3350,7 +3350,7 @@ async function lateProviderSave(t, accepted) {
   await name.press("Escape");
   await page.getByRole("alertdialog").getByRole("button", { name: "Keep editing" }).click();
   assert.equal(await name.inputValue(), "Resumed draft");
-  assert.equal(new URL(page.url()).pathname, "/new/feed-providers");
+  assert.equal(new URL(page.url()).pathname, "/feed-providers/new");
   assert.equal(posts, 1);
 }
 
@@ -3398,7 +3398,7 @@ for (const boundary of ["account change", "dataset replacement", "explicit logou
       // Waiting for identity verification must not leave the hidden draft unguarded.
       await page.getByRole("link", { name: "Overview", exact: true }).click();
       await page.getByRole("alertdialog").getByRole("button", { name: "Keep editing" }).click();
-      assert.equal(new URL(page.url()).pathname, "/new/feed-providers");
+      assert.equal(new URL(page.url()).pathname, "/feed-providers/new");
       await page.getByRole("button", { name: "Account menu" }).click();
       await page.getByRole("menuitem", { name: "Log out" }).click();
       await page.getByRole("alertdialog").getByRole("button", { name: "Discard changes" }).click();
@@ -3422,7 +3422,7 @@ test("live ui/dist handles stubbed Core writes, 422 inline errors, theme saves, 
   const live = await installLiveCoreStub(page, { startSignedIn: true });
 
   // 1. Administration: Core 422 inline field error, then valid PUT /settings carrying X-Picket-Dataset.
-  await page.goto(liveURL + "/admin");
+  await page.goto(liveURL + "/administration");
   await page.getByRole("heading", { name: "Administration", level: 1 }).waitFor();
   const idleInput = page.getByRole("textbox", { name: "Idle timeout" });
   await idleInput.waitFor();
@@ -3479,7 +3479,7 @@ test("live ui/dist handles stubbed Core writes, 422 inline errors, theme saves, 
 
   // 5. Live API failure surfaces Retry with zero demo fallback, then recovers on Retry.
   live.failDiagnostics = true;
-  await page.goto(liveURL + "/diagnostics/core");
+  await page.goto(liveURL + "/diagnostics");
   await page.getByText(/diagnostics store unavailable/i).waitFor();
   const bodyText = await page.evaluate(() => document.body.textContent ?? "");
   for (const marker of FORBIDDEN_DEMO_MARKERS) {
@@ -3663,7 +3663,7 @@ for (const mode of ["live", "demo"]) {
     t.after(() => page.close());
     page.setDefaultTimeout(10_000);
     if (mode === "live") await installLiveCoreStub(page, { startSignedIn: true });
-    await page.goto(mode === "live" ? liveURL + "/feed-providers" : demoURL + "#providers");
+    await page.goto(mode === "live" ? liveURL + "/feed-providers" : demoURL + "#feed-providers");
     const manage = page.getByRole("navigation", { name: "Manage" });
     await manage.getByRole("button", { name: "Collapse Manage" }).click();
     await manage.getByRole("link", { name: "Upstreams" }).click();
@@ -3858,7 +3858,7 @@ test("Back abandons an active IME composition in demo and live search filters an
   const liveErrors = attachPageErrorListeners(livePage);
   await installLiveCoreStub(livePage, { startSignedIn: true });
 
-  await livePage.goto(liveURL + "/diagnostics/core?q=ready");
+  await livePage.goto(liveURL + "/diagnostics?q=ready");
   await livePage.getByRole("heading", { name: "Diagnostics", level: 1 }).waitFor();
   await livePage.getByText("live admin endpoint ready").waitFor();
 
@@ -3988,8 +3988,8 @@ test("demo phone layouts, mobile navigation, dense tables, and touch interaction
     ["overview", "Overview"],
     ["queries", "Queries"],
     ["alerts", "Alerts"],
-    ["clients", "Client Devices"],
-    ["unifi", "UniFi Devices"],
+    ["client-devices", "Client Devices"],
+    ["unifi-devices", "UniFi Devices"],
     ["networks", "Networks"],
     ["profiles", "Profiles"],
     ["feeds", "Feeds"],
@@ -4038,7 +4038,7 @@ test("demo phone layouts, mobile navigation, dense tables, and touch interaction
   for (const [slug, title, width] of [
     ["upstreams", "Upstreams", 640],
     ["queries", "Queries", 768],
-    ["clients", "Client Devices", 1024],
+    ["client-devices", "Client Devices", 1024],
     ["feeds", "Feeds", 1024],
   ]) {
     await desktop.setViewportSize({ width, height: 900 });
@@ -4196,12 +4196,12 @@ test("extension update link survives sign-in and offers an Edge origin separatel
   page.setDefaultTimeout(10_000);
   const edgeDns = { name: "resolver.home.arpa", doh_port: 443 };
   await installLiveCoreStub(page, { edgeDns });
-  const destination = coreExtensionPage(liveURL);
-  await page.goto(destination);
+  // Extensions open the address of 1.0.5.
+  await page.goto(coreExtensionPage(liveURL));
   await page.getByLabel("Password").fill("live-secret");
   await page.getByRole("button", { name: "Sign in" }).click();
   await page.getByRole("heading", { name: "Browser integration", level: 1 }).waitFor();
-  assert.equal(page.url(), destination);
+  assert.equal(page.url(), liveURL + "/browser-integration");
 
   for (const port of [443, 9853, 9443]) {
     edgeDns.doh_port = port;
@@ -4455,7 +4455,7 @@ test("demo direct creation links focus the first form input", async (t) => {
   const page = await browser.newPage();
   t.after(() => page.close());
   page.setDefaultTimeout(5_000);
-  await page.goto(demoURL + "#new/profiles");
+  await page.goto(demoURL + "#profiles/new");
   await page.waitForFunction(() => document.querySelector("aside.inspector input")?.matches(":focus"));
   await page.keyboard.type("Work");
   assert.equal(await page.locator("aside.inspector input").first().inputValue(), "Work");
@@ -5216,7 +5216,7 @@ test("demo record tables and independent scroll containers keep sticky headers a
       assert.equal(await firstManualBox.isChecked(), true, `${tag}: demo manual row-1 checkbox toggled`);
       await press(firstManualBox);
 
-      await page.goto(demoURL + "#providers/hagezi/files");
+      await page.goto(demoURL + "#feed-providers/hagezi/files");
       await assertRecordTableHeaderAndScroll(page, { tableName: "Provider files", expectTools: true, label: `${tag} Provider files` });
       const firstProviderBox = page.getByRole("table", { name: "Provider files" }).locator('tbody input[type="checkbox"]').first();
       await press(firstProviderBox);

@@ -38,7 +38,7 @@ try {
       await choose("Reset demo data");
       await page.getByText("Demo data restored").waitFor();
       await profiles.waitFor();
-      for (const route of ["profiles", "feeds", "unifi", "lookups"]) {
+      for (const route of ["profiles", "feeds", "unifi-devices", "lookup-providers"]) {
         await page.goto(file.href + "#" + route);
         const heading = page.locator(".page-heading");
         const create = heading.getByRole("link", { name: /^New / });
@@ -52,7 +52,7 @@ try {
           await page.locator("tbody").getByText(route === "profiles" ? /office-060/ : /list-250/).first().waitFor();
           if (route === "profiles") {
             await create.click();
-            await page.waitForURL(/#new\/profiles\?page=2/);
+            await page.waitForURL(/#profiles\/new\?page=2/);
             await page.getByRole("button", { name: "Cancel", exact: true }).click();
             await page.waitForURL(/#profiles\?page=2/);
             await page.locator("tbody").getByText(/office-060/).first().waitFor();
@@ -66,7 +66,7 @@ try {
           }
         }
       }
-      for (const [route, title] of [["groups/cloudflare", "Usage"], ["bundles/block-common", "Profiles using this bundle"]]) {
+      for (const [route, title] of [["upstream-groups/cloudflare", "Usage"], ["bundles/block-common", "Profiles using this bundle"]]) {
         await page.goto(file.href + "#" + route);
         const panel = page.locator(".section").filter({ has: page.getByRole("heading", { name: title, exact: true }) });
         await panel.getByText(/Showing 1–8 of/).waitFor();
@@ -105,7 +105,7 @@ try {
       await page.keyboard.press("Escape");
       await page.getByRole("button", { name: "Cancel", exact: true }).click();
       // Exercise consolidated ProfileList overflow popover on 50+ profiles.
-      await page.goto(file.href + "#clients");
+      await page.goto(file.href + "#client-devices");
       const tvRow = page.locator("tbody tr").filter({ hasText: "Living room TV" });
       await tvRow.getByRole("button", { name: /^\+\d{1,3} more/ }).click();
       const filterProfiles = page.getByLabel("Filter profiles", { exact: true });
@@ -136,7 +136,7 @@ try {
       await page.locator(".list-foot").getByText(/of 60 profiles/).waitFor();
       // Every long inventory reaches its last record, and no page of it is wider than the window.
       const fits = async (what) => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, what + " at " + width);
-      for (const [route, least] of [["clients", 300], ["unifi", 70], ["networks", 60], ["alerts", 220], ["bundles", 80]]) {
+      for (const [route, least] of [["client-devices", 300], ["unifi-devices", 70], ["networks", 60], ["alerts", 220], ["bundles", 80]]) {
         await page.goto(file.href + "#" + route);
         const workspace = page.locator(".workspace");
         const foot = workspace.locator(".list-foot").first();
