@@ -587,15 +587,17 @@ const COMPILED_LABELS = [
 
 const RECORDS_TITLE = <SettingLabel label="Records" help={BUNDLE_RECORDS_HELP} />;
 
-/** `totals` is left out while they load. */
-function CompiledTotalsSection({ totals }: Readonly<{ totals: CompiledTotals | undefined }>) {
-  if (!totals) {
+/** Left out without a count, as in the list. `status` is left out while it loads. */
+function CompiledTotalsSection({ bundle, status }: Readonly<{ bundle: BundleDef; status: BundleStatus | undefined }>) {
+  if (!status) {
     return (
       <Section title={RECORDS_TITLE}>
         <FactList rows={loadingFacts(COMPILED_LABELS)} />
       </Section>
     );
   }
+  if (recordsOf(bundle, status) === null) return null;
+  const totals = status.compiled_totals;
   const values = [
     `${fmt(totals.dns_keys)} (${fmt(totals.hot_keys)} hot · ${fmt(totals.cold_keys)} cold)`,
     fmt(totals.wildcard_patterns),
@@ -1472,7 +1474,7 @@ function BundleOverviewTab({
         )}
       </Section>
 
-      {(effectiveStatus || statusPending) && <CompiledTotalsSection totals={effectiveStatus?.compiled_totals} />}
+      {(effectiveStatus || statusPending) && <CompiledTotalsSection bundle={bundle} status={effectiveStatus} />}
 
       {trialingProfiles.map((profile) => (
         <LiveBundleTrialCard

@@ -19,7 +19,7 @@ export type ListColumn =
       sort?: { active: boolean; desc: boolean; toggle: () => void };
     };
 
-function ColumnHeader({ column }: Readonly<{ column: Exclude<ListColumn, string> }>) {
+export function ColumnHeader({ column }: Readonly<{ column: Exclude<ListColumn, string> }>) {
   const { sort, help, name } = column;
   const label = column.label ?? name;
   return (
