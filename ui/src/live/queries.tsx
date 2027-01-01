@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { hashKey, useInfiniteQuery, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Download, Globe } from "lucide-react";
-import { ApiError, errorMessage, isRangeNotRetained, isUnreachable, retainedFromOf } from "@/api/errors";
+import { errorMessage, isRangeNotRetained, isUnreachable, retainedFromOf } from "@/api/errors";
 import { client, saveBlob, unwrap } from "@/api/http";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
@@ -40,6 +40,7 @@ import {
   type TimeSpan,
 } from "../../console/time-span";
 import { FilterChips, FilterMenu, type FilterChip } from "./filter-menu";
+import { followRead } from "./follow-read";
 import { ListCount, Loading } from "./loading";
 import { ChartLoading } from "./chart-loading";
 import { toQueryInstant } from "./helpers";
@@ -60,12 +61,6 @@ const MAX_EXPORT_PAGES = 10;
 const RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 
 export const FOLLOW_TICK_MS = 3_000;
-/**
- * How long a Follow read may take, body included, before it fails. Follow waits for its reads
- * before it advances, so one that never finishes would freeze the view; a slow read may still
- * span several ticks.
- */
-const FOLLOW_READ_LIMIT_MS = 30_000;
 
 interface ResolvedLiveQueryWindow {
   from: string;
@@ -1310,34 +1305,6 @@ function nextFollowSnapshot(params: {
     rows: params.liveRows,
     totals: freshTotals,
   };
-}
-
-/**
- * A read issued while Follow is on: its signal also aborts once the read, body included, outlasts
- * FOLLOW_READ_LIMIT_MS, so it fails like any other refresh (the stale notice) and the next tick
- * can try again. The time counts from the request, never while a read waits to be sent.
- */
-async function followRead<T>(signal: AbortSignal, read: (signal: AbortSignal) => Promise<T>): Promise<T> {
-  const controller = new AbortController();
-  const stalled = new ApiError(0, "stalled", `Core did not finish answering within ${FOLLOW_READ_LIMIT_MS / 1000} seconds.`);
-  const cancel = () => {
-    controller.abort(signal.reason);
-  };
-  const timer = window.setTimeout(() => {
-    controller.abort(stalled);
-  }, FOLLOW_READ_LIMIT_MS);
-  if (signal.aborted) cancel();
-  else signal.addEventListener("abort", cancel, { once: true });
-  try {
-    return await read(controller.signal);
-  } catch (e) {
-    // However the read ended once stopped (a cancelled fetch, an error status whose body stalled),
-    // the stall is what to report.
-    throw controller.signal.reason === stalled ? stalled : e;
-  } finally {
-    window.clearTimeout(timer);
-    signal.removeEventListener("abort", cancel);
-  }
 }
 
 /** Whether a Follow read is fetching, or paused before sending while the browser is offline. */
