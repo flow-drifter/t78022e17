@@ -125,7 +125,7 @@ export function FeedUsesSummary({ feed, go }: Readonly<{ feed: FeedDef & { id: s
       })}
       {pager}
       {effective && feed.enabled === false && (
-        <p className="muted">The feed is off, but the entries it has stay in effect.</p>
+        <p className="muted">This feed is disabled, but the entries it has stay in effect.</p>
       )}
     </Section>
   );

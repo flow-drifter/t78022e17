@@ -48,7 +48,7 @@ export function feedState(feed: Pick<FeedDef, "enabled">, st: FeedStatus | undef
 }
 
 export const FEED_STATE = {
-  off: { label: "Off", tone: "neutral" },
+  off: { label: "Disabled", tone: "neutral" },
   failing: { label: "Checks failing", tone: "critical" },
   rejected: { label: "Update rejected", tone: "critical" },
   // Changed settings or a new parser: the feed's file read again, not a download.

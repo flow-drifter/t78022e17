@@ -52,7 +52,7 @@ describe("what uses a feed (#1771)", () => {
     expect(links.getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual([
       "/bundles/base", "/bundles/scope", "/bundles/skips", "/bundles/spare",
     ]);
-    expect(links.queryByText(/The feed is off/)).not.toBeInTheDocument();
+    expect(links.queryByText(/This feed is disabled/)).not.toBeInTheDocument();
     fireEvent.click(links.getByRole("button", { name: "Previous page" }));
     expect(links.getByRole("link", { name: /Work.*Blocks/ })).toBeInTheDocument();
   });
@@ -108,10 +108,10 @@ describe("what uses a feed (#1771)", () => {
     expect(await within(await section()).findByText("Nothing uses this feed.")).toBeInTheDocument();
   });
 
-  it("says that a feed that is off still acts where it is used", async () => {
+  it("says that a disabled feed still acts where it is used", async () => {
     open({ ...NONE, allows: [{ profile: "kids", bundles: ["base"] }] }, "/feeds/own", { enabled: false });
     const found = await section();
-    expect(await within(found).findByText(/the entries it has stay in effect/)).toBeInTheDocument();
+    expect(await within(found).findByText("This feed is disabled, but the entries it has stay in effect.")).toBeInTheDocument();
     expect(await within(found).findByRole("link", { name: /Kids.*Allows via Base/ })).toBeInTheDocument();
   });
 
