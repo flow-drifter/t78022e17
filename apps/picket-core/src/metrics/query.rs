@@ -690,6 +690,25 @@ pub fn chart(
     chart_span(c, series, span, edges, used)
 }
 
+/// The stored series that `req` asks for of `edges`, at most one more than [`MAX_LABEL_SETS`].
+fn label_sets(c: &Connection, req: &SeriesReq, edges: &EdgeSel) -> rusqlite::Result<Vec<(i64, Labels)>> {
+    let mut st = c.prepare_cached("SELECT id, labels_json FROM series WHERE name = ?1")?;
+    let mut found = st.query([&req.name])?;
+    let mut out = Vec::new();
+    while out.len() <= MAX_LABEL_SETS
+        && let Some(r) = found.next()?
+    {
+        let Ok(labels) = serde_json::from_str::<Labels>(&r.get::<_, String>(1)?) else {
+            continue;
+        };
+        let of_edge = !matches!(edges, EdgeSel::One(e) if labels.get("edge") != Some(e));
+        if of_edge && req.filters.iter().all(|(k, v)| labels.get(k) == Some(v)) {
+            out.push((r.get(0)?, labels));
+        }
+    }
+    Ok(out)
+}
+
 /// The chart of `series` over `span`; `used` is the range the answer reports.
 pub fn chart_span(
     c: &Connection,
@@ -715,20 +734,7 @@ pub fn chart_span(
             stale_after_s.insert(req.requested.clone(), crate::edges::OFFLINE_AFTER.as_secs());
         }
         // Candidate series rows.
-        let rows: Vec<(i64, Labels)> = {
-            let mut st = c.prepare_cached("SELECT id, labels_json FROM series WHERE name = ?1")?;
-            st.query_map([&req.name], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
-                .filter_map(Result::ok)
-                .filter_map(|(id, lj)| serde_json::from_str::<Labels>(&lj).ok().map(|l| (id, l)))
-                .filter(|(_, l)| req.filters.iter().all(|(k, v)| l.get(k) == Some(v)))
-                .filter(|(_, l)| match edges {
-                    EdgeSel::One(e) => l.get("edge") == Some(e),
-                    _ => true,
-                })
-                .take(MAX_LABEL_SETS + 1)
-                .collect()
-        };
-        let mut rows = rows;
+        let mut rows = label_sets(c, &req, edges)?;
         if rows.len() > MAX_LABEL_SETS {
             rows.truncate(MAX_LABEL_SETS);
             used.cut(format!(
@@ -1173,6 +1179,31 @@ mod tests {
         assert!((1150.0..=1210.0).contains(&queries), "queries {queries}");
         let rejects = total(&chart("fw.rejects"));
         assert!((1150.0..=1210.0).contains(&rejects), "fw.rejects {rejects}");
+    }
+
+    /// Without it a chart would lack lines, or be too low, and look complete.
+    #[test]
+    fn a_series_that_cannot_be_read_fails_the_chart() {
+        let (_d, c) = metrics_db();
+        series(&c, "queries");
+        let chart = || {
+            let window = Window::parse("1h").unwrap();
+            super::chart(
+                &c,
+                &["queries".into()],
+                window,
+                &EdgeSel::All,
+                1_800_000_000_000,
+                3600,
+            )
+        };
+        assert!(chart().is_ok());
+        c.execute(
+            "INSERT INTO series(name, labels_json) VALUES ('queries', CAST(x'ff' AS TEXT))",
+            [],
+        )
+        .unwrap();
+        assert!(chart().is_err());
     }
 
     /// How many values a histogram has is charted as the sum of all edges, each value in the step it came in.

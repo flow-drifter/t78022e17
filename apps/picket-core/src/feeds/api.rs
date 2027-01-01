@@ -232,7 +232,8 @@ async fn status_of(s: &SharedState, def: &FeedDef) -> ApiResult<FeedStatus> {
             )?;
             let delays: Vec<f64> = st2
                 .query_map(params![f, week], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .filter_map(|r| r.ok())
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
                 .filter_map(|(a, b)| {
                     let (a, b) = (crate::util::parse_ts(&a)?, crate::util::parse_ts(&b)?);
                     Some((b - a).as_millis() as f64 / 1000.0)

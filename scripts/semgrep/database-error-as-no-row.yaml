@@ -4,7 +4,8 @@ rules:
     severity: ERROR
     message: >-
       Every database error reads as "no such row" here: a locked or damaged database, a wrong column.
-      Use `.optional()?` (rusqlite's OptionalExtension), so that only a missing row is `None`.
+      Use `.optional()?` (rusqlite's OptionalExtension), so that only a missing row is `None`, and
+      `collect::<rusqlite::Result<_>>()?` for several rows.
     paths:
       exclude: ["**/tests/**", "**/tests.rs", "**/*_tests.rs", "/fuzz/", "/tools/"]
     patterns:
@@ -16,3 +17,7 @@ rules:
           - pattern: $C.query_one(...).ok()
           - pattern: $C.query_row_and_then(...).ok()
           - pattern: if let Ok($V) = $C.query_row(...) { ... }
+          # The rows end at an error, so those read before it look like all of them.
+          - pattern: $C.query_map(...)?.filter_map(Result::ok)
+          - pattern: $C.query_map(...)?.filter_map(|$R| $R.ok())
+          - pattern: $C.query_map(...)?.flatten()
