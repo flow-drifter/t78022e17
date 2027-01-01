@@ -174,9 +174,9 @@ describe("LiveBackupPage guidance and archive disclosures (#1194, #1196)", () =>
     expect(screen.getByText(/sudo -u picket-core picket-core recover/)).toBeInTheDocument();
     expect(screen.getByText(/journalctl -u picket-core/)).toBeInTheDocument();
 
-    // Offline-only, schema version, and fresh host init.
+    // Offline-only, the release to use, and fresh host init.
     expect(screen.getByText(/no browser upload restore/i)).toBeInTheDocument();
-    expect(screen.getByText(/same database schema version/i)).toBeInTheDocument();
+    expect(screen.getByText(/the Core release that made the backup, or a later one that can still upgrade it/)).toBeInTheDocument();
     expect(screen.getByText(/install the Debian package first/)).toBeInTheDocument();
 
     // Distinct phases: refused (exit 1 / 75 / 78), accepted awaiting start, failed first start (exit 1 + rollback).
