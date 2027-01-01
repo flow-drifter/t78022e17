@@ -65,6 +65,7 @@ import {
   MultiChoice,
   Section,
   SettingInput,
+  SettingLabel,
   State,
   UnavailableAction,
   type Dependency,
@@ -443,6 +444,7 @@ export function LiveProfilesPage({
       {
         column: "assignments",
         name: "Assignments",
+        help: "Networks, clients and UniFi devices that were given the profile themselves. Devices that get it from their network aren’t counted.",
         className: "col-secondary",
         value: (p) => {
           const usage = usageByProfile.get(p.id ?? "");
@@ -599,6 +601,11 @@ function ProfileControllerObjectsSection({
   );
 }
 
+const NETWORKS_HELP =
+  "On a network marked Default, devices get this profile unless they were given one of their own. They aren’t listed here: open the network to see its clients. On one marked Additional, a device gets it only by asking for it by name.";
+const DEVICES_HELP =
+  "Clients and UniFi devices that were given this profile themselves. Those that get it from their network aren’t listed.";
+
 function ProfileAssignmentsPanel({
   profileId,
   usage,
@@ -681,7 +688,7 @@ function ProfileAssignmentsPanel({
         </Section>
       )}
       {usage.bindings.length > 0 && (
-        <Section title="Networks">
+        <Section title={<SettingLabel label="Networks" help={NETWORKS_HELP} />}>
           {networksPage.items.map((b) => (
             <LinkRow
               key={b.id}
@@ -698,7 +705,7 @@ function ProfileAssignmentsPanel({
         </Section>
       )}
       {usage.members.length > 0 && (
-        <Section title="Clients and UniFi devices">
+        <Section title={<SettingLabel label="Directly assigned devices" help={DEVICES_HELP} />}>
           {devicesPage.items.map((m) => {
             const target = profileMemberTarget(m);
             return (

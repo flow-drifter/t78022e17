@@ -258,7 +258,7 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
     // 2. Navigate back to profile assignments and open AP on e2 (same controller ID ap-shared & IP 192.168.10.2 as e1).
     window.history.pushState(null, "", "/profiles/kids/assignments");
     window.dispatchEvent(new PopStateEvent("popstate"));
-    const assignments2 = await screen.findByText("Clients and UniFi devices");
+    const assignments2 = await screen.findByText("Directly assigned devices");
     fireEvent.click(within(assignments2.closest("section")!).getByRole("link", { name: /Cabin AP/i }));
     expect(await screen.findByRole("heading", { name: "Cabin AP" })).toBeInTheDocument();
     expect(screen.getByText("bb:00:00:00:00:02")).toBeInTheDocument();
@@ -269,7 +269,7 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
     // 3. Navigate back and open Office AP on e1.
     window.history.pushState(null, "", "/profiles/kids/assignments");
     window.dispatchEvent(new PopStateEvent("popstate"));
-    const assignments3 = await screen.findByText("Clients and UniFi devices");
+    const assignments3 = await screen.findByText("Directly assigned devices");
     fireEvent.click(within(assignments3.closest("section")!).getByRole("link", { name: /Office AP/i }));
     expect(await screen.findByRole("heading", { name: "Office AP" })).toBeInTheDocument();
     expect(screen.getByText("bb:00:00:00:00:01")).toBeInTheDocument();
@@ -277,7 +277,7 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
     // 4. Navigate back and open Gateway device on e1.
     window.history.pushState(null, "", "/profiles/kids/assignments");
     window.dispatchEvent(new PopStateEvent("popstate"));
-    const assignments4 = await screen.findByText("Clients and UniFi devices");
+    const assignments4 = await screen.findByText("Directly assigned devices");
     fireEvent.click(within(assignments4.closest("section")!).getByRole("link", { name: /Office UDM/i }));
     expect(await screen.findByRole("heading", { name: "Office UDM" })).toBeInTheDocument();
     expect(screen.getByText("Edge-verified gateway-originated traffic only")).toBeInTheDocument();
@@ -285,7 +285,7 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
     // 5. Navigate back and open Legacy Printer (no controller ID, MAC fallback).
     window.history.pushState(null, "", "/profiles/kids/assignments");
     window.dispatchEvent(new PopStateEvent("popstate"));
-    const assignments5 = await screen.findByText("Clients and UniFi devices");
+    const assignments5 = await screen.findByText("Directly assigned devices");
     fireEvent.click(within(assignments5.closest("section")!).getByRole("link", { name: /Legacy Printer/i }));
     expect(await screen.findByRole("heading", { name: "Legacy Printer" })).toBeInTheDocument();
     expect(screen.getByText("aa:bb:cc:dd:ee:30")).toBeInTheDocument();
