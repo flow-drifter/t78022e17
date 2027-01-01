@@ -5891,15 +5891,15 @@ export type LancaView = {
 };
 
 /**
- * One layer of a provider's chain, first to last.
+ * One layer of an object's chain, first to last.
  */
 export type Layer = {
     /**
-     * The preset's or the provider's id.
+     * The preset's or the object's id.
      */
     id?: string | null;
     /**
-     * `defaults` (the release's code defaults), `preset` or `provider` (its own overrides).
+     * `defaults` (the release's code defaults), `preset` or the object's own overrides (`provider`, `upstream`, `profile`, …).
      */
     layer: string;
     /**

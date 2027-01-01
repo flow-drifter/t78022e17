@@ -20,9 +20,9 @@
 //! the config export. Core's lookup clients and the edges' configs follow the effective one, so
 //! a change of defaults or presets reaches them at the next start with no save.
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
-use super::layers::{self, Resolved};
+use super::layers::{self, Layer, Resolved, with_managed};
 use super::model::LookupProviderDef;
 
 /// The fields a provider's layers never set.
@@ -45,13 +45,8 @@ pub const MANAGED: &[&str] = &[
 /// doesn't depend on which release reads it, and a release that changes one changes the config
 /// the edges get.
 pub fn defaults(modules: &crate::modules::Catalogues, module: &str) -> Value {
-    let mut v = serde_json::to_value(LookupProviderDef::default()).unwrap_or_else(|_| json!({}));
-    if let Some(o) = v.as_object_mut() {
-        for k in MANAGED {
-            o.remove(*k);
-        }
-        o.insert("config".into(), module_defaults(modules, module));
-    }
+    let (_, mut v) = split(&layers::body(&LookupProviderDef::default()));
+    layers::put(&mut v, "config", Some(module_defaults(modules, module)));
     v
 }
 
@@ -190,29 +185,10 @@ pub fn resolve(
         preset.as_ref().map(|p| (p.id.as_str(), &p.layer)),
         stored,
     );
-    let mut full = r.effective.clone();
-    if let Some(o) = full.as_object_mut() {
-        for (k, v) in managed {
-            o.insert(k.clone(), v.clone());
-        }
-    }
-    let mut def: LookupProviderDef =
-        serde_json::from_value(full).map_err(|e| format!("lookup provider: {e}"))?;
+    let mut def: LookupProviderDef = serde_json::from_value(with_managed(&r.effective, managed))
+        .map_err(|e| format!("lookup provider: {e}"))?;
     def.stored = Some(stored.clone());
     Ok((def, r, preset))
-}
-
-/// One layer of a provider's chain, first to last.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, schemars::JsonSchema)]
-pub struct Layer {
-    /// `defaults` (the release's code defaults), `preset` or `provider` (its own overrides).
-    pub layer: String,
-    /// The preset's or the provider's id.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    /// The preset's title.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
 }
 
 /// `GET lookup-providers/{id}/resolved` and `POST lookup-modules/{module}/resolve` (#12, UI need A-11):
@@ -270,43 +246,20 @@ pub fn view(modules: &crate::modules::Catalogues, managed: &Map<String, Value>, 
             .map(|(p, l)| (p.id.as_str(), l)),
         &stored_masked,
     );
-    let with_managed = |v: &Value| {
-        let mut v = v.clone();
-        if let Some(o) = v.as_object_mut() {
-            for (k, x) in managed {
-                let x = if k == "preset" {
-                    super::credentials::mask(x)
-                } else {
-                    x.clone()
-                };
-                o.insert(k.clone(), x);
-            }
-        }
-        v
-    };
-    let mut chain = vec![Layer {
-        layer: "defaults".into(),
-        id: None,
-        title: None,
-    }];
-    if let Some(p) = &preset {
-        chain.push(Layer {
-            layer: "preset".into(),
-            id: Some(p.id.clone()),
-            title: Some(p.title.clone()),
-        });
+    let mut managed = managed.clone();
+    if let Some(p) = managed.get_mut("preset") {
+        *p = super::credentials::mask(p);
     }
-    chain.push(Layer {
-        layer: "provider".into(),
-        id: managed.get("id").and_then(Value::as_str).map(str::to_string),
-        title: None,
-    });
     View {
-        stored: with_managed(&stored_masked),
+        stored: with_managed(&stored_masked, &managed),
         inherited: r.inherited.clone(),
-        effective: with_managed(&r.effective),
+        effective: with_managed(&r.effective, &managed),
         provenance: r.provenance,
-        chain,
+        chain: layers::chain(
+            preset.as_ref().map(|p| (&p.id, &p.title)),
+            "provider",
+            managed.get("id"),
+        ),
         preset_problem,
         revision: None,
     }
@@ -314,16 +267,7 @@ pub fn view(modules: &crate::modules::Catalogues, managed: &Map<String, Value>, 
 
 /// The managed fields of a definition, as a body carries them.
 pub fn managed_of(p: &LookupProviderDef) -> Map<String, Value> {
-    let v = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
-    let mut out = Map::new();
-    if let Some(o) = v.as_object() {
-        for k in MANAGED {
-            if let Some(x) = o.get(*k) {
-                out.insert((*k).to_string(), x.clone());
-            }
-        }
-    }
-    out
+    split(&layers::body(p)).0
 }
 
 /// A provider's stored overrides: its intent when it has one, else every inheritable field of
@@ -332,8 +276,7 @@ pub fn stored_of(p: &LookupProviderDef) -> Value {
     if let Some(s) = &p.stored {
         return s.clone();
     }
-    let (_, stored) = split(&serde_json::to_value(p).unwrap_or_else(|_| json!({})));
-    stored
+    split(&layers::body(p)).1
 }
 
 /// What a save of a provider changes: the definition without its generation (a flush isn't a save) and its last
@@ -417,6 +360,7 @@ pub fn refreshed(modules: &crate::modules::Catalogues, p: LookupProviderDef) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn managed(preset: Value) -> Map<String, Value> {
         let mut m = Map::new();

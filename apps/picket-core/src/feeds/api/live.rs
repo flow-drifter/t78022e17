@@ -13,13 +13,11 @@ use serde_json::Value;
 
 use crate::config::EntityKind;
 use crate::config::live::View;
-use crate::config::{feed_live, layers, unreadable};
+use crate::config::{feed_live, unreadable};
 use crate::state::SharedState;
 use crate::web::error::{ApiError, ApiJson, ApiPath, ApiResult};
+use crate::web::live_defaults::{check_draft, saved};
 use crate::web::openapi::{Components, Op, Routes};
-
-/// The largest draft a resolve takes.
-const MAX_DRAFT: usize = 256 * 1024;
 
 /// `GET feed-providers/{id}/resolved`: the provider as core.db holds it.
 async fn provider_resolved(
@@ -31,12 +29,19 @@ async fn provider_resolved(
         .feed_providers
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such feed provider"))?;
-    unreadable::check(p.stored.as_ref(), "feed provider")?;
-    let mut v = feed_live::provider_view(
-        &m.modules,
-        &feed_live::managed_of_provider(p),
-        &feed_live::stored_of_provider(p),
-    );
+    let revision = feed_live::provider_revision(p);
+    let mut v = saved(
+        EntityKind::FeedProvider,
+        p.stored.as_ref(),
+        Some(revision),
+        || {
+            feed_live::provider_view(
+                &m.modules,
+                &feed_live::managed_of_provider(p),
+                &feed_live::stored_of_provider(p),
+            )
+        },
+    )?;
     // A preset that no longer builds, or an intent this release can't resolve, leaves core
     // running the last definition it resolved: that is what `effective` shows.
     // What core runs when it keeps the last definition (as a load decides it): that is what
@@ -55,7 +60,6 @@ async fn provider_resolved(
     {
         v.preset_problem = Some(why);
     }
-    v.revision = Some(layers::revision_hex(feed_live::provider_revision(p)));
     Ok(Json(v))
 }
 
@@ -66,11 +70,7 @@ async fn provider_draft(
     ApiPath(module): ApiPath<String>,
     ApiJson(body): ApiJson<Value>,
 ) -> ApiResult<Json<View>> {
-    if !body.is_object() || body.to_string().len() > MAX_DRAFT {
-        return Err(ApiError::unprocessable(
-            "a feed provider draft is a JSON object of at most 256 KiB",
-        ));
-    }
+    check_draft(&body, "a feed provider", 256)?;
     if s.config.modules.downloads.get(&module).is_none() {
         return Err(ApiError::not_found("no such download module"));
     }
@@ -90,23 +90,20 @@ async fn feed_resolved(State(s): State<SharedState>, ApiPath(id): ApiPath<String
         .feeds
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such feed"))?;
-    unreadable::check(f.stored.as_ref(), "feed")?;
-    let mut v = feed_live::feed_view(&feed_live::managed_of_feed(f), &feed_live::stored_of_feed(f));
+    let revision = feed_live::feed_revision(f);
+    let mut v = saved(EntityKind::Feed, f.stored.as_ref(), Some(revision), || {
+        feed_live::feed_view(&feed_live::managed_of_feed(f), &feed_live::stored_of_feed(f))
+    })?;
     if feed_live::running_feed_definition(f).is_err() {
         v.effective = serde_json::to_value(f).unwrap_or_default();
     }
-    v.revision = Some(layers::revision_hex(feed_live::feed_revision(f)));
     Ok(Json(v))
 }
 
 /// `POST feed-drafts/resolve`: a draft feed's view (its own fields, `format` and `provider`
 /// among them, decide its defaults). Changes nothing.
 async fn feed_draft(ApiJson(body): ApiJson<Value>) -> ApiResult<Json<View>> {
-    if !body.is_object() || body.to_string().len() > MAX_DRAFT {
-        return Err(ApiError::unprocessable(
-            "a feed draft is a JSON object of at most 256 KiB",
-        ));
-    }
+    check_draft(&body, "a feed", 256)?;
     let (managed, stored) = feed_live::split_feed(&body);
     Ok(Json(feed_live::feed_view(&managed, &stored)))
 }

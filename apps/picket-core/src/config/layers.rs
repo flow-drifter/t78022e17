@@ -73,6 +73,38 @@ pub struct Provenance {
     pub inherited_path: Option<String>,
 }
 
+/// One layer of an object's chain, first to last.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct Layer {
+    /// `defaults` (the release's code defaults), `preset` or the object's own overrides (`provider`, `upstream`, `profile`, …).
+    pub layer: String,
+    /// The preset's or the object's id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// The preset's title.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// The layers of a view: the code defaults, the preset it names (its id and title), and what the
+/// object of this `id` sets itself, called `own`.
+pub fn chain(preset: Option<(&String, &String)>, own: &str, id: Option<&Value>) -> Vec<Layer> {
+    let layer = |layer: &str, id: Option<&str>, title: Option<&String>| Layer {
+        layer: layer.into(),
+        id: id.map(str::to_string),
+        title: title.cloned(),
+    };
+    let mut chain = vec![layer("defaults", None, None)];
+    chain.extend(preset.map(|(id, title)| layer("preset", Some(id), Some(title))));
+    chain.push(layer(own, id.and_then(Value::as_str), None));
+    chain
+}
+
+/// A definition as a body carries it, for [`split`] to take its managed fields or the rest from.
+pub fn body(def: &impl Serialize) -> Value {
+    serde_json::to_value(def).unwrap_or_else(|_| Value::Object(Map::new()))
+}
+
 /// A body's managed fields and its overrides (everything else). A body that isn't an object has
 /// neither.
 pub fn split(managed_keys: &[&str], body: &Value) -> (Map<String, Value>, Value) {

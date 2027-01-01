@@ -1482,9 +1482,16 @@ async fn resolved(
         .lookup_providers
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such lookup provider"))?;
-    crate::config::unreadable::check(p.stored.as_ref(), "lookup provider")?;
-    let stored = crate::config::live::stored_of(p);
-    let mut v = crate::config::live::view(&m.modules, &crate::config::live::managed_of(p), &stored);
+    let revision = crate::config::live::revision(p);
+    let mut v = crate::web::live_defaults::saved(
+        crate::config::EntityKind::LookupProvider,
+        p.stored.as_ref(),
+        Some(revision),
+        || {
+            let stored = crate::config::live::stored_of(p);
+            crate::config::live::view(&m.modules, &crate::config::live::managed_of(p), &stored)
+        },
+    )?;
     // A preset that no longer builds, or an intent this release can't resolve (a setting it
     // dropped), leaves core running the last definition it resolved: that is what `effective`
     // shows. So does a plugin's provider, which runs with the settings that its row has an answer for
@@ -1499,9 +1506,6 @@ async fn resolved(
         );
         v.effective = def;
     }
-    v.revision = Some(crate::config::layers::revision_hex(
-        crate::config::live::revision(p),
-    ));
     Ok(Json(v))
 }
 
@@ -1513,11 +1517,7 @@ async fn resolve_draft(
     ApiPath(module): ApiPath<String>,
     ApiJson(body): ApiJson<Value>,
 ) -> ApiResult<Json<crate::config::live::View>> {
-    if !body.is_object() || body.to_string().len() > 256 * 1024 {
-        return Err(ApiError::unprocessable(
-            "a lookup provider draft is a JSON object of at most 256 KiB",
-        ));
-    }
+    crate::web::live_defaults::check_draft(&body, "a lookup provider", 256)?;
     if !s.config.modules.lookups.contains(&module) {
         return Err(ApiError::not_found("no such lookup module"));
     }

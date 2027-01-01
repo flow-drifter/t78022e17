@@ -15,8 +15,8 @@
 use serde_json::{Value, json};
 
 use super::layers::{self, Resolved};
-use super::live::{Layer, View};
-use super::model::EdgeDef;
+use super::live::View;
+use super::model::{EdgeDef, EntityKind, Model};
 use crate::error::CoreResult;
 
 /// The edge's own top-level fields.
@@ -31,7 +31,7 @@ fn all_managed() -> impl Iterator<Item = &'static str> {
 
 /// The code defaults: every inheritable setting.
 pub fn defaults() -> Value {
-    let mut v = serde_json::to_value(EdgeDef::default()).unwrap_or_else(|_| json!({}));
+    let mut v = layers::body(&EdgeDef::default());
     for p in all_managed() {
         layers::put(&mut v, p, None);
     }
@@ -84,7 +84,7 @@ pub fn resolve(managed: &Value, stored: &Value) -> Result<(EdgeDef, Resolved), S
 
 /// An edge's managed fields, as a body carries them.
 pub fn managed_of(e: &EdgeDef) -> Value {
-    split(&serde_json::to_value(e).unwrap_or_else(|_| json!({}))).0
+    split(&layers::body(e)).0
 }
 
 /// An edge's stored overrides: its intent, else every inheritable setting it holds, set here
@@ -93,7 +93,7 @@ pub fn stored_of(e: &EdgeDef) -> Value {
     if let Some(s) = &e.stored {
         return s.clone();
     }
-    split(&serde_json::to_value(e).unwrap_or_else(|_| json!({}))).1
+    split(&layers::body(e)).1
 }
 
 /// `e`'s intent, as a body carries it, with `networks` as its UniFi network policies.
@@ -115,35 +115,24 @@ pub fn resolve_definition(e: &EdgeDef) -> Result<EdgeDef, String> {
     super::unreadable::intent(resolve(&managed_of(e), &stored_of(e))).map(|(d, _)| d)
 }
 
+/// The model that holds only `e`, for its own rules.
+fn model(e: &EdgeDef) -> Model {
+    let mut m = Model::default();
+    m.edges.insert(e.id.clone(), e.clone());
+    m
+}
+
 /// Why an edge runs its last settings `e` rather than what its intent resolves to now: an intent
 /// this release can't read, or settings that would be invalid together; `Ok` with the
 /// definition otherwise.
 pub fn running_definition(e: &EdgeDef) -> Result<EdgeDef, String> {
     let def = resolve_definition(e)?;
     if def != *e
-        && let Some(problem) = new_problem(e, &def)
+        && let Some(problem) = super::validate::new_problem(EntityKind::Edge, &e.id, &model(e), &model(&def))
     {
         return Err(format!("its settings would be invalid: {problem}"));
     }
     Ok(def)
-}
-
-/// An error the edge's own rules find in `new` and not in `old`.
-fn new_problem(old: &EdgeDef, new: &EdgeDef) -> Option<String> {
-    let errors = |e: &EdgeDef| -> Vec<super::validate::Issue> {
-        let mut m = super::model::Model::default();
-        m.edges.insert(e.id.clone(), e.clone());
-        // No rule of this model reads the time.
-        super::validate::validate(&m, jiff::Timestamp::UNIX_EPOCH)
-            .into_iter()
-            .filter(|i| i.severity == super::validate::Severity::Error && i.entity == "edge" && i.id == e.id)
-            .collect()
-    };
-    let before = errors(old);
-    errors(new)
-        .into_iter()
-        .find(|i| !before.iter().any(|b| b.code == i.code && b.field == i.field))
-        .map(|i| i.message)
 }
 
 /// The revision of an edge's stored intent and settings, as one read gives them: what a save
@@ -180,18 +169,7 @@ pub fn view(managed: &Value, stored: &Value) -> View {
         inherited: r.inherited,
         effective: resolved_effective.unwrap_or_else(|| with_managed(&r.effective, managed)),
         provenance: r.provenance,
-        chain: vec![
-            Layer {
-                layer: "defaults".into(),
-                id: None,
-                title: None,
-            },
-            Layer {
-                layer: "edge".into(),
-                id: managed.get("id").and_then(Value::as_str).map(str::to_string),
-                title: None,
-            },
-        ],
+        chain: layers::chain(None, "edge", managed.get("id")),
         preset_problem: None,
         revision: None,
     }
