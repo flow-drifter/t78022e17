@@ -637,6 +637,49 @@ describe("live Networks unsafe edits, firewall scope and pending confirmation (#
     expect(additionalPicker()).toHaveTextContent("Work DNS");
   });
 
+  it("edits from what was just saved while the assignments are still read again", async () => {
+    let stored = [makeBinding({ id: "b1", profile: "home" }), makeBinding({ id: "b2", profile: "kids", additional: true })];
+    let read: Promise<void> | undefined;
+    const api = mockApi(
+      baseNetworkRoutes({
+        bindings: async () => {
+          await read;
+          return stored;
+        },
+        extra: [{
+          method: "POST",
+          path: "/unifi/bindings",
+          refuses: true,
+          body: ({ body }: Call) => {
+            const { base, upsert, delete: removed } = body as { base: object; upsert: { id: string; profile: string }[]; delete: string[] };
+            if (JSON.stringify(base) !== JSON.stringify(Object.fromEntries(stored.map((b) => [b.id, b.profile])))) {
+              return reply(409, { error: { code: "intent_changed", message: "changed since it was read" } });
+            }
+            const saved = upsert.map(({ id, profile }) => makeBinding({ id, profile }));
+            stored = [...stored.filter((b) => !removed.includes(b.id) && !saved.some(({ id }) => id === b.id)), ...saved];
+            read = new Promise(() => {});
+            return saved;
+          },
+        }],
+      }),
+    );
+    renderLive("/networks/e1%3Alan/settings");
+    await waitFor(() => expect(additionalPicker()).toHaveTextContent("Kids Strict"));
+    await toggleAdditional("Kids Strict");
+    await selectChoice("Default profile", "Work DNS");
+    await saveAssignment(api);
+    await saveEnded();
+    expect(await screen.findByText("Network assignment saved")).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Default profile" })).toHaveTextContent("Work DNS");
+    expect(additionalPicker()).not.toHaveTextContent("Kids Strict");
+
+    await selectChoice("Default profile", "Home Safe");
+    await saveAssignment(api);
+    await saveEnded();
+    expect(stored).toEqual([makeBinding({ id: "b1", profile: "home" })]);
+    expect(screen.queryByText(/Someone changed this network/)).toBeNull();
+  });
+
   describe("an assignment changed elsewhere under a draft (#2138)", () => {
     async function openDraft(bindings: ReturnType<typeof makeBinding>[]) {
       const held = { bindings };
