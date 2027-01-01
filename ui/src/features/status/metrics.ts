@@ -1200,3 +1200,132 @@ export function summarizeLogDelivery(
   const lost = gap ? null : sumStrict(points.map((p) => p.total));
   return { points, lines, last, gap, lost, missingEdgeIds };
 }
+
+/** Core counts a call when it has ended, along with how it failed. */
+const CORE_LOOKUPS = {
+  calls: "lookup_calls",
+  failed: ["lookup_timeouts", "lookup_errors", "lookup_rejected"],
+  hits: ["lookup_cache_hits"],
+  misses: "lookup_cache_misses",
+  ms: "lookup_call_ms.p50",
+};
+
+/**
+ * Of all gateways together. A gateway counts a call in `calls` when it starts, and in the histogram of its times when
+ * it ends, along with how it failed. One that finds no route ends without a time. `timeouts` is left out: it counts
+ * the queries that waited, not the calls.
+ */
+const gatewayLookups = (provider: string) => {
+  const of = (field: string) => `lookups.${provider}.${field}`;
+  return {
+    started: of("calls"),
+    calls: of("call_ms.count"),
+    late: of("late"),
+    failed: [of("errors"), of("rejected")],
+    hits: [of("cache_hits"), of("set_hits")],
+    misses: of("cache_misses"),
+    ms: of("call_ms.p50"),
+  };
+};
+
+/** What Core and the gateways record of their calls to a lookup provider. Core's memory says when Core ran. */
+export function lookupHealthSeries(provider: string): string[] {
+  return ["core_rss", ...Object.values(CORE_LOOKUPS).flat(), ...Object.values(gatewayLookups(provider)).flat()];
+}
+
+export interface LookupCallsPoint extends StepInterval {
+  answered: number;
+  late: number;
+  failed: number;
+  /** Nothing was recorded: neither Core nor a gateway reported. */
+  missing: boolean;
+}
+
+/** The cache hit rate in percent, and the median call time in ms. */
+interface LookupSender {
+  hitRate: number | null;
+  ms: number | null;
+}
+
+export interface LookupHealth {
+  points: LookupCallsPoint[];
+  answered: number;
+  late: number;
+  failed: number;
+  gateways: LookupSender;
+  core: LookupSender;
+}
+
+const LOOKUP_BARS = 48;
+
+/** The middle of the steps' medians, each counted as often as it had calls. */
+function medianOfSteps(steps: readonly { ms: number | null; calls: number }[]): number | null {
+  const timed = steps.flatMap(({ ms, calls }) => (ms !== null && calls > 0 ? [{ ms, calls }] : [])).sort((a, b) => a.ms - b.ms);
+  let left = timed.reduce((sum, { calls }) => sum + calls, 0) / 2;
+  for (const { ms, calls } of timed) {
+    left -= calls;
+    if (left <= 0) return ms;
+  }
+  return null;
+}
+
+/** Calls to a lookup provider by how they ended. Each call counts once, in the step in which it ended. */
+export function buildLookupHealth(
+  chart: Pick<Chart, "step_s" | "series"> & { range?: Partial<Chart["range"]> },
+  provider: string,
+  range: { from: number; to: number },
+): LookupHealth {
+  const lines = indexSeries(chart.series, ({ labels }) => labels.provider === undefined || labels.provider === provider);
+  const gateway = gatewayLookups(provider);
+  const clippedFrom = clippedStart(chart.range);
+  const steps = chartIntervals(chart, range, { completedOnly: true, now: range.to, includeClippedStart: clippedFrom !== undefined }).map(({ time, end }) => {
+    const at = (name: string) => lines.get(name)?.get(time / 1000) ?? null;
+    const sum = (names: readonly string[]) => names.reduce((n, name) => n + (at(name) ?? 0), 0);
+    const sender = (names: Omit<typeof CORE_LOOKUPS, "failed">) => ({ ms: at(names.ms), calls: sum([names.calls]), hits: sum(names.hits), misses: sum([names.misses]) });
+    const [gateways, core] = [sender(gateway), sender(CORE_LOOKUPS)];
+    const late = sum([gateway.late]);
+    const failed = sum([...CORE_LOOKUPS.failed, ...gateway.failed]);
+    return {
+      time: Math.max(time, clippedFrom ?? time),
+      end,
+      missing: ["core_rss", CORE_LOOKUPS.calls, gateway.started].every((name) => at(name) === null),
+      answered: Math.max(0, gateways.calls + core.calls - late - failed),
+      late,
+      failed,
+      gateways,
+      core,
+    };
+  });
+
+  const total = (of: readonly (typeof steps)[number][], key: "answered" | "late" | "failed") =>
+    Math.round(of.reduce((sum, step) => sum + step[key], 0));
+  const perBar = Math.max(1, Math.ceil(steps.length / LOOKUP_BARS));
+  const points: LookupCallsPoint[] = [];
+  for (let i = 0; i < steps.length; i += perBar) {
+    const bar = steps.slice(i, i + perBar);
+    const [first, last] = [bar[0], bar.at(-1)];
+    if (!first || !last) continue;
+    points.push({
+      time: first.time,
+      end: last.end,
+      answered: total(bar, "answered"),
+      late: total(bar, "late"),
+      failed: total(bar, "failed"),
+      missing: bar.every((step) => step.missing),
+    });
+  }
+  const overall = (of: "gateways" | "core"): LookupSender => {
+    const all = steps.map((step) => step[of]);
+    const hits = all.reduce((sum, step) => sum + step.hits, 0);
+    const asked = all.reduce((sum, step) => sum + step.misses, hits);
+    return { hitRate: asked > 0 ? (100 * hits) / asked : null, ms: medianOfSteps(all) };
+  };
+  return {
+    points,
+    answered: total(steps, "answered"),
+    late: total(steps, "late"),
+    failed: total(steps, "failed"),
+    gateways: overall("gateways"),
+    core: overall("core"),
+  };
+}

@@ -1666,7 +1666,8 @@ small .profile {
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
-.activity + .facts {margin-top:16px}
+.activity + .facts,
+.ticks + .facts {margin-top:16px}
 .facts > div {
   display: flex;
   align-items: baseline;
@@ -2564,6 +2565,7 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   pointer-events: none;
 }
 .tab-body .chart-empty { background: var(--surface2); }
+.bars.short { height: 44px; }
 .bars.mini {
   margin: 0;
   border: 0;
@@ -3585,6 +3587,8 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   .page-heading:has(.action) .period .range-label,
   .page-heading:has(.action) .period > .lucide-clock-3 { display: none; }
   .page-heading:has(.action) .period .short-range { display: inline; }
+  /* The time picker fits beside a long title and its button only without the button's icon. */
+  .heading-actions:has(~ .period) .action svg { display: none; }
   .heading-actions .action,
   .page-heading .action ~ .period {
     margin-left: 0;

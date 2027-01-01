@@ -1,10 +1,9 @@
 import { useMemo, type ComponentProps, type ReactNode } from "react";
 import { Monitor, Shield } from "lucide-react";
-import { retainedFromOf } from "@/api/errors";
 import { useAlertKinds, useAttention } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
-import { useCoverage, useFirstReading, useMetricsRange } from "@/api/queries/metrics";
+import { useFirstReading } from "@/api/queries/metrics";
 import { useLogTotals, useSeenDevices } from "@/api/queries/telemetry";
 import { useUnifiClients } from "@/api/queries/unifi";
 import type { AlertGroup, TopItem, UnifiClientView, Waiting, WatchedCondition } from "@/api/types";
@@ -21,7 +20,7 @@ import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { humanize } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
-import { ChangeChart, ChartBars, expiredChartPoints, markBeforeLog, type ChangeSeriesPoint, type ChartPart, type ChartPoint } from "../../console/charts";
+import { ChangeChart, ChartBars, type ChangeSeriesPoint, type ChartPart, type ChartPoint } from "../../console/charts";
 import { DeviceArt } from "../../console/art";
 import { DECISIONS } from "../../console/decisions";
 import { useDecisions } from "../../console/view-state";
@@ -45,6 +44,7 @@ import { edgeName } from "./alerts";
 import { ChartLoading } from "./chart-loading";
 import { asSeverity } from "./helpers";
 import { Loading } from "./loading";
+import { useRangeMetrics } from "./range-metrics";
 import { ReadErrorNote, useLastRead } from "./read-note";
 import { PartialResultsNote, RangeErrorNote } from "./time-range";
 
@@ -91,24 +91,6 @@ function visibleDnsTotal(summary: OverviewDnsSummary, selected: readonly string[
   );
 }
 
-/** A card's metrics, with the steps of its range that have expired. */
-function useOverviewMetrics(series: readonly string[], range: TimeSpan) {
-  const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
-  const metricsQuery = useMetricsRange(series, rangeParams, "all", { keepPrevious: Boolean(range.hours) });
-  const { data, error } = useLastRead(metricsQuery, range);
-  // A previous clipped response belongs to the old window, including its cutoff.
-  const chart = metricsQuery.isPlaceholderData && data?.range.clipped ? undefined : data;
-  const clippedFrom = chart?.range.clipped ? chart.range.retained_from : null;
-  const cutoff = error ? retainedFromOf(error) : clippedFrom;
-  // Metrics are kept as long as query logs, so nothing expired from before those began.
-  const logsBegan = useCoverage().data?.logs_began;
-  const expired = useMemo(
-    () => markBeforeLog(expiredChartPoints(range, cutoff, chart?.step_s), logsBegan),
-    [range, cutoff, chart?.step_s, logsBegan],
-  );
-  return { metricsQuery, chart, error, expired };
-}
-
 function DnsActivityPlot({ points, range, filtered = false }: Readonly<{ points: ChartPoint[]; range: TimeSpan; filtered?: boolean }>) {
   const firstReading = useFirstReading();
   const start = points[0]?.time ?? range.from;
@@ -141,7 +123,7 @@ function DnsActivityCard({
 }>) {
   const [selected, setSelected] = useDecisions();
   const queriesFilters = useMemo(() => scopedQueriesFilters(range, selected), [range, selected]);
-  const { metricsQuery, chart, error, expired } = useOverviewMetrics(OVERVIEW_DNS_SERIES, range);
+  const { metricsQuery, chart, error, expired } = useRangeMetrics(OVERVIEW_DNS_SERIES, range);
 
   const summary = useMemo(
     () => (chart ? buildOverviewDnsMetrics(chart, range, { completedOnly: true, now: range.to }) : null),
@@ -467,7 +449,7 @@ function RecordChangesCard({
   go: Go;
 }>) {
   const firstReading = useFirstReading();
-  const { metricsQuery, chart, error, expired } = useOverviewMetrics(OVERVIEW_FEED_CHANGE_SERIES, range);
+  const { metricsQuery, chart, error, expired } = useRangeMetrics(OVERVIEW_FEED_CHANGE_SERIES, range);
   const summary = useMemo(
     () => (chart ? buildOverviewRecordChangesSummary(chart, range, { completedOnly: true, now: range.to }) : null),
     [chart, range],

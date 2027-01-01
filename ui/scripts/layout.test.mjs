@@ -2713,6 +2713,39 @@ test("charts stop their grid where there is no data, and every gap explains itse
   }));
 });
 
+test("a lookup provider's two charts come before its actions and fit narrow screens", async (t) => {
+  const profiles = ["Kids", `Guests ${"and-visitors-".repeat(6)}`].map((name, i) => ({
+    id: `p-${i}`, name, dns_name: `p-${i}`, query_log: "blocked_and_problems",
+    lookup_providers: [{ provider: "lp-1", timing: i ? "after_answer" : "before_answer" }],
+  }));
+  const at = Math.floor(Date.now() / 300_000) * 300 - 600;
+  const series = [
+    ["core_rss", {}, 1], ["lookup_calls", { provider: "lp-1" }, 12], ["lookup_call_ms.p50", { provider: "lp-1" }, 12.5],
+    ["lookups.lp-1.call_ms.count", { provider: "lp-1" }, 1_200_000], ["lookups.lp-1.call_ms.p50", { provider: "lp-1" }, 1015.3],
+  ].map(([name, labels, value]) => ({ name, labels, edge: null, points: [[at, value]] }));
+  await Promise.all([[1280, "dark"], [390, "light"], [320, "dark"]].map(async ([width, colorScheme]) => {
+    const page = await browser.newPage({ viewport: { width, height: 1400 }, colorScheme, reducedMotion: "reduce" });
+    t.after(() => page.close());
+    await installLiveCoreStub(page, { startSignedIn: true, fixtures: { profiles } });
+    await page.route("**/api/ui/v1/metrics?*", (route) => {
+      const query = new URL(route.request().url()).searchParams;
+      return route.fulfill({ json: { step_s: 300, series, range: { from: query.get("from"), to: query.get("to"), step_s: 300, retained_from: null, clipped: false, complete: true, incomplete_reason: null } } });
+    });
+    await page.goto(`${liveURL}/lookup-providers/lp-1`);
+    const cards = page.locator("aside.inspector section.section");
+    const [checked, health] = ["Checked queries", "Provider health"].map((name) => cards.filter({ has: page.getByRole("heading", { name }) }));
+    await checked.getByText("Allowed queries not logged").waitFor();
+    await health.getByText("1,200,012").waitFor();
+    await health.getByText("Gateways 1015.3 ms · Core 12.5 ms").waitFor();
+    assert.deepEqual(await layoutBoundsViolations(page), [], `${width}px`);
+    for (const card of [checked, health]) {
+      const [ticks, facts] = [await card.locator(".ticks").boundingBox(), await card.locator(".facts").boundingBox()];
+      assert.ok(facts.y - ticks.y - ticks.height >= 12, `${width}px`);
+    }
+    assert.ok((await checked.boundingBox()).y < (await health.boundingBox()).y, `${width}px`);
+  }));
+});
+
 test("the DNSSEC outcome filter keeps its icons and full selection on narrow screens", async (t) => {
   const page = await browser.newPage({ viewport: { width: 320, height: 844 } });
   t.after(() => page.close());

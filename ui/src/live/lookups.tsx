@@ -60,8 +60,10 @@ import {
 } from "../../console/primitives";
 import { fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
+import type { TimeSpan } from "../../console/time-span";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { RecentQueriesLoading } from "./chart-loading";
+import { CheckedQueriesSection, LookupHealthSection } from "./lookup-activity";
 import { CreatePanel } from "./create-panel";
 import { QueryRows } from "./edge-telemetry";
 import {
@@ -727,15 +729,7 @@ function RecentLookupsSection({ providerId, go }: Readonly<{ providerId: string;
   const logs = logsQuery.data?.items ?? [];
 
   return (
-    <Section
-      title="Recent queries"
-      action={
-        <HeaderLink
-          label="View in Queries"
-          link={go.link("queries", undefined, undefined, undefined, undefined, { lookup_provider: providerId })}
-        />
-      }
-    >
+    <Section title="Recent queries">
       {logsQuery.isPending && <RecentQueriesLoading />}
       {logsQuery.error && (
         <ReadErrorNote
@@ -1608,12 +1602,16 @@ export function LiveLookupInspector({
   setTab,
   go,
   dismiss,
+  range,
+  onRangeChange,
 }: Readonly<{
   providerId: string;
   tab: string;
   setTab: SelectTab;
   go: Go;
   dismiss: () => void;
+  range: TimeSpan;
+  onRangeChange: (next: TimeSpan) => void;
 }>) {
   // Until a copy can start, its settings say what is missing.
   const tab = routeTab === "Duplicate" ? "Settings" : routeTab;
@@ -1787,6 +1785,9 @@ export function LiveLookupInspector({
           status={status}
           statusPending={statusQuery.isPending}
         />
+        {status && <LookupAlertBanner status={status} go={go} />}
+        <CheckedQueriesSection providerId={providerId} range={range} onRangeChange={onRangeChange} go={go} />
+        <LookupHealthSection providerId={providerId} range={range} onRangeChange={onRangeChange} />
         {statusQuery.isPending && (
           <>
             <Section title="Self-test">
@@ -1810,7 +1811,6 @@ export function LiveLookupInspector({
         )}
         {status && (
           <>
-            <LookupAlertBanner status={status} go={go} />
             <QuickActions>
               {asString(asRecord(status.self_test).name) ? (
                 <ActionHint hint="Ask this provider for the self-test domain now and compare its verdict with the expected one.">
