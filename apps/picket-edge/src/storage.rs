@@ -1114,6 +1114,24 @@ impl crate::diag_log::Target for Storage {
         self.disk.add(Place::Ssd(SsdPart::Logs), delta);
     }
 
+    fn run_step(
+        self: Arc<Self>,
+        dir: &Path,
+        len: usize,
+        step: Box<dyn FnOnce() + Send>,
+    ) -> std::io::Result<()> {
+        if !crate::fsutil::on_many_threads() {
+            step();
+            return Ok(());
+        }
+        let paths = [dir];
+        let work = self.on_disk(&paths, (), move |turn| {
+            turn.holds(len);
+            step();
+        });
+        tokio::runtime::Handle::current().block_on(work)
+    }
+
     fn off_ssd(&self, reason: Option<&'static str>) {
         let mut failure = self.diag_failure.lock().unwrap_or_else(PoisonError::into_inner);
         *failure = reason;
