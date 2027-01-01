@@ -426,8 +426,10 @@ describe("live alert evidence current feed checks and retained context (#1069)",
       seq: 7,
       qname: ".",
       qtype: "NS",
-      decision: "allow",
-      reason: { step: 6 },
+      decision: "servfail",
+      rcode: "SERVFAIL",
+      reason: null,
+      cold_unchecked: ["block-sec"],
       profile: "kids",
       selected: "network_profile",
       assignment: null,
@@ -608,6 +610,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     // Select Copy 4 (root name "."): unavailable check explains why without asking Core.
     fireEvent.click(screen.getByRole("link", { name: /^\s*\.\s*$/ }));
     await screen.findByRole("heading", { name: /Evidence copy · rec-multi-4/i });
+    expect(screen.getByText(/could not check the name, .* against Security blocks, so it refused it with SERVFAIL/)).toBeInTheDocument();
     expect(screen.getByText(/The retained name \(\.\) cannot be checked against current feeds/i)).toBeInTheDocument();
     expect(checksAsked(api.calls)).toHaveLength(1);
 
