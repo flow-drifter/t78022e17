@@ -11,7 +11,7 @@ use std::time::Duration;
 use common::program;
 use picket_download::process::lookups::{IDLE, LookupProgram, MAX_CALLS};
 use picket_download::process::usage::{Taken, Usage};
-use picket_lookup::plugin::{ConfigDescription, ModuleDescription, Plugin, Runner};
+use picket_lookup::plugin::{ConfigDescription, Declined, ModuleDescription, Plugin, Runner};
 use picket_provider_sdk::lookup::{
     Answer, HttpClient, HttpError, HttpRequest, HttpResponse, LookupCtx, LookupError, LookupModule, Verdict,
 };
@@ -59,7 +59,7 @@ async fn same(
     let refused = json!({"no": "such setting"});
     assert_eq!(
         program.describe_settings(&refused).await.unwrap_err(),
-        linked.validate(&refused).unwrap_err()
+        Declined::Refused(linked.validate(&refused).unwrap_err())
     );
 
     let plugin = LookupProgram::new(program);
@@ -528,8 +528,8 @@ struct Runs(LookupProgram);
 
 #[async_trait::async_trait]
 impl Runner for Runs {
-    async fn describe(&self, _: &Value) -> Result<ConfigDescription, String> {
-        Err("not asked here".into())
+    async fn describe(&self, _: &Value) -> Result<ConfigDescription, Declined> {
+        Err(Declined::Unanswered("not asked here".into()))
     }
     async fn lookup(
         &self,

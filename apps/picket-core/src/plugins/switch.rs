@@ -13,6 +13,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use picket_download::plugin::Declined;
 use picket_download::process::{Described, PROTOCOL};
 use picket_download::{ConfigDescription, DownloadModule, Plugin, Registry, Runner};
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -135,19 +136,30 @@ pub struct Plan {
     pub kept: Vec<Said>,
     /// Those whose settings the build refuses: it can't be installed.
     pub refused: Vec<Said>,
+    /// Those for which the build gave no answer about its own defaults. They keep their settings, and go on
+    /// following the defaults once it does.
+    pub unanswered: Vec<Said>,
+}
+
+impl Plan {
+    /// Why somebody who waits for it has to try again, or can't install the build.
+    pub fn stops(&self) -> CoreResult<()> {
+        match (self.refused.first(), self.unanswered.first()) {
+            (Some(said), _) => Err(refused(said)),
+            (_, Some(said)) => Err(unanswered(said)),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// What the build says of `config`, about that very form of it.
-async fn answer(plugin: &Plugin, config: &Value) -> Result<ConfigDescription, String> {
+async fn answer(plugin: &Plugin, config: &Value) -> Result<ConfigDescription, Declined> {
     plugin.describe(config).await;
     plugin.keep(config);
-    let normal = plugin.normalize_config(config);
+    let said = plugin.answer(config);
     plugin.forget_refusal(config);
-    normal?;
-    let said = plugin
-        .described(config)
-        .ok_or("the plugin didn't keep its answer")?;
-    Ok(said.as_ref().clone())
+    let none = || Declined::Unanswered("the plugin didn't keep its answer".into());
+    Ok(said.ok_or_else(none)??.as_ref().clone())
 }
 
 /// What a provider with `config` can store, beside what it has `stored`, so that it keeps its settings where `next`
@@ -186,25 +198,28 @@ pub fn its_own(config: &Value, mut stored: Value, next: &Value) -> impl Iterator
 
 /// `p` with the values that it runs with set by itself where the build's defaults, in `next`, are others. Otherwise
 /// its next save would take the defaults that the build refuses, whatever it changes. `None` if the build takes no
-/// form that stays on `host`: nobody is asked before its next save sends its secrets where that leads.
+/// form that stays on `host`: nobody is asked before its next save sends its secrets where that leads. The error
+/// says why the build didn't answer: then nothing is known of it.
 async fn with_its_own(
     plugin: &Plugin,
     modules: &Catalogues,
     p: &FeedProviderDef,
     next: &Value,
     host: &str,
-) -> Option<FeedProviderDef> {
+) -> Result<Option<FeedProviderDef>, String> {
     let mut edited = p.clone();
     for stored in its_own(&p.config, feed_live::stored_of_provider(p), next) {
         edited.stored = Some(stored);
-        if let Ok(resolved) = feed_live::resolve_provider_definition(modules, &edited)
-            && let Ok(said) = answer(plugin, &resolved.config).await
-            && feed_live::host_of(said.location) == host
-        {
-            return Some(edited);
+        let Ok(resolved) = feed_live::resolve_provider_definition(modules, &edited) else {
+            continue;
+        };
+        match answer(plugin, &resolved.config).await {
+            Ok(said) if feed_live::host_of(said.location.clone()) == host => return Ok(Some(edited)),
+            Ok(_) | Err(Declined::Refused(_)) => {}
+            Err(Declined::Unanswered(why)) => return Err(why),
         }
     }
-    None
+    Ok(None)
 }
 
 /// What the configuration's own rules have against `after`, by provider, that they didn't have before: a
@@ -263,6 +278,7 @@ pub async fn plan(
         moved: vec![],
         kept: vec![],
         refused: vec![],
+        unanswered: vec![],
     };
     let id = module.id.clone();
     let mut kept_secrets = state
@@ -285,9 +301,9 @@ pub async fn plan(
                 notice: None,
                 ..said
             }),
-            Err(reason) => plan.refused.push(Said {
+            Err(why) => plan.refused.push(Said {
                 provider: Named::of(p),
-                reason,
+                reason: why.to_string(),
             }),
         }
     }
@@ -315,19 +331,25 @@ pub async fn plan(
                     def.config = ok.config.clone();
                     if let Some(why) = broken(&model, &after, &module.id, now).pop() {
                         after.feed_providers.insert(p.id.clone(), p.clone());
-                        said = Err(why.reason);
+                        said = Err(Declined::Refused(why.reason));
                     }
                 }
                 match said {
                     Ok(said) => Some(said).filter(|said| said.config != p.config),
-                    Err(reason) => {
+                    Err(why) => {
                         let host = feed_live::host_of(stays.location.clone());
-                        plan.edited
-                            .extend(with_its_own(&asked, &new, p, &next, &host).await);
-                        plan.kept.push(Said {
-                            provider: named.clone(),
-                            reason,
-                        });
+                        let (provider, reason) = (named.clone(), why.to_string());
+                        let own = match why {
+                            Declined::Refused(_) => with_its_own(&asked, &new, p, &next, &host).await,
+                            Declined::Unanswered(why) => Err(why),
+                        };
+                        match own {
+                            Ok(own) => {
+                                plan.edited.extend(own);
+                                plan.kept.push(Said { provider, reason });
+                            }
+                            Err(reason) => plan.unanswered.push(Said { provider, reason }),
+                        }
                         None
                     }
                 }
@@ -451,6 +473,10 @@ pub async fn install(
             return Err(CoreError::NotFound("the plugin has changed".into()));
         }
         let plan = plan(state, &upload.identity, &upload.described, installed.clone()).await?;
+        // At a start nobody waits for it: the next one asks again.
+        if !matches!(by, By::Back) {
+            plan.stops()?;
+        }
         if let Some(said) = plan.refused.first() {
             return Err(refused(said));
         }
@@ -480,6 +506,16 @@ pub fn refused(said: &Said) -> CoreError {
         "plugin_refuses",
         format!(
             "the plugin refuses the settings of {:?}: {}",
+            said.provider.name, said.reason
+        ),
+    )
+}
+
+pub fn unanswered(said: &Said) -> CoreError {
+    CoreError::ConflictCode(
+        "plugin_refuses",
+        format!(
+            "the plugin didn't answer about the settings of {:?}, so nothing has changed: {}",
             said.provider.name, said.reason
         ),
     )
@@ -800,6 +836,7 @@ async fn follow(state: &SharedState, plugin: &Arc<Plugin>) -> CoreResult<bool> {
     let (model, revision) = state.config.model_at_revision().await?;
     let mut after = model.clone();
     let mut edited = Vec::new();
+    let had = broken(&model, &model, plugin.id(), state.clock.now());
     let id = plugin.id().to_owned();
     let kept = state.db.read(move |c| built_in::kept_secrets(c, &id));
     let mut kept = kept.await.map_err(CoreError::Other)?;
@@ -811,11 +848,12 @@ async fn follow(state: &SharedState, plugin: &Arc<Plugin>) -> CoreResult<bool> {
         if next.config == p.config {
             continue;
         }
-        let refused = match answer(plugin, &next.config).await {
-            Err(reason) => Some(reason),
+        let (wanted, from) = (next.config.clone(), feed_live::destination(&model.modules, p));
+        // Why, and whether that is a refusal of these settings.
+        let refused = match answer(plugin, &wanted).await {
+            Err(why) => Some((why.to_string(), matches!(why, Declined::Refused(_)))),
             Ok(said) if said.config == p.config => continue,
             Ok(said) => {
-                let from = feed_live::destination(&model.modules, p);
                 let to = feed_live::host_of(said.location);
                 let kept = kept.remove(&p.id).unwrap_or_default();
                 let move_ = moved(&Named::of(p), &from, to, &said.config, kept);
@@ -824,32 +862,46 @@ async fn follow(state: &SharedState, plugin: &Arc<Plugin>) -> CoreResult<bool> {
                     ..next
                 };
                 if untold(move_.as_slice(), &Told::new()).is_some() {
-                    Some(feed_live::MOVED_CREDENTIALS.to_owned())
+                    // A save keeps its source by itself ([`feed_live::kept_source`]).
+                    Some((feed_live::MOVED_CREDENTIALS.to_owned(), false))
                 } else {
                     edited.push(FeedProviderDef {
                         config: next.config.clone(),
                         ..p.clone()
                     });
                     after.feed_providers.insert(p.id.clone(), next);
-                    let why = broken(&model, &after, plugin.id(), state.clock.now()).pop();
-                    if why.is_some() {
+                    let mut why = broken(&model, &after, plugin.id(), state.clock.now());
+                    if !why.is_empty() {
                         after.feed_providers.insert(p.id.clone(), p.clone());
                         edited.pop();
                     }
-                    why.map(|w| w.reason)
+                    // What was wrong before is no refusal of these settings.
+                    let new = why.iter().any(|w| w.provider.id == p.id && !had.contains(w));
+                    why.pop().map(|w| (w.reason, new))
                 }
             }
         };
-        if let Some(reason) = refused {
-            tracing::warn!(provider = %p.id, reason, "a feed provider keeps its last definition");
+        let Some((reason, refuses)) = refused else {
+            continue;
+        };
+        tracing::warn!(provider = %p.id, reason, "a feed provider keeps its last definition");
+        if refuses {
+            match with_its_own(plugin, &model.modules, p, &wanted, &from).await {
+                Ok(own) => edited.extend(own.filter(|own| own.stored != p.stored)),
+                Err(why) => tracing::warn!(provider = %p.id, why, "its plugin didn't answer"),
+            }
         }
     }
     if edited.is_empty() {
         return Ok(true);
     }
     let (now, plugin) = (state.clock.now(), plugin.clone());
+    let registry = state.config.modules.downloads.clone();
     let change = move |tx: &Transaction<'_>| {
-        let current = crate::config::store::revision(tx)? == revision
+        // Another build may have taken its place before the configuration was read: what this one said is of no use.
+        let runs = registry.plugin(plugin.id());
+        let current = runs.is_some_and(|now| now.identity() == plugin.identity())
+            && crate::config::store::revision(tx)? == revision
             && built_in::kept_secrets(tx, plugin.id()).map_err(CoreError::Other)? == kept_before;
         if current {
             let mut after = model.clone();
@@ -1037,9 +1089,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Runner for Moves {
-        async fn describe(&self, c: &Value) -> Result<ConfigDescription, String> {
+        async fn describe(&self, c: &Value) -> Result<ConfigDescription, Declined> {
             if c.as_object().is_some_and(|c| c.values().any(Value::is_null)) {
-                return Err("no null".into());
+                return Err(Declined::Refused("no null".into()));
             }
             let host = if c["region"] == "new" { "other" } else { "lists" };
             Ok(serde_json::from_value(json!({
@@ -1094,7 +1146,9 @@ mod tests {
                 ..Default::default()
             };
             let next = json!({"part": "new", "region": region});
-            let kept = with_its_own(&plugin, &modules, &p, &next, "lists.example").await;
+            let kept = with_its_own(&plugin, &modules, &p, &next, "lists.example")
+                .await
+                .unwrap();
             let own = kept.map(|p| p.stored.unwrap()["config"].clone());
             assert_eq!(own, stays.then(|| json!({"part": "old"})), "{region}");
         }

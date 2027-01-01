@@ -8,11 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use picket_download::process::PROTOCOL;
-use picket_lookup::plugin::{ConfigDescription, ModuleDescription, Plugin, Runner};
+use picket_lookup::plugin::{ConfigDescription, Declined, ModuleDescription, Plugin, Runner};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
-use super::switch::{By, Changed, Named, Said, its_own, journal, refused, settings};
+use super::switch::{By, Changed, Named, Said, its_own, journal, refused, settings, unanswered};
 use crate::config::model::{LookupProviderDef, Model};
 use crate::config::{Actor, EntityKind, live, validate};
 use crate::error::{CoreError, CoreResult};
@@ -60,17 +60,13 @@ pub struct Plan {
     pub refused: Vec<Said>,
 }
 
-async fn answer(plugin: &Plugin, config: &Value) -> Result<Arc<ConfigDescription>, String> {
-    use picket_lookup::LookupModule as _;
+async fn answer(plugin: &Plugin, config: &Value) -> Result<Arc<ConfigDescription>, Declined> {
     let config = asked(config);
     plugin.describe(&config).await;
     plugin.keep(&config);
-    let accepted = plugin.validate(&config);
+    let said = plugin.answer(&config);
     plugin.forget_refusal(&config);
-    accepted?;
-    plugin
-        .described(&config)
-        .ok_or_else(|| "the plugin didn't keep its answer".into())
+    said.unwrap_or_else(|| Err(Declined::Unanswered("the plugin didn't keep its answer".into())))
 }
 
 /// What the configuration's own rules have against `after` that they didn't have before: a save would be refused
@@ -134,9 +130,9 @@ pub async fn plan(
     for p in &providers {
         match answer(&new_one, &p.config).await {
             Ok(said) => answers.push((asked(&p.config), said)),
-            Err(reason) => plan.refused.push(Said {
+            Err(why) => plan.refused.push(Said {
                 provider: named(p),
-                reason,
+                reason: why.to_string(),
             }),
         }
     }
@@ -160,7 +156,7 @@ pub async fn plan(
             def.config = next.clone();
             if let Some(why) = broken(&model, &after, &module.id, now) {
                 after.lookup_providers.insert(p.id.clone(), p.clone());
-                said = Err(why.reason);
+                said = Err(Declined::Refused(why.reason));
             }
         }
         match said {
@@ -175,8 +171,20 @@ pub async fn plan(
                     ..p.clone()
                 });
             }
-            Err(reason) => {
-                plan.edited.push(with_its_own(&new_one, &new, p, &next).await);
+            Err(why) => {
+                let reason = why.to_string();
+                let own = match why {
+                    Declined::Refused(_) => with_its_own(&new_one, &new, p, &next).await,
+                    Declined::Unanswered(why) => Err(why),
+                };
+                // Somebody always waits for it, and can try again.
+                let own = own.map_err(|reason| {
+                    unanswered(&Said {
+                        provider: named(p),
+                        reason,
+                    })
+                })?;
+                plan.edited.push(own);
                 plan.kept.push(Said {
                     provider: named(p),
                     reason,
@@ -189,23 +197,26 @@ pub async fn plan(
 }
 
 /// `p` with the values that it runs with set by itself where the build's defaults, in `next`, are others, as
-/// [`its_own`] says.
+/// [`its_own`] says. The error says why the build didn't answer: then nothing is known of it.
 async fn with_its_own(
     plugin: &Plugin,
     modules: &Catalogues,
     p: &LookupProviderDef,
     next: &Value,
-) -> LookupProviderDef {
+) -> Result<LookupProviderDef, String> {
     let mut edited = p.clone();
     for stored in its_own(&p.config, live::stored_of(p), next) {
         edited.stored = Some(stored);
-        if let Ok(resolved) = live::resolve_definition(modules, &edited)
-            && answer(plugin, &resolved.config).await.is_ok()
-        {
-            break;
+        let Ok(resolved) = live::resolve_definition(modules, &edited) else {
+            continue;
+        };
+        match answer(plugin, &resolved.config).await {
+            Ok(_) => break,
+            Err(Declined::Refused(_)) => {}
+            Err(Declined::Unanswered(why)) => return Err(why),
         }
     }
-    edited
+    Ok(edited)
 }
 
 /// Puts the build behind `runner` in the place of what runs the module now.

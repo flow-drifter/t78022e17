@@ -441,6 +441,82 @@ async fn a_changed_preset_reaches_the_plugins_providers() {
     assert_eq!(journal["items"][0]["entity_id"], "list", "{journal}");
 }
 
+/// A release with other values in a preset or a default, as the start after its update finds it. Of a plugin's
+/// providers one follows it. One that the plugin refuses it for keeps what it runs with as its own, so that an edit of
+/// its settings isn't refused. One that the plugin crashes at keeps it too, but nothing is stored: a later start
+/// can bring it the value.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_of_core_stores_only_what_the_plugin_refuses() {
+    let srv = server().await;
+    let c = start(options(&srv)).await;
+    c.upload("versions_as_http", "3.0.0").await;
+    let body = |id: &str, config: Value| {
+        let mut body = provider("");
+        body["id"] = id.into();
+        body["module"] = "http".into();
+        body["enabled"] = false.into();
+        body["config"] = config;
+        body.as_object_mut().unwrap().remove("files");
+        body
+    };
+    for (id, config) in [
+        ("follows", json!({"part": "old"})),
+        ("refused", json!({"strict": true, "part": "old"})),
+        ("crashes", json!({"crash": true, "part": "old"})),
+    ] {
+        let (status, body) = c.send(Method::POST, "/feed-providers", body(id, config)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let c = changed_offline(c, options(&srv), |dir| {
+        // They inherited the value from the release before, and this one has another.
+        sql(
+            dir,
+            "UPDATE feed_providers SET intent_json = json_remove(intent_json, '$.config.part') WHERE module = 'http'",
+        );
+    })
+    .await;
+    assert!(plugin_runs(&c).await);
+    let part =
+        async |c: &Core, id: &str| c.get(&format!("/feed-providers/{id}")).await["config"]["part"].clone();
+    let own = async |c: &Core, id: &str| {
+        c.get(&format!("/feed-providers/{id}/resolved")).await["stored"]["config"].clone()
+    };
+    // All are changed in one transaction.
+    until("the provider that follows", async || {
+        part(&c, "follows").await == "new"
+    })
+    .await;
+    let kept = json!({"strict": true, "part": "old"});
+    assert_eq!(own(&c, "refused").await, kept);
+    assert_eq!(own(&c, "crashes").await, json!({"crash": true}));
+    assert_eq!(part(&c, "crashes").await, "old");
+
+    let mut edited = kept;
+    edited["note"] = "x".into();
+    let (status, body) = c
+        .send(Method::PUT, "/feed-providers/refused", body("refused", edited))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let c = changed_offline(c, options(&srv), |dir| {
+        // The plugin doesn't crash any more.
+        let same =
+            |column: &str| format!("{column} = replace({column}, '\"crash\":true', '\"crash\":false')");
+        let set = ["config_json", "intent_json", "plugin_answer_json"]
+            .map(same)
+            .join(", ");
+        sql(
+            dir,
+            &format!("UPDATE feed_providers SET {set} WHERE id = 'crashes'"),
+        );
+    })
+    .await;
+    until("the other one to follow too", async || {
+        part(&c, "crashes").await == "new"
+    })
+    .await;
+}
+
 /// A plugin has to be asked about what is created, and a transaction can't ask.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_preset_can_be_installed_with_the_plugin() {

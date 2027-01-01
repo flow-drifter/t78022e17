@@ -3,7 +3,7 @@
 //! queue's share and caps.
 
 use super::*;
-use picket_lookup::plugin::{ConfigDescription, ModuleDescription, Plugin, Runner};
+use picket_lookup::plugin::{ConfigDescription, Declined, ModuleDescription, Plugin, Runner};
 use picket_lookup::{BatchSettings, LookupCtx, LookupModule};
 
 /// Source (b): an allowed query in a profile with an `after_answer` attachment queues a lookup; core
@@ -504,8 +504,8 @@ struct Pausing {
 
 #[async_trait::async_trait]
 impl Runner for Pausing {
-    async fn describe(&self, config: &Value) -> Result<ConfigDescription, String> {
-        ConfigDescription::of(&*self.module, config)
+    async fn describe(&self, config: &Value) -> Result<ConfigDescription, Declined> {
+        ConfigDescription::of(&*self.module, config).map_err(Declined::Refused)
     }
     async fn lookup(
         &self,

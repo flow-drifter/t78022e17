@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use picket_api::answers::Declined;
 use picket_api::answers::{Answer as Said, Answers, check_schema};
 pub use picket_provider_sdk::lookup::{ConfigDescription, ModuleDescription};
 use serde_json::Value;
@@ -28,7 +29,7 @@ const MAX_MODULE_DESCRIPTION: usize = 256 * 1024;
 #[async_trait::async_trait]
 pub trait Runner: Send + Sync {
     /// [`ConfigDescription::of`] in the plugin.
-    async fn describe(&self, config: &Value) -> Result<ConfigDescription, String>;
+    async fn describe(&self, config: &Value) -> Result<ConfigDescription, Declined>;
     /// [`LookupModule::lookup`] for one name, or [`LookupModule::lookup_batch`].
     async fn lookup(
         &self,
@@ -117,8 +118,11 @@ impl Plugin {
             return;
         }
         let answer = match tokio::time::timeout(DESCRIBE_DEADLINE, runner.describe(config)).await {
-            Ok(said) => said.and_then(|d| check_config(&d).map(|()| Arc::new(d))),
-            Err(_) => Err("the plugin didn't answer in time: save again, or look at its log".into()),
+            // What the host can't work with stays so, however often it is asked.
+            Ok(said) => said.and_then(|d| check_config(&d).map(|()| Arc::new(d)).map_err(Declined::Refused)),
+            Err(_) => Err(Declined::Unanswered(
+                "the plugin didn't answer in time: save again, or look at its log".into(),
+            )),
         };
         self.answers.tell(config, None, answer);
     }
@@ -133,7 +137,8 @@ impl Plugin {
         self.answers.forget_refusal(config);
     }
 
-    fn answer(&self, config: &Value) -> Option<Said<ConfigDescription>> {
+    /// What the plugin said of `config`, if it was asked.
+    pub fn answer(&self, config: &Value) -> Option<Said<ConfigDescription>> {
         self.answers.of(&self.module.id, config, self.runner.is_ok())
     }
 
@@ -175,7 +180,7 @@ impl LookupModule for Plugin {
     }
     fn validate(&self, config: &Value) -> Result<(), String> {
         match (self.answer(config), self.waiting()) {
-            (Some(answer), _) => answer.map(|_| ()),
+            (Some(answer), _) => answer.map(|_| ()).map_err(|e| e.to_string()),
             (None, Some(why)) => Err(why.to_owned()),
             // It was replaced after the save asked.
             (None, None) => Err("the plugin hasn't checked these settings yet: save again".into()),

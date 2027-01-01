@@ -44,7 +44,7 @@ use tokio_util::sync::CancellationToken;
 
 use self::usage::Usage;
 use crate::http::Body;
-use crate::plugin::{Runner, check_module};
+use crate::plugin::{Declined, Runner, check_module};
 use crate::{
     ChangeTime, CheckError, CheckOutcome, ConfigDescription, Ctx, FileCheck, HttpError, LogEnd,
     ProviderCheck, Scratch, StagedFile,
@@ -248,11 +248,12 @@ const OTHER_RESULT: &str = "the plugin gave the result of another job";
 
 #[async_trait::async_trait]
 impl Runner for Program {
-    async fn describe(&self, config: &Value) -> Result<ConfigDescription, String> {
+    async fn describe(&self, config: &Value) -> Result<ConfigDescription, Declined> {
         let config = config.clone();
-        match self.describe_by(Job::DescribeConfig { config }).await? {
-            Outcome::Config(described) => described,
-            _ => Err(OTHER_RESULT.into()),
+        match self.describe_by(Job::DescribeConfig { config }).await {
+            Ok(Outcome::Config(described)) => described.map_err(Declined::Refused),
+            Ok(_) => Err(Declined::Unanswered(OTHER_RESULT.into())),
+            Err(why) => Err(Declined::Unanswered(why)),
         }
     }
 

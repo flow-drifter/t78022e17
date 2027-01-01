@@ -42,7 +42,8 @@ and its end when it is idle or old, at a sign-out and with a change of the passw
 configuration; one that it refuses ends the upload, and so does one that Core's own rules would refuse with this build,
 such as a clear value in a setting that the build marks as a secret. Where its defaults differ from those of the build before, it is asked
 about the configuration that a provider gets with them. If it takes that, this is an edit of the source; if it or Core
-refuses its own defaults, the provider keeps what it has. Then one transaction stores the plugin's row, the answers and the
+refuses its own defaults, the provider keeps what it has, as settings of its own. A build that only doesn't answer, after a
+timeout or a crash, hasn't refused anything: the upload ends with that and nothing is stored. Then one transaction stores the plugin's row, the answers and the
 changed configurations, provided that the configuration's revision hasn't moved since the plan (up to three plans). The
 registry changes on the database's writer right after the commit, so that no save comes between the two. A check under
 way ends with the program it began with.

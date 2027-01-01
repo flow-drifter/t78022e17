@@ -1,6 +1,7 @@
 //! Plugins with a lookup module.
 
 use super::*;
+use picket_lookup::plugin::Declined;
 use picket_provider_sdk::testkit::{Reply, ReplyBody, TestServer};
 use tokio_util::sync::CancellationToken;
 
@@ -580,19 +581,24 @@ async fn a_plugin_that_is_off_is_neither_down_nor_refused() {
 /// A build that a test scripts, in the place of an uploaded file.
 struct Scripted {
     refuses: fn(&Value) -> bool,
+    /// What it crashes at.
+    crashes: fn(&Value) -> bool,
     /// Told of each question. The answer waits for the second one.
     held: Option<(Arc<tokio::sync::Notify>, CancellationToken)>,
 }
 
 #[async_trait::async_trait]
 impl picket_lookup::plugin::Runner for Scripted {
-    async fn describe(&self, config: &Value) -> Result<picket_lookup::plugin::ConfigDescription, String> {
+    async fn describe(&self, config: &Value) -> Result<picket_lookup::plugin::ConfigDescription, Declined> {
         if let Some((asked, release)) = &self.held {
             asked.notify_one();
             release.cancelled().await;
         }
+        if (self.crashes)(config) {
+            return Err(Declined::Unanswered("it crashed".into()));
+        }
         if (self.refuses)(config) {
-            return Err("not this one".into());
+            return Err(Declined::Refused("not this one".into()));
         }
         Ok(picket_lookup::plugin::ConfigDescription {
             self_test: None,
@@ -613,6 +619,15 @@ impl picket_lookup::plugin::Runner for Scripted {
 impl Core {
     /// Installs a build of `faulty_lookup` whose settings have these defaults. It refuses what `refuses` says.
     async fn scripted(&self, version: &str, defaults: Value, runner: Scripted) {
+        self.try_scripted(version, defaults, runner).await.unwrap();
+    }
+
+    async fn try_scripted(
+        &self,
+        version: &str,
+        defaults: Value,
+        runner: Scripted,
+    ) -> picket_core::error::CoreResult<()> {
         let property = |(key, default): (&String, &Value)| (key.clone(), json!({"default": default}));
         let properties: serde_json::Map<_, _> = defaults.as_object().unwrap().iter().map(property).collect();
         let upload = picket_core::plugins::lookup::Upload {
@@ -627,9 +642,7 @@ impl Core {
             size: 1,
         };
         let by = picket_core::plugins::switch::By::Upload(picket_core::config::Actor::system());
-        picket_core::plugins::lookup::install(&self.state, &upload, Arc::new(runner), &by)
-            .await
-            .unwrap();
+        picket_core::plugins::lookup::install(&self.state, &upload, Arc::new(runner), &by).await
     }
 
     async fn generation(&self, id: &str) -> Value {
@@ -640,6 +653,7 @@ impl Core {
 fn takes_all() -> Scripted {
     Scripted {
         refuses: |_| false,
+        crashes: |_| false,
         held: None,
     }
 }
@@ -734,7 +748,10 @@ async fn a_provider_that_keeps_its_settings_can_be_saved() {
     {
         c.scripted(&format!("1.0.{n}"), before, takes_all()).await;
         c.create("a", json!({"strict": true})).await;
-        let runner = Scripted { refuses, held: None };
+        let runner = Scripted {
+            refuses,
+            ..takes_all()
+        };
         c.scripted(&format!("2.0.{n}"), now, runner).await;
         let resolved = c.get("/lookup-providers/a/resolved").await;
         let stored = resolved["stored"]["config"].clone();
@@ -769,4 +786,42 @@ async fn a_save_from_before_an_update_is_refused() {
         (StatusCode::CONFLICT, &json!("intent_changed")),
         "{body}"
     );
+}
+
+/// A plugin that crashes at a question hasn't refused anything: the update ends with that and stores nothing, and
+/// the next one brings the provider its default. So it is where the question is about a value to keep.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_during_an_update_isnt_a_refusal() {
+    let srv = server().await;
+    let c = start(options(&srv)).await;
+    let crashes_at_first = Scripted {
+        crashes: |config| config["part"] == "new",
+        ..takes_all()
+    };
+    let crashes_later = Scripted {
+        refuses: |config| config["part"] == "new",
+        crashes: |config| config.get("part").is_some_and(Value::is_null),
+        ..takes_all()
+    };
+    for (n, runner) in [crashes_at_first, crashes_later].into_iter().enumerate() {
+        c.scripted(&format!("1.0.{n}"), json!({}), takes_all()).await;
+        c.create("a", json!({})).await;
+        let stored = async || c.get("/lookup-providers/a/resolved").await["stored"]["config"].clone();
+        let before = stored().await;
+        let next = format!("2.0.{n}");
+        let update = c.try_scripted(&next, json!({"part": "new"}), runner).await;
+        let why = update.unwrap_err().to_string();
+        assert!(
+            why.contains("it crashed") && why.contains("nothing has changed"),
+            "{why}"
+        );
+        assert_eq!(stored().await, before);
+        assert_eq!(c.plugin().await["version"], format!("1.0.{n}"));
+
+        c.scripted(&format!("2.0.{n}"), json!({"part": "new"}), takes_all())
+            .await;
+        assert_eq!(c.get("/lookup-providers/a").await["config"]["part"], "new");
+        let (status, body) = c.send(Method::DELETE, "/lookup-providers/a", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
 }

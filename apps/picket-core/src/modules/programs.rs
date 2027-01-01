@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use anyhow::{Context, Result};
+use picket_download::plugin::Declined;
 use picket_download::process::lookups::{LookupProgram, Status};
 use picket_download::process::usage::{Taken, Usage};
 use picket_download::process::{LogLine, PROTOCOL, Program};
@@ -150,7 +151,7 @@ impl Drop for Installed {
 
 #[async_trait::async_trait]
 impl Runner for Installed {
-    async fn describe(&self, config: &Value) -> Result<ConfigDescription, String> {
+    async fn describe(&self, config: &Value) -> Result<ConfigDescription, Declined> {
         // A refusal is an answer, no failure of the plugin.
         self.program.describe(config).await
     }
@@ -180,7 +181,7 @@ impl Runner for Installed {
 
 #[async_trait::async_trait]
 impl LookupRunner for Installed {
-    async fn describe(&self, config: &Value) -> Result<picket_lookup::plugin::ConfigDescription, String> {
+    async fn describe(&self, config: &Value) -> Result<picket_lookup::plugin::ConfigDescription, Declined> {
         self.program.describe_settings(config).await
     }
 
