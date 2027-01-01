@@ -33,6 +33,8 @@ import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell } from "./inspector-shell";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";
+import { capitalise } from "../../console/table";
+import { filteredRows } from "./row-filters";
 import { sortedList, stateValue, timeValue, type ListRoute } from "./sorting";
 import { loadingPanels } from "./loading";
 import { useLiveSession } from "./provider";
@@ -43,7 +45,6 @@ import {
   LiveDeleteSection,
   LiveReferences,
   UniFiControllerImpactNote,
-  liveCountText,
   secretDisplayName,
   useEntityConflictReload,
   type UniFiControllerImpact,
@@ -110,8 +111,12 @@ export function LiveSecretsPage({
   const secretsQuery = useSecrets();
   const secrets = secretsQuery.data ?? [];
 
+  const shown = filteredRows(secretsQuery, secrets, ["secret", "secrets"], [
+    { kind: "source", param: "origin", of: (s) => ({ label: secretSourceBadge(s).label }) },
+    { kind: "status", param: "state", of: (s) => ({ label: capitalise(edgeDeliverySummary(s).label.replace(/^\d+ /, "")) }) },
+  ], route);
   const list = sortedList(
-    secrets,
+    shown.rows,
     [
       { column: "name", name: "Secret", value: (s) => secretDisplayName(s) },
       { column: "source", name: "Source", className: "col-secondary", value: (s) => secretSourceBadge(s).label },
@@ -131,11 +136,12 @@ export function LiveSecretsPage({
         </a>
       }
       notes={<PageReadNote query={secretsQuery} severity="critical" title="Could not load secrets" />}
+      tools={shown.tools}
       columns={list.columns}
       query={secretsQuery}
       loading="Loading secrets…"
-      empty={secrets.length === 0 && "No secrets stored in Core yet."}
-      count={liveCountText(secrets.length, "secret", "secrets")}
+      empty={list.rows.length === 0 && (secrets.length === 0 ? "No secrets stored in Core yet." : shown.noMatch)}
+      count={shown.count}
     >
       {list.rows.map((s) => {
         const delivery = edgeDeliverySummary(s);

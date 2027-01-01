@@ -1379,12 +1379,15 @@ export function buildFinderResults(term: string, data: FinderData, only?: Page):
   ];
   const settings = collectSettingFinderResults(data, needle);
   if (only === "settings") return settings;
-  if (only) return groups.find(([page]) => page === only)?.[1] ?? [];
   const shown = displayText(unfanged, flagged);
-  return [
+  // A page or record of just this name is what Enter opens. A setting is not: it asks for a record first.
+  const isExact = ({ name, setting, field }: FinderResult) => !setting && !field && [needle, shown.toLowerCase()].includes(name.toLowerCase());
+  const exactFirst = (matches: readonly FinderResult[]) => matches.toSorted((a, b) => Number(isExact(b)) - Number(isExact(a)));
+  if (only) return exactFirst(groups.find(([page]) => page === only)?.[1] ?? []);
+  return exactFirst([
     ...pageHits.slice(0, 8),
     ...capSettingResults(settings),
-    ...groups.flatMap(([page, matches]) => capFinderGroup(page, matches, trimmed)),
+    ...groups.flatMap(([page, matches]) => capFinderGroup(page, exactFirst(matches), trimmed)),
     {
       page: "queries",
       name: `Search Queries for "${shown}"`,
@@ -1392,5 +1395,5 @@ export function buildFinderResults(term: string, data: FinderData, only?: Page):
       filters: isIpAddress(unfanged) ? { source_addr: unfanged } : { qname: unfanged },
       detail: "Queries",
     },
-  ];
+  ]);
 }

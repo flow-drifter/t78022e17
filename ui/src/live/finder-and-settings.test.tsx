@@ -1211,6 +1211,15 @@ describe("what the search finds besides a record's name and ID", () => {
     const found = buildFinderResults("partner", { ...data, feeds }).filter((r) => r.page === "feeds" && r.id);
     expect(found.map((r) => r.name)).toEqual(["Partner picks", "Ads"]);
   });
+
+  it("puts a page or a record of exactly that name before everything else, also when many more match", () => {
+    const many = Array.from({ length: 8 }, (_, i) => ({ id: `f${i}`, name: `Default list ${i}` }));
+    const found = (term: string) => buildFinderResults(term, { profiles: [{ id: "default", name: "Default" }], feeds: [...many, { id: "x", name: "default" }] });
+    expect(found(" Default ").slice(0, 2)).toMatchObject([{ page: "profiles", id: "default" }, { page: "feeds", id: "x" }]);
+    expect(found("feeds")[0]).toMatchObject({ page: "feeds", detail: "Page" });
+    // In one page's own search too.
+    expect(buildFinderResults("default", { feeds: [...many, { id: "x", name: "default" }] }, "feeds")[0]).toMatchObject({ id: "x" });
+  });
 });
 
 it("shows every matching setting, which the whole search has ten of", async () => {

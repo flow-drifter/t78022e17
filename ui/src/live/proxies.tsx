@@ -33,6 +33,7 @@ import {
 import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
+import { filteredRows } from "./row-filters";
 import { sortedList, type ListRoute } from "./sorting";
 import { Loading, loadingPanels } from "./loading";
 import { copyableList, CopyPanel, copyName, copyNameProblem, DuplicateSection, useCopySeed } from "./duplicate";
@@ -50,7 +51,6 @@ import {
   alertDetailString,
   buildSecretOptions,
   buildStoreOptions,
-  liveCountText,
   useEntityConflictReload,
   type ReloadEntity,
 } from "./references";
@@ -112,8 +112,11 @@ export function LiveProxiesPage({
   const proxies = proxiesQuery.data ?? [];
   const openAlerts = openAlertsQuery.data ?? [];
 
+  const shown = filteredRows(proxiesQuery, proxies, ["proxy", "proxies"], [
+    { kind: "protocol", param: "protocol", of: (p) => ({ value: p.protocol, label: protocolLabel(p.protocol) }) },
+  ], route);
   const list = sortedList(
-    proxies,
+    shown.rows,
     [
       { column: "name", name: "Proxy", value: (p) => p.name || p.id },
       { column: "protocol", name: "Protocol", className: "col-secondary", value: (p) => protocolLabel(p.protocol) },
@@ -133,11 +136,12 @@ export function LiveProxiesPage({
         </a>
       }
       notes={<PageReadNote query={proxiesQuery} severity="critical" title="Could not load proxies" />}
+      tools={shown.tools}
       columns={list.columns}
       query={proxiesQuery}
       loading="Loading proxies…"
-      empty={proxies.length === 0 && "No outbound proxies configured."}
-      count={liveCountText(proxies.length, "proxy", "proxies")}
+      empty={list.rows.length === 0 && (proxies.length === 0 ? "No outbound proxies configured." : shown.noMatch)}
+      count={shown.count}
     >
       {list.rows.map((p) => (
         <ListRow

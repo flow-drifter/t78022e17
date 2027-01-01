@@ -15,8 +15,6 @@ import { Loading } from "./loading";
 import { ReadErrorNote } from "./read-note";
 import { mapWriteError } from "./write-feedback";
 
-export { liveCountText } from "./helpers";
-
 const KIND_PAGE: Record<RefEntityKind, Page> = {
   edge: "unifi",
   profile: "profiles",

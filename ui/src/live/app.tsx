@@ -197,6 +197,18 @@ function LiveFinderRow({
   );
 }
 
+/**
+ * Where the focus goes from an opened result: to the panel of its record, else to the page. A setting takes it itself,
+ * and the question about a draft that would be lost gives it back to the draft.
+ */
+function openedResult() {
+  if (readLiveRoute().field || hasDraft()) return false;
+  const close = document.querySelector<HTMLElement>('.inspector [aria-label="Close details"]');
+  // Base UI would go on to the first control of the page.
+  if (!close) document.querySelector<HTMLElement>(".workspace")?.focus();
+  return close ?? false;
+}
+
 function LiveFinder({
   go,
   close,
@@ -322,7 +334,7 @@ function LiveFinder({
         <Dialog.Popup
           className="finder popup"
           initialFocus={input}
-          finalFocus={() => active && !navigating.current}
+          finalFocus={() => active && (!navigating.current || openedResult())}
         >
           <Dialog.Title className="sr">Search Picket</Dialog.Title>
           <div className="find-input">
@@ -1243,7 +1255,7 @@ function useLiveRouter(
   const focusRow = useRef<HTMLElement | null>(null);
   const focusInspector = useRef(false);
   /** Where the next record opens in the panel, until the user moves there. */
-  const nextPlace = useRef<{ place: PanelPlace; id?: string; tab?: string } | undefined>(undefined);
+  const nextPlace = useRef<{ place: PanelPlace; page: Page; id?: string; tab?: string } | undefined>(undefined);
   const [queriesFallbackSpan, setQueriesFallbackSpan] = useState<TimeSpan>(() =>
     presetRange(DEFAULT_PRESET_HOURS, snapToSecond(Date.now())),
   );
@@ -1292,7 +1304,7 @@ function useLiveRouter(
       focusRow.current = null;
     }
     const next = nextPlace.current;
-    if (next && next.id === route.id && next.tab === route.tab) {
+    if (next?.page === route.page && next.id === route.id && next.tab === route.tab) {
       return keepPanelPlace(next.place, () => {
         nextPlace.current = undefined;
       });
@@ -1634,7 +1646,7 @@ function useLiveRouter(
       guardRoute(next, () => {
         focusInspector.current = keyboard;
         const place = comparesWith(targetPage) && rowId !== id ? (nextPlace.current?.place ?? readPanelPlace()) : undefined;
-        nextPlace.current = place && { place, id: next.id, tab: next.tab };
+        nextPlace.current = place && { place, page: next.page, id: next.id, tab: next.tab };
         commitRoute(next);
       });
     });
@@ -2153,8 +2165,11 @@ function LiveAuthenticatedShell({
                 />
               </>
             )}
-            {!notFound && TIME_SCOPED_PAGES.has(page) && <LiveTimePicker range={range} onChange={setRange} />}
-            <div className="heading-tools" ref={setHeadingTools} />
+            {/* On a narrow screen they go to the next line together. */}
+            <div className="heading-end">
+              {!notFound && TIME_SCOPED_PAGES.has(page) && <LiveTimePicker range={range} onChange={setRange} />}
+              <div className="heading-tools" ref={setHeadingTools} />
+            </div>
           </div>
         )}
         <SaveDock value={dock}>

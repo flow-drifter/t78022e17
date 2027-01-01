@@ -25,6 +25,7 @@ import { InspectorShell } from "./inspector-shell";
 import { copyableList, CopyPanel, DuplicateSection, useCopySeed } from "./duplicate";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";
+import { filteredRows } from "./row-filters";
 import { sortedList, type ListRoute } from "./sorting";
 import { Loading, loadingPanels } from "./loading";
 import { classifyLiveDnsGroups } from "./dns-groups";
@@ -37,7 +38,6 @@ import {
   InspectorErrorState,
   LiveDeleteSection,
   LiveReferences,
-  liveCountText,
   useEntityConflictReload,
   type ReloadEntity,
 } from "./references";
@@ -114,8 +114,17 @@ export function LiveForwardZonesPage({
     [groupsQuery.data],
   );
 
+  const shown = filteredRows(zonesQuery, zones, ["forward zone", "forward zones"], [
+    { kind: "group", param: "group", of: ({ group }) => (group ? { value: group, label: escapeControl(groupNameById.get(group) ?? group) } : []) },
+    {
+      kind: "profile",
+      param: "profile",
+      of: (z) => (profilesQuery.data ?? []).flatMap(({ id = "", name, forward_zones: zoneIds = [] }) => (zoneIds.includes(z.id ?? "") ? [{ value: id, label: escapeControl(name || id) }] : [])),
+      needs: [{ query: profilesQuery, noun: "profiles" }],
+    },
+  ], route);
   const list = sortedList(
-    zones,
+    shown.rows,
     [
       { column: "zone", name: "Zone", value: (z) => z.zone || z.id },
       { column: "group", name: "Upstream group", value: (z) => z.group && (groupNameById.get(z.group) ?? z.group) },
@@ -134,12 +143,18 @@ export function LiveForwardZonesPage({
           New forward zone
         </a>
       }
-      notes={<PageReadNote query={zonesQuery} severity="critical" title="Could not load forward zones" />}
+      notes={
+        <>
+          <PageReadNote query={zonesQuery} severity="critical" title="Could not load forward zones" />
+          {!zonesQuery.error && route.filters?.profile && <PageReadNote query={profilesQuery} title="Could not load profiles" />}
+        </>
+      }
+      tools={shown.tools}
       columns={list.columns}
-      query={zonesQuery}
+      query={shown.query}
       loading="Loading forward zones…"
-      empty={zones.length === 0 && "No forward zones configured."}
-      count={liveCountText(zones.length, "forward zone", "forward zones")}
+      empty={list.rows.length === 0 && (zones.length === 0 ? "No forward zones configured." : shown.noMatch)}
+      count={shown.count}
     >
       {list.rows.map((z) => {
         const id = z.id ?? "";

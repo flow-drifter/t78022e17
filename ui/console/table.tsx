@@ -6,6 +6,7 @@ import { fmt } from "./routes";
 
 export const filterKinds = [
   "state", "status", "access", "preset", "guard", "lookup", "trial", "connection", "device", "gateway", "network", "profile", "purpose", "category", "type", "area", "severity", "process", "component", "feed", "bundle",
+  "protocol", "source", "strategy", "route", "group",
 ] as const;
 export type FilterKind = (typeof filterKinds)[number];
 type FilterOption = { id: string; text: string; label: ReactNode; chip?: ReactNode };
@@ -23,9 +24,10 @@ const PLURALS: Partial<Record<FilterKind, string>> = {
   access: "clients",
   category: "categories",
   severity: "severities",
+  strategy: "strategies",
 };
 const pluralOf = (kind: FilterKind) => PLURALS[kind] ?? kind + "s";
-const PLURAL_HEADINGS = new Set<FilterKind>(["device", "gateway", "network", "profile", "trial", "bundle", "feed"]);
+const PLURAL_HEADINGS = new Set<FilterKind>(["device", "gateway", "network", "profile", "trial", "bundle", "feed", "group"]);
 const groupHeading = (kind: FilterKind) => capitalise(PLURAL_HEADINGS.has(kind) ? pluralOf(kind) : kind);
 export { toggle } from "./chart-filters";
 export function SelectPage<T extends string | number>({

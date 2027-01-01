@@ -29,6 +29,7 @@ import { relativeTime } from "../../console/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";
+import { filteredRows, proxyRoute } from "./row-filters";
 import { sortedList, stateValue, type ListRoute } from "./sorting";
 import { Loading, loadingFacts, loadingPanels } from "./loading";
 import { NestedCreateDialog } from "./nested-create";
@@ -45,7 +46,6 @@ import {
   buildSecretOptions,
   coreProxyProblem,
   coreProxyUnavailableReason,
-  liveCountText,
   secretPresence,
   useEntityConflictReload,
   type ReloadEntity,
@@ -115,12 +115,17 @@ export function LiveQueuesPage({
   );
   const openAlerts = openAlertsQuery.data ?? [];
 
+  const badgeOf = (q: SqsQueueDef) => listQueueBadge(statusesById.get(q.id), statusesQuery.isError, alertsForQueue(openAlerts, q.id).length > 0);
+  const shown = filteredRows(queuesQuery, queues, ["SQS queue", "SQS queues"], [
+    { kind: "status", param: "state", of: (q) => ({ label: badgeOf(q).label }), needs: [{ query: statusesQuery, noun: "polling status" }, { query: openAlertsQuery, noun: "SQS alerts" }] },
+    { kind: "route", param: "proxy", of: (q) => proxyRoute(q.proxy, proxiesQuery.data ?? []) },
+  ], route);
   const list = sortedList(
-    queues,
+    shown.rows,
     [
       { column: "name", name: "Queue", value: (q) => q.name || q.id },
       { column: "route", name: "Route", value: (q) => (q.proxy ? (proxyNames.get(q.proxy) ?? q.proxy) : "Direct") },
-      { column: "status", name: "Status", value: (q) => stateValue(listQueueBadge(statusesById.get(q.id), statusesQuery.isError, alertsForQueue(openAlerts, q.id).length > 0)) },
+      { column: "status", name: "Status", value: (q) => stateValue(badgeOf(q)) },
     ],
     route,
   );
@@ -146,16 +151,16 @@ export function LiveQueuesPage({
           {!queuesQuery.error && <PageReadNote query={openAlertsQuery} title="Could not load SQS alerts" />}
         </>
       }
+      tools={shown.tools}
       columns={list.columns}
-      query={queuesQuery}
+      query={shown.query}
       loading="Loading SQS queues…"
-      empty={queues.length === 0 && "No SQS queues configured."}
-      count={liveCountText(queues.length, "SQS queue", "SQS queues")}
+      empty={list.rows.length === 0 && (queues.length === 0 ? "No SQS queues configured." : shown.noMatch)}
+      count={shown.count}
     >
       {list.rows.map((q) => {
         const st = statusesById.get(q.id);
-        const hasOpenAlert = alertsForQueue(openAlerts, q.id).length > 0;
-        const badge = listQueueBadge(st, statusesQuery.isError, hasOpenAlert);
+        const badge = badgeOf(q);
         const route = q.proxy ? escapeControl(proxyNames.get(q.proxy) ?? q.proxy) : "Direct";
         return (
           <ListRow

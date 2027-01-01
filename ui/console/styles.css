@@ -639,6 +639,7 @@ kbd svg {
 }
 .heading-tools { display: flex; gap: 7px; margin-left: auto; }
 .period ~ .heading-tools { margin-left: 0; }
+.heading-end { display: flex; align-items: center; gap: 10px; margin-left: auto; }
 .heading-actions:empty,
 .heading-tools:empty {
   display: none;
@@ -3620,7 +3621,7 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   .page-heading:has(.action) .period > .lucide-clock-3 { display: none; }
   .page-heading:has(.action) .period .short-range { display: inline; }
   /* The time picker fits beside a long title and its button only without the button's icon. */
-  .heading-actions:has(~ .period) .action svg { display: none; }
+  .heading-actions:has(~ .heading-end > .period) .action svg { display: none; }
   .heading-actions .action,
   .page-heading .action ~ .period {
     margin-left: 0;
@@ -6084,15 +6085,17 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   flex-wrap: wrap;
   gap: 2px 8px;
 }
-/* The columns that the menu of a list switched off (`useListColumns`). */
-.grid.hide-2 :is(th, td):nth-child(2),
-.grid.hide-3 :is(th, td):nth-child(3),
-.grid.hide-4 :is(th, td):nth-child(4),
-.grid.hide-5 :is(th, td):nth-child(5),
-.grid.hide-6 :is(th, td):nth-child(6),
-.grid.hide-7 :is(th, td):nth-child(7),
-.grid.hide-8 :is(th, td):nth-child(8) {
-  display: none;
+/* The columns that the menu of a list switched off (`useListColumns`). At phone width the menu is gone, and with it the choice. */
+@container workspace (width > 430px) {
+  .grid.hide-2 :is(th, td):nth-child(2),
+  .grid.hide-3 :is(th, td):nth-child(3),
+  .grid.hide-4 :is(th, td):nth-child(4),
+  .grid.hide-5 :is(th, td):nth-child(5),
+  .grid.hide-6 :is(th, td):nth-child(6),
+  .grid.hide-7 :is(th, td):nth-child(7),
+  .grid.hide-8 :is(th, td):nth-child(8) {
+    display: none;
+  }
 }
 /* Seven columns of one width would cut the names. */
 @container workspace (width > 960px) {

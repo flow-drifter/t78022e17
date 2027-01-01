@@ -3125,19 +3125,19 @@ test("live New header links open creation routes by click, Enter and new tab, ke
 const LIST_CONTROLS = {
   "unifi-devices": [["New gateway"], []],
   networks: [[], ["State", "Profiles"]],
-  profiles: [["New profile"], []],
+  profiles: [["New profile"], ["Groups", "Bundles"]],
   feeds: [["New feed", "Import feed"], ["Status", "Category"]],
   bundles: [["New bundle"], ["All purposes"]],
   "feed-providers": [["New provider"], ["All statuses"]],
-  "lookup-providers": [["New lookup provider"], []],
-  upstreams: [["New upstream"], []],
-  "upstream-groups": [["New upstream group"], []],
-  "forward-zones": [["New forward zone"], []],
-  "trust-stores": [["New trust store"], []],
-  proxies: [["New proxy"], []],
-  "sqs-queues": [["New SQS queue"], []],
-  secrets: [["New secret"], []],
-  plugins: [["Upload plugin"], []],
+  "lookup-providers": [["New lookup provider"], ["Status", "Category"]],
+  upstreams: [["New upstream"], ["Protocol", "Source"]],
+  "upstream-groups": [["New upstream group"], ["Strategy", "Route"]],
+  "forward-zones": [["New forward zone"], ["Groups", "Profiles"]],
+  "trust-stores": [["New trust store"], ["All statuses"]],
+  proxies: [["New proxy"], ["All protocols"]],
+  "sqs-queues": [["New SQS queue"], ["Status", "Route"]],
+  secrets: [["New secret"], ["Source", "Status"]],
+  plugins: [["Upload plugin"], ["Status", "Type"]],
 };
 
 async function checkListHeading(page, width, slug) {
@@ -3152,11 +3152,19 @@ async function checkListHeading(page, width, slug) {
     const button = await heading.getByRole("link", { name, exact: true }).boundingBox();
     assert.ok(button.x > title.x + title.width || (width === 320 && button.x === title.x), `${slug}: ${name} at ${width}px`);
   }
-  assert.ok(box.height <= (width === 320 ? 110 : 80), `${slug}: heading of ${box.height}px at ${width}px`);
+  // The longest title, its button and the time picker leave no room for more.
+  const twoLines = width === 320 || (width === 390 && slug === "lookup-providers");
+  assert.ok(box.height <= (twoLines ? 110 : 80), `${slug}: heading of ${box.height}px at ${width}px`);
   if (!filters.length) return;
-  // The Filter button shares the title's row, and its panel is on the screen.
+  // The Filter button shares the title's row, unless there are two, and its panel is on the screen.
   const button = await filter.boundingBox();
-  assert.ok(Math.abs(button.y + button.height / 2 - title.y - title.height / 2) < 4, `${slug}: Filter beside the title at ${width}px`);
+  const beside = Math.abs(button.y + button.height / 2 - title.y - title.height / 2) < 4;
+  assert.ok(beside || (twoLines && box.height > 80), `${slug}: Filter beside the title at ${width}px`);
+  const picker = heading.locator(".period");
+  if (await picker.count()) {
+    const period = await picker.boundingBox();
+    assert.ok(Math.abs(button.y + button.height / 2 - period.y - period.height / 2) < 4, `${slug}: Filter beside the time at ${width}px`);
+  }
   await filter.click();
   const panel = page.getByRole("dialog", { name: "Filter" });
   for (const name of filters) await panel.getByRole("button", { name, exact: true }).waitFor();
