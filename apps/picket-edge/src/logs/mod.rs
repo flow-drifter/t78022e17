@@ -137,8 +137,8 @@ impl Class {
     pub const ALL: [Class; 2] = [Class::Security, Class::Bulk];
 }
 
-/// The spool class of a record (edge.md §11). Only a plain allowed query is `bulk`: one with a
-/// lookup hit or failure, an unchecked cold lookup, or an upstream's SERVFAIL or REFUSED is `security`, and so is every other
+/// The spool class of a record. Only a plain allowed query is `bulk`, also when its answer is the upstream's
+/// block of the name, which the record itself doesn't say: one with a lookup hit or failure, an unchecked cold lookup, or an upstream's SERVFAIL or REFUSED is `security`, and so is every other
 /// decision (blocks, rewrites, REFUSED and SERVFAIL). `check` records and delivery
 /// observations are bulk. All other records are security.
 pub fn classify(rec: &LogRecord) -> Class {
@@ -186,18 +186,18 @@ pub fn classify_query(q: &QueryRecord) -> Class {
 }
 
 /// Whether a profile's `query_log` admits a `q` record (edge.md §11): `all` everything,
-/// `blocked_and_problems` only blocks, rewrites, REFUSED and SERVFAIL (`rcode`, the reply's as far as it
+/// `blocked_and_problems` only blocks (the upstream's own too: `upstream_blocked`), rewrites, REFUSED and SERVFAIL (`rcode`, the reply's as far as it
 /// is known: an upstream's own is an answer with the decision `allow`; the edge's is when no upstream
 /// answered or the firewall refused the answer), lookup failures and unchecked cold lookups. In an outage that
 /// is at most what `all` keeps, under the same limits (the buffer and the spool). The query
 /// pipeline ([`crate::dns::pipeline`]) calls this before emitting. A record it doesn't admit still
 /// goes, as a `transition` record, when an activation attempt's snapshot served the query: core's
 /// transition replay checks every one of those (decision record 0043).
-pub fn query_admitted(level: QueryLog, q: &QueryRecord, rcode: Option<u16>) -> bool {
+pub fn query_admitted(level: QueryLog, q: &QueryRecord, rcode: Option<u16>, upstream_blocked: bool) -> bool {
     match level {
         QueryLog::All => true,
         QueryLog::BlockedAndProblems => {
-            matches!(
+            upstream_blocked || matches!(
                 q.decision,
                 Decision::Block | Decision::Rewrite | Decision::Refused | Decision::Servfail
             ) || matches!(rcode, Some(rcode::SERVFAIL | rcode::REFUSED))
@@ -1098,7 +1098,7 @@ pub(crate) mod tests {
             query.lookups.push(item);
             assert_eq!(classify_query(&query) == Class::Security, security, "{n}");
             assert_eq!(
-                query_admitted(QueryLog::BlockedAndProblems, &query, None),
+                query_admitted(QueryLog::BlockedAndProblems, &query, None, false),
                 kept,
                 "{n}"
             );
@@ -1111,37 +1111,48 @@ pub(crate) mod tests {
             Class::Security
         );
 
-        assert!(query_admitted(QueryLog::All, &q(Decision::Allow), None));
+        assert!(query_admitted(QueryLog::All, &q(Decision::Allow), None, false));
         assert!(!query_admitted(
             QueryLog::BlockedAndProblems,
             &q(Decision::Allow),
-            None
+            None,
+            false
         ));
         assert!(query_admitted(
             QueryLog::BlockedAndProblems,
             &q(Decision::Block),
-            None
+            None,
+            false
         ));
         assert!(query_admitted(
             QueryLog::BlockedAndProblems,
             &q(Decision::Refused),
-            None
+            None,
+            false
         ));
         assert!(query_admitted(
             QueryLog::BlockedAndProblems,
             &q(Decision::Servfail),
-            None
+            None,
+            false
         ));
         for (rc, kept) in [
             (rcode::SERVFAIL, true),
             (rcode::REFUSED, true),
             (rcode::NXDOMAIN, false),
         ] {
-            let upstreams = query_admitted(QueryLog::BlockedAndProblems, &q(Decision::Allow), Some(rc));
+            let upstreams =
+                query_admitted(QueryLog::BlockedAndProblems, &q(Decision::Allow), Some(rc), false);
             assert_eq!(upstreams, kept, "{rc}");
         }
-        assert!(query_admitted(QueryLog::BlockedAndProblems, &failed, None));
-        assert!(query_admitted(QueryLog::BlockedAndProblems, &cold, None));
+        assert!(query_admitted(
+            QueryLog::BlockedAndProblems,
+            &q(Decision::Allow),
+            Some(rcode::NOERROR),
+            true
+        ));
+        assert!(query_admitted(QueryLog::BlockedAndProblems, &failed, None, false));
+        assert!(query_admitted(QueryLog::BlockedAndProblems, &cold, None, false));
     }
 
     /// Decision record 0042: per (profile, name, query type), a record

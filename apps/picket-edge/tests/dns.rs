@@ -1381,23 +1381,35 @@ async fn special_names_forward_zones_and_any() {
 }
 
 /// Issue #2529: an upstream's SERVFAIL is an answer: allowed, with the reply. Core shows the reason the
-/// upstream gave in it, and `blocked_and_problems` keeps the record, as the site didn't open.
+/// upstream gave in it, and `blocked_and_problems` keeps the record, as the site didn't open. Nor does one that
+/// the upstream blocks, with a code or an unsigned null address, also when the answer comes from the cache.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upstreams_servfail_is_logged_as_its_answer() {
     let up = FakeUpstream::plain(|m: &Msg, _q: &[u8]| {
         let rcode = match m.qname.as_str() {
             "broken.example" => 2,
             "refused.example" => 5,
+            "null.example" | "open.example" | "signed.example" => 0,
             _ => 3,
         };
-        let ede = if rcode == 2 {
-            vec![(9, String::new())]
-        } else {
-            vec![]
+        let ede = match m.qname.as_str() {
+            "broken.example" => vec![(9, String::new())],
+            "denied.example" => vec![(17, String::new())],
+            _ => vec![],
+        };
+        let answers = match m.qname.as_str() {
+            "null.example" => vec![a("null.example", "0.0.0.0", 60)],
+            "signed.example" => vec![a("signed.example", "0.0.0.0", 60), rrsig("signed.example", 1, 60)],
+            "open.example" => vec![
+                a("open.example", "0.0.0.0", 60),
+                a("open.example", "192.0.2.7", 60),
+            ],
+            _ => vec![],
         };
         Act::Answer(Ans {
             rcode,
             ede,
+            answers,
             ..Default::default()
         })
     })
@@ -1407,8 +1419,12 @@ async fn an_upstreams_servfail_is_logged_as_its_answer() {
     let env = start(cfg, |_| {}).await;
     for (name, rcode, text) in [
         ("gone.example", 3, ""),
+        ("open.example", 0, ""),
+        ("signed.example", 0, ""),
         ("broken.example", 2, "SERVFAIL"),
         ("refused.example", 5, "REFUSED"),
+        ("denied.example", 3, "NXDOMAIN"),
+        ("null.example", 0, "NOERROR"),
     ] {
         assert_eq!(udp_q(env.dns(), &Q::new(name, 1)).await.rcode, rcode, "{name}");
         if text.is_empty() {
@@ -1423,7 +1439,17 @@ async fn an_upstreams_servfail_is_logged_as_its_answer() {
         assert_eq!(rec["upstream"]["upstream"], "up1", "{rec}");
         assert!(rec["answer_id"].is_string(), "core gets the reply: {rec}");
     }
-    assert!(!env.q_records().iter().any(|r| r["qname"] == "gone.example"));
+    assert_eq!(udp_q(env.dns(), &Q::new("null.example", 1)).await.rcode, 0);
+    let cached = || {
+        let records = env.q_records();
+        records
+            .iter()
+            .any(|r| r["qname"] == "null.example" && r["upstream"]["cached"] == true)
+    };
+    assert!(wait_until(T, cached).await, "a cached block is kept too");
+    for plain in ["gone.example", "open.example", "signed.example"] {
+        assert!(!env.q_records().iter().any(|r| r["qname"] == plain), "{plain}");
+    }
     env.shutdown().await;
 }
 
@@ -6084,14 +6110,16 @@ async fn checks_go_for_unlogged_queries_core_still_checks() {
     env.shutdown().await;
 }
 
-/// An answer of only `0.0.0.0` or `::`, as an upstream gives for a name it blocks, isn't sent as one to
-/// check, nor an HTTPS answer without an address or a target; the name still goes for core's lookups.
+/// An answer of only `0.0.0.0` or `::` isn't sent as one to check, nor an HTTPS answer without an address or a
+/// target; the name still goes for core's lookups. Signed, such an address is the name's own; unsigned, it is
+/// the upstream's block, which the query log keeps, so core takes the name from that record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn checks_leave_out_answers_that_lead_nowhere() {
     let up = FakeUpstream::plain(|m: &Msg, _q: &[u8]| {
         let records = match (m.qtype, m.qname.starts_with("null")) {
-            (1, true) => vec![a(&m.qname, "0.0.0.0", 300)],
-            (28, true) => vec![aaaa(&m.qname, "::", 300)],
+            (1, true) => vec![a(&m.qname, "0.0.0.0", 300), rrsig(&m.qname, 1, 300)],
+            (28, true) => vec![aaaa(&m.qname, "::", 300), rrsig(&m.qname, 28, 300)],
+            (1, false) if m.qname == "blocked.example" => vec![a(&m.qname, "0.0.0.0", 300)],
             (1, false) => vec![a(&m.qname, "0.0.0.0", 300), a(&m.qname, "93.184.216.34", 300)],
             _ => vec![],
         };
@@ -6107,6 +6135,7 @@ async fn checks_leave_out_answers_that_lead_nowhere() {
         ("null.example", 1),
         ("null.example", 28),
         ("null.example", 65),
+        ("blocked.example", 1),
         ("real.example", 1),
     ] {
         assert_eq!(udp_q(addr, &Q::new(name, qtype)).await.rcode, 0);
@@ -6129,6 +6158,8 @@ async fn checks_leave_out_answers_that_lead_nowhere() {
         (json!("real.example"), json!("A"), json!(true), json!(true)),
     ];
     assert_eq!(checks(), want);
+    let kept = env.q_record("blocked.example").await;
+    assert_eq!(kept["decision"], "allow", "{kept}");
     env.shutdown().await;
 }
 

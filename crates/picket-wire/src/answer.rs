@@ -400,6 +400,9 @@ pub struct AnswerFacts {
     /// position: never cached; withheld from DO clients and from callers that want fresh data
     /// (edge.md §7 step 3, §8).
     pub stale: bool,
+    /// The upstream blocks the name ([`crate::log::upstream_blocks`], without block page addresses, which
+    /// an edge doesn't know).
+    pub blocked: bool,
     pub negative: Option<Negative>,
     /// The scrubbed answer kept a negative-caching SOA in its authority section.
     pub soa: bool,
@@ -720,12 +723,14 @@ pub(crate) fn analyze(msg: &[u8], sent: &SentQuery<'_>, limits: &AnswerLimits) -
     // the first MAX_EDE are kept with their text.
     let mut ede: Vec<EdeInfo> = Vec::new();
     let mut stale = false;
+    let mut filtered = false;
     if let Some(o) = &opt {
         let data = msg.get(o.options.clone()).ok_or(Invalid::MalformedOpt)?;
         for (code, payload) in EdnsOptions::new(data) {
             if code == edns_code::EDE {
                 let (info, text) = parse_ede(payload).ok_or(Invalid::MalformedOpt)?;
                 stale |= ede_code::is_stale(info);
+                filtered |= ede_code::is_filtered(info);
                 if ede.len() < MAX_EDE {
                     ede.push(EdeInfo {
                         code: info,
@@ -1019,6 +1024,11 @@ pub(crate) fn analyze(msg: &[u8], sent: &SentQuery<'_>, limits: &AnswerLimits) -
         header.truncation,
         stale,
     );
+    let signed = kept_answer()
+        .filter_map(|r| rrsig_parts(&r.rec))
+        .any(|(covered, _)| matches!(covered, rtype::A | rtype::AAAA));
+    let own = addrs.iter().filter(|a| !a.source.is_hint()).map(|a| a.ip);
+    let blocked = crate::log::upstream_blocks(filtered, own, signed, &[]);
     let facts = AnswerFacts {
         rcode: full_rcode,
         tc: header.truncation,
@@ -1028,6 +1038,7 @@ pub(crate) fn analyze(msg: &[u8], sent: &SentQuery<'_>, limits: &AnswerLimits) -
         targets,
         ede,
         stale,
+        blocked,
         negative,
         soa: soa_rec.is_some(),
         negative_ttl,
