@@ -471,6 +471,12 @@ pub struct ProviderState {
 }
 
 impl ProviderState {
+    /// The full check that is still to come for a file the last one missed, where the module receives messages.
+    pub fn full_check_outstanding(&self) -> Option<super::Cause> {
+        let stored = self.due_cause.as_deref().map(super::Cause::parse);
+        stored.filter(|c| *c != super::Cause::Sqs)
+    }
+
     /// When a check began to run its module that never ended: core was ended meanwhile, perhaps because of it. It
     /// ends once its feeds are recorded too ([`check_ended`]). An orderly stop leaves none
     /// ([`forget_open_checks`]).
@@ -524,7 +530,14 @@ pub async fn check_begins(
 
 /// The check of `provider` has ended, and all that it found is recorded. Only this ends a row of checks that core
 /// didn't survive: recording the feeds can be what ends core, too.
-pub async fn check_ended(state: &crate::state::SharedState, provider: String) -> anyhow::Result<()> {
+///
+/// A cause of the trigger goes, unless the module `receives_messages`: one that stays there asks for a full check
+/// ([`ProviderState::full_check_outstanding`]).
+pub async fn check_ended(
+    state: &crate::state::SharedState,
+    provider: String,
+    receives_messages: bool,
+) -> anyhow::Result<()> {
     let s = state.clone();
     let end = move |c: &mut rusqlite::Connection| {
         // At a stop [`forget_open_checks`] looks after it. And a check that didn't begin leaves what is stored of
@@ -532,9 +545,10 @@ pub async fn check_ended(state: &crate::state::SharedState, provider: String) ->
         if !s.shutdown.is_cancelled() && !s.feeds.cut_off_providers().contains(&provider) {
             c.execute(
                 "UPDATE feed_provider_state SET check_started_at = NULL, cut_offs = 0,
-                    due_cause = nullif(nullif(due_cause, 'trigger'), 'backstop')
+                    due_cause = CASE WHEN ?2 THEN due_cause
+                                     ELSE nullif(nullif(due_cause, 'trigger'), 'backstop') END
                  WHERE provider_id = ?1 AND check_started_at IS NOT NULL",
-                [&provider],
+                params![provider, receives_messages],
             )?;
         }
         Ok::<_, anyhow::Error>(())

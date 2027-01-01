@@ -260,7 +260,11 @@ pub async fn run(state: SharedState, provider: String, cause: Cause) {
     match run_inner(&state, &provider, cause, &mut release).await {
         Ok(()) => {
             state.feeds.setup_ok(&provider);
-            if let Err(e) = store::check_ended(&state, provider.clone()).await {
+            let receives_messages = state.feeds.provider_def(&provider).is_some_and(|d| {
+                let module = state.config.modules.as_of_now().downloads.get(&d.module);
+                module.is_some_and(|m| m.receives_sqs_messages())
+            });
+            if let Err(e) = store::check_ended(&state, provider.clone(), receives_messages).await {
                 tracing::warn!(provider = %provider, error = %format!("{e:#}"), "cannot store that a feed provider check has ended; it is repeated after the next start");
             }
         }
@@ -857,7 +861,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
     // this check observes for.
     let receives_sqs_messages = module.receives_sqs_messages();
     let can_list = module.can_list(&pdef.config);
-    let (pstate, stored, befores, sqs_delivery, formats) = {
+    let (full, pstate, stored, befores, sqs_delivery, formats) = {
         let (p, fids) = (
             provider.to_string(),
             feeds.iter().map(|f| f.id.clone()).collect::<Vec<_>>(),
@@ -884,6 +888,15 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                     }
                     befores.insert(f.clone(), before);
                 }
+                // Messages alone may leave files out that they don't name. So while a file is still to be read
+                // in full, as the last full check missed it or its run was lost, this check is a full one; it
+                // serves the messages too. Once only for a run that is lost each time: it would hold up the others.
+                let outstanding = pstate.full_check_outstanding();
+                let run_lost = befores.values().any(|b| b.st.run_owed == 1);
+                let cause = match outstanding.or(run_lost.then_some(Cause::Trigger)) {
+                    Some(full) if receives_sqs_messages && cause == Cause::Sqs => full,
+                    _ => cause,
+                };
                 let sqs_delivery =
                     if receives_sqs_messages && cause == Cause::Sqs && pstate.last_ok_at.is_some() {
                         super::sqs::load_pending_delivery(&tx, &p, pstate.nudge_seq, pstate.sqs_overflow_seq)?
@@ -897,11 +910,14 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                 };
                 store::ensure_provider_state(&tx, &p)?;
                 tx.commit()?;
-                Ok::<_, anyhow::Error>((pstate, stored, befores, sqs_delivery, formats))
+                Ok::<_, anyhow::Error>((cause, pstate, stored, befores, sqs_delivery, formats))
             })
             .await?
     };
     let seen_nudge_seq = pstate.nudge_seq;
+    let for_message = cause == Cause::Sqs;
+    let cause = full;
+    let outstanding = pstate.full_check_outstanding();
     let left_out = state.feeds.still_owed(
         provider,
         &taken,
@@ -990,6 +1006,8 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                     left_out,
                     just_checked,
                     seen_nudge_seq,
+                    for_message,
+                    outstanding,
                     duration_ms: picket_api::duration::as_millis_u64(started.elapsed()),
                     outcome,
                     unread: None,
@@ -1238,6 +1256,8 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             left_out,
             just_checked,
             seen_nudge_seq,
+            for_message,
+            outstanding,
             duration_ms: picket_api::duration::as_millis_u64(started.elapsed()),
             outcome,
             unread,
@@ -1326,6 +1346,10 @@ struct Finish {
     just_checked: bool,
     /// `feed_provider_state.nudge_seq` snapshotted when the check began.
     seen_nudge_seq: i64,
+    /// The check was asked for by a message.
+    for_message: bool,
+    /// The full check that was still to come when it began.
+    outstanding: Option<Cause>,
     duration_ms: u64,
     outcome: Result<ProviderCheck, CheckError>,
     /// The file the check asked for that no feed reads yet.
@@ -1358,6 +1382,8 @@ async fn finish(
         left_out,
         just_checked,
         seen_nudge_seq,
+        for_message,
+        outstanding,
         duration_ms,
         outcome,
         unread,
@@ -1397,6 +1423,8 @@ async fn finish(
         left_out,
         just_checked,
         seen_nudge_seq,
+        for_message,
+        outstanding,
         cooldown,
         bounds,
         from,
@@ -1559,6 +1587,10 @@ struct Gens {
     left_out: Vec<String>,
     just_checked: bool,
     seen_nudge_seq: i64,
+    /// The check was asked for by a message.
+    for_message: bool,
+    /// The full check that was still to come when it began.
+    outstanding: Option<Cause>,
     /// A server cooldown the module met on a request whose check it kept
     /// ([`Ctx::note_cooldown`]): it pauses the scope like a `RateLimited` result.
     cooldown: Option<Timestamp>,
@@ -1608,6 +1640,8 @@ async fn finish_feeds(
         left_out,
         just_checked,
         seen_nudge_seq,
+        for_message,
+        outstanding,
         cooldown,
         bounds,
         from,
@@ -2229,7 +2263,23 @@ async fn finish_feeds(
     let p = provider.clone();
     // A cause due at once that busy feeds still wait for survives a restart (a kept nudge does
     // by itself).
-    let due_cause = owed.filter(|c| c.now_wanted()).map(Cause::as_str);
+    let mut due_cause = owed.filter(|c| c.now_wanted());
+    if receives_sqs_messages && matches!(pdef.trigger, Trigger::Sqs { .. }) {
+        // A full check that missed a file stays wanted, whatever started it
+        // (`ProviderState::full_check_outstanding`). One made for a message that fails again doesn't: a file that
+        // is gone for good would hold up the messages for the others.
+        let full = match cause {
+            Cause::Sqs => None,
+            Cause::First => Some(Cause::Edit),
+            c => Some(c),
+        };
+        if !left_out.is_empty() || check_had_failure && !for_message {
+            due_cause = full.or(due_cause);
+        } else if just_checked {
+            due_cause = full.filter(|c| *c == Cause::CheckNow).or(outstanding);
+        }
+    }
+    let due_cause = due_cause.map(Cause::as_str);
     let persisted = trigger_next.or(next);
     let payload = super::ProviderNextRetry {
         next: Some(persisted),
