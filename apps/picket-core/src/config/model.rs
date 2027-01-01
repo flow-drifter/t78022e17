@@ -1419,7 +1419,7 @@ pub struct LookupProviderDef {
     pub proxy: Option<String>,
     /// HTTP modules: the upstream group its host names resolve through when it connects
     /// directly (#66), and so that group's route; `null` inherits (core's resolver on core; on
-    /// an edge the group `cloudflare`, else the first one it has).
+    /// an edge the group `cloudflare`, else `cloudflare-security`, else the first one it has).
     #[schemars(extend("x-picket-ref" = "upstream_group"))]
     pub dns_group: Option<String>,
     /// HTTP modules (`http_json`): the trust store the provider's HTTPS requests are checked

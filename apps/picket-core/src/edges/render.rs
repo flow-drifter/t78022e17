@@ -1533,6 +1533,7 @@ mod tests {
             },
         ];
         adults.trial_bundles = vec!["trial".into()];
+        adults.edge.upstream_group = "cloudflare".into();
         m.profiles.insert("adults".into(), adults);
         let mut kids = ProfileDef {
             id: "kids".into(),
@@ -1541,6 +1542,7 @@ mod tests {
         };
         kids.edge.dns_name = "kids".into();
         kids.edge.block = vec!["block-common".into(), "adult".into()];
+        kids.edge.upstream_group = "cloudflare".into();
         m.profiles.insert("kids".into(), kids);
         let edge = EdgeDef {
             id: "e-01".into(),

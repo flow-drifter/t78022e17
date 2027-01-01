@@ -50,6 +50,14 @@ impl Handler for Profile {
             };
             managed.insert("dns_name".into(), Value::String(fallback));
         }
+        if !managed.contains_key("upstream_group")
+            && let Some(p) = cx.path_id().and_then(|id| m.profiles.get(id))
+        {
+            managed.insert(
+                "upstream_group".into(),
+                Value::String(p.edge.upstream_group.clone()),
+            );
+        }
         Ok(profile_live::resolve(&managed, &stored)
             .map_err(|e| unresolved(&e))?
             .0)

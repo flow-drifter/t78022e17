@@ -726,7 +726,7 @@ fn crosscheck_group_independence_in_either_order() {
     let group = |id: &str, members: &[&str]| json!({"id": id, "name": id, "upstreams": members, "strategy": "failover"});
     let check = |g: &str| json!({"crosscheck": {"enabled": true, "group": g}});
     refused(c.settings(check("nope")), "unknown_upstream_group");
-    // The default profile forwards through the system `cloudflare` group (1.1.1.1 over DoT).
+    // The default profile forwards through the system `cloudflare-security` group (1.1.1.2 over DoT).
     c.ok(
         EntityKind::Upstream,
         up("cc-op", "Cloudflare", "9.9.9.10", "dns10.quad9.net"),
@@ -735,7 +735,7 @@ fn crosscheck_group_independence_in_either_order() {
     refused(c.settings(check("g-op")), "crosscheck_operator");
     c.ok(
         EntityKind::Upstream,
-        up("cc-ip", "quad9", "1.1.1.1", "dns10.quad9.net"),
+        up("cc-ip", "quad9", "1.1.1.2", "dns10.quad9.net"),
     );
     c.ok(EntityKind::UpstreamGroup, group("g-ip", &["cc-ip"]));
     refused(c.settings(check("g-ip")), "crosscheck_ip");
@@ -745,10 +745,10 @@ fn crosscheck_group_independence_in_either_order() {
     );
     c.ok(EntityKind::UpstreamGroup, group("g-dom", &["cc-dom"]));
     refused(c.settings(check("g-dom")), "crosscheck_domain");
-    refused(c.settings(check("cloudflare")), "crosscheck_forwards");
-    // Cloudflare's malware-blocking resolvers are the same operator as its 1.1.1.1, never an
-    // independent check of it.
-    refused(c.settings(check("cloudflare-security")), "crosscheck_operator");
+    refused(c.settings(check("cloudflare-security")), "crosscheck_forwards");
+    // Cloudflare's 1.1.1.1 is the same operator as its malware-blocking resolvers, never an
+    // independent check of them.
+    refused(c.settings(check("cloudflare")), "crosscheck_operator");
     // Plain members and oversized groups can't answer the cross-check.
     c.ok(EntityKind::Upstream, json!({"id": "lan", "name": "lan", "protocol": "udp", "ip": "192.168.1.1", "port": 53, "operator": "lan"}));
     c.ok(EntityKind::UpstreamGroup, group("g-lan", &["lan"]));
@@ -784,8 +784,8 @@ fn crosscheck_group_independence_in_either_order() {
             .any(|i| i.severity == Severity::Warning && i.code == "crosscheck_forwards"),
         "expected crosscheck_forwards warning after profile overlap"
     );
-    // A member added to the checker's group also saves with a warning (1.1.1.1 forwards for the
-    // default profile, as a member of the `cloudflare` group's preset).
+    // A member added to the checker's group also saves with a warning (1.1.1.2 forwards for the
+    // default profile, as a member of the `cloudflare-security` group's preset).
     c.update(
         EntityKind::UpstreamGroup,
         "checker",

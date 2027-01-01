@@ -6,7 +6,7 @@
 //!   `warn-common` and the IDS bundle `ids-common` (no feeds until a preset adds some);
 //! - the upstream group `cloudflare` with its upstreams, the DNSSEC audit's group by
 //!   default (`dnssec.group`, #72), and `cloudflare-security`, Cloudflare's malware-blocking
-//!   resolvers, for profiles and lookup providers to choose.
+//!   resolvers, a new profile's group by default.
 
 use std::path::Path;
 
@@ -143,7 +143,7 @@ fn system_bundle(id: &str, purpose: BundlePurpose, feeds: &[&str]) -> BundleDef 
     }
 }
 
-/// The starter profile `init` creates: the common allows and blocks over Cloudflare.
+/// The starter profile `init` creates: the common allows and blocks over Cloudflare Security.
 pub fn default_profile() -> ProfileDef {
     ProfileDef {
         id: DEFAULT_PROFILE.into(),
@@ -152,7 +152,7 @@ pub fn default_profile() -> ProfileDef {
             dns_name: DEFAULT_PROFILE.into(),
             allow: vec!["allow-common".into()],
             block: vec!["block-common".into()],
-            upstream_group: CLOUDFLARE_GROUP.into(),
+            upstream_group: CLOUDFLARE_SECURITY_GROUP.into(),
             ..Profile::default()
         },
         // It sets none of its behaviour: each follows the release's defaults (#71).

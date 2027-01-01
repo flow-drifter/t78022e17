@@ -136,6 +136,11 @@ export function inheritedValues(view: Pick<ResolvedView, "inherited"> | undefine
 
 const DEFAULTS = schemaDefault(PROFILE_SCHEMA) as Required<ProfileDef>;
 
+/** The upstream group a new profile starts with: core's default, else the first of `groups`. */
+export function newProfileGroup(groups: readonly { id?: string }[]): string {
+  return (groups.find((g) => g.id === DEFAULTS.upstream_group) ?? groups[0])?.id ?? "";
+}
+
 /** The profile's values with core's defaults where it sets none, and the paths it sets here (`$overrides`). */
 export function valuesOf(p: Partial<ProfileDef> | undefined, overrides: readonly string[] = []): ProfileValues {
   const d = DEFAULTS;

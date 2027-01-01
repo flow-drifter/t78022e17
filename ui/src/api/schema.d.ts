@@ -6579,7 +6579,7 @@ export type LookupProviderDef = {
     /**
      * HTTP modules: the upstream group its host names resolve through when it connects
      * directly (#66), and so that group's route; `null` inherits (core's resolver on core; on
-     * an edge the group `cloudflare`, else the first one it has).
+     * an edge the group `cloudflare`, else `cloudflare-security`, else the first one it has).
      */
     dns_group?: string | null;
     fail_mode?: FailMode;
@@ -8660,7 +8660,8 @@ export type ProfileDef = {
     trial_bundles?: Array<string>;
     ttl?: TtlClamp;
     /**
-     * Upstream group id.
+     * Upstream group id. Defaults to `cloudflare-security` when omitted on creation, and keeps the
+     * stored value when omitted on update.
      */
     upstream_group?: string;
 };

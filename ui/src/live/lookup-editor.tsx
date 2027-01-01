@@ -1690,7 +1690,7 @@ function LookupRouteFields({
         inline
         label="DNS group for direct connections"
         source="default DNS"
-        help="By default, Core uses its own resolver. A gateway uses the upstream group with the ID “cloudflare” if one of its profiles uses that group, otherwise the first group it has."
+        help="By default, Core uses its own resolver. A gateway uses the upstream group with the ID “cloudflare” if it has that group, otherwise “cloudflare-security”, otherwise the first group it has."
         reset={hasNested(draft.stored, ["dns_group"]) ? () => onResetStored(["dns_group"]) : undefined}
       >
         <Choice
