@@ -237,7 +237,7 @@ try {
   for (const metric of ["CPU", "Memory"]) {
     const graph = panel.getByRole("slider", { name: "Router " + metric, exact: true });
     assert.equal(await graph.locator(".bucket").count(), 20);
-    assert.equal(await graph.locator(".bucket.missing").count(), 0);
+    assert.equal(await graph.locator(".missing").count(), 0);
     await graph.focus();
     await graph.press("ArrowRight");
     assert.match(await graph.getAttribute("aria-valuetext"), /Picket Edge .*Firewall helper .*Other/);
@@ -410,7 +410,7 @@ try {
     for (const metric of ["CPU", "Memory"]) {
       const graph = dstPanel.getByRole("slider", { name: "Router " + metric, exact: true });
       assert.equal(await graph.locator(".bucket").count(), 20);
-      assert.equal(await graph.locator(".bucket.missing").count(), 0);
+      assert.equal(await graph.locator(".missing").count(), 0);
     }
     // Reopening Custom preserves both repeated-hour offsets and allows selecting the second occurrence.
     await dstClick("Close details");
@@ -436,7 +436,7 @@ try {
     for (const metric of ["CPU", "Memory"]) {
       const graph = dstPanel.getByRole("slider", { name: "Router " + metric, exact: true });
       assert.equal(await graph.locator(".bucket").count(), 20);
-      assert.equal(await graph.locator(".bucket.missing").count(), 0);
+      assert.equal(await graph.locator(".missing").count(), 0);
     }
     assert.deepEqual(dstErrors, []);
     console.log(engine.name(), "repeated DST hour interval passed");

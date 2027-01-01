@@ -71,12 +71,14 @@ export function ResourceCharts({
   ticks,
   thresholds,
   notes,
+  firstReading,
 }: Readonly<{
   points: ResourceSample[];
   host: "Host" | "Router";
   ticks: ReactNode;
   thresholds?: MetricThresholdSet;
   notes?: Partial<Record<ResourceMetric, string>>;
+  firstReading?: number;
 }>) {
   const [selected, setSelected] = useState<string[]>([]);
   // Nothing says how much of the disk is the plugins'.
@@ -129,6 +131,7 @@ export function ResourceCharts({
             detail={detail}
             of={selected.join(" + ") || host}
             ticks={ticks}
+            firstReading={firstReading}
           />
         );
       })}
@@ -144,6 +147,7 @@ function MetricChart({
   detail,
   of,
   ticks,
+  firstReading,
 }: Readonly<{
   metric: ResourceMetric;
   samples: ChartPoint[];
@@ -151,6 +155,7 @@ function MetricChart({
   detail?: string;
   of: string;
   ticks: ReactNode;
+  firstReading?: number;
 }>) {
   const { label, inText, unit } = RESOURCE_META[metric];
   const latest = samples.findLast((sample) => sample.total !== null);
@@ -171,6 +176,7 @@ function MetricChart({
             unit={label + " (" + unit.trim() + ")"}
             empty={"0" + unit}
             points={samples}
+            firstReading={firstReading}
           />
           {ticks}
         </>
@@ -185,10 +191,12 @@ export function CorePerformance({
   summary,
   diskAlert,
   range,
+  firstReading,
 }: Readonly<{
   summary: CoreResourceSummary;
   diskAlert?: DiskAlertSummary;
   range: TimeSpan;
+  firstReading?: number;
 }>) {
   const tick = tickTime(range);
   const thresholds: MetricThresholdSet = {
@@ -241,6 +249,7 @@ export function CorePerformance({
       host="Host"
       thresholds={thresholds}
       notes={notes}
+      firstReading={firstReading}
       ticks={
         <div className="ticks">
           {[summary.points[0]?.time, summary.points.at(-1)?.end].map(
@@ -253,7 +262,11 @@ export function CorePerformance({
 }
 
 /** What a plugin's processes used. */
-export function PluginPerformanceView({ perf, range }: Readonly<{ perf: PluginPerformanceSummary; range: TimeSpan }>) {
+export function PluginPerformanceView({
+  perf,
+  range,
+  firstReading,
+}: Readonly<{ perf: PluginPerformanceSummary; range: TimeSpan; firstReading?: number }>) {
   const tick = tickTime(range);
   const limit = perf.memoryLimitBytes;
   const ticks = (
@@ -265,7 +278,7 @@ export function PluginPerformanceView({ perf, range }: Readonly<{ perf: PluginPe
   );
   return (
     <Section title={<PluginResourceTitle />} action={<small>{rangeLabel(range)}</small>}>
-      <MetricChart metric="cpu" samples={perf.cpu} of="Plugin" ticks={ticks} />
+      <MetricChart metric="cpu" samples={perf.cpu} of="Plugin" ticks={ticks} firstReading={firstReading} />
       <MetricChart
         metric="memory"
         samples={perf.memory}
@@ -273,6 +286,7 @@ export function PluginPerformanceView({ perf, range }: Readonly<{ perf: PluginPe
         detail={limit === null ? undefined : `Limit ${formatBytes(limit)} for each process`}
         threshold={limit === null ? undefined : { value: Math.round(limit / MIB), label: `Memory limit (${formatBytes(limit)})`, tone: "blue" }}
         ticks={ticks}
+        firstReading={firstReading}
       />
     </Section>
   );
@@ -319,6 +333,7 @@ export function EdgePerformanceView({
   used,
   online,
   hasReported,
+  firstReading,
   tail,
   onTailChange,
 }: Readonly<{
@@ -328,6 +343,7 @@ export function EdgePerformanceView({
   used?: RangeAnswered;
   online: boolean;
   hasReported: boolean;
+  firstReading?: number;
   tail: boolean;
   onTailChange: (tail: boolean) => void;
 }>) {
@@ -391,6 +407,7 @@ export function EdgePerformanceView({
                 summary="Gateway cache hit rate"
                 unit="Hit rate (%)"
                 peak={100}
+                firstReading={firstReading}
                 empty={perf.totalLookups === 0 ? "No cache lookups" : "No cache hits"}
                 points={perf.points.map(({ time, end: pointEnd, hits, misses, hitRate, noLookups }) => ({
                   time,
@@ -420,6 +437,7 @@ export function EdgePerformanceView({
               <ChartBars
                 summary={"Gateway DNS latency · " + metric}
                 unit={metric + " (ms)"}
+                firstReading={firstReading}
                 empty="0 ms"
                 points={perf.points.map(({ time, end: pointEnd, latencyMs }) => ({
                   time,
@@ -445,6 +463,7 @@ export function EdgePerformanceView({
           ticks={ticks}
           thresholds={memoryThresholds}
           notes={memoryNotes}
+          firstReading={firstReading}
         />
       </Section>
     </>

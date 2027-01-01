@@ -365,9 +365,12 @@ try {
     await at(".dashboard .changes .bar-stack").evaluateAll(
       (stacks) =>
         stacks.some((stack) => stack.childElementCount === 2) &&
-        stacks.every(
-          (stack) => Math.abs(stack.getBoundingClientRect().bottom - stack.parentElement.getBoundingClientRect().bottom) < 0.5,
-        ),
+        stacks.every((stack) => {
+          // The bars stand on the baseline, which is the column's border.
+          const { clientTop, clientHeight } = stack.parentElement;
+          const baseline = stack.parentElement.getBoundingClientRect().top + clientTop + clientHeight;
+          return Math.abs(stack.getBoundingClientRect().bottom - baseline) < 0.5;
+        }),
     ),
   );
   const totals = () =>

@@ -2053,8 +2053,15 @@ a.primary:hover,
   display: flex;
   position: relative;
   margin-top: 15px;
+  border-block: 1px solid transparent;
+}
+/* The frame and the grid, which stop where there is no data. */
+:where(.bars:not(.mini)) > .bucket, .bars:has(> .chart-loading) {
   border-block: 1px solid var(--line);
-  background: linear-gradient(transparent calc(50% - 0.5px), var(--line) 0 calc(50% + 0.5px), transparent 0);
+  background: linear-gradient(var(--line) 0 0) 0 50% / 100% 1px no-repeat;
+}
+:where(.bars:not(.mini)) > .bucket {
+  margin-block: -1px;
 }
 .bucket {
   flex: 1;
@@ -2454,20 +2461,20 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
 .bars .marked {
   background: var(--wash);
 }
+/* A part without data: nothing but a dotted baseline, drawn over the frame's border. */
 .bars .missing {
-  background: repeating-linear-gradient(120deg, transparent 0 4px, var(--sub) 4px 5px);
-}
-.bars .bucket:not(.missing) + .missing {
-  box-shadow: inset 1px 0 var(--sub);
-}
-.chart-expired {
   container-type: inline-size;
   flex-basis: 0;
-  min-width: 6px;
   display: flex;
   position: relative;
+  margin-bottom: -1px;
+  padding-bottom: 1px;
+  background: linear-gradient(to right, var(--sub) 1px, transparent 0) 0 100% / 4px 1px repeat-x;
 }
-.chart-expiry {
+.chart-expired {
+  min-width: 6px;
+}
+.missing-label {
   display: none;
   position: absolute;
   place-self: center;
@@ -2476,13 +2483,11 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   width: max-content;
   pointer-events: none;
   font-size: 12px;
-  color: var(--ink);
-  background: var(--surface);
-  padding: 5px;
-  border-radius: 5px;
+  font-weight: 450;
+  color: var(--muted);
 }
-@container (min-width: 64px) {
-  .chart-expiry { display: block; }
+@container (min-width: 72px) {
+  .missing-label { display: block; }
 }
 .chart-gap {
   display: block;
@@ -2548,7 +2553,6 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
 .bars.mini {
   margin: 0;
   border: 0;
-  background: none;
   height: 28px;
   max-width: 144px;
 }

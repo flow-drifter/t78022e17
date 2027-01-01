@@ -203,7 +203,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     // DNS totals sum raw floats once (100.4 + 50.4 = 150.8 -> 151), surface stale gap, and show real record changes.
     expect(await screen.findByRole("heading", { name: /DNS activity.*151 queries/ })).toBeInTheDocument();
     const dns = screen.getByRole("slider", { name: /DNS activity/ });
-    expect(screen.queryByText(/Stripes mark missing readings/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Incomplete data/i)).not.toBeInTheDocument();
     fireEvent.keyDown(dns, { key: "End" });
     expect(dns.getAttribute("aria-valuetext")).toContain("Stale data");
     expect(dns.querySelector(".chart-tip")).toHaveTextContent("Data unavailable · Stale data");
@@ -258,8 +258,8 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     const chart = await screen.findByRole("slider", { name: /DNS activity/ });
     expect(screen.getByRole("heading", { name: /DNS activity.*7 queries/ })).toBeInTheDocument();
     expect(screen.getByText("Partial results")).toBeInTheDocument();
-    expect(screen.queryByText(/Showing retained range|Stripes mark missing readings/)).not.toBeInTheDocument();
-    expect(chart.querySelectorAll(".chart-expiry")).toHaveLength(1);
+    expect(screen.queryByText(/Showing retained range|Incomplete data/)).not.toBeInTheDocument();
+    expect(chart.querySelectorAll(".missing-label")).toHaveLength(1);
     expect(chart.querySelectorAll(".chart-expired .bucket")).toHaveLength(3);
     const ticks = chart.nextElementSibling?.querySelectorAll("time");
     expect(ticks?.[0]).toHaveAttribute("datetime", new Date(from).toISOString());
@@ -1056,8 +1056,8 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     );
     const view = render(summary(true));
     const chart = screen.getByRole("slider", { name: /Device DNS activity/ });
-    expect(screen.queryByText(/Showing retained query logs|Stripes mark missing readings/)).not.toBeInTheDocument();
-    expect(chart.querySelectorAll(".chart-expiry")).toHaveLength(1);
+    expect(screen.queryByText(/Showing retained query logs|Incomplete data/)).not.toBeInTheDocument();
+    expect(chart.querySelectorAll(".missing-label")).toHaveLength(1);
     expect(chart).toHaveAttribute("aria-valuetext", expect.stringContaining("Expired before"));
     expect(chart.getAttribute("aria-valuetext")).toContain("00:00:01.234567");
     fireEvent.focus(chart);
@@ -1179,7 +1179,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     expect(screen.getByText(/Last reading · 2 ms/)).toBeInTheDocument();
     const cacheSlider = screen.getByRole("slider", { name: "Gateway cache hit rate" });
     expect(cacheSlider.querySelectorAll(".bucket")).toHaveLength(2);
-    expect(cacheSlider.querySelectorAll(".bucket.missing")).toHaveLength(1);
+    expect(cacheSlider.querySelectorAll(".missing .bucket")).toHaveLength(1);
     expect(b2).toBeGreaterThan(b1);
   });
 

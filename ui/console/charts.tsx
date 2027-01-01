@@ -13,6 +13,8 @@ export type ChartPoint = {
   note?: string;
   missing?: boolean;
   expiredBefore?: string;
+  /** Before the first reading there is. */
+  beforeData?: boolean;
 };
 export type ChartThreshold = { value: number; label: string; tone?: "amber" | "blue" };
 
@@ -71,11 +73,36 @@ function isMissingPoint(p: ChartPoint): boolean {
   return p.missing ?? p.total === null;
 }
 
+/**
+ * Marks the gap at the start, after what has expired, if it reaches back before the first reading in the store.
+ * A gap that starts later is one that Core had readings before.
+ */
+function markBeforeData(points: readonly ChartPoint[], firstReading: number | undefined): readonly ChartPoint[] {
+  const start = points.findIndex((p) => !p.expiredBefore);
+  const first = points[start];
+  if (firstReading === undefined || !first || !isMissingPoint(first) || (first.end ?? first.time) > firstReading) return points;
+  const next = points.findIndex((p, i) => i > start && !isMissingPoint(p));
+  const stop = next === -1 ? points.length : next;
+  return points.map((p, i) => (i >= start && i < stop ? { ...p, beforeData: true } : p));
+}
+
+const EXPIRED = { label: "Expired" };
+const NO_DATA_YET = { label: "No data yet" };
+const GAP = { label: undefined };
+
+/** What a part without data is. Only time at the start of a chart has a label. */
+function gapOf(p: ChartPoint): { label?: string } | undefined {
+  if (p.expiredBefore) return EXPIRED;
+  if (p.beforeData) return NO_DATA_YET;
+  return isMissingPoint(p) ? GAP : undefined;
+}
+
 function describePointTotal(p: ChartPoint, unit: string): string | undefined {
   if (p.expiredBefore) {
     const fraction = /\.\d+/.exec(p.expiredBefore)?.[0] ?? "";
     return "Expired before " + fullTime(p.expiredBefore).replaceAll(" UTC", fraction + " UTC");
   }
+  if (p.beforeData) return NO_DATA_YET.label;
   if (isMissingPoint(p)) return "Data unavailable";
   if (p.total === null) return undefined;
   return unit + " " + fmt(p.total);
@@ -107,11 +134,14 @@ function MiniChartBars({
 }: Readonly<{ points: readonly ChartPoint[]; summary: string; peak: number }>) {
   return (
     <figure className="bars mini" aria-label={summary} title={summary}>
-      {points.map((p) => (
-        <div key={`${p.time}-${p.end ?? ""}`} className={"bucket" + (isMissingPoint(p) ? " missing" : "")}>
-          <BarStack peak={peak} values={p.parts} />
-        </div>
-      ))}
+      <ChartBuckets
+        points={points}
+        buckets={points.map((p) => (
+          <div key={`${p.time}-${p.end ?? ""}`} className="bucket">
+            <BarStack peak={peak} values={p.parts} />
+          </div>
+        ))}
+      />
     </figure>
   );
 }
@@ -261,21 +291,34 @@ function pointIndexAt(e: React.PointerEvent<HTMLDivElement>, points: readonly Ch
   return left;
 }
 
-/** The buckets, with the expired prefix (if any) grouped under one label. */
+/** The buckets, with each part without data grouped into one area. */
 function ChartBuckets({ points, buckets }: Readonly<{ points: readonly ChartPoint[]; buckets: readonly React.ReactNode[] }>) {
-  const first = points[0];
-  const count = first?.expiredBefore ? points.findLastIndex((p) => p.expiredBefore) + 1 : 0;
-  const end = points[count - 1]?.end;
-  if (!first || end === undefined) return buckets;
-  return (
-    <>
-      <div className="chart-expired missing" aria-hidden="true" style={{ flexGrow: end - first.time }}>
-        {buckets.slice(0, count)}
-        <b className="chart-expiry">Expired</b>
-      </div>
-      {buckets.slice(count)}
-    </>
-  );
+  const timed = !!points[0]?.expiredBefore;
+  const shown: React.ReactNode[] = [];
+  for (let start = 0, stop; start < points.length; start = stop) {
+    const first = points[start];
+    const gap = first && gapOf(first);
+    if (!gap) {
+      shown.push(buckets[start]);
+      stop = start + 1;
+      continue;
+    }
+    const next = points.findIndex((p, i) => i > start && gapOf(p) !== gap);
+    stop = next === -1 ? points.length : next;
+    const span = (points[stop - 1]?.end ?? first.time) - first.time;
+    shown.push(
+      <div
+        key={`gap-${first.time}`}
+        className={"missing" + (first.expiredBefore ? " chart-expired" : "")}
+        aria-hidden="true"
+        style={{ flexGrow: timed ? span : stop - start }}
+      >
+        {buckets.slice(start, stop)}
+        {gap.label && <b className="missing-label">{gap.label}</b>}
+      </div>,
+    );
+  }
+  return shown;
 }
 
 interface SelectionSnapshot {
@@ -295,6 +338,7 @@ export function ChartBars({
   threshold,
   className = "",
   zoom,
+  firstReading,
 }: Readonly<{
   points: readonly ChartPoint[];
   summary: string;
@@ -305,6 +349,8 @@ export function ChartBars({
   threshold?: ChartThreshold;
   className?: string;
   zoom?: { range: TimeSpan; select: (span: TimeSpan) => void };
+  /** When the oldest reading in the store is from: a gap at the start that reaches back before it is "No data yet". */
+  firstReading?: number;
 }>) {
   const thresholdId = useId();
   const [hover, setHover] = useState<number | null>(null);
@@ -312,7 +358,7 @@ export function ChartBars({
   const touchStart = useRef(0);
   const selectable = !!zoom;
   const activeSelection = selectable ? selection : null;
-  const activePoints = activeSelection?.points ?? points;
+  const activePoints = markBeforeData(activeSelection?.points ?? points, firstReading);
   const activeRange = activeSelection?.range ?? zoom?.range;
   const dataMax = Math.max(peak ?? 1, ...activePoints.map((p) => p.total ?? 0));
   const showThreshold =
@@ -371,11 +417,10 @@ export function ChartBars({
   }
   const buckets = activePoints.map((p, i) => {
     const marked = i === effectiveHover || (lo >= 0 && i >= lo && i <= hi);
-    const missing = !p.expiredBefore && isMissingPoint(p);
     return (
       <div
         key={`${p.time}-${p.end ?? ""}`}
-        className={"bucket" + (missing ? " missing" : "") + (marked ? " marked" : "")}
+        className={"bucket" + (marked ? " marked" : "")}
         style={first.expiredBefore && p.end !== undefined ? { flexGrow: p.end - p.time } : undefined}
       >
         <BarStack peak={max} values={p.parts} />
@@ -470,9 +515,7 @@ export function ChartBars({
 
 const signed = (sign: string, count: number) => (count ? sign + fmt(count) : "0");
 
-export interface ChangeSeriesPoint {
-  time: number;
-  end?: number;
+export interface ChangeSeriesPoint extends Pick<ChartPoint, "time" | "end" | "expiredBefore" | "note"> {
   added: number | null;
   removed: number | null;
   total?: number | null;
@@ -486,7 +529,7 @@ function buildChangePoint(
 ): ChartPoint {
   const missing = s.added === null && s.removed === null;
   if (missing) {
-    return { time: s.time, end, total: null, parts: [], missing: true };
+    return { time: s.time, end, total: null, parts: [], missing: true, expiredBefore: s.expiredBefore, note: s.note };
   }
   const added = s.added ?? 0;
   const removed = s.removed ?? 0;
@@ -506,10 +549,12 @@ export function ChangeChart({
   series,
   label,
   range,
+  firstReading,
 }: Readonly<{
   series: readonly ChangeSeriesPoint[];
   label: string;
   range?: TimeSpan;
+  firstReading?: number;
 }>) {
   const [selected, setSelected] = useState<string[]>([]);
   const added = series.reduce((sum, row) => sum + (row.added ?? 0), 0);
@@ -543,6 +588,7 @@ export function ChangeChart({
           (showRemoved ? ", " + fmt(removed) + " removed" : "")
         }
         unit="Changes"
+        firstReading={firstReading}
         points={series.map((s, i) =>
           buildChangePoint(s, s.end ?? (range ? (series[i + 1]?.time ?? range.to) : undefined), showAdded, showRemoved),
         )}
