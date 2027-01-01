@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { hashKey, useInfiniteQuery, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Download, Globe } from "lucide-react";
 import { errorMessage, isRangeNotRetained, isUnreachable, retainedFromOf } from "@/api/errors";
@@ -45,6 +45,7 @@ import { ListCount, Loading } from "./loading";
 import { ChartLoading } from "./chart-loading";
 import { toQueryInstant } from "./helpers";
 import { QueryResult } from "./query-result";
+import { useListColumns } from "./list-columns";
 import { ListRow } from "./list-page";
 import { encodeNetworkKey, networkNames } from "./network-model";
 import { useLiveSession } from "./provider";
@@ -1418,6 +1419,7 @@ function QueriesToolbar({
   onClearPopover,
   text,
   onTextChange,
+  columnMenu,
   exportDisabled,
   onExport,
 }: Readonly<{
@@ -1439,6 +1441,7 @@ function QueriesToolbar({
   /** The domain, or the source address in its place. */
   text: string;
   onTextChange: (value: string) => void;
+  columnMenu: ReactNode;
   exportDisabled: boolean;
   onExport: () => void;
 }>) {
@@ -1496,6 +1499,7 @@ function QueriesToolbar({
         >
           {popoverScopeChips.length > 0 && <FilterChips chips={popoverScopeChips} />}
         </FilterMenu>
+        {columnMenu}
         <button
           type="button"
           className="tool"
@@ -1546,7 +1550,17 @@ function QueryDevice({
   );
 }
 
+const COLUMNS = [
+  { name: "Domain" },
+  { name: "Decision", className: "col-status" },
+  { name: "Client", className: "col-secondary" },
+  { name: "Gateway", className: "col-secondary" },
+  { name: "Time", className: "col-time" },
+];
+const COLUMN_NAMES = COLUMNS.map(({ name }) => name);
+
 function QueriesResultsTable({
+  shownColumns,
   rows,
   selectedId,
   flagged,
@@ -1558,6 +1572,7 @@ function QueriesResultsTable({
   hasError,
   validBounds,
 }: Readonly<{
+  shownColumns: string;
   rows: readonly LogRecord[];
   selectedId?: string;
   flagged: ReadonlySet<string>;
@@ -1571,14 +1586,10 @@ function QueriesResultsTable({
 }>) {
   return (
     <>
-      <table aria-label="Queries" className="grid queries">
+      <table aria-label="Queries" className={`grid queries ${shownColumns}`}>
         <thead>
           <tr>
-            <th>Domain</th>
-            <th className="col-status">Decision</th>
-            <th className="col-secondary">Client</th>
-            <th className="col-secondary">Gateway</th>
-            <th className="col-time">Time</th>
+            {COLUMNS.map(({ name, className }) => <th key={name} className={className}>{name}</th>)}
           </tr>
         </thead>
         <tbody>
@@ -2481,6 +2492,8 @@ export function LiveQueriesPage({
   const explained = fullyExpired || !!chartPoints.at(-1)?.beforeData;
   const canZoom = canZoomQuerySpan(validBounds, usingFollowFallback, displayedSpan);
 
+  const columns = useListColumns("Queries", COLUMN_NAMES);
+
   return (
     <>
       <QueriesToolbar
@@ -2510,6 +2523,7 @@ export function LiveQueriesPage({
             { clearSearch: true, replace: true },
           );
         }}
+        columnMenu={columns.menu}
         exportDisabled={exporting || !validBounds}
         onExport={startExport}
       />
@@ -2563,6 +2577,7 @@ export function LiveQueriesPage({
         />
 
         <QueriesResultsTable
+          shownColumns={columns.className}
           rows={rows}
           selectedId={selectedId}
           flagged={flagged}

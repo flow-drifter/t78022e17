@@ -169,6 +169,39 @@ test("the account menu makes reads fail, saves conflict and Core unreachable, an
   await loaded(page);
 });
 
+test("a list keeps its columns over a reload, and the arrow keys open the next record at the same place", async (t) => {
+  const { page, errors } = await open(t);
+  await page.goto(url + "/feeds?sample=full");
+  await loaded(page);
+  const heading = (name) => page.locator("main.workspace th", { hasText: name });
+  await page.getByRole("button", { name: "Columns" }).click();
+  await page.getByRole("switch", { name: "Category" }).press("Space");
+  await heading("Category").waitFor({ state: "hidden" });
+  await page.reload();
+  await loaded(page);
+  assert.equal(await heading("Category").isVisible(), false);
+  assert.ok(await heading("Source").isVisible());
+  await page.getByRole("button", { name: "Columns" }).click();
+  await page.getByRole("dialog", { name: "Columns" }).getByRole("button", { name: "Reset" }).click();
+  await heading("Category").waitFor();
+  await page.keyboard.press("Escape");
+
+  const body = page.locator("aside.inspector .tab-body:not([inert]):not([hidden])");
+  await page.locator("main.workspace tbody tr").first().locator("td").nth(1).click();
+  await page.locator("aside.inspector").getByRole("tab", { name: "Settings" }).click();
+  await loaded(page);
+  await body.evaluate((el) => { el.scrollTop = 200; });
+  await page.locator("main.workspace tbody tr").nth(1).locator("td").nth(1).click();
+  for (let i = 0; i < 20; i++) await page.keyboard.press("ArrowDown");
+  await loaded(page);
+  const row = page.locator("main.workspace tr[aria-selected=true]");
+  assert.equal(await row.evaluate((el) => el.sectionRowIndex), 21);
+  const [seen, pane] = [await row.boundingBox(), await page.locator("main.workspace .grid-scroll").boundingBox()];
+  assert.ok(seen.y >= pane.y && seen.y + seen.height <= pane.y + pane.height + 1, "the selected row is in sight");
+  await page.waitForFunction(() => document.querySelector("aside.inspector .tab-body:not([inert]):not([hidden])").scrollTop === 200);
+  assert.deepEqual(errors, []);
+});
+
 test("the files of Core's downloads port are saved here, and no click leaves the page", async (t) => {
   const { page, errors } = await open(t);
   const left = [];

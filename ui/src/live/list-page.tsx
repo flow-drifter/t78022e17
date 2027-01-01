@@ -1,9 +1,10 @@
-import { Children, isValidElement, useContext, type ReactElement, type ReactNode } from "react";
+import { Children, isValidElement, useContext, useLayoutEffect, useRef, type ReactElement, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { LucideIcon } from "lucide-react";
-import { HeadingActions } from "../../console/overlay-context";
+import { HeadingActions, HeadingTools } from "../../console/overlay-context";
 import { SettingHelp } from "../../console/primitives";
 import type { LinkProps } from "../../console/routes";
+import { useListColumns } from "./list-columns";
 import { ListCount, Loading } from "./loading";
 import { sortAriaValue, SortIcon } from "./sorting";
 
@@ -75,14 +76,17 @@ export function ListPage({
   children: ReactNode;
 }>) {
   const heading = useContext(HeadingActions);
+  const headingTools = useContext(HeadingTools);
+  const { menu, className: shown } = useListColumns(label, columns.map((column) => (typeof column === "string" ? column : column.name)));
   const nothingRead = Boolean(query.error) && Children.count(children) === 0;
   return (
     <>
       {heading && createPortal(actions, heading)}
       {tools}
+      {headingTools && createPortal(menu, headingTools)}
       {notes}
       <div className="grid-scroll">
-        <table aria-label={label} className={className ? `grid ${className}` : "grid"}>
+        <table aria-label={label} className={["grid", className, shown].filter(Boolean).join(" ")}>
           <thead>
             <tr>
               {columns.map((column) =>
@@ -122,8 +126,13 @@ export function ListRow({
   children: ReactNode;
 }>) {
   const Icon = isValidElement(icon) ? undefined : (icon);
+  const row = useRef<HTMLTableRowElement>(null);
+  // The panel that opens takes some of the list's width, which can make the rows above taller.
+  useLayoutEffect(() => {
+    if (selected) row.current?.scrollIntoView({ block: "nearest" });
+  }, [selected]);
   return (
-    <tr aria-selected={selected || undefined}>
+    <tr ref={row} aria-selected={selected || undefined}>
       <td>
         <a className="row-link" {...link}>
           {Icon ? <Icon size={16} /> : (icon as ReactElement)}

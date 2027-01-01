@@ -1,9 +1,9 @@
-import { useEffect, useEffectEvent, type ComponentProps, type FocusEventHandler, type ReactNode, type Ref } from "react";
+import { useEffect, useEffectEvent, type ComponentProps, type FocusEventHandler, type ReactNode, type Ref, type RefObject } from "react";
 import { Dialog } from "@base-ui/react/dialog";
 import { X } from "lucide-react";
 import { useScopedDiscardDialog } from "../../console/drafts";
 import { useShellOverlay } from "../../console/overlay-context";
-import { PanelScope } from "../../console/primitives";
+import { firstField, PanelScope } from "../../console/primitives";
 
 /**
  * The full side panel that a form for a new record opens in, over the page or panel it was started from.
@@ -20,7 +20,7 @@ export function CreatePanelPopup({
 }: Readonly<{
   title: string;
   popupRef: Ref<HTMLDivElement>;
-  bodyRef: Ref<HTMLDivElement>;
+  bodyRef: RefObject<HTMLDivElement | null>;
   inert: boolean;
   finalFocus?: ComponentProps<typeof Dialog.Popup>["finalFocus"];
   onFocusCapture: FocusEventHandler;
@@ -33,6 +33,7 @@ export function CreatePanelPopup({
         className="inspector dependency action-panel"
         aria-label={title}
         inert={inert || undefined}
+        initialFocus={(opened) => opened === "touch" || (firstField(bodyRef.current) ?? true)}
         finalFocus={finalFocus}
         onFocusCapture={onFocusCapture}
       >

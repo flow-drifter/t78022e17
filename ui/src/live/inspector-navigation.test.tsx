@@ -74,6 +74,46 @@ describe("live inspector keyboard navigation and list history", () => {
     await waitFor(() => expect(currentPath()).toBe("/profiles?window=1h"));
   });
 
+  it("goes to the next row after a click anywhere on a row, and keeps that row in sight", async () => {
+    openProfiles("/profiles");
+    fireEvent.click((await screen.findByRole("row", { name: /Guest/ })).querySelectorAll("td")[1]!);
+    expect(currentPath()).toBe("/profiles/guest");
+    const inSight = vi.mocked(Element.prototype.scrollIntoView);
+    inSight.mockClear();
+    const workspace = screen.getByRole("main");
+    workspace.focus();
+    fireEvent.keyDown(workspace, { key: "ArrowDown" });
+    expect(currentPath()).toBe("/profiles/home");
+    expect(inSight.mock.contexts).toEqual([screen.getByRole("row", { name: /Home DNS/ })]);
+    row("Home DNS").focus();
+    fireEvent.keyDown(row("Home DNS"), { key: "ArrowUp" });
+    expect(currentPath()).toBe("/profiles/guest");
+    // Another row's link, a button or a field keeps its arrow keys.
+    for (const control of [row("Work DNS"), screen.getByRole("button", { name: "Columns" })]) {
+      control.focus();
+      fireEvent.keyDown(control, { key: "ArrowDown" });
+      expect(currentPath()).toBe("/profiles/guest");
+    }
+  });
+
+  it("opens the next record at the same place, once it is there", async () => {
+    openProfiles("/profiles");
+    fireEvent.click(await screen.findByRole("link", { name: "Home DNS" }));
+    const body = () => screen.getByRole("tabpanel");
+    await waitFor(() => expect(body().querySelector(".loading, .placeholder")).toBeNull());
+    body().scrollTop = 240;
+    fireEvent.keyDown(closeButton(), { key: "ArrowDown" });
+    expect(currentPath()).toBe("/profiles/work");
+    await waitFor(() => expect(body().querySelector(".loading, .placeholder")).toBeNull());
+    await waitFor(() => expect(body().scrollTop).toBe(240));
+  });
+
+  it("starts a new form in its first field", async () => {
+    openProfiles("/profiles");
+    fireEvent.click(await screen.findByRole("link", { name: "New profile" }));
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Profile name" })).toHaveFocus());
+  });
+
   it("uses the refreshed order, and stops when the selected row disappears", async () => {
     const { qc } = openProfiles("/profiles");
     fireEvent.click(await screen.findByRole("link", { name: "Home DNS" }));

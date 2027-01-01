@@ -4,6 +4,7 @@ import { useSaveEntity } from "@/api/queries/entities";
 import type { EntityKind, EntityTypes } from "@/api/entities";
 import { escapeControl } from "@/lib/text";
 import { hasDraft } from "../../console/drafts";
+import { firstField } from "../../console/primitives";
 import { TitleEditor } from "../../console/title-editor";
 import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
@@ -64,6 +65,7 @@ export function InspectorShell({
   title,
   rename,
   unsaved,
+  startsInForm = false,
   dismiss,
   children,
 }: Readonly<{
@@ -72,9 +74,15 @@ export function InspectorShell({
   rename?: Rename;
   /** Marks edits kept outside the forms, so leaving asks first. */
   unsaved?: boolean;
+  /** For a new record: the focus goes to the first field. */
+  startsInForm?: boolean;
   dismiss: () => void;
   children: ReactNode;
 }>) {
+  const body = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (startsInForm) firstField(body.current)?.focus();
+  }, [startsInForm]);
   return (
     <>
       <div className="panel-head">
@@ -83,7 +91,7 @@ export function InspectorShell({
           <X />
         </button>
       </div>
-      <div className="panel-body" data-unsaved={unsaved || undefined}>
+      <div ref={body} className="panel-body" data-unsaved={unsaved || undefined}>
         {children}
       </div>
     </>

@@ -2195,7 +2195,7 @@ function ProfileDraftPanel({
   const heading = duplicateFrom ? "Duplicate profile" : "New profile";
   const formKey = duplicateFrom ? `dup:${duplicateFrom.source.id ?? ""}` : "new";
   return (
-    <InspectorShell title={heading} dismiss={dismiss}>
+    <InspectorShell title={heading} startsInForm dismiss={dismiss}>
       <div className="tab-body">
         <ProfileEditorForm
           key={formKey}

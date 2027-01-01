@@ -83,7 +83,7 @@ export function CopyPanel({
   children,
 }: Readonly<{ title: string; onClose: () => void; children: (close: () => void) => ReactNode }>) {
   return (
-    <InspectorShell title={title} dismiss={onClose}>
+    <InspectorShell title={title} startsInForm dismiss={onClose}>
       <div className="tab-body">{children(onClose)}</div>
     </InspectorShell>
   );

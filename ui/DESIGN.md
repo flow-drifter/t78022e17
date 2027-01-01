@@ -83,6 +83,7 @@ Three page kinds, each with a fixed skeleton (`components/patterns/page.tsx`):
   Every list with filters has the same ones as Queries (`src/live/filter-menu.tsx`): a Filter button
   at the end of the title's row, whose panel opens on the state, and a chip above the table for each
   filter that is set, a default one included. A click on a chip clears it.
+  After it, a Columns button (`src/live/list-columns.tsx`) switches any column but the first off, in this browser.
 - **Object** — breadcrumb, one line with the title and paired badges for its defining facts (what
   the kind is, `about`, opens from a button beside the title: the page is about this one), a **summary band**
   (current state, attention, status chain where the object is delivered to edges), then tabs:

@@ -539,7 +539,7 @@ export function LiveForwardZoneInspector({
   const copy = useCopySeed(routeTab === "Duplicate", zone && readable ? () => zone : undefined);
   if (isCreate) {
     return (
-      <InspectorShell title="New forward zone" dismiss={dismiss}>
+      <InspectorShell title="New forward zone" startsInForm dismiss={dismiss}>
         <div className="tab-body">
           <ForwardZoneForm
             onSaved={(id) => go("zones", id)}

@@ -1073,7 +1073,7 @@ export function LiveProxyInspector({
   const copy = useCopySeed(routeTab === "Duplicate", proxy && proxies ? () => copyOfProxy(proxy, proxies) : undefined);
   if (proxyId === CREATE_ID) {
     return (
-      <InspectorShell title="New proxy" dismiss={dismiss}>
+      <InspectorShell title="New proxy" startsInForm dismiss={dismiss}>
         <div className="tab-body">
           <ProxyForm
             onSaved={(id) => go("proxies", id)}

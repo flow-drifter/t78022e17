@@ -3376,7 +3376,7 @@ test("live ui/dist empty states fit 320px and 390px phone viewports separately f
 });
 
 test("layoutBoundsViolations fails on clipped status labels and populated live checks fail when fixtures are missing", async (t) => {
-  // 1. Clipping a status label (either by narrowing its table cell or constraining .state directly) must fail.
+  // 1. Clipping a status label (either by narrowing its table cell or constraining .state directly, where it can't wrap) must fail.
   const clipPage = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 320, height: 844 } });
   t.after(() => clipPage.close());
   clipPage.setDefaultTimeout(10_000);
@@ -3389,7 +3389,7 @@ test("layoutBoundsViolations fails on clipped status labels and populated live c
     contextLabel: "baseline /feeds before clip check",
   });
 
-  const cellClipStyle = await clipPage.addStyleTag({ content: ".grid.feeds .col-status { width: 24px !important; }" });
+  const cellClipStyle = await clipPage.addStyleTag({ content: ".grid.feeds .col-status { width: 24px !important; } .grid.feeds td .state { white-space: nowrap !important; }" });
   const cellClipViolations = await layoutBoundsViolations(clipPage, { checkTableHorizontalFit: true });
   assert.ok(
     cellClipViolations.some((v) => v.includes("Checks failing")),
@@ -3398,7 +3398,7 @@ test("layoutBoundsViolations fails on clipped status labels and populated live c
   await cellClipStyle.evaluate((el) => el.remove());
 
   const selfClipStyle = await clipPage.addStyleTag({
-    content: ".grid.feeds td .state { max-width: 24px !important; overflow: hidden !important; }",
+    content: ".grid.feeds td .state { max-width: 24px !important; white-space: nowrap !important; overflow: hidden !important; }",
   });
   const selfClipViolations = await layoutBoundsViolations(clipPage, { checkTableHorizontalFit: true });
   assert.ok(
