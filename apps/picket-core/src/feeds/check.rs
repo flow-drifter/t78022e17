@@ -845,7 +845,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
     let ids: Vec<String> = candidates.iter().map(|f| f.id.clone()).collect();
     let taken: BTreeSet<String> = state.feeds.acquire_many(&ids).into_iter().collect();
     // Busy feeds (a run staged or waiting): left out, with no check recorded, until their run is
-    // stored (feeds.md §3 step 1); they keep the provider owing them this check.
+    // stored; the provider owes them this check.
     let left_out: Vec<String> = ids.iter().filter(|id| !taken.contains(*id)).cloned().collect();
     let mut held = Held {
         state: state.clone(),
@@ -902,6 +902,12 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             .await?
     };
     let seen_nudge_seq = pstate.nudge_seq;
+    let left_out = state.feeds.still_owed(
+        provider,
+        &taken,
+        left_out,
+        pstate.nudged_at.map(|_| seen_nudge_seq),
+    );
     // The stored provider must be the one `pdef` names, read with its generation: an edit or a
     // deletion committed after the runtime loaded `pdef` voids the check; the reload that
     // follows runs what comes next.
@@ -1314,7 +1320,7 @@ struct Finish {
     provider_gen: Option<i64>,
     /// The selection generation the check listed for.
     list_gen: Option<i64>,
-    /// Busy feeds the check left out.
+    /// Busy feeds the check left out and owes another.
     left_out: Vec<String>,
     /// It left out feeds that were checked within `min_interval`.
     just_checked: bool,
@@ -2177,6 +2183,10 @@ async fn finish_feeds(
     if let Some(retry_at) = sqs_retry_at {
         state.feeds.retry_at(&provider, retry_at);
     }
+    state.feeds.nudges_seen(
+        &provider,
+        (!just_checked && !check_had_failure).then_some(seen_nudge_seq),
+    );
     // A nudge during the check, or retained SQS payloads after a failed check: schedule
     // `Cause::Sqs` (holding any `sqs_retry_at` backoff set above).
     let nudged = nudged_during || (receives_sqs_messages && nudge_pending && left_out.is_empty());
@@ -2190,10 +2200,9 @@ async fn finish_feeds(
             .set_route_waiting(&provider, None, now_done + jiff::SignedDuration::from_secs(30));
     }
     // Busy feeds left out: each makes the provider due at once when its run is stored, for the
-    // nudge it kept or the cause of this check (feeds.md §3 step 1). A first check (a new
-    // provider, an edit of its module or config) is owed as an edit's: the provider was just
-    // checked, so the catch-up waits for `min_interval` like any check (feed-scheduling.md: a hard
-    // floor "whatever starts them").
+    // nudge it kept or the cause of this check. A first check (a new provider, an edit of its module
+    // or config) is owed as an edit's: the provider was just checked, so the catch-up waits for
+    // `min_interval` like any check.
     let owed = (!left_out.is_empty()).then_some(match cause {
         _ if nudge_pending => Cause::Sqs,
         Cause::First => Cause::Edit,

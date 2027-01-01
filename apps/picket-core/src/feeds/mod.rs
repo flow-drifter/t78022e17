@@ -301,9 +301,9 @@ struct FeedRt {
     /// A manual feed's run that couldn't start or failed runs again at this time: a saved file
     /// is never left waiting for the next save or a restart (feeds.md §1).
     manual_retry: Option<Timestamp>,
-    /// A check of its provider left this busy feed out (feeds.md §3 step 1): when it is freed,
-    /// its provider is due at once for this cause, so the feed is checked once its run is stored
-    /// ("Check now" and a nudge wait the same way).
+    /// A check of its provider left this busy feed out: when it is freed, its provider is due at
+    /// once for this cause, so the feed is checked once its run is stored ("Check now" and a nudge
+    /// wait the same way). It ends when a check covers the feed.
     owed: Option<Cause>,
     /// Accepted imports wait in `feed_imports` (feeds.md §4): when the feed is freed, the oldest
     /// one's run starts ([`Feeds::resume_import`]).
@@ -380,6 +380,14 @@ struct ProviderRt {
     /// The check that runs was: one that could not start is wanted at once again
     /// ([`Feeds::defer`]).
     forced: bool,
+    /// Feeds that a check left out were freed: a check is due at once for this cause too
+    /// ([`FeedRt::owed`]), until one is taken.
+    owed: Option<Cause>,
+    /// Nothing but `owed` made the running check due: it is for the feeds still owed one.
+    catch_up: bool,
+    /// The `nudge_seq` that every feed not owed a check has been checked for, if the last check
+    /// got that far.
+    nudges_seen: Option<i64>,
     /// A first check is wanted (a new provider, or a feed created again once its purge is done):
     /// it carries no `min_interval` over, whatever other cause joins it, until a check is taken.
     first: bool,
@@ -510,7 +518,7 @@ fn recompute_due_in(i: &mut Inner, provider: &str, now: Timestamp) {
         }
         (_, t) => t,
     };
-    let now_wanted = p.force || p.cause.is_some_and(Cause::now_wanted);
+    let now_wanted = p.force || p.owed.is_some() || p.cause.is_some_and(Cause::now_wanted);
     let mut due = schedule::provider_due(&schedule::ProviderDue {
         now,
         trigger: &def.trigger,
@@ -546,7 +554,7 @@ fn recompute_due_in(i: &mut Inner, provider: &str, now: Timestamp) {
         if r > now {
             next_due = p.retry_at.map_or(r, |explicit| r.max(explicit));
         } else {
-            p.route_retry_at = None;
+            // It stays until a check is taken: what it skipped is still to be fetched.
             next_due = next_due.min(now);
         }
     }
@@ -833,7 +841,7 @@ impl Feeds {
                 }
                 if p.checking {
                     counts.in_flight += 1;
-                    if p.queued.is_none() {
+                    if p.queued.is_none() && p.owed.is_none() {
                         continue;
                     }
                 }
@@ -1288,27 +1296,68 @@ impl Feeds {
         self.recompute_due(provider);
     }
 
-    /// A check of `provider` for `cause` left these busy feeds out (feeds.md §3 step 1: a feed
-    /// whose run is staged or waiting is left out until its run is stored; "Check now" waits the
-    /// same way): each makes its provider due at once when it is freed ([`Feeds::release`]); one
-    /// freed meanwhile does so now.
+    /// A check of `provider` for `cause` left these busy feeds out: each makes its provider due at
+    /// once when it is freed ([`Feeds::release`]); one freed meanwhile does so now.
     pub(crate) fn owe(&self, provider: &str, feeds: &[String], cause: Cause) {
-        let freed = self
-            .with(|i| {
-                let mut freed = false;
-                for id in feeds {
-                    match i.feeds.get_mut(id) {
-                        Some(f) if f.busy && f.def.is_some() => f.owed = Some(Cause::merge(f.owed, cause)),
-                        Some(f) if f.def.is_some() => freed = true,
-                        _ => {}
-                    }
+        self.with(|i| {
+            for id in feeds {
+                let Some(f) = i.feeds.get_mut(id).filter(|f| f.def.is_some()) else {
+                    continue;
+                };
+                f.owed = Some(Cause::merge(f.owed, cause));
+                if !f.busy
+                    && let Some(p) = i.providers.get_mut(provider)
+                {
+                    p.owed = Some(Cause::merge(p.owed, cause));
                 }
-                freed
-            })
-            .unwrap_or(false);
-        if freed {
-            self.want_now(provider, cause);
-        }
+            }
+        });
+        self.recompute_due(provider);
+    }
+
+    /// The running check of `provider` covers `taken` and leaves the busy feeds `left_out` out. Returns
+    /// those it owes a check. One that only catches up on feeds left out before owes none to the others:
+    /// they were checked since. Owing them one too would never end where each check gives every feed a new
+    /// run, as each would find another feed busy. Nudges up to `nudge_seq` wait, if any: where the others
+    /// have not been checked for those, they are owed a check as well.
+    pub(crate) fn still_owed(
+        &self,
+        provider: &str,
+        taken: &BTreeSet<String>,
+        mut left_out: Vec<String>,
+        nudge_seq: Option<i64>,
+    ) -> Vec<String> {
+        self.with(|i| {
+            for id in taken {
+                if let Some(f) = i.feeds.get_mut(id) {
+                    f.owed = None;
+                }
+            }
+            // Nor is a free feed owed one that the check passed over: it is off, or its list says when.
+            for (id, f) in &mut i.feeds {
+                let mine = f.def.as_ref().and_then(|d| d.provider.as_deref()) == Some(provider);
+                if mine && !f.busy && !left_out.contains(id) {
+                    f.owed = None;
+                }
+            }
+            let only_owed = i
+                .providers
+                .get(provider)
+                .is_some_and(|p| p.catch_up && (nudge_seq.is_none() || p.nudges_seen == nudge_seq));
+            if only_owed {
+                left_out.retain(|id| i.feeds.get(id).is_some_and(|f| f.owed.is_some()));
+            }
+        });
+        left_out
+    }
+
+    /// The running check of `provider` ends: see [`ProviderRt::nudges_seen`].
+    pub(crate) fn nudges_seen(&self, provider: &str, nudge_seq: Option<i64>) {
+        self.with(|i| {
+            if let Some(p) = i.providers.get_mut(provider) {
+                p.nudges_seen = nudge_seq;
+            }
+        });
     }
 
     /// The cause a freed feed owes its provider, if a check left it out (tests).
@@ -1775,10 +1824,14 @@ impl Feeds {
                     i.feeds.remove(feed);
                     return (None, false, false, false, None, None, None, None);
                 }
-                let owed = f
-                    .owed
-                    .take()
-                    .and_then(|c| Some((f.def.as_ref()?.provider.clone()?, c)));
+                let provider = f.def.as_ref().and_then(|d| d.provider.clone());
+                // Its run is stored: a check catches up on the one that left it out.
+                let owed = f.owed.and_then(|c| {
+                    let provider = provider?;
+                    let p = i.providers.get_mut(&provider)?;
+                    p.owed = Some(Cause::merge(p.owed, c));
+                    Some(provider)
+                });
                 let save = std::mem::take(&mut f.queued_save);
                 let reingest = std::mem::take(&mut f.pending_reingest);
                 let regate = std::mem::take(&mut f.pending_regate);
@@ -1805,9 +1858,8 @@ impl Feeds {
         if replayed {
             self.replay_settled(state, feed);
         }
-        if let Some((provider, cause)) = owed {
-            // Its run is stored: the check that left it out catches it up.
-            self.want_now(&provider, cause);
+        if let Some(provider) = owed {
+            self.recompute_due(&provider);
         }
         if let Some(guard) = imports_guard {
             let (s, f) = (state.clone(), feed.to_string());
@@ -2520,7 +2572,23 @@ impl Feeds {
                 }
                 if d <= now {
                     p.checking = true;
-                    p.forced = std::mem::take(&mut p.force);
+                    let owed = p.owed.take();
+                    p.catch_up = owed.is_some()
+                        && !p.force
+                        && !p.first
+                        && p.cause.is_none()
+                        && p.route_retry_at.is_none()
+                        && p.trigger_next.is_none_or(|t| t > now)
+                        && !i.feeds.values().any(|f| {
+                            f.ask.is_some_and(|t| t <= now)
+                                && f.def
+                                    .as_ref()
+                                    .is_some_and(|d| d.enabled && d.provider.as_ref() == Some(id))
+                        });
+                    if let Some(owed) = owed {
+                        p.cause = Some(Cause::merge(p.cause, owed));
+                    }
+                    p.forced = std::mem::take(&mut p.force) || owed.is_some();
                     p.retry_at = None;
                     p.start_spread = None;
                     p.route_retry_at = None;
@@ -3574,6 +3642,8 @@ fn start_decision(
     p.cause = None;
     p.force = false;
     p.forced = true;
+    p.owed = None;
+    p.catch_up = false;
     p.first = false;
     p.retry_at = None;
     p.route_retry_at = None;
@@ -4175,6 +4245,87 @@ mod lifecycle_tests {
         });
         assert_eq!(tick(f, now).len(), 1, "claimed");
         assert!(f.is_checking(P));
+    }
+
+    /// A check that only catches up on feeds left out before owes the other busy ones it finds nothing
+    /// more, but for what came after their own check. One still owed its check stays so.
+    #[test]
+    fn a_catch_up_owes_only_what_came_since() {
+        // The nudges that wait when the catch-up begins, what else asks for a check, and whether the
+        // feed checked before is owed one.
+        type Ask = fn(&Feeds, Timestamp);
+        let nothing: Ask = |_, _| {};
+        let trigger: Ask = |f, now| rt(f, |p| p.trigger_next = Some(now));
+        let own_time: Ask = |f, now| {
+            f.with(|i| i.feeds.get_mut("checked").unwrap().ask = Some(now));
+        };
+        let cases: [(&str, Option<i64>, Ask, bool); 8] = [
+            ("only the catch-up", None, nothing, false),
+            ("the nudge it was checked for", Some(5), nothing, false),
+            ("a newer nudge", Some(6), nothing, true),
+            ("asked for", None, |f, _| f.want_now(P, Cause::Trigger), true),
+            ("a first check", None, |f, _| f.want_now(P, Cause::First), true),
+            ("the trigger", None, trigger, true),
+            ("its own time", None, own_time, true),
+            (
+                "a retry for want of a route",
+                None,
+                |f, now| f.set_route_waiting(P, None, now),
+                true,
+            ),
+        ];
+        for (what, nudges, ask, owed) in cases {
+            let (f, now) = (feeds_with(0), Timestamp::now());
+            for id in ["freed", "waiting", "checked", "off"] {
+                f.with(|i| {
+                    i.feeds.entry(id.into()).or_default().def = Some(FeedDef {
+                        id: id.into(),
+                        provider: Some(P.into()),
+                        enabled: id != "off",
+                        ..Default::default()
+                    });
+                });
+            }
+            let only = |id: &str| BTreeSet::from([id.to_owned()]);
+            claimed(&f, now);
+            let busy = ["freed".to_owned(), "waiting".to_owned()];
+            assert_eq!(f.acquire_many(&busy), busy);
+            let left = f.still_owed(P, &only("checked"), busy.to_vec(), Some(5));
+            assert_eq!(left, busy, "{what}");
+            f.owe(P, &left, Cause::Sqs);
+            f.nudges_seen(P, Some(5));
+            rt(&f, |p| p.last_check = Some(now));
+            f.complete(P, now);
+            assert!(tick(&f, now + secs(1)).is_empty(), "{what}: both are still busy");
+
+            f.with(|i| {
+                i.feeds.get_mut("freed").unwrap().busy = false;
+                i.feeds.get_mut("off").unwrap().owed = Some(Cause::Sqs);
+            });
+            f.owe(P, &left, Cause::Sqs);
+            assert!(f.try_acquire("checked"));
+            ask(&f, now);
+            f.recompute_due(P);
+            assert_eq!(tick(&f, now + secs(1)).len(), 1, "{what}");
+            let busy = vec!["checked".to_owned(), "waiting".to_owned()];
+            let left = f.still_owed(P, &only("freed"), busy.clone(), nudges);
+            assert_eq!(left, if owed { &busy[..] } else { &busy[1..] }, "{what}");
+            assert_eq!(f.owed("freed"), None, "{what}: it is covered");
+            assert_eq!(f.owed("off"), None, "{what}: it gets no check");
+        }
+    }
+
+    /// A feed freed and busy again before the catch-up is still owed its check.
+    #[test]
+    fn a_feed_busy_again_before_its_catch_up_stays_owed() {
+        let (f, now) = (feeds_with(0), Timestamp::now());
+        claimed(&f, now);
+        f.with(|i| i.feeds.entry("a".into()).or_default().def = Some(FeedDef::default()));
+        f.owe(P, &["a".into()], Cause::CheckNow);
+        f.complete(P, now);
+        assert!(f.try_acquire("a"));
+        assert_eq!(tick(&f, now + secs(1)), vec![Cause::CheckNow]);
+        assert_eq!(f.still_owed(P, &BTreeSet::new(), vec!["a".into()], None), ["a"]);
     }
 
     /// A provider that waits for a route is checked once when the routes change, not at its retry.
