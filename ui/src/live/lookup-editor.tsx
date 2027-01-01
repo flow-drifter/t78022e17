@@ -1307,7 +1307,7 @@ function DnsRulesEditor({
   onReset: () => void;
 }>) {
   const clearError = useContext(ClearErrorContext);
-  const { listRef, addRef, keepFocus } = useOrderedRows<HTMLDivElement, HTMLButtonElement>();
+  const { listRef, addRef, keepFocus } = useOrderedRows<HTMLFieldSetElement, HTMLButtonElement>();
   const rulesError =
     fieldErrors["config.rules"] ??
     (fieldErrors.config && /\b(?:rules|ede)\b/i.test(fieldErrors.config) ? fieldErrors.config : undefined);
@@ -1340,7 +1340,7 @@ function DnsRulesEditor({
         </button>
       )}
       <p>Checked in order; first rule whose conditions all match wins. DNS rules carry readable match reasons without manual scores.</p>
-      <div ref={listRef} tabIndex={-1}>
+      <fieldset ref={listRef} tabIndex={-1} aria-label="Verdict rules">
         {rules.map((rule, i) => (
           <DnsRuleCard
             key={rule.id}
@@ -1353,7 +1353,7 @@ function DnsRulesEditor({
             onRemove={() => updateRules(rules.filter((_, idx) => idx !== i))}
           />
         ))}
-      </div>
+      </fieldset>
       <FieldError message={rulesError} />
       {rules.length < 32 && (
         <button
