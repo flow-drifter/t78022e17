@@ -1469,6 +1469,49 @@ function ProfileEditorForm({
           </Field>
         </Section>
 
+        <Section title="Filtering bundles">
+          <OrderedBundleField
+            legend="Block bundles"
+            help="Checked in order. The first bundle that blocks or rewrites a name decides the reply."
+            selected={activeValues.block}
+            bundles={blockOptions}
+            bundlesStatus={bundlesStatus}
+            blockedIds={activeValues.trial_bundles}
+            blockedNote="On trial"
+            fieldError={fieldErrors.block}
+            onChange={(next) => updateValues((cur) => ({ ...cur, block: next }), ["block"])}
+          />
+          <OrderedBundleField
+            legend="Allow bundles"
+            help="Checked before block bundles. Any matching allow rule overrides block lists."
+            selected={activeValues.allow}
+            bundles={allowOptions}
+            bundlesStatus={bundlesStatus}
+            fieldError={fieldErrors.allow}
+            onChange={(next) => updateValues((cur) => ({ ...cur, allow: next }), ["allow"])}
+          />
+          <ProfileTrialBundlesField
+            profileId={isNew ? undefined : initialValues.id}
+            values={activeValues}
+            bundles={bundles}
+            bundlesStatus={bundlesStatus}
+            providers={providers}
+            duplicateSource={
+              duplicateFrom
+                ? {
+                    id: duplicateFrom.source.id ?? "",
+                    name: duplicateFrom.source.name ?? "",
+                    trialBundles: duplicateFrom.source.trial_bundles ?? [],
+                  }
+                : undefined
+            }
+            fieldError={fieldErrors.trial_bundles}
+            onChange={(next) =>
+              updateValues((cur) => ({ ...cur, trial_bundles: next }), ["trial_bundles"])
+            }
+          />
+        </Section>
+
         <Section title="DNS routing & lookups">
           <InheritedField
             label="Upstream group"
@@ -1526,49 +1569,6 @@ function ProfileEditorForm({
             onEditBudget={(next) => editPolicy("before_answer_budget_ms", next)}
             onResetBudget={() => resetPolicy("before_answer_budget_ms")}
             go={go}
-          />
-        </Section>
-
-        <Section title="Filtering bundles">
-          <OrderedBundleField
-            legend="Block bundles"
-            help="Checked in order. The first bundle that blocks or rewrites a name decides the reply."
-            selected={activeValues.block}
-            bundles={blockOptions}
-            bundlesStatus={bundlesStatus}
-            blockedIds={activeValues.trial_bundles}
-            blockedNote="On trial"
-            fieldError={fieldErrors.block}
-            onChange={(next) => updateValues((cur) => ({ ...cur, block: next }), ["block"])}
-          />
-          <OrderedBundleField
-            legend="Allow bundles"
-            help="Checked before block bundles. Any matching allow rule overrides block lists."
-            selected={activeValues.allow}
-            bundles={allowOptions}
-            bundlesStatus={bundlesStatus}
-            fieldError={fieldErrors.allow}
-            onChange={(next) => updateValues((cur) => ({ ...cur, allow: next }), ["allow"])}
-          />
-          <ProfileTrialBundlesField
-            profileId={isNew ? undefined : initialValues.id}
-            values={activeValues}
-            bundles={bundles}
-            bundlesStatus={bundlesStatus}
-            providers={providers}
-            duplicateSource={
-              duplicateFrom
-                ? {
-                    id: duplicateFrom.source.id ?? "",
-                    name: duplicateFrom.source.name ?? "",
-                    trialBundles: duplicateFrom.source.trial_bundles ?? [],
-                  }
-                : undefined
-            }
-            fieldError={fieldErrors.trial_bundles}
-            onChange={(next) =>
-              updateValues((cur) => ({ ...cur, trial_bundles: next }), ["trial_bundles"])
-            }
           />
         </Section>
 
@@ -1871,9 +1871,9 @@ function ProfileSettingsTabContent({
       <LoadingCards
         cards={[
           ["Profile settings", 4],
+          ["Filtering bundles", 3],
           // An attached lookup provider has its phase and scope.
           ["DNS routing & lookups", 3 + 4 * (profile.lookup_providers?.length ?? 0)],
-          ["Filtering bundles", 3],
           ["Query logging", 1],
           ["Blocked replies & temporary allows", 4],
           ["DNS answers & cache", 3],

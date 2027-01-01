@@ -22,6 +22,10 @@ function renderLive(path: string) {
   return { qc, ...render(<LiveApp queryClient={qc} />) };
 }
 
+/** The first sections of a profile's form, in their order. */
+const firstSections = () =>
+  [...screen.getByLabelText("Profile name").closest(".inline-edit")!.querySelectorAll(".section-title h3")].slice(0, 3).map((h) => h.textContent);
+
 async function pickChoice(label: string | RegExp, optionName: string | RegExp) {
   const combo = await screen.findByRole("combobox", { name: label });
   fireEvent.click(combo);
@@ -408,6 +412,8 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     renderLive("/profiles/kids/settings");
     const nameInput = await screen.findByLabelText("Profile name");
 
+    expect(firstSections()).toEqual(["Profile settings", "Filtering bundles", "DNS routing & lookups"]);
+
     // Duplicate is disabled while dirty and re-enabled after Cancel.
     fireEvent.change(nameInput, { target: { value: "Kids edited" } });
     expect(screen.getByRole("button", { name: /Duplicate profile/i })).toBeDisabled();
@@ -417,6 +423,7 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     fireEvent.click(screen.getByRole("button", { name: /Duplicate profile/i }));
     const idInput = await screen.findByLabelText<HTMLInputElement>("Profile ID");
     expect(idInput.value).toBe("kids-copy-2");
+    expect(firstSections()).toEqual(["Duplicate profile", "Filtering bundles", "DNS routing & lookups"]);
     expect(screen.getByLabelText<HTMLInputElement>("DNS name").value).toBe("kids-copy-2");
 
     fireEvent.click(screen.getByRole("button", { name: "Create profile" }));
@@ -1115,6 +1122,7 @@ describe("live profile creation routes and a stored ID 'new' (#1064)", () => {
     let inspector = await screen.findByRole("complementary", { name: "Details" });
     expect(within(inspector).getByText("New profile", { selector: "strong" })).toBeInTheDocument();
 
+    expect(firstSections()).toEqual(["New profile", "Filtering bundles", "DNS routing & lookups"]);
     fireEvent.change(within(inspector).getByLabelText("Profile name"), { target: { value: "New" } });
     expect(within(inspector).getByLabelText<HTMLInputElement>("Profile ID").value).toBe("new-2");
     expect(within(inspector).getByLabelText<HTMLInputElement>("DNS name").value).toBe("new-2");
