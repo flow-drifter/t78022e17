@@ -2,7 +2,6 @@
 // only records that are there.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { session } from "./model";
-import { isSlug } from "../src/lib/ids";
 import { EDGE_HOME, PARTNER_THREATS, providerFeedId } from "../demo/ids";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -26,7 +25,7 @@ describe.each(["basic", "full"] as const)("the ids of the %s demo data", (set) =
 
   it("are made from the name for connections and profiles", () => {
     for (const list of ["profiles", "upstreams", "groups", "zones", "stores", "proxies", "secrets", "queues"] as const)
-      expect(data[list].filter((r) => UUID.test(r.id) || !isSlug(r.id)).map((r) => r.id), list).toEqual([]);
+      expect(data[list].filter((r) => UUID.test(r.id) || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(r.id)).map((r) => r.id), list).toEqual([]);
   });
 
   it("are Core's for a provider's feeds", () => {

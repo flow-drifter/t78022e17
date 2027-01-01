@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { derFingerprint, holdsPrivateKey, MAX_PEM_BYTES, pemProblem, rootCertificate } from "./pem";
-import { generateEntityId, idFromName, isDnsLabel, isProfileId, isSlug, profileIdFromName, slugFromName } from "./ids";
+import { generateEntityId, idFromName, isDnsLabel, isProfileId, profileIdFromName, slugFromName } from "./ids";
 import { isIpAddress, isIpv4Address, isIpv6Address } from "./ip";
 import { componentSchema } from "./openapi";
 
@@ -60,10 +60,6 @@ describe("entity IDs, DNS labels, IP addresses, and OpenAPI schema lookups", () 
     expect(profileIdFromName("Family All")).toBe("family");
     expect(slugFromName("Family All")).toBe("family-all");
 
-    expect(isSlug("hagezi_pro-1")).toBe(true);
-    expect(isSlug("-bad")).toBe(false);
-    expect(isSlug("Bad")).toBe(false);
-
     expect(isDnsLabel("kids-1")).toBe(true);
     expect(isDnsLabel("a")).toBe(true);
     expect(isDnsLabel("-kids")).toBe(false);
@@ -81,15 +77,12 @@ describe("entity IDs, DNS labels, IP addresses, and OpenAPI schema lookups", () 
     expect(first).toMatch(uuidV4);
     expect(second).toMatch(uuidV4);
     expect(first).not.toBe(second);
-    expect(isSlug(first)).toBe(true);
-    expect(isSlug(second)).toBe(true);
 
     const orig = Object.getOwnPropertyDescriptor(crypto, "randomUUID");
     try {
       Object.defineProperty(crypto, "randomUUID", { value: undefined, configurable: true });
       const fallback = generateEntityId();
       expect(fallback).toMatch(uuidV4);
-      expect(isSlug(fallback)).toBe(true);
     } finally {
       if (orig) Object.defineProperty(crypto, "randomUUID", orig);
       else vi.restoreAllMocks();

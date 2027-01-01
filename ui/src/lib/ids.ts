@@ -1,5 +1,5 @@
-// Ids derived from names, shown before saving and editable: core derives none for the UI and
-// refuses an empty id (422).
+// The ids of new records: generated ones, and those of profiles and secrets, which are derived from a name, shown before
+// saving and editable. Core derives none for the UI and refuses an empty one (422).
 
 /**
  * feeds.md §1's rule for new feed ids, used for every entity id core takes as a slug
@@ -30,11 +30,6 @@ export function profileIdFromName(name: string): string {
   let id = slugFromName(name, 63);
   while (id.endsWith("-all")) id = id.slice(0, -"-all".length).replace(/-+$/, "");
   return id === "none" ? "" : newObjectId(id);
-}
-
-/** core's check for slug ids (config/validate.rs `is_slug`). */
-export function isSlug(id: string): boolean {
-  return /^[a-z0-9][a-z0-9_-]{0,63}$/.test(id);
 }
 
 /** core's check for a lowercase DNS label (`picket_api::edge_config::is_dns_label`). */

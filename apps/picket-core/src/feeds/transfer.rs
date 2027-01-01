@@ -1,6 +1,6 @@
 //! Export and import of a feed's entries (feeds.md §4 "Export and import", api.md §7).
 //!
-//! - **Export** (`GET feeds/{id}/export`): `<feed id>.json` with the feed's settings (for a
+//! - **Export** (`GET feeds/{id}/export`): a JSON file named after the feed, with the feed's settings (for a
 //!   `misp-warninglist` feed, its list's `type` as `misp_type`), then each open entry as stored
 //!   (`raw`, rule type, match kind, `first_seen_at`, `last_seen_at`), `entries` last, in order of
 //!   `first_seen_at` and then `line_no`, but the `$dnsrewrite` rules among them in the feed's order. **Export as file** (`?as=file`): the entries as a file

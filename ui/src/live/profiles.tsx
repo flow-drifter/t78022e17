@@ -797,13 +797,6 @@ interface DuplicateSeed {
   stored: unknown;
 }
 
-function formatZoneOptionMeta(zone: ForwardZoneDef, groupName: string): string {
-  const parts: string[] = [];
-  if (zone.id && zone.id !== zone.zone) parts.push(escapeControl(zone.id));
-  if (groupName) parts.push(escapeControl(groupName));
-  return parts.join(" · ");
-}
-
 function ProfileForwardZonesField({
   forwardZones,
   zones,
@@ -830,7 +823,7 @@ function ProfileForwardZonesField({
   const options = [
     ...zones.flatMap((z) => {
       if (!z.id) return [];
-      const meta = formatZoneOptionMeta(z, z.group ? (groupNames.get(z.group) ?? z.group) : "");
+      const meta = escapeControl(z.group ? (groupNames.get(z.group) ?? z.group) : "");
       return [{
         value: z.id,
         label: escapeControl(z.zone || z.id),

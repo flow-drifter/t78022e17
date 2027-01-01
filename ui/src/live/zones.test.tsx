@@ -478,8 +478,8 @@ describe("live Forward zones and profile routing (#1057)", () => {
       for (const name of names) fireEvent.click(await screen.findByRole("option", { name }));
       fireEvent.click(screen.getByRole("button", { name: "Done" }));
     };
-    const zoneB = /home\.arpa.*home-b.*Cloudflare/i;
-    await toggleZones(/removed-zone/, /home\.arpa.*home-a.*Local Router/i, zoneB);
+    const zoneB = /home\.arpa.*Cloudflare/i;
+    await toggleZones(/removed-zone/, /home\.arpa.*Local Router/i, zoneB);
     expect(picker).not.toHaveTextContent("removed-zone");
 
     // Selecting two zones that route the same DNS domain surfaces Core's 422 duplicate_zone inline.

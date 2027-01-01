@@ -546,7 +546,8 @@ export function LiveUnifiPage({
             unifi && effective ? (
               <EffectiveProfiles effective={effective} groupProfiles={unifi.profiles} profiles={profiles} kind="device" />
             ) : (
-              "—"
+              // Before the devices are read, nobody knows.
+              devicesQuery.data && "—"
             ),
         };
         return edge ? (
