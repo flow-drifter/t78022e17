@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode } from "react";
 import { Eraser, FlaskConical, Plus, Radar } from "lucide-react";
 import { StaleEntity, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
@@ -1134,23 +1134,7 @@ function LookupSettingsForm({
   );
 }
 
-function NewLookupProviderDialog({
-  open,
-  onClose,
-  modules,
-  modulesState,
-  groups,
-  groupsState,
-  upstreams,
-  proxies,
-  proxiesState,
-  bundles,
-  bundlesState,
-  secrets,
-  trustStores,
-  onCreated,
-}: Readonly<{
-  open: boolean;
+interface NewLookupProviderProps {
   onClose: () => void;
   modules: LookupModuleInfo[];
   modulesState?: LookupChoiceQueryState;
@@ -1164,12 +1148,38 @@ function NewLookupProviderDialog({
   secrets: SecretView[];
   trustStores: readonly TrustStoreDef[] | undefined;
   onCreated: (id: string) => void;
-}>) {
+}
+
+/** Each opening has a form of its own, so that a save that ends late says nothing in the next one. */
+function NewLookupProviderDialog({ open, ...form }: Readonly<NewLookupProviderProps & { open: boolean }>) {
+  return (
+    <CreatePanel open={open} title="New lookup provider" onClose={form.onClose}>
+      {(close) => <NewLookupProviderForm {...form} onCancel={close} />}
+    </CreatePanel>
+  );
+}
+
+function NewLookupProviderForm({
+  onClose,
+  onCancel,
+  modules,
+  modulesState,
+  groups,
+  groupsState,
+  upstreams,
+  proxies,
+  proxiesState,
+  bundles,
+  bundlesState,
+  secrets,
+  trustStores,
+  onCreated,
+}: Readonly<NewLookupProviderProps & { onCancel: () => void }>) {
   const { notify } = useLiveSession();
   const saveProvider = useSaveEntity("lookup-providers");
   const preview = useDebouncedLookupPreview();
-  const [generatedId, setGeneratedId] = useState<string>(() => generateEntityId());
-  const [initial, setInitial] = useState<LookupIntentDraft>(() => emptyLookupIntent("dns"));
+  const [generatedId] = useState<string>(() => generateEntityId());
+  const [initial] = useState<LookupIntentDraft>(() => emptyLookupIntent("dns"));
   const [draft, setDraft] = useState(initial);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
@@ -1178,17 +1188,12 @@ function NewLookupProviderDialog({
   const defaultsReady = preview.status === "ready";
   const dnsPresets = modules.find((m) => m.id === "dns")?.presets ?? [];
 
-  function resetForm() {
-    const starter = emptyLookupIntent("dns");
-    const id = generateEntityId();
-    setGeneratedId(id);
-    setDraft(starter);
-    setInitial(starter);
-    setFieldErrors({});
-    setError("");
-    preview.cancel(true);
-    preview.schedule(starter.module, buildLookupPayload(id, { ...starter, name: "New lookup" }));
-  }
+  const started = useEffectEvent(() => {
+    scheduleForDraft(initial);
+  });
+  useEffect(() => {
+    started();
+  }, []);
 
   function clearErrors() {
     setFieldErrors({});
@@ -1255,94 +1260,85 @@ function NewLookupProviderDialog({
   }
 
   return (
-    <CreatePanel
-      open={open}
-      title="New lookup provider"
-      onOpen={resetForm}
-      onClose={onClose}
+    <InlineEdit
+      noValidate
+      dirty
+      unsaved={!sameJson(draft, initial)}
+      errorTitle="Could not create lookup provider"
+      submit="Create provider"
+      saving={saveProvider.isPending}
+      error={error}
+      cancel={onCancel}
+      apply={create}
     >
-      {(close) => (
-        <InlineEdit
-          noValidate
-          dirty
-          unsaved={!sameJson(draft, initial)}
-          errorTitle="Could not create lookup provider"
-          submit="Create provider"
-          saving={saveProvider.isPending}
-          error={error}
-          cancel={close}
-          apply={create}
-        >
-          <Section title="Lookup provider settings">
-            <Field label="Name" error={fieldErrors.name}>
-              <input
-                aria-label="Name"
-                required
-                placeholder="e.g. Quad9 threat lookup"
-                value={draft.name}
-                onChange={(e) => {
-                  clearErrors();
-                  setDraft((prev) => ({ ...prev, name: e.target.value }));
-                }}
-              />
-            </Field>
-            <LookupFormFields
-              draft={draft}
-              effective={effective}
-              isNew
-              defaultsReady={defaultsReady}
-              defaultsLoading={preview.status === "loading"}
-              defaultsError={preview.status === "error" ? preview.error : ""}
-              onRetryDefaults={preview.retry}
-              presetProblem={presetProblem}
-              modules={modules}
-              modulesState={modulesState}
-              groups={groups}
-              groupsState={groupsState}
-              upstreams={upstreams}
-              proxies={proxies}
-              proxiesState={proxiesState}
-              bundles={bundles}
-              bundlesState={bundlesState}
-              secrets={secrets}
-              trustStores={trustStores}
-              fieldErrors={fieldErrors}
-              onModuleChange={(mod) => {
-                preview.cancel(true);
-                clearErrors();
-                const next: LookupIntentDraft = {
-                  ...emptyLookupIntent(mod),
-                  name: draft.name,
-                };
-                setDraft(next);
-                scheduleForDraft(next);
-              }}
-              onPresetChange={handlePresetChange}
-              onSetStored={(path, value) => {
-                clearErrors();
-                setDraft((prev) => ({ ...prev, stored: setNested(prev.stored, path, value) }));
-              }}
-              onResetStored={(path) => {
-                const next = resetIntentPath(draft, path);
-                clearErrors();
-                setDraft(next);
-                scheduleForDraft(next);
-              }}
-              onPatchDraft={(patch) => {
-                clearErrors();
-                setDraft((prev) => ({ ...prev, ...patch }));
-              }}
-              onTrustStoreChange={(trustStore) => {
-                clearErrors();
-                setDraft((prev) => ({ ...prev, trustStore }));
-              }}
-              onClearCachedChange={() => {}}
-              inherited={inheritedConfig(preview.view)}
-            />
-          </Section>
-        </InlineEdit>
-      )}
-    </CreatePanel>
+      <Section title="Lookup provider settings">
+        <Field label="Name" error={fieldErrors.name}>
+          <input
+            aria-label="Name"
+            required
+            placeholder="e.g. Quad9 threat lookup"
+            value={draft.name}
+            onChange={(e) => {
+              clearErrors();
+              setDraft((prev) => ({ ...prev, name: e.target.value }));
+            }}
+          />
+        </Field>
+        <LookupFormFields
+          draft={draft}
+          effective={effective}
+          isNew
+          defaultsReady={defaultsReady}
+          defaultsLoading={preview.status === "loading"}
+          defaultsError={preview.status === "error" ? preview.error : ""}
+          onRetryDefaults={preview.retry}
+          presetProblem={presetProblem}
+          modules={modules}
+          modulesState={modulesState}
+          groups={groups}
+          groupsState={groupsState}
+          upstreams={upstreams}
+          proxies={proxies}
+          proxiesState={proxiesState}
+          bundles={bundles}
+          bundlesState={bundlesState}
+          secrets={secrets}
+          trustStores={trustStores}
+          fieldErrors={fieldErrors}
+          onModuleChange={(mod) => {
+            preview.cancel(true);
+            clearErrors();
+            const next: LookupIntentDraft = {
+              ...emptyLookupIntent(mod),
+              name: draft.name,
+            };
+            setDraft(next);
+            scheduleForDraft(next);
+          }}
+          onPresetChange={handlePresetChange}
+          onSetStored={(path, value) => {
+            clearErrors();
+            setDraft((prev) => ({ ...prev, stored: setNested(prev.stored, path, value) }));
+          }}
+          onResetStored={(path) => {
+            const next = resetIntentPath(draft, path);
+            clearErrors();
+            setDraft(next);
+            scheduleForDraft(next);
+          }}
+          onPatchDraft={(patch) => {
+            clearErrors();
+            setDraft((prev) => ({ ...prev, ...patch }));
+          }}
+          onTrustStoreChange={(trustStore) => {
+            clearErrors();
+            setDraft((prev) => ({ ...prev, trustStore }));
+          }}
+          onClearCachedChange={() => {}}
+          inherited={inheritedConfig(preview.view)}
+        />
+      </Section>
+    </InlineEdit>
   );
 }
 

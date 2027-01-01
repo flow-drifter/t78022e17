@@ -1161,30 +1161,40 @@ interface UpstreamCopy {
   resolved: ResolvedView;
 }
 
-function NewUpstreamDialog({
-  copy,
-  open,
-  onClose,
-  presets,
-  upstreams,
-  trustStores,
-  onCreated,
-}: Readonly<{
+interface NewUpstreamProps {
   /** The upstream that the form starts as a copy of, in the inspector of the original. */
   copy?: UpstreamCopy;
-  open: boolean;
   onClose: () => void;
   presets: UpstreamPresetInfo[];
   upstreams: UpstreamDef[];
   trustStores: readonly TrustStoreDef[] | undefined;
   onCreated: (id: string) => void;
-}>) {
+}
+
+/** Each opening has a form of its own, so that a save that ends late says nothing in the next one. */
+function NewUpstreamDialog({ open, ...form }: Readonly<NewUpstreamProps & { open: boolean }>) {
+  const Panel = form.copy ? CopyPanel : CreatePanel;
+  return (
+    <Panel open={open} title={form.copy ? "Duplicate upstream" : "New upstream"} onClose={form.onClose}>
+      {(close) => <NewUpstreamForm {...form} onCancel={close} />}
+    </Panel>
+  );
+}
+
+function NewUpstreamForm({
+  copy,
+  onClose,
+  onCancel,
+  presets,
+  upstreams,
+  trustStores,
+  onCreated,
+}: Readonly<NewUpstreamProps & { onCancel: () => void }>) {
   const { notify } = useLiveSession();
   const saveUpstream = useSaveEntity("upstreams");
   const previewTask = useLatestAsync();
-  const Panel = copy ? CopyPanel : CreatePanel;
   const start = copy?.draft ?? { name: "", preset: null, overrides: NEW_UPSTREAM };
-  const [id, setId] = useState(generateEntityId);
+  const [id] = useState(generateEntityId);
   const [name, setName] = useState(start.name);
   const [preset, setPreset] = useState<PresetRef | null>(start.preset);
   const [overrides, setOverrides] = useState<Record<string, unknown>>(start.overrides);
@@ -1194,19 +1204,6 @@ function NewUpstreamDialog({
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
   const operators = useMemo(() => knownOperators(upstreams), [upstreams]);
-
-  function resetForm() {
-    previewTask.cancel();
-    setId(generateEntityId());
-    setName("");
-    setPreset(null);
-    setOverrides(NEW_UPSTREAM);
-    setPreview(NEW_UPSTREAM);
-    setPresetProblem(null);
-    setPreviewError("");
-    setFieldErrors({});
-    setError("");
-  }
 
   function refreshPreview(nextPreset: PresetRef | null, nextOverrides: Record<string, unknown>) {
     setPreviewError("");
@@ -1307,72 +1304,63 @@ function NewUpstreamDialog({
   }
 
   return (
-    <Panel
-      open={open}
-      title={copy ? "Duplicate upstream" : "New upstream"}
-      onOpen={resetForm}
-      onClose={onClose}
+    <InlineEdit
+      noValidate
+      dirty
+      unsaved={!sameJson({ name, preset, overrides }, start)}
+      errorTitle="Could not create upstream"
+      submit="Create upstream"
+      saving={saveUpstream.isPending}
+      error={error}
+      cancel={onCancel}
+      apply={create}
     >
-      {(close) => (
-        <InlineEdit
-          noValidate
-          dirty
-          unsaved={!sameJson({ name, preset, overrides }, start)}
-          errorTitle="Could not create upstream"
-          submit="Create upstream"
-          saving={saveUpstream.isPending}
-          error={error}
-          cancel={close}
-          apply={create}
-        >
-          <Section title="Upstream settings">
-            <Field label="Name" error={fieldErrors.name}>
-              <input
-                aria-label="Name"
-                required
-                placeholder="e.g. Quad9 primary"
-                value={name}
-                onChange={(e) => {
-                  setName(e.target.value);
-                  setError("");
-                  setFieldErrors((prev) => clearErrorKeys(prev, ["name"]));
-                }}
-              />
-            </Field>
-            <PresetParamControls
-              preset={preset}
-              presets={presets}
-              presetProblem={presetProblem}
-              presetError={fieldErrors.preset}
-              previewError={previewError}
-              onRetryPreview={preset ? () => refreshPreview(preset, overrides) : undefined}
-              onChange={handlePresetChange}
-            />
-            <UpstreamFields
-              draft={{ name, preset, overrides }}
-              effective={preview}
-              fieldErrors={fieldErrors}
-              operators={operators}
-              trustStores={trustStores}
-              onPatchOverrides={(patch) => {
-                const nextOverrides = applyOverridesPatch(overrides, patch);
-                setOverrides(nextOverrides);
-                setError("");
-                setFieldErrors((prev) => clearErrorKeys(prev, Object.keys(patch)));
-                refreshPreview(preset, nextOverrides);
-              }}
-              onResetField={(k) => {
-                const copy = omitKey(overrides, k);
-                setOverrides(copy);
-                setError("");
-                setFieldErrors((prev) => clearErrorKeys(prev, [k]));
-                refreshPreview(preset, copy);
-              }}
-            />
-          </Section>
-        </InlineEdit>
-      )}
-    </Panel>
+      <Section title="Upstream settings">
+        <Field label="Name" error={fieldErrors.name}>
+          <input
+            aria-label="Name"
+            required
+            placeholder="e.g. Quad9 primary"
+            value={name}
+            onChange={(e) => {
+              setName(e.target.value);
+              setError("");
+              setFieldErrors((prev) => clearErrorKeys(prev, ["name"]));
+            }}
+          />
+        </Field>
+        <PresetParamControls
+          preset={preset}
+          presets={presets}
+          presetProblem={presetProblem}
+          presetError={fieldErrors.preset}
+          previewError={previewError}
+          onRetryPreview={preset ? () => refreshPreview(preset, overrides) : undefined}
+          onChange={handlePresetChange}
+        />
+        <UpstreamFields
+          draft={{ name, preset, overrides }}
+          effective={preview}
+          fieldErrors={fieldErrors}
+          operators={operators}
+          trustStores={trustStores}
+          onPatchOverrides={(patch) => {
+            const nextOverrides = applyOverridesPatch(overrides, patch);
+            setOverrides(nextOverrides);
+            setError("");
+            setFieldErrors((prev) => clearErrorKeys(prev, Object.keys(patch)));
+            refreshPreview(preset, nextOverrides);
+          }}
+          onResetField={(k) => {
+            const copy = omitKey(overrides, k);
+            setOverrides(copy);
+            setError("");
+            setFieldErrors((prev) => clearErrorKeys(prev, [k]));
+            refreshPreview(preset, copy);
+          }}
+        />
+      </Section>
+    </InlineEdit>
   );
 }
 
