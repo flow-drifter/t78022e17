@@ -170,10 +170,11 @@ async fn rows(s: &AppState, table: &'static str) -> anyhow::Result<Counts> {
     let at = crate::util::ts(&now);
     let group = if lookup { "provider_id" } else { "''" };
     let stamped = if lookup { "1" } else { "stamped" };
-    let offline = if table == "dnssec_queue" {
-        "waiting_upstream"
-    } else {
-        "0"
+    // Rows that wait for the network, due or not. The others can be checked from what is known already.
+    let (waits, waits_for) = match table {
+        "dnssec_queue" => ("waiting_upstream", WaitingReason::UpstreamUnreachable),
+        "crosscheck_queue" => ("waiting_route", WaitingReason::WaitingForRoute),
+        _ => ("0", WaitingReason::Scheduled),
     };
     // Exclude exactly the keys which the snapshot reports in flight. A running row
     // may be ready, held by its provider, rescheduled, or already deleted after commit.
@@ -207,9 +208,9 @@ async fn rows(s: &AppState, table: &'static str) -> anyhow::Result<Counts> {
         s.db.read(move |c| {
             // All SQL identifiers come from the registry. One pass over the owning table.
             let sql = format!(
-                "SELECT {group}, count(*), count(*) FILTER (WHERE {stamped} AND next_at <= ?1),
-            min(next_at) FILTER (WHERE {stamped} AND next_at <= ?1), count(*) FILTER (WHERE attempts > 0),
-            min(next_at) FILTER (WHERE attempts > 0), max({offline} AND next_at > ?1)
+                "SELECT {group}, count(*), count(*) FILTER (WHERE {stamped} AND NOT {waits} AND next_at <= ?1),
+            min(next_at) FILTER (WHERE {stamped} AND NOT {waits} AND next_at <= ?1), count(*) FILTER (WHERE attempts > 0),
+            min(next_at) FILTER (WHERE attempts > 0), max({waits})
             FROM {table} WHERE {pending} GROUP BY 1"
             );
             let mut stmt = c.prepare_cached(&sql)?;
@@ -230,7 +231,7 @@ async fn rows(s: &AppState, table: &'static str) -> anyhow::Result<Counts> {
         })
         .await?;
     let mut out = Counts::default();
-    for (provider, total, ready, oldest, retries, retry_at, offline) in groups {
+    for (provider, total, ready, oldest, retries, retry_at, waiting) in groups {
         let held = if lookup {
             use crate::lookups::Held;
             use picket_lookup::client::Refusal;
@@ -265,8 +266,8 @@ async fn rows(s: &AppState, table: &'static str) -> anyhow::Result<Counts> {
         {
             out.next_retry = Some(t);
         }
-        if offline {
-            merge_waiting_reason(&mut out.waiting, WaitingReason::UpstreamUnreachable);
+        if waiting {
+            merge_waiting_reason(&mut out.waiting, waits_for);
         }
     }
     if out.waiting.is_none() && out.retries > 0 {

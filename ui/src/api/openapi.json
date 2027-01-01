@@ -28107,7 +28107,7 @@
           },
           {
             "const": "waiting_for_route",
-            "description": "Core has no route to a lookup provider, or to the proxy it is reached through.",
+            "description": "Core has no route to a lookup provider or an upstream of the cross-check, or to the proxy it is reached through.",
             "type": "string"
           }
         ]
