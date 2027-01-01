@@ -231,6 +231,8 @@ pub struct State {
     pub refuse_firewall_policy_zone: Option<String>,
     /// Firewall policy writes are answered without the policy's source zone.
     pub policy_replies_without_zone: bool,
+    /// One list lacks the firewall policy or NAT rule with this id, after as many lists that show it.
+    pub unlisted_after: BTreeMap<String, usize>,
 }
 
 /// An answer: the status, and the body unless it has none.
@@ -266,6 +268,24 @@ fn legacy_error(code: u16, msg: &str) -> Answer {
         code,
         Some(json!({"meta": {"rc": "error", "msg": msg}, "data": []})),
     )
+}
+
+/// Takes out of `list` what [`State::unlisted_after`] leaves out of it.
+fn leave_out(list: &mut Vec<Value>, id: &str, unlisted_after: &mut BTreeMap<String, usize>) {
+    list.retain(|x| {
+        let id = x[id].as_str().unwrap_or_default();
+        match unlisted_after.get_mut(id) {
+            None => true,
+            Some(0) => {
+                unlisted_after.remove(id);
+                false
+            }
+            Some(shown) => {
+                *shown -= 1;
+                true
+            }
+        }
+    });
 }
 
 fn by_id<'a>(list: &'a mut [Value], id: &str) -> Option<&'a mut Value> {
@@ -1192,6 +1212,7 @@ impl State {
             ("GET", "firewall/policies") => {
                 // The addresses of a filter come in another order than they were sent.
                 let mut policies = site.firewall_policies.clone();
+                leave_out(&mut policies, "id", &mut self.unlisted_after);
                 for p in &mut policies {
                     let items = p.pointer_mut("/source/trafficFilter/ipAddressFilter/items");
                     items
@@ -1278,7 +1299,13 @@ impl State {
         match (method.as_str(), kind, id) {
             (_, "nat", _) => {
                 let lose = *method == Method::POST && std::mem::take(&mut self.lose_nat_create);
-                site.nat(method, id, body, (new_id, copy_id), self.nat_rewrite, lose)
+                let mut reply = site.nat(method, id, body, (new_id, copy_id), self.nat_rewrite, lose);
+                if *method == Method::GET
+                    && let Some(rules) = reply.1.as_mut().and_then(Value::as_array_mut)
+                {
+                    leave_out(rules, "_id", &mut self.unlisted_after);
+                }
+                reply
             }
             (_, "wan-slas", _) => site.sla(method, id, &new_id, &body),
             ("POST", "system-log", Some("all")) => site.events(&body),
