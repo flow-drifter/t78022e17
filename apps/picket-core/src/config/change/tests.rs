@@ -187,13 +187,14 @@ fn delete_refusals_take_precedence_in_order() {
         "p".into(),
         FeedProviderDef {
             id: "p".into(),
+            name: "Lists".into(),
             proxy: Some("relay".into()),
             ..FeedProviderDef::default()
         },
     );
     let e = check_delete::<proxy::Proxy>(&m, "relay").unwrap_err();
     assert!(
-        matches!(e, CoreError::Conflict(ref s) if s.contains("feed providers p")),
+        matches!(e, CoreError::Conflict(ref s) if s.contains("feed providers Lists")),
         "{e}"
     );
     // #66: a group's route is named too.
@@ -201,6 +202,7 @@ fn delete_refusals_take_precedence_in_order() {
         "g".into(),
         crate::config::model::UpstreamGroupDef {
             id: "g".into(),
+            name: "Fast".into(),
             proxy: Some("relay".into()),
             ..Default::default()
         },
@@ -209,6 +211,7 @@ fn delete_refusals_take_precedence_in_order() {
         "lp".into(),
         crate::config::model::LookupProviderDef {
             id: "lp".into(),
+            name: "Scores".into(),
             module: "http_json".into(),
             proxy: Some("relay".into()),
             ..Default::default()
@@ -216,7 +219,7 @@ fn delete_refusals_take_precedence_in_order() {
     );
     let e = check_delete::<proxy::Proxy>(&m, "relay").unwrap_err();
     assert!(
-        matches!(e, CoreError::Conflict(ref s) if s.contains("feed providers p") && s.contains("upstream groups g") && s.contains("lookup providers lp")),
+        matches!(e, CoreError::Conflict(ref s) if s.contains("feed providers Lists") && s.contains("upstream groups Fast") && s.contains("lookup providers Scores")),
         "{e}"
     );
     m.upstream_groups.remove("g");

@@ -45,13 +45,20 @@ impl Handler for TrustStore {
         let users: Vec<String> = refs::of(before, Self::KIND, id)
             .used_by
             .iter()
-            .map(|r| format!("{} {:?}", r.kind.as_str().replace('_', " "), r.id))
+            .map(|r| {
+                format!(
+                    "{} {:?}",
+                    r.kind.as_str().replace('_', " "),
+                    r.name.as_ref().unwrap_or(&r.id)
+                )
+            })
             .collect();
         if users.is_empty() {
             Ok(())
         } else {
             Err(CoreError::Conflict(format!(
-                "trust store {id:?} is used by {}: choose another trust store there first",
+                "trust store {:?} is used by {}: choose another trust store there first",
+                before.trust_stores.get(id).map_or(id, |t| &t.name),
                 users.join(", ")
             )))
         }
