@@ -384,6 +384,16 @@ test("once closed, the popover opens with what is new, whatever was selected", a
   expect(root.querySelector(".pop-note")?.textContent).toBe("rules are missing");
 });
 
+test("without an Internet connection the Guard is healthy, with a note", async () => {
+  const summary =
+    "No Internet connection, so the self-test had no result. It runs again once the connection is back.";
+  const page = await open({ ...STATUS, summary });
+  expect(page.head).toBe("Healthy");
+  expect(page.guard).toContain("Enforcing");
+  expect(page.root.querySelector(".pop-note")?.textContent).toBe(summary);
+  expect(page.root.querySelector(".pop-note")?.className).toBe("pop-note");
+});
+
 test("what is wrong with the gateway's Guard is listed as text", async () => {
   const page = await open({
     ...STATUS,

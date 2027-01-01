@@ -576,10 +576,15 @@ check timer, and `unifi-core.service` are not restarted automatically during `in
    /data/picket-unifi-guard/picket-unifi-guard check
    ```
 
-   The self-test tries to reach an outside address and must be blocked. During an Internet outage it can't tell:
-   `check` then passes with a warning. If it has had no result for 30 minutes, it fails, as nobody has seen for
-   that long that the guard works. It fails at once if the last result was a leak, or if `check.status_file` is
-   empty, as the guard then can't remember the last result.
+   The self-test tries to reach an outside address and must be blocked. Without a route there it has no result:
+
+   - **The gateway has no Internet connection**, which means no default route in any routing table, for IPv4 or
+     IPv6, except through a port without a link: `check` passes with a note, however long that lasts. Nothing can
+     leak then, and the rules are checked all the same. A VPN client's default route counts as a connection.
+   - **The gateway has a connection:** `check` passes with a warning at first. After 30 minutes without a result it
+     fails, as nobody has seen for that long that the guard works.
+   - **The last result was a leak:** it fails in both cases, until a result shows that the leak is over. It also
+     fails if `check.status_file` is empty, as the guard then can't remember the last result.
 
 5. Reload atomically after editing `/data/picket-unifi-guard/egress.json`:
 
