@@ -861,7 +861,8 @@ async fn the_preview_says_what_an_entry_does() {
     };
     let v = ask("ads", "||site.example^", "&bundle=bb&name=www.site.example").await;
     let want = json!({"target": "site.example", "entry": "site.example", "subdomains": true, "save_to": "manual-ignore",
-        "exists": false, "reason": null, "bundles": 2, "rules": 2, "feeds": 2, "more": false, "blocked_by": null});
+        "exists": false, "reason": null, "bundles": ["bb", "block-common"], "profiles": ["default"], "rules": 2, "feeds": 2,
+        "more": false, "blocked_by": null});
     // `block-common` uses the same entries.
     assert_eq!(v, want);
     // The name of a hosts line that was asked for.
@@ -896,7 +897,7 @@ async fn the_preview_says_what_an_entry_does() {
     let v = ask("ads", "||mine.example^", "&bundle=bb").await;
     assert_eq!(
         v["blocked_by"],
-        json!({"bundle": "bb", "feed": "own", "rule": "||mine.example^", "line": 1})
+        json!({"bundle": "bb", "feed": "own", "rule": "||mine.example^", "line": 1, "rewrites": false})
     );
     let v = ask("ads", "||www.example.net^", "&bundle=bb").await;
     assert_eq!(v["blocked_by"]["rule"], "||example.net^", "{v}");
@@ -950,7 +951,7 @@ async fn the_preview_says_what_an_entry_does() {
     let v = ask("ads", "||www.example.net^", "&bundle=bo").await;
     assert_eq!(
         (&v["save_to"], &v["entry"], &v["bundles"]),
-        (&json!("c-on"), &json!("www.example.net"), &json!(1)),
+        (&json!("c-on"), &json!("www.example.net"), &json!(["bo"])),
         "{v}"
     );
     // A rule is one line, and a name isn't longer than DNS allows.
@@ -961,6 +962,178 @@ async fn the_preview_says_what_an_entry_does() {
         let q = form_urlencoded(&[("feed", "ads"), ("rule", rule), ("name", name)]);
         let (st, v) = get(&c, &format!("/ignore-preview?{q}")).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    }
+}
+
+/// Whom an entry concerns, and what still decides the name once it is saved, for the query and for a value of the
+/// answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_preview_says_whom_it_concerns_and_what_stays() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    for feed in ["own", "more"] {
+        manual_feed(&c, feed, json!({})).await;
+    }
+    lists
+        .set(
+            &c,
+            "ads",
+            "||site.example^\n||cdn.example^\n||new.example^\n||host.example^\n||198.51.100.1^\n||wild.example^\n||w*ld.example^\n",
+        )
+        .await;
+    save(
+        &c,
+        "own",
+        "||cdn.example^$dnstype=CNAME\n||new.example^$dnsrewrite=192.0.2.9\n192.0.2.10 host.example\n198.51.100.0/24\n",
+    )
+    .await;
+    save(&c, "more", "||site.example^\n||new.example^\n").await;
+    // Two bundles share the ignore bundle, and a third has none.
+    block_bundle(&c, "b1", json!([{"feed": "ads"}, {"feed": "own"}]), json!({})).await;
+    block_bundle(&c, "b2", json!([{"feed": "ads"}]), json!({})).await;
+    block_bundle(
+        &c,
+        "b3",
+        json!([{"feed": "more"}]),
+        json!({"ignore": {"bundle": null}}),
+    )
+    .await;
+    // A fourth has the feed and an ignore bundle of its own, which the entry isn't saved in.
+    manual_feed(&c, "other-ignores", json!({})).await;
+    let other = json!({"id": "ig", "name": "ig", "purpose": "ignore", "feeds": [{"feed": "other-ignores"}]});
+    put_entity(&c, "bundles", "ig", other).await;
+    block_bundle(
+        &c,
+        "b4",
+        json!([{"feed": "ads"}]),
+        json!({"ignore": {"bundle": "ig"}}),
+    )
+    .await;
+    let (_, default) = get(&c, "/profiles/default").await;
+    for (id, block) in [
+        ("kids", json!(["b1", "b3"])),
+        ("guests", json!(["b2"])),
+        ("staff", json!(["b3", "b4"])),
+    ] {
+        let mut p = json!({"id": id, "name": id, "upstream_group": default["upstream_group"]});
+        (p["allow"], p["block"]) = (json!([]), block);
+        put_entity(&c, "profiles", id, p).await;
+    }
+    let ask = async |name: &str, more: &str| {
+        let q = form_urlencoded(&[("feed", "ads"), ("rule", &format!("||{name}^")), ("name", name)]);
+        let (st, v) = get(&c, &format!("/ignore-preview?{q}{more}")).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        v
+    };
+    let v = ask("site.example", "&bundle=b1").await;
+    let ids = |field: &str| -> Vec<String> { serde_json::from_value(v[field].clone()).unwrap() };
+    assert_eq!(ids("bundles"), ["b1", "b2", "block-common"], "{v}");
+    let profiles = ids("profiles");
+    assert!(
+        profiles.contains(&"kids".into()) && profiles.contains(&"guests".into()),
+        "{v}"
+    );
+    assert!(!profiles.contains(&"staff".into()), "{v}");
+    // A query of before can name a rule that left its feed, or a feed that left the bundle.
+    for (name, bundle) in [("left.example", "b1"), ("site.example", "b3")] {
+        let v = ask(name, &format!("&bundle={bundle}")).await;
+        assert_eq!(
+            (&v["reason"], &v["entry"]),
+            (&json!("gone"), &Value::Null),
+            "{name}: {v}"
+        );
+    }
+    // A list whose addresses only one bundle takes, and that one has another ignore bundle.
+    lists
+        .set(
+            &c,
+            "mixed",
+            "||203.0.113.7^\n||mixed.example^\n||web.example^$script\n",
+        )
+        .await;
+    let only = |types: &[&str]| json!([{"feed": "mixed", "rule_types": types}]);
+    block_bundle(&c, "m1", only(&["dns"]), json!({})).await;
+    block_bundle(&c, "m2", only(&["ip"]), json!({"ignore": {"bundle": "ig"}})).await;
+    let mixed = async |rule: &str| {
+        let q = form_urlencoded(&[("feed", "mixed"), ("rule", rule)]);
+        get(&c, &format!("/ignore-preview?{q}")).await.1
+    };
+    for (rule, save_to, bundle) in [
+        ("||203.0.113.7^", "other-ignores", "m2"),
+        ("||mixed.example^", "manual-ignore", "m1"),
+    ] {
+        let v = mixed(rule).await;
+        assert_eq!((&v["save_to"], &v["rules"]), (&json!(save_to), &json!(1)), "{v}");
+        let bundles: Vec<String> = serde_json::from_value(v["bundles"].clone()).unwrap();
+        assert!(bundles.contains(&bundle.to_owned()), "{v}");
+    }
+    // No bundle takes its browser rules.
+    assert_eq!(mixed("||web.example^$script").await["reason"], "gone");
+    for (name, more, blocked) in [
+        // Another bundle of the profile has the name too.
+        (
+            "site.example",
+            "&bundle=b1&profile=kids",
+            Some(("b3", "||site.example^", false)),
+        ),
+        ("site.example", "&bundle=b2&profile=guests", None),
+        // A wildcard isn't taken.
+        (
+            "wild.example",
+            "&bundle=b2&profile=guests",
+            Some(("b2", "||w*ld.example^", false)),
+        ),
+        // A rule for one type of record, for a value of the answer.
+        (
+            "cdn.example",
+            "&bundle=b1&profile=kids&answer=true&qtype=CNAME",
+            Some(("b1", "||cdn.example^$dnstype=CNAME", false)),
+        ),
+        ("cdn.example", "&bundle=b1&profile=kids&answer=true&qtype=A", None),
+        // A name that is spelled like an address isn't one.
+        (
+            "198.51.100.1",
+            "&bundle=b1&profile=kids&answer=true&qtype=A",
+            Some(("b1", "198.51.100.0/24", false)),
+        ),
+        (
+            "198.51.100.1",
+            "&bundle=b1&profile=kids&answer=true&qtype=CNAME&value_type=name",
+            None,
+        ),
+        // A rewrite answers the query. In an answer it leaves the value, and no later bundle is asked.
+        (
+            "new.example",
+            "&bundle=b1&profile=kids",
+            Some(("b1", "||new.example^$dnsrewrite=192.0.2.9", true)),
+        ),
+        ("new.example", "&bundle=b1&profile=kids&answer=true", None),
+        // A hosts line with an address of its own answers a query for one, and blocks any other.
+        (
+            "host.example",
+            "&bundle=b1&profile=kids",
+            Some(("b1", "192.0.2.10 host.example", true)),
+        ),
+        (
+            "host.example",
+            "&bundle=b1&profile=kids&qtype=HTTPS",
+            Some(("b1", "192.0.2.10 host.example", false)),
+        ),
+        (
+            "host.example",
+            "&bundle=b1&profile=kids&answer=true&qtype=CNAME",
+            Some(("b1", "192.0.2.10 host.example", false)),
+        ),
+    ] {
+        let v = ask(name, more).await;
+        let got = v["blocked_by"].as_object().map(|b| {
+            (
+                b["bundle"].as_str().unwrap(),
+                b["rule"].as_str().unwrap(),
+                b["rewrites"].as_bool().unwrap(),
+            )
+        });
+        assert_eq!(got, blocked, "{name} {more}: {v}");
     }
 }
 

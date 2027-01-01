@@ -3041,7 +3041,14 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   line-height: 1.25;
   border-radius: 5px;
 }
-.quick-actions > div:has(> :nth-child(4):last-child) .action {
+/* What came of an action, below them all. */
+.action-done {
+  flex: 1 0 100%;
+  order: 1;
+  color: var(--muted);
+  font-size: 12px;
+}
+.quick-actions > div:is(:not(:has(> .action-done)):has(> :nth-child(4):last-child), :has(> .action-done):has(> :nth-child(5):last-child)) .action {
   width: calc((100% - 7px) / 2);
 }
 .quick-actions .action svg {

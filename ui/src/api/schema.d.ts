@@ -5372,13 +5372,13 @@ export type IgnoreChoice = {
 
 export type IgnorePreview = {
     /**
-     * What blocks the name all the same.
+     * What blocks or rewrites the name all the same.
      */
     blocked_by?: StillBlocked | null;
     /**
-     * The block bundles that it applies to.
+     * The block bundles that it applies to, by id.
      */
-    bundles: number;
+    bundles: Array<string>;
     /**
      * The line to save.
      */
@@ -5392,6 +5392,10 @@ export type IgnorePreview = {
      * There are more rules than were counted.
      */
     more: boolean;
+    /**
+     * The profiles that block with one of them, by id.
+     */
+    profiles: Array<string>;
     reason?: NotIgnored | null;
     /**
      * The rules that it takes in them, and the feeds that have them. A browser rule whose host is written in
@@ -7838,7 +7842,7 @@ export type Next = {
 /**
  * Why a rule can't be ignored.
  */
-export type NotIgnored = 'manual_rule' | 'pattern' | 'not_a_block' | 'no_ignore_bundle' | 'no_manual_feed';
+export type NotIgnored = 'manual_rule' | 'pattern' | 'not_a_block' | 'gone' | 'no_ignore_bundle' | 'no_manual_feed';
 
 /**
  * A part the running object names that isn't loaded.
@@ -11828,12 +11832,16 @@ export type StepReason = 'missing' | 'too_many_patterns' | 'unreadable' | 'out_o
 export type StepResult = 'decides' | 'passes' | 'exception' | 'would_block' | 'asked' | 'skipped' | 'unknown';
 
 /**
- * A rule that still blocks the name.
+ * A rule that still decides the name.
  */
 export type StillBlocked = {
     bundle: string;
     feed: string;
     line?: number | null;
+    /**
+     * It gives another answer instead of blocking the name.
+     */
+    rewrites: boolean;
     rule: string;
 };
 
@@ -18875,6 +18883,10 @@ export type PreviewIgnoreData = {
     path?: never;
     query: {
         /**
+         * `name` is a value of the answer, not what was asked for.
+         */
+        answer?: boolean;
+        /**
          * The block bundle it decided in. Without one, every block bundle that has the feed counts.
          */
         bundle?: string;
@@ -18891,7 +18903,8 @@ export type PreviewIgnoreData = {
          */
         profile?: string;
         /**
-         * What was asked for, for `blocked_by`: a record type (default A).
+         * What was asked for, for `blocked_by`: a record type (default A). For a value of the answer, the type of its
+         * record there.
          */
         qtype?: string;
         /**
@@ -18902,6 +18915,11 @@ export type PreviewIgnoreData = {
          * Who asked: an address.
          */
         source_addr?: string;
+        /**
+         * What `name` is: a name in an answer can be spelled like an address. Without it, text that reads as an address
+         * is one.
+         */
+        value_type?: 'name' | 'address';
     };
     url: '/api/ui/v1/ignore-preview';
 };

@@ -150,7 +150,7 @@ const WRITTEN: Record<string, Record<number, string>> = {
     702: "||img1.portal.example^", 703: "||img2.portal.example^", 704: String.raw`@@/^img\d+\.portal\.example$/`,
     900: "||ads*.news.example^", 901: "|pixel.news.example^", 1500: "||downloads.example.org^",
   },
-  [FEED.pro]: { ...listed(FEED.pro), 50_232: "||cdn.shop.example^", 50_240: "||downloads.example.org^" },
+  [FEED.pro]: { ...listed(FEED.pro), 41: "||cdn.example.net^", 50_232: "||cdn.shop.example^", 50_240: "||downloads.example.org^" },
   [FEED.threats]: { ...listed(FEED.threats), 120_011: "||cdn.payments.example^" },
   [FEED.oisd]: { 120: "||test^", 121: "||pages.example^", 122: "|pages.example^", 640: "@@||video.portal.example^$dnsrewrite", 2_001: "||tracker.example.com^" },
   "hagezi-adblock-fake": { 88: "||login.bank.example^" },
