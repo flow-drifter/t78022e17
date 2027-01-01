@@ -401,6 +401,52 @@ mod tests {
         assert!(!takes_over(&Err(CheckError::Missing)));
     }
 
+    /// The backup is asked only if the first source gave no list at all, and for an error that is the source's own.
+    /// Then the provider's page has that error, or that the lists there are older.
+    #[test]
+    fn a_first_source_that_gives_some_list_has_not_failed() {
+        let same = || Ok(CheckOutcome::unchanged(1, "tree"));
+        let older = || Ok(CheckOutcome::unchanged(1, OLDER));
+        let down = || Err(CheckError::Failed(anyhow::anyhow!("HTTP 500")));
+        let gone = || Err(picket_git::not_there("it is gone".into()));
+        let of = |files: Vec<Result<CheckOutcome, CheckError>>| {
+            let files = files.into_iter().map(|r| ("f".to_owned(), r)).collect();
+            Ok(ProviderCheck {
+                files,
+                ..ProviderCheck::default()
+            })
+        };
+        let day = Sources::failing_long(false);
+        let hour = Sources {
+            long: false,
+            ..day.clone()
+        };
+        for (outcome, after_a_day, after_an_hour) in [
+            (of(vec![down(), down()]), true, false),
+            (of(vec![down(), gone()]), true, true),
+            (of(vec![same(), down()]), false, false),
+            (of(vec![same(), gone()]), false, false),
+            (of(vec![Err(CheckError::Missing)]), false, false),
+            (of(vec![same()]), false, false),
+            (gone().map(|_: CheckOutcome| ProviderCheck::default()), true, true),
+        ] {
+            assert_eq!(
+                (day.fails(&outcome), hour.fails(&outcome)),
+                (after_a_day, after_an_hour),
+                "{:?}",
+                outcome.map(|pc| pc.files.len())
+            );
+        }
+
+        assert_eq!(problem(&of(vec![same(), down()])), "HTTP 500");
+        let too_old = "its lists are older than those in use";
+        assert_eq!(problem(&of(vec![down(), older()])), too_old);
+        assert_eq!(
+            problem(&gone().map(|_: CheckOutcome| ProviderCheck::default())),
+            "it is gone"
+        );
+    }
+
     /// The first source is asked at once by hand, every six hours otherwise, and always while the backup fails. The
     /// backup needs an hour and three failed checks. Neither is asked by a check of some feeds only.
     #[test]

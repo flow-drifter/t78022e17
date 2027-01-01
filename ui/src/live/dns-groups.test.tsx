@@ -1266,6 +1266,53 @@ describe("live #1333 upstreams and upstream groups parity", () => {
     });
   });
 
+  it("keeps what the upstream sets itself when its preset is removed, not the preset's values", async () => {
+    const own = {
+      port: 8443,
+      tls_host: "dns.example.net",
+      path: "/own",
+      trust_store: "corp-ca",
+      block_page_ips: ["192.0.2.9"],
+    };
+    const store = new NetStore(
+      [{ id: "q9-doh", name: "Quad9 DoH", preset: { id: "quad9", params: { transport: "doh", address: "v4a" } }, ...own }],
+      [],
+    );
+    const puts: unknown[] = [];
+    mockApi([
+      { method: "GET", path: "/upstreams", pure: true, body: () => ({ items: store.allUpstreams(), next_cursor: null }) },
+      { method: "GET", path: "/upstreams/q9-doh/resolved", pure: true, body: () => store.upstreamView("q9-doh") },
+      { method: "GET", path: "/upstream-groups", pure: true, body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/trust-stores",
+        pure: true,
+        body: { items: [{ id: "corp-ca", name: "Corp CA", mozilla_roots: true, pem: "" }], next_cursor: null },
+      },
+      { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/references", pure: true, body: { used_by: [], uses: [] } },
+      { method: "GET", path: "/upstreams/q9-doh/health", pure: true, body: { upstream_id: "q9-doh", sender: "core", paths: [] } },
+      { method: "POST", path: "/upstream-drafts/resolve", body: () => new Promise(() => {}) },
+      {
+        method: "PUT",
+        path: "/upstreams/q9-doh",
+        body: (c: Call) => {
+          puts.push(c.body);
+          return { id: "q9-doh", entity: c.body, warnings: [] };
+        },
+      },
+    ]);
+    renderLive("/upstreams/q9-doh/settings");
+    await waitFor(() => expect(screen.getByLabelText<HTMLInputElement>("Port").value).toBe("8443"));
+    // An edit counts also before Core has answered with what it makes of it.
+    fireEvent.change(screen.getByLabelText("TLS hostname"), { target: { value: "edited.example.net" } });
+    await chooseOption("Preset", "Custom (no preset)");
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(puts).toHaveLength(1));
+    // The address and the provider come from the preset; the rest is its own.
+    expect(puts[0]).toMatchObject({ preset: null, protocol: "doh", ip: "9.9.9.9", operator: "quad9", ...own, tls_host: "edited.example.net" });
+  });
+
   it("preserves effective port, hostname, path, and operator on preset detach, clears hidden fields on protocol changes, and reloads identically in both upstream editors", async () => {
     const store = new NetStore(
       [

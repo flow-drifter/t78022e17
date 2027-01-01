@@ -562,6 +562,11 @@ async fn a_listing_of_what_can_be_reached() {
     assert!(!listing.whole && listing.adds);
     assert_eq!(listing.files, ["d/x/y.txt", "z.txt"]);
     assert!(ctx.take_listing_incomplete().unwrap().contains("named in full"));
+    // Without any of them there is no listing: where Core has none yet, an empty one would say that there are no files.
+    let pc = check(&ctx, &c, None, &[], &["**/*.none".into(), "gone.txt".into()])
+        .await
+        .unwrap();
+    assert!(pc.listing.is_none());
     // A file that couldn't be read then is asked for at the next check, and nothing else is.
     c.start().instead = Some((3, Reply::status(500)));
     let pc = check(&ctx, &c, None, &feeds, &select).await.unwrap();
@@ -697,4 +702,25 @@ async fn a_stalled_answer_ends_when_the_check_is_cancelled() {
         };
         assert!(e.to_string().contains("cancelled"), "{n}: {e}");
     }
+}
+
+/// A file's path is relative, stays in the repository, and isn't longer than a listing keeps.
+#[test]
+fn paths_in_a_repository() {
+    for (path, ok) in [
+        ("a", true),
+        ("a b/.c/d..e", true),
+        ("", false),
+        ("/a", false),
+        ("a/", false),
+        ("a//b", false),
+        ("./a", false),
+        ("a/../b", false),
+        ("..", false),
+        ("a\nb", false),
+    ] {
+        assert_eq!(check_path(path).is_ok(), ok, "{path:?}");
+    }
+    assert!(check_path(&"x".repeat(crate::MAX_PATH)).is_ok());
+    assert!(check_path(&"x".repeat(crate::MAX_PATH + 1)).is_err());
 }

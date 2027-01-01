@@ -931,6 +931,37 @@ async fn the_preview_says_what_an_entry_does() {
     }
     save(&c, "manual-ignore", "site.example  # why\n").await;
     assert_eq!(ask("ads", "||site.example^", "").await["exists"], true);
+
+    // In another ignore bundle, the entry goes to a list that is on.
+    manual_feed(&c, "b-off", json!({"enabled": false})).await;
+    manual_feed(&c, "c-on", json!({})).await;
+    let ignores = |feeds: Value| json!({"id": "other", "name": "other", "purpose": "ignore", "feeds": feeds});
+    put_entity(&c, "bundles", "other", ignores(json!([{"feed": "b-off"}]))).await;
+    let other = json!({"ignore": {"bundle": "other"}});
+    block_bundle(&c, "bo", json!([{"feed": "ads"}]), other).await;
+    let v = ask("ads", "||www.example.net^", "&bundle=bo").await;
+    assert_eq!(
+        (&v["reason"], &v["save_to"]),
+        (&json!("no_manual_feed"), &Value::Null),
+        "{v}"
+    );
+    let all = json!([{"feed": "b-off"}, {"feed": "c-on"}]);
+    put_entity(&c, "bundles", "other", ignores(all)).await;
+    let v = ask("ads", "||www.example.net^", "&bundle=bo").await;
+    assert_eq!(
+        (&v["save_to"], &v["entry"], &v["bundles"]),
+        (&json!("c-on"), &json!("www.example.net"), &json!(1)),
+        "{v}"
+    );
+    // A rule is one line, and a name isn't longer than DNS allows.
+    for (rule, name) in [
+        ("||a.example^\n||b.example^", "a.example"),
+        ("||a.example^", &"a.".repeat(128)),
+    ] {
+        let q = form_urlencoded(&[("feed", "ads"), ("rule", rule), ("name", name)]);
+        let (st, v) = get(&c, &format!("/ignore-preview?{q}")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    }
 }
 
 fn form_urlencoded(pairs: &[(&str, &str)]) -> String {
