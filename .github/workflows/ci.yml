@@ -248,6 +248,8 @@ jobs:
               # layout.test.mjs imports the extension URL helpers and reads Core's CSP.
               - browser-extension/src/shared/settings.ts
               - apps/picket-core/src/web/protect.rs
+              # console-badge.test.ts runs it.
+              - apps/picket-unifi-guard/nginx/console-badge.js
               # The demo's alerts name the minimum versions.
               - packaging/firmware.json
               - .node-version

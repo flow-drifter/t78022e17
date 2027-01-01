@@ -12,6 +12,16 @@
     const AUTH_STATUS_URL = "/picket-guard/status.json";
     const POLL_MS = 60000;
     const DEFAULT_MAX_AGE_SECS = 1800;
+    // Why the Guard on an access point isn't OK, as Picket Edge gives it.
+    const AP_REASONS = {
+      deployment_failed: "deployment failed",
+      self_test_failed: "self-test failed",
+      report_too_old: "last report too old",
+      report_invalid: "last report not usable",
+      waiting: "waiting for a report",
+      update_pending: "update pending",
+    };
+    const AP_PENDING = ["waiting", "update_pending"];
 
     function isLoginPath(pathname) {
       return pathname === "/login" || pathname.startsWith("/login/");
@@ -231,6 +241,8 @@
         position: fixed;
         width: 288px;
         max-width: calc(100vw - 24px);
+        max-height: calc(100vh - 76px);
+        overflow-y: auto;
         padding: 12px 14px;
         border-radius: 8px;
         border: 0;
@@ -334,6 +346,16 @@
         font-weight: 400;
         text-align: right;
         font-variant-numeric: tabular-nums;
+      }
+      .pop-ap .pop-k {
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+      .pop-ap .pop-v {
+        flex: 0 0 auto;
+      }
+      .pop-ap.warn .pop-v {
+        color: var(--pg-warn-fg);
       }
       .pop-note {
         margin-top: 6px;
@@ -481,6 +503,39 @@
       return /^https?:\/\/[^\s"'<>]+$/i.test(trimmed);
     }
 
+    // The access points' Guards, as Picket Edge judged them. Null if none is meant to have one, or if this
+    // comes from a Picket Edge or Guard that doesn't tell. `known` is false once the data is out of date.
+    function accessPointsState(d, edgeActive, nowSecs) {
+      // After signing out, the data from before stays until the next answer.
+      const aps = latestIsAuth && !isLoginPath(location.pathname) ? d.access_points : null;
+      if (!aps || typeof aps !== "object") return null;
+      const age = nowSecs - aps.written_at_unix;
+      const known = edgeActive && age >= 0 && age <= aps.max_age_secs;
+      const notOk = known && Array.isArray(aps.not_ok) ? aps.not_ok : [];
+      const lines = notOk.map((ap) => ({
+        name: String(ap.name),
+        text: AP_REASONS[ap.reason] || "not OK",
+        failed: !AP_PENDING.includes(ap.reason),
+      }));
+      return {
+        known,
+        edgeActive,
+        ok: aps.ok,
+        targets: aps.targets,
+        lines,
+        more: known ? aps.targets - aps.ok - lines.length : 0,
+        age: formatAge(aps.written_at_unix, nowSecs),
+      };
+    }
+
+    // For the header. An unknown state is no reason: an older Picket Edge leaves its last data behind.
+    function accessPointsReason(aps) {
+      const failed = aps ? aps.lines.filter((ap) => ap.failed).map((ap) => ap.name) : [];
+      if (failed.length === 0) return "";
+      const others = failed.length > 3 ? " and others" : "";
+      return `Picket Guard isn't OK on ${failed.slice(0, 3).join(", ")}${others}.`;
+    }
+
     function computeState() {
       if (!latestData || typeof latestData !== "object") {
         return {
@@ -499,6 +554,7 @@
           failures: [],
           summary: "Waiting for first self-test report.",
           picketUiUrl: null,
+          accessPoints: null,
           name: "Picket Guard",
           reason: "Picket Guard check pending.",
         };
@@ -553,8 +609,11 @@
       const picketUiUrl =
         latestIsAuth && isSafeHttpUrl(d.picket_ui_url) ? d.picket_ui_url.trim() : null;
 
+      const accessPoints = accessPointsState(d, edgeActive, nowSecs);
+      const apReason = accessPointsReason(accessPoints);
+
       return {
-        healthy,
+        healthy: healthy && !apReason,
         edgeKnown: Boolean(edgeObj),
         edgeInstalled,
         edgeActive,
@@ -569,8 +628,9 @@
         failures,
         summary,
         picketUiUrl,
+        accessPoints,
         name,
-        reason,
+        reason: [reason, apReason].filter(Boolean).join(" "),
       };
     }
 
@@ -605,6 +665,47 @@
       return el;
     }
 
+    function accessPointsHead(aps) {
+      const text = aps.known ? `${aps.ok} of ${aps.targets} OK` : "Unknown";
+      const el = statusTextEl(text, aps.ok === aps.targets);
+      if (!aps.known || (aps.ok < aps.targets && !aps.lines.some((ap) => ap.failed))) {
+        el.className = "status-text muted";
+      }
+      return el;
+    }
+
+    function noteEl(text) {
+      const note = document.createElement("div");
+      note.className = "pop-note";
+      note.textContent = text;
+      return note;
+    }
+
+    function accessPointsSection(aps) {
+      const sec = document.createElement("div");
+      sec.className = "pop-sec";
+      const head = document.createElement("div");
+      head.className = "pop-sec-head";
+      const title = document.createElement("span");
+      title.textContent = "Access points";
+      head.append(title, accessPointsHead(aps));
+      sec.appendChild(head);
+      if (!aps.known) {
+        const why = aps.edgeActive ? "No current data from Picket Edge." : "Picket Edge isn't running.";
+        sec.appendChild(noteEl(why));
+        return sec;
+      }
+      for (const ap of aps.lines) {
+        const row = kvRow(ap.name, ap.text);
+        row.classList.add("pop-ap");
+        row.classList.toggle("warn", ap.failed);
+        sec.appendChild(row);
+      }
+      if (aps.more > 0) sec.appendChild(noteEl(`+${aps.more} more`));
+      sec.appendChild(kvRow("Last update", aps.age));
+      return sec;
+    }
+
     function renderPopover(st, headerRect, rightOffset) {
       popover.style.top = `${Math.round(headerRect.bottom)}px`;
       popover.style.right = `${rightOffset}px`;
@@ -627,6 +728,7 @@
         st.failures,
         st.summary,
         st.picketUiUrl,
+        st.accessPoints,
       ]);
       if (popKey === lastPopoverKey) return;
       lastPopoverKey = popKey;
@@ -701,6 +803,8 @@
         guardSec.appendChild(note);
       }
       popover.appendChild(guardSec);
+
+      if (st.accessPoints) popover.appendChild(accessPointsSection(st.accessPoints));
 
       if (st.picketUiUrl) {
         const foot = document.createElement("div");

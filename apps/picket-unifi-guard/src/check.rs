@@ -51,6 +51,12 @@ pub const DEFAULT_PICKET_EDGE_DATA_DIR: &str = "/data/picket/var";
 const MAX_EDGE_JSON_BYTES: u64 = 256 * 1024;
 const MAX_EDGE_STATE_BYTES: u64 = 1024 * 1024;
 const MAX_EDGE_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_EDGE_AP_SUMMARY_BYTES: u64 = 64 * 1024;
+/// The form of the edge's `ap-guards/summary.json` that this guard reads.
+const EDGE_AP_SUMMARY_VERSION: u32 = 1;
+/// The edge takes no report over 64 KiB, so this one names only some of many access points.
+const MAX_AP_LINES: usize = 8;
+const MAX_AP_NAME_BYTES: usize = 64;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EdgeServiceStatus {
@@ -58,6 +64,41 @@ pub struct EdgeServiceStatus {
     pub active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+}
+
+/// How the guards on the access points are, as the edge judges them. Only the console shows it: it is no part
+/// of this guard's own verdict. All zero, and so long run out, if the edge's file can't be used.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccessPoints {
+    pub written_at_unix: u64,
+    /// The console calls the state unknown once the edge's file is older than this.
+    pub max_age_secs: u64,
+    pub targets: usize,
+    pub ok: usize,
+    /// The first [`MAX_AP_LINES`] of the others, those with a known failure first.
+    pub not_ok: Vec<AccessPointNotOk>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccessPointNotOk {
+    pub name: String,
+    pub reason: AccessPointReason,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessPointReason {
+    DeploymentFailed,
+    SelfTestFailed,
+    ReportTooOld,
+    ReportInvalid,
+    /// No current report, but no failure is known either.
+    Waiting,
+    /// It is fine, but doesn't run the release's version yet.
+    UpdatePending,
+    /// One that a newer edge gives.
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -170,6 +211,9 @@ pub struct HealthStatusReport {
     pub edge: Option<EdgeServiceStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picket_ui_url: Option<String>,
+    /// Only on a gateway whose edge looks after access points. Never in [`PublicHealthStatus`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_points: Option<AccessPoints>,
     #[serde(default)]
     pub probes: LastProbes,
     /// True when this report was written by a startup/config failure rather than a completed check.
@@ -752,17 +796,21 @@ fn read_regular_file_nofollow(path: &Path, max_bytes: u64) -> Option<String> {
     read_bounded_regular_file(fs::File::from(fd), max_bytes)
 }
 
-fn read_regular_file_at_nofollow(dir: &rustix::fd::OwnedFd, name: &str, max_bytes: u64) -> Option<String> {
-    let fd = rustix::fs::openat(
+fn open_at_nofollow(
+    dir: &rustix::fd::OwnedFd,
+    name: &str,
+    flags: rustix::fs::OFlags,
+) -> rustix::io::Result<rustix::fd::OwnedFd> {
+    rustix::fs::openat(
         dir,
         name,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::NONBLOCK
-            | rustix::fs::OFlags::CLOEXEC,
+        flags | rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
         rustix::fs::Mode::empty(),
     )
-    .ok()?;
+}
+
+fn read_regular_file_at_nofollow(dir: &rustix::fd::OwnedFd, name: &str, max_bytes: u64) -> Option<String> {
+    let fd = open_at_nofollow(dir, name, rustix::fs::OFlags::NONBLOCK).ok()?;
     read_bounded_regular_file(fs::File::from(fd), max_bytes)
 }
 
@@ -870,7 +918,11 @@ fn core_ui_host(named: Option<&str>, core_url: Option<&str>) -> Option<String> {
         .or_else(|| core_url.and_then(extract_url_host))
 }
 
-pub fn detect_picket_edge_ui_url_with(edge_json_path: &Path, default_data_dir: &Path) -> Option<String> {
+/// The edge's `edge.json`, and its data directory.
+fn open_edge_data(
+    edge_json_path: &Path,
+    default_data_dir: &Path,
+) -> Option<(EdgeLocalConfigSubset, rustix::fd::OwnedFd)> {
     let edge_json_text = read_regular_file_nofollow(edge_json_path, MAX_EDGE_JSON_BYTES)?;
     let local: EdgeLocalConfigSubset = serde_json::from_str(&edge_json_text).ok()?;
     let data_dir = local
@@ -896,6 +948,11 @@ pub fn detect_picket_edge_ui_url_with(edge_json_path: &Path, default_data_dir: &
         rustix::fs::Mode::empty(),
     )
     .ok()?;
+    Some((local, data_fd))
+}
+
+pub fn detect_picket_edge_ui_url_with(edge_json_path: &Path, default_data_dir: &Path) -> Option<String> {
+    let (local, data_fd) = open_edge_data(edge_json_path, default_data_dir)?;
     let state_text = read_regular_file_at_nofollow(&data_fd, "state.json", MAX_EDGE_STATE_BYTES)?;
     let state: EdgeStateSubset = serde_json::from_str(&state_text).ok()?;
     let hash = state.configs.first()?.hash.trim();
@@ -903,16 +960,7 @@ pub fn detect_picket_edge_ui_url_with(edge_json_path: &Path, default_data_dir: &
         return None;
     }
 
-    let config_fd = rustix::fs::openat(
-        &data_fd,
-        "config",
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::DIRECTORY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )
-    .ok()?;
+    let config_fd = open_at_nofollow(&data_fd, "config", rustix::fs::OFlags::DIRECTORY).ok()?;
     let cfg_text = read_regular_file_at_nofollow(&config_fd, &format!("{hash}.json"), MAX_EDGE_CONFIG_BYTES)?;
     let edge_cfg: EdgeConfigCoreUiSubset = serde_json::from_str(&cfg_text).ok()?;
     let core_ui = edge_cfg.core_ui?;
@@ -924,6 +972,62 @@ pub fn detect_picket_edge_ui_url_with(edge_json_path: &Path, default_data_dir: &
 
 pub fn detect_picket_edge_ui_url() -> Option<String> {
     detect_picket_edge_ui_url_with(
+        Path::new(DEFAULT_PICKET_EDGE_CONFIG_PATH),
+        Path::new(DEFAULT_PICKET_EDGE_DATA_DIR),
+    )
+}
+
+#[derive(Deserialize)]
+struct EdgeApSummary {
+    version: u32,
+    #[serde(flatten)]
+    access_points: AccessPoints,
+}
+
+/// `None` if the edge's file isn't one that this guard can rely on.
+fn parse_edge_ap_summary(text: &str) -> Option<AccessPoints> {
+    let EdgeApSummary {
+        version,
+        access_points: mut aps,
+    } = serde_json::from_str(text).ok()?;
+    if version != EDGE_AP_SUMMARY_VERSION || aps.ok.checked_add(aps.not_ok.len()) != Some(aps.targets) {
+        return None;
+    }
+    aps.max_age_secs = aps.max_age_secs.min(HEALTH_MAX_AGE_SECS);
+    aps.not_ok.sort_by_key(|ap| {
+        matches!(
+            ap.reason,
+            AccessPointReason::Waiting | AccessPointReason::UpdatePending
+        )
+    });
+    aps.not_ok.truncate(MAX_AP_LINES);
+    for ap in &mut aps.not_ok {
+        ap.name.retain(|c| !c.is_control());
+        ap.name.truncate(ap.name.floor_char_boundary(MAX_AP_NAME_BYTES));
+    }
+    Some(aps)
+}
+
+/// What the edge says of the access points that are meant to have a guard. `None` if there are none, or if the
+/// edge writes no such file, as an older one. A file that can't be used counts as one that ran out long ago.
+fn detect_access_points_with(edge_json_path: &Path, default_data_dir: &Path) -> Option<AccessPoints> {
+    let (_, data_fd) = open_edge_data(edge_json_path, default_data_dir)?;
+    let file = open_at_nofollow(&data_fd, "ap-guards", rustix::fs::OFlags::DIRECTORY)
+        .and_then(|dir| open_at_nofollow(&dir, "summary.json", rustix::fs::OFlags::NONBLOCK));
+    let aps = match file {
+        Err(rustix::io::Errno::NOENT) => return None,
+        Err(_) => None,
+        Ok(fd) => read_bounded_regular_file(fs::File::from(fd), MAX_EDGE_AP_SUMMARY_BYTES)
+            .and_then(|text| parse_edge_ap_summary(&text)),
+    };
+    match aps {
+        Some(aps) if aps.targets == 0 => None,
+        aps => Some(aps.unwrap_or_default()),
+    }
+}
+
+fn detect_access_points() -> Option<AccessPoints> {
+    detect_access_points_with(
         Path::new(DEFAULT_PICKET_EDGE_CONFIG_PATH),
         Path::new(DEFAULT_PICKET_EDGE_DATA_DIR),
     )
@@ -992,6 +1096,7 @@ pub fn write_status_files_with(
         probes: None,
         edge,
         picket_ui_url,
+        access_points: None,
     };
     write_status_files(input, public_status_path, false)
 }
@@ -1092,6 +1197,7 @@ pub fn write_startup_failure_status(
         probes: None,
         edge: Some(edge),
         picket_ui_url: None,
+        access_points: None,
     };
     if let Err(err) = write_status_files(input, public_path, true) {
         eprintln!("WARNING: failed writing failure status: {err:#}");
@@ -1144,6 +1250,7 @@ struct HealthStatusInput<'a> {
     probes: Option<LastProbes>,
     edge: Option<EdgeServiceStatus>,
     picket_ui_url: Option<String>,
+    access_points: Option<AccessPoints>,
 }
 
 fn build_health_status_report(input: HealthStatusInput<'_>) -> (HealthStatusReport, PublicHealthStatus) {
@@ -1159,6 +1266,7 @@ fn build_health_status_report(input: HealthStatusInput<'_>) -> (HealthStatusRepo
         probes,
         edge,
         picket_ui_url,
+        access_points,
     } = input;
     let prev = status_path.and_then(read_last_report);
 
@@ -1199,6 +1307,7 @@ fn build_health_status_report(input: HealthStatusInput<'_>) -> (HealthStatusRepo
         guard_version: Some(crate::version::release_version().to_owned()),
         edge: edge.clone(),
         picket_ui_url,
+        access_points,
         probes: probes.or(prev.map(|p| p.probes)).unwrap_or_default(),
         startup: false,
     };
@@ -1340,6 +1449,11 @@ fn persist_status_best_effort(
             .filter(|e| e.installed)
             .and_then(|_| detect_picket_edge_ui_url())
     });
+    // Only a gateway has an edge.
+    let access_points = edge
+        .as_ref()
+        .filter(|e| e.installed)
+        .and_then(|_| detect_access_points());
     let report_name = cfg
         .health_report
         .report_name
@@ -1357,6 +1471,7 @@ fn persist_status_best_effort(
         probes,
         edge,
         picket_ui_url,
+        access_points,
     });
 
     let mut persisted = true;
@@ -2466,6 +2581,210 @@ mod tests {
         }
     }
 
+    /// An edge's files with `summary` in them, as [`detect_access_points_with`] reads them.
+    struct EdgeFiles {
+        _tmp: tempfile::TempDir,
+        edge_json: PathBuf,
+        data: PathBuf,
+        summary: PathBuf,
+    }
+
+    impl EdgeFiles {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let edge_json = tmp.path().join("edge.json");
+            let data = tmp.path().join("var");
+            fs::write(&edge_json, r#"{"core_url":"https://192.0.2.10:7443"}"#).unwrap();
+            fs::create_dir_all(data.join("ap-guards")).unwrap();
+            Self {
+                edge_json,
+                summary: data.join("ap-guards/summary.json"),
+                data,
+                _tmp: tmp,
+            }
+        }
+
+        fn read(&self) -> Option<AccessPoints> {
+            detect_access_points_with(&self.edge_json, &self.data)
+        }
+
+        fn read_as(&self, summary: &str) -> Option<AccessPoints> {
+            fs::write(&self.summary, summary).unwrap();
+            self.read()
+        }
+    }
+
+    /// What the edge writes (`ap_guard/summary.rs` there).
+    fn edge_summary(targets: usize, not_ok: &[(&str, &str)]) -> serde_json::Value {
+        let list: Vec<_> = not_ok
+            .iter()
+            .map(|(name, reason)| serde_json::json!({ "name": name, "reason": reason }))
+            .collect();
+        serde_json::json!({
+            "version": 1,
+            "written_at_unix": 1_700_000_000,
+            "max_age_secs": 1800,
+            "targets": targets,
+            "ok": targets - list.len(),
+            "not_ok": list,
+        })
+    }
+
+    #[test]
+    fn reads_the_edges_summary() {
+        let edge = EdgeFiles::new();
+        let aps = edge.read_as(&edge_summary(2, &[]).to_string()).unwrap();
+        assert_eq!((aps.written_at_unix, aps.max_age_secs), (1_700_000_000, 1800));
+        assert_eq!((aps.targets, aps.ok, aps.not_ok.len()), (2, 2, 0));
+
+        let reasons = [
+            ("deployment_failed", AccessPointReason::DeploymentFailed),
+            ("self_test_failed", AccessPointReason::SelfTestFailed),
+            ("report_too_old", AccessPointReason::ReportTooOld),
+            ("report_invalid", AccessPointReason::ReportInvalid),
+            ("waiting", AccessPointReason::Waiting),
+            ("update_pending", AccessPointReason::UpdatePending),
+            ("a reason of a newer edge", AccessPointReason::Other),
+        ];
+        for (text, reason) in reasons {
+            let aps = edge
+                .read_as(&edge_summary(2, &[("Lobby", text)]).to_string())
+                .unwrap();
+            assert_eq!(aps.ok, 1);
+            assert_eq!(
+                aps.not_ok,
+                [AccessPointNotOk {
+                    name: "Lobby".into(),
+                    reason
+                }]
+            );
+        }
+
+        let mut lasting = edge_summary(2, &[]);
+        lasting["max_age_secs"] = 180_000.into();
+        assert_eq!(edge.read_as(&lasting.to_string()).unwrap().max_age_secs, 1800);
+
+        // No access point is meant to have a guard.
+        assert_eq!(edge.read_as(&edge_summary(0, &[]).to_string()), None);
+    }
+
+    #[test]
+    fn names_only_some_of_many_access_points_and_the_failed_ones_first() {
+        let edge = EdgeFiles::new();
+        let long = format!("\u{1}{}", "\u{e9}".repeat(20_000 / 2));
+        let mut list = vec![("new", "waiting"); 50];
+        list.push((&long, "self_test_failed"));
+        let aps = edge.read_as(&edge_summary(64, &list).to_string()).unwrap();
+        assert_eq!((aps.targets, aps.ok), (64, 13));
+        assert_eq!(aps.not_ok.len(), MAX_AP_LINES);
+        assert_eq!(aps.not_ok[0].name, "\u{e9}".repeat(32));
+        assert!(
+            aps.not_ok[1..]
+                .iter()
+                .all(|ap| ap.reason == AccessPointReason::Waiting)
+        );
+    }
+
+    #[test]
+    fn a_missing_summary_is_none_and_one_that_cannot_be_used_is_unknown() {
+        use std::os::unix::fs::symlink;
+        let edge = EdgeFiles::new();
+        let unknown = Some(AccessPoints::default());
+        assert_eq!(edge.read(), None, "an older edge writes none");
+
+        let good = edge_summary(2, &[]);
+        let with = |key: &str, value: serde_json::Value| {
+            let mut changed = good.clone();
+            changed[key] = value;
+            changed.to_string()
+        };
+        let mut incomplete = good.clone();
+        incomplete.as_object_mut().unwrap().remove("written_at_unix");
+        for bad in [
+            String::new(),
+            "{".into(),
+            "[]".into(),
+            incomplete.to_string(),
+            with("version", 2.into()),
+            with("written_at_unix", (-1).into()),
+            with("ok", 1.into()),
+            with("ok", 3.into()),
+            with("targets", 0.into()),
+            format!("{good}{}", " ".repeat(64 * 1024)),
+        ] {
+            assert_eq!(edge.read_as(&bad), unknown, "{:.60}", bad);
+        }
+
+        let elsewhere = edge.data.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("summary.json"), good.to_string()).unwrap();
+        fs::remove_file(&edge.summary).unwrap();
+        symlink(elsewhere.join("summary.json"), &edge.summary).unwrap();
+        assert_eq!(edge.read(), unknown, "a link to a file");
+        fs::remove_file(&edge.summary).unwrap();
+        fs::create_dir(&edge.summary).unwrap();
+        assert_eq!(edge.read(), unknown, "a directory");
+        fs::remove_dir_all(edge.data.join("ap-guards")).unwrap();
+        assert_eq!(edge.read(), None);
+        symlink(&elsewhere, edge.data.join("ap-guards")).unwrap();
+        assert_eq!(edge.read(), unknown, "a link to a directory");
+
+        fs::remove_file(&edge.edge_json).unwrap();
+        assert_eq!(edge.read(), None);
+    }
+
+    /// The edge passes this report on to Core, and raises the gateway guard's alert by it.
+    #[test]
+    fn access_points_change_nothing_else_in_the_report_and_are_not_in_the_public_one() {
+        let build = |access_points| {
+            let (report, public) = build_health_status_report(HealthStatusInput {
+                name: HEALTH_CHECK_NAME,
+                role: Role::Gateway,
+                status_path: None,
+                mode: Mode::Enforce,
+                repaired: false,
+                repaired_issues: &[],
+                failures: &[],
+                warnings: &[],
+                probes: None,
+                edge: Some(EdgeServiceStatus {
+                    installed: true,
+                    active: true,
+                    version: Some("1.0.5".into()),
+                }),
+                picket_ui_url: None,
+                access_points,
+            });
+            let plain = |value: serde_json::Value| {
+                let mut value = value;
+                value.as_object_mut().unwrap().remove("checked_at_unix");
+                value
+            };
+            (
+                plain(serde_json::to_value(report).unwrap()),
+                plain(serde_json::to_value(public).unwrap()),
+            )
+        };
+        let edge = EdgeFiles::new();
+        let failed = edge
+            .read_as(
+                &edge_summary(2, &[("Lobby", "deployment_failed"), ("Hall", "self_test_failed")]).to_string(),
+            )
+            .unwrap();
+
+        let (report, public) = build(None);
+        assert!(report.get("access_points").is_none());
+        for aps in [failed, AccessPoints::default()] {
+            let (mut with, public_with) = build(Some(aps.clone()));
+            let shown = with.as_object_mut().unwrap().remove("access_points").unwrap();
+            assert_eq!(shown, serde_json::to_value(aps).unwrap());
+            assert_eq!(with, report);
+            assert_eq!(public_with, public);
+        }
+        assert_eq!(report["status"], "ok");
+        assert_eq!(report["healthy"], true);
+    }
+
     #[test]
     fn a_failure_explains_the_missing_dns_right_after_its_cause() {
         let failures = ["cause".to_string(), "other".to_string()];
@@ -2635,6 +2954,7 @@ mod tests {
                 probes,
                 edge: None,
                 picket_ui_url: None,
+                access_points: None,
             };
             let (report, _) = build_health_status_report(input);
             atomic_write_json_0644(&path, &report).unwrap();
@@ -4278,6 +4598,7 @@ id 41 group 40/30 type resilient buckets 8 idle_timer 120 \n\
             probes: None,
             edge: None,
             picket_ui_url: None,
+            access_points: None,
         });
         assert_eq!(report.summary, "AP guard check passed (role=ap)");
         push_health_report(&hr_cfg, &report).unwrap();

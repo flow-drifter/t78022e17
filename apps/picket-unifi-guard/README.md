@@ -170,7 +170,7 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
      console pages:
      - Unauthenticated `/picket-guard/public.json` (`/run/picket-unifi-guard/public-status.json`)
        exposes only coarse state (`status`, `mode`, timestamps, and whether `picket-edge` is
-       installed/active) — never failure details, versions, or URLs.
+       installed/active) — never failure details, versions, URLs, or anything about access points.
      - Authenticated `/picket-guard/status.json` (emitted when `/usr/share/unifi-core/http/auth.conf`
        and `check.status_file` exist) serves the full health report behind UniFi OS auth for the
        top-right status popover, including an `Open Picket` link auto-discovered from `picket-edge`'s
@@ -180,6 +180,17 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
        `home.arpa`, `internal`, `lan`, `local`, `home` or `localdomain`. Otherwise it is the host of
        `core_url` in `edge.json`. So if Core has a name in a public domain of yours and `core_url` is an
        address, set `console_badge.picket_ui_url`.
+     - The popover's **Access points** section shows how many of the access points that are meant to have a
+       Guard are OK, and why each of the others isn't: its deployment or self-test failed, its last report is
+       too old or not usable, it still waits for a report, or its update is pending. `picket-edge` decides
+       that and writes it to `<data_dir>/ap-guards/summary.json`, at least every 10 minutes while it knows
+       the access points. Each `check` copies it into `access_points` of `status.json`, with at most 8 that
+       aren't OK; the popover counts the rest ("+5 more"). It shows **Unknown** if Edge isn't running, or if
+       the file is over 30 minutes old or can't be used. It gets that old when Core no longer tells Edge
+       which access points there are, as without access to the UniFi controller. There is no section
+       without the file (an older Edge) or without such access points. One that failed turns the header on
+       signed-in pages to "needs attention"; **Unknown**, a missing report or a pending update doesn't. None
+       of this changes the gateway Guard's own `status`, `failures` or `healthy`, or the exit code of `check`.
      - When `console_badge.hide_remote_access_notice` is `true` (default), a CSS rule hides the
        `unifi.ui.com` remote-access promotional box on `/login` while leaving ISP outage notices
        untouched.
