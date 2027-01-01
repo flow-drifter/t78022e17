@@ -229,8 +229,10 @@ pub async fn checks(c: &Core, feed: &str) -> i64 {
         .unwrap()
 }
 
-/// "Check now" on a provider (its `min_interval` forgotten); `Accepted` expected.
+/// "Check now" on a provider (its `min_interval` forgotten), once the feeds' runtime knows what was edited before;
+/// `Accepted` expected.
 pub async fn check_provider(c: &Core, provider: &str) -> Value {
+    config_seen(c).await;
     c.state.feeds.clear_last_check(provider);
     let r = ui(c, Method::POST, &format!("/feed-providers/{provider}/check"))
         .json(&json!({}))
