@@ -105,78 +105,80 @@ fn ls_refs(repo: &Repo) -> Reply {
     reply
 }
 
+/// The API, which is asked for the repository by its number, or by its owner and name.
+fn api(r: &Repo, s: &Seen) -> Reply {
+    let by_number = s.path.starts_with("/repositories/");
+    let rest = past(&s.path, if by_number { 2 } else { 3 });
+    if rest.is_empty() {
+        return account(past(&s.path, 1).split('/').next().unwrap());
+    }
+    if rest == "commits" {
+        return Reply::ok(serde_json::to_string(&r.commits).unwrap())
+            .header("content-type", "application/json");
+    }
+    if let Some(sha) = rest.strip_prefix("git/trees/") {
+        if r.truncated && r.walkable {
+            let reply = walk_tree(r, sha, s.query.as_deref().unwrap_or("").contains("recursive=1"));
+            return match r.slow_trees {
+                Some(delay) => Reply {
+                    status: reply.status,
+                    headers: reply.headers.clone(),
+                    body: picket_provider_sdk::testkit::ReplyBody::Slow {
+                        chunk: match reply.body {
+                            picket_provider_sdk::testkit::ReplyBody::Bytes(b) => b,
+                            _ => bytes::Bytes::new(),
+                        },
+                        count: 1,
+                        delay,
+                    },
+                },
+                None => reply,
+            };
+        }
+        let Some(files) = r.trees.get(sha) else {
+            return if r.truncated {
+                // A subdirectory of a truncated tree: an empty directory with one more level,
+                // so the walk never finishes within its budget.
+                let sub: Vec<serde_json::Value> = (0..60)
+                            .map(|i| json!({"path": format!("d{i}"), "type": "tree", "mode": "040000", "sha": format!("{:040x}", 0xdead0000u64 + i)}))
+                            .collect();
+                Reply::ok(json!({"sha": sha, "tree": sub, "truncated": false}).to_string())
+                    .header("content-type", "application/json")
+            } else {
+                Reply::status(404)
+            };
+        };
+        if r.truncated {
+            let root: Vec<serde_json::Value> = (0..60)
+                        .map(|i| json!({"path": format!("d{i}"), "type": "tree", "mode": "040000", "sha": format!("{:040x}", 0xbeef0000u64 + i)}))
+                        .collect();
+            return Reply::ok(json!({"sha": sha, "tree": root, "truncated": true}).to_string())
+                .header("content-type", "application/json");
+        }
+        let tree: Vec<serde_json::Value> = files
+            .iter()
+            .map(|(p, b)| json!({"path": p, "type": "blob", "mode": "100644", "sha": blob_sha(b)}))
+            .collect();
+        return Reply::ok(json!({"sha": sha, "tree": tree, "truncated": false}).to_string())
+            .header("content-type", "application/json");
+    }
+    let path = rest.trim_start_matches("contents/").to_string();
+    let q = s.query.clone().unwrap_or_default();
+    let commit = q.trim_start_matches("ref=").to_string();
+    match r.trees.get(&commit).and_then(|t| t.get(&path)) {
+        Some(b) => Reply::ok(json!({"type": "file", "sha": blob_sha(b), "content": ""}).to_string())
+            .header("content-type", "application/json"),
+        None => Reply::status(404),
+    }
+}
+
 pub fn handle(r: &Repo, s: &Seen) -> Reply {
     if r.down {
         return Reply::status(503);
     }
     match s.host.as_str() {
         "github.com" => ls_refs(r),
-        "api.github.com" => {
-            // By its number, or by its owner and name.
-            let by_number = s.path.starts_with("/repositories/");
-            let rest = past(&s.path, if by_number { 2 } else { 3 });
-            if rest.is_empty() {
-                return account(past(&s.path, 1).split('/').next().unwrap());
-            }
-            if rest == "commits" {
-                return Reply::ok(serde_json::to_string(&r.commits).unwrap())
-                    .header("content-type", "application/json");
-            }
-            if let Some(sha) = rest.strip_prefix("git/trees/") {
-                if r.truncated && r.walkable {
-                    let reply = walk_tree(r, sha, s.query.as_deref().unwrap_or("").contains("recursive=1"));
-                    return match r.slow_trees {
-                        Some(delay) => Reply {
-                            status: reply.status,
-                            headers: reply.headers.clone(),
-                            body: picket_provider_sdk::testkit::ReplyBody::Slow {
-                                chunk: match reply.body {
-                                    picket_provider_sdk::testkit::ReplyBody::Bytes(b) => b,
-                                    _ => bytes::Bytes::new(),
-                                },
-                                count: 1,
-                                delay,
-                            },
-                        },
-                        None => reply,
-                    };
-                }
-                let Some(files) = r.trees.get(sha) else {
-                    return if r.truncated {
-                        // A subdirectory of a truncated tree: an empty directory with one more level,
-                        // so the walk never finishes within its budget.
-                        let sub: Vec<serde_json::Value> = (0..60)
-                            .map(|i| json!({"path": format!("d{i}"), "type": "tree", "mode": "040000", "sha": format!("{:040x}", 0xdead0000u64 + i)}))
-                            .collect();
-                        Reply::ok(json!({"sha": sha, "tree": sub, "truncated": false}).to_string())
-                            .header("content-type", "application/json")
-                    } else {
-                        Reply::status(404)
-                    };
-                };
-                if r.truncated {
-                    let root: Vec<serde_json::Value> = (0..60)
-                        .map(|i| json!({"path": format!("d{i}"), "type": "tree", "mode": "040000", "sha": format!("{:040x}", 0xbeef0000u64 + i)}))
-                        .collect();
-                    return Reply::ok(json!({"sha": sha, "tree": root, "truncated": true}).to_string())
-                        .header("content-type", "application/json");
-                }
-                let tree: Vec<serde_json::Value> = files
-                    .iter()
-                    .map(|(p, b)| json!({"path": p, "type": "blob", "mode": "100644", "sha": blob_sha(b)}))
-                    .collect();
-                return Reply::ok(json!({"sha": sha, "tree": tree, "truncated": false}).to_string())
-                    .header("content-type", "application/json");
-            }
-            let path = rest.trim_start_matches("contents/").to_string();
-            let q = s.query.clone().unwrap_or_default();
-            let commit = q.trim_start_matches("ref=").to_string();
-            match r.trees.get(&commit).and_then(|t| t.get(&path)) {
-                Some(b) => Reply::ok(json!({"type": "file", "sha": blob_sha(b), "content": ""}).to_string())
-                    .header("content-type", "application/json"),
-                None => Reply::status(404),
-            }
-        }
+        "api.github.com" => api(r, s),
         "raw.githubusercontent.com" => {
             let rest = past(&s.path, 2);
             let (commit, path) = rest.split_once('/').unwrap_or_default();
