@@ -73,12 +73,20 @@ function status(parser: ParserStatus | null): FeedStatus {
   };
 }
 
-function open(first: ParserStatus, path = "/feeds/allowed") {
+/** A held update that an administrator discarded, and one that a new reading replaced. */
+const HISTORY: RunRow[] = [
+  { ...HELD, id: 73, status: "rejected", gate: "discarded", gate_kind: "outcome", error: null, parse: null },
+  { ...HELD, id: 72, status: "rejected", gate: "change_ratio", error: null, parse: null, resolution: { at: "2026-12-19T11:30:00Z", by: "replay", how: "superseded", run: 73 } },
+];
+
+function open(first: ParserStatus | null, path = "/feeds/allowed") {
   let parser: ParserStatus | null = first;
   const api = mockApi([
     { method: "GET", path: "/feeds", body: { items: [FEED], next_cursor: null } },
     { method: "GET", path: "/feed-status", pure: true, body: () => ({ items: [status(parser)], next_cursor: null }) },
     { method: "GET", path: "/feeds/allowed/status", pure: true, body: () => status(parser) },
+    { method: "GET", path: "/feeds/allowed/runs", pure: true, body: { items: HISTORY, next_cursor: null } },
+    { method: "GET", path: "/feeds/allowed/runs/72", pure: true, body: { run: HISTORY[1], policy_drops: [] } },
     { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
     { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
     {
@@ -146,6 +154,14 @@ describe("a feed a Picket update reads differently", () => {
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Try again" }));
     await waitFor(() => expect(sent(api)).toEqual({}));
+  });
+
+  it("says in the history what ended an update", async () => {
+    open(null, "/feeds/allowed/history");
+    expect(await screen.findByText(/· Outcome: Discarded/)).toBeInTheDocument();
+    expect(screen.getByText(/· Gate: Change limit/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Details for run #72" }));
+    expect(await screen.findByText(/Superseded by run #73 via a new reading of the file/)).toBeInTheDocument();
   });
 
   it("says why an import is refused while an edit waits, and what to do", async () => {

@@ -198,6 +198,7 @@ export const UPDATE_GATE: Terms = {
   source_unreadable: { label: "File damaged", help: "Picket's copy of the feed's current file cannot be read, so a Picket update could not read it again. The entries stay as they were read before, until the feed's next download." },
   replay_failed: { label: "Reading failed", help: "Reading the feed's current file again, after a Picket update or an edit of the feed's settings, stopped with an error. The entries stay as they were read before." },
   superseded: { label: "Replaced by a newer download", help: "A newer download arrived while this one waited, and was judged in its place." },
+  discarded: { label: "Discarded", help: "An administrator discarded the held update. The version in use stays." },
   import_stale: { label: "Import out of date", help: "The feed's format changed after the import was accepted, so the import was not applied. Import the file again." },
   import_dropped: { label: "Import given up", help: "The import could not be applied after several attempts. Import the file again." },
 };
