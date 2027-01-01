@@ -51,7 +51,15 @@ export function useCoverage(opts: { enabled?: boolean } = {}) {
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/coverage", { signal })),
     enabled: opts.enabled ?? true,
     staleTime: 60_000,
+    // A Core that has just started has nothing yet. Ask again until it has.
+    refetchInterval: ({ state }) => (state.data && !state.data.metrics.retained_from ? 60_000 : false),
   });
+}
+
+/** When the oldest metric that Core holds is from, in ms. */
+export function useFirstReading(): number | undefined {
+  const from = useCoverage().data?.metrics.retained_from;
+  return from ? Date.parse(from) : undefined;
 }
 
 /** Background queue status and windowed drop counts (`GET /api/ui/v1/queues`) over `[from, to)`. */

@@ -3,7 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Puzzle, Upload } from "lucide-react";
 import { saysMore, whyWaiting } from "@/lib/plugins";
 import { ApiError } from "@/api/errors";
-import { useMetricsRange } from "@/api/queries/metrics";
+import { useFirstReading, useMetricsRange } from "@/api/queries/metrics";
 import {
   beginPluginUpload,
   dropPluginUpload,
@@ -184,6 +184,7 @@ function LivePluginPerformance({
   range,
   onRangeChange,
 }: Readonly<{ module: string; range: TimeSpan; onRangeChange: (next: TimeSpan) => void }>) {
+  const firstReading = useFirstReading();
   const query = useMetricsRange(PLUGIN_PERFORMANCE_SERIES, metricsRangeParams(range), "all", { keepPrevious: Boolean(range.hours) });
   const { data: chart, error } = useLastRead(query, range, module);
   if (error) {
@@ -211,7 +212,7 @@ function LivePluginPerformance({
   return (
     <>
       <PartialResultsNote range={chart.range} />
-      <PluginPerformanceView perf={buildPluginPerformance(chart, module, intervals)} range={range} />
+      <PluginPerformanceView perf={buildPluginPerformance(chart, module, intervals)} range={range} firstReading={firstReading} />
     </>
   );
 }
