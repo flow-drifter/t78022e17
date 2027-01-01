@@ -381,6 +381,9 @@ function pendingNatLabel(nat: readonly NatRuleView[]): string {
   return nat.some((n) => n.state === "accepted") ? "Accepted (unverified)" : "Pending";
 }
 
+/** What a gateway says of every guest network with a sign-in portal. It adds to this, or says something else, only when something is wrong. */
+const AFTER_SIGN_IN_REASON = "UniFi's own resolver answers guests who haven't signed in at the hotspot portal";
+
 function summarizeRedirectVerification(
   policyRow: PolicyRow,
   stale: boolean,
@@ -410,6 +413,13 @@ function summarizeRedirectVerification(
   }
   if (helper.destProblem) {
     return makeProtectionSummary("Firewall unverified" + staleSuffix, "amber", base);
+  }
+  // A redirect that is proven has a reason where some clients can still get past it.
+  const incomplete = policyRow.status.families?.find(
+    (f) => (f.dns === "redirect" || f.dns === "redirect_after_sign_in") && f.dns_reason && f.dns_reason !== AFTER_SIGN_IN_REASON,
+  )?.dns_reason;
+  if (incomplete) {
+    return makeProtectionSummary("Partly verified" + staleSuffix, "amber", { ...base, helperIssue: incomplete });
   }
   const afterSignIn = policyRow.status.families?.some((f) => f.dns === "redirect_after_sign_in");
   return makeProtectionSummary((afterSignIn ? "Verified after sign-in" : "Verified") + staleSuffix, stale ? "amber" : "green", {

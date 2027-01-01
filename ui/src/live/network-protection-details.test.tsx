@@ -114,7 +114,7 @@ describe("a network's page", () => {
     ["IPv4 that isn't redirected", families({ dns: "missing", dns_reason: "DNAT jump missing" }), "Helper failed", /Missing rule · DNAT jump missing/],
     ["IPv6 that isn't rejected", families({}, { dns: "off" }), "IPv6 unverified", /instead of rejected at the gateway/],
     ["a family without proof", { status: { ...status, families: [v4] } }, "IPv6 unverified", /did not report IPv6/],
-    ["a proven redirect that some clients miss", families({ dns_reason: "some clients may not reach Picket" }), "Verified", /some clients may not reach Picket/],
+    ["a proven redirect that some clients miss", families({ dns_reason: "some clients may not reach Picket" }), "Partly verified", /some clients may not reach Picket/],
     ["guests UniFi answers", families({ dns: "redirect_after_sign_in" }), "Verified after sign-in", "Redirected to Picket after sign-in"],
     ["Enforce without a block", { policy: enforce, ...families({ destination: "no_block", destination_reason: "no block found" }, { destination: "active" }) }, "Firewall unverified", "no block found"],
     ["Enforce that isn't in force", { policy: enforce, ...families({ destination: "off" }, { destination: "active" }) }, "Verified", "Verified interface"],
@@ -204,5 +204,12 @@ describe("the Networks list", () => {
     open("/networks", { edges: unavailable });
     const row = (await screen.findByText(/^Home/)).closest("tr")!;
     expect(await within(row).findByText("Verified (stale)")).toBeInTheDocument();
+  });
+
+  it("lists a network under Needs attention while its redirect misses some clients", async () => {
+    const partly = { ...healthy, ...families({ dns_reason: "some clients may not reach Picket" }) };
+    open("/networks?state=attention", { policies: [partly] });
+    const row = (await screen.findByText(/^Home/)).closest("tr")!;
+    expect(await within(row).findByText("Partly verified")).toBeInTheDocument();
   });
 });
