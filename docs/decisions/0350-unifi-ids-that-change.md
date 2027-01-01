@@ -31,7 +31,8 @@ Network 10 comes back.
 - **Redirects** have no old id. The edge takes a recorded rule for the one under another id only if exactly one rule
   has an id of the other form, old or new, Picket's prefix, and the same network, family and target. If a copy
   exists, neither is touched, and the edge reports a conflict. A pass between the update and the first complete read
-  changes nothing. The firewall policies are found by the marker in their description.
+  changes nothing. The firewall policies are found by the marker in their description, a minute
+  after the old ids are gone: a list may lack one by mistake.
 
 **The guard takes over the new ids.** `picket-unifi-guard` knows its firewall groups, WAN SLA and NAT rules by
 their ids alone, and UniFi names the old ones of none of them. It would have made all of them again, and its group

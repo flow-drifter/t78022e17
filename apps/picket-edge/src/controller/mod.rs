@@ -467,6 +467,8 @@ pub struct Worker {
     /// NAT rules and policies that kept a field through Picket's write.
     nat_stuck: nat::Stuck,
     dns_fw_stuck: dns_firewall::Stuck,
+    /// Policies missing from UniFi's lists ([`dns_firewall::Absent::since`]).
+    dns_fw_absent: BTreeMap<String, i64>,
     /// Write results not yet in `state.json` (a save failed): saved before any other write.
     unsaved: BTreeMap<String, WriteResult>,
     /// Started markers of writes that didn't run, left in `state.json` by a failed save: removed
@@ -552,6 +554,7 @@ impl Worker {
             nat_stuck: BTreeMap::new(),
             ids: Arc::default(),
             dns_fw_stuck: dns_firewall::Stuck::default(),
+            dns_fw_absent: BTreeMap::new(),
             unsaved: BTreeMap::new(),
             unstarted: BTreeSet::new(),
             interrupted_recovered: false,
@@ -1138,6 +1141,10 @@ impl Worker {
             .load_ledger(&cfg, Some(&site.name), ResourceKind::FirewallPolicy)
             .await;
         let gate = DnsFirewallGate(Arc::clone(&self.edge), cfg.clone(), &req.nat);
+        let absent = dns_firewall::Absent {
+            boot: crate::assignment::Now::read().boot,
+            since: self.dns_fw_absent.clone(),
+        };
         let out = match &existing {
             Some(existing) => {
                 dns_firewall::reconcile(
@@ -1146,6 +1153,7 @@ impl Worker {
                     existing,
                     &redirects,
                     &self.dns_fw_stuck,
+                    &absent,
                     &gate,
                 )
                 .await
@@ -1176,6 +1184,14 @@ impl Worker {
             .set_unifi_dot_managed(out.read_ok && out.external_dot_armed);
         if out.read_ok {
             self.dns_fw_stuck = out.stuck;
+            // The list came after other requests, which can take long: what it lacks is missing from now on.
+            let boot = crate::assignment::Now::read().boot;
+            let since = |id: &String| self.dns_fw_absent.get(id).copied().unwrap_or(boot);
+            self.dns_fw_absent = out
+                .absent
+                .into_keys()
+                .map(|id| (id.clone(), since(&id)))
+                .collect();
             if !self.edge.state.is_trial() {
                 self.sync_ledger(
                     &cfg,
