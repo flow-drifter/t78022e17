@@ -100,7 +100,7 @@ function NewPlugin({ maxSize, go }: Readonly<{ maxSize: number | undefined; go: 
   if (maxSize === undefined) return null;
   return (
     <>
-      <a className="action primary" {...link}>
+      <a className="action secondary" {...link}>
         <Upload size={15} />
         Upload plugin
       </a>

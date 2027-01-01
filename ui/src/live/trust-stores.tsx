@@ -186,7 +186,7 @@ export function LiveTrustStoresPage({
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
           />
-          <a className="action primary" {...go.link("stores", CREATE_ID)}>
+          <a className="action secondary" {...go.link("stores", CREATE_ID)}>
             <Plus size={15} />
             New trust store
           </a>

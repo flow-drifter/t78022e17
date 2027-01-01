@@ -1411,7 +1411,7 @@ export function LiveUpstreamsPage({
               value={search}
               onChange={(e) => onSearchChange(e.target.value)}
             />
-            <a className="action primary" {...create.link}>
+            <a className="action secondary" {...create.link}>
               <Plus size={14} /> New upstream
             </a>
           </>
@@ -2945,7 +2945,7 @@ export function LiveUpstreamGroupsPage({
               value={search}
               onChange={(e) => onSearchChange(e.target.value)}
             />
-            <a className="action primary" {...create.link}>
+            <a className="action secondary" {...create.link}>
               <Plus size={14} /> New upstream group
             </a>
           </>

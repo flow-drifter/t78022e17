@@ -436,7 +436,7 @@ export function LiveProfilesPage({
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
           />
-          <a className="action primary" {...go.link("profiles", CREATE_ID)}>
+          <a className="action secondary" {...go.link("profiles", CREATE_ID)}>
             <Plus size={15} /> New profile
           </a>
         </>
