@@ -85,7 +85,7 @@ export function proxyProblem(core: Core, id: string, sender: string): string | n
 function probe(core: Core, proxy: ProxyDef, sender: string, name: string): Schemas["ProxySenderProbe"] {
   const common = { sender, name };
   if (!allows(proxy, sender)) return { ...common, state: "disabled", reason: DISABLED };
-  if (sender !== "core" && !core.gatewayOnline(sender)) return { ...common, state: "offline", reason: "Edge is offline." };
+  if (sender !== "core" && !core.gatewayOnline(sender)) return { ...common, state: "offline", reason: "Gateway is offline." };
   const ipv6 = proxy.address.startsWith("[");
   if (ipv6 && sender !== EDGE_HOME) return { ...common, state: "skipped", reason: "No IPv6 route to the configured proxy." };
   return answers(proxy.id) ? { ...common, state: "reachable", reason: null } : { ...common, state: "unreachable", reason: "The connection was refused." };

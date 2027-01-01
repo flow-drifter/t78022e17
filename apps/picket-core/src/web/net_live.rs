@@ -591,7 +591,7 @@ async fn proxy_test(
                         sender: edge_id,
                         name: edge_name,
                         state: ProxyProbeState::Offline,
-                        reason: Some("Edge is offline.".into()),
+                        reason: Some("Gateway is offline.".into()),
                     };
                 }
                 let (state, reason) = state_ref.edges.hub.probe_proxy(&edge_id, &proxy_id, ep).await;
