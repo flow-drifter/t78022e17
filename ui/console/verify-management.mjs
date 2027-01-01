@@ -1709,8 +1709,8 @@ try {
   assert.match(await panel.innerText(), /https:\/\//);
   await fill("Console URL", "https://office.example");
   const verifyWith = "Trust store";
-  assert.equal(await panel.getByRole("button", { name: "Fingerprint", pressed: true }).count(), 1);
-  await btn("Trust store");
+  assert.equal(await panel.getByRole("button", { name: "PEM", pressed: true }).count(), 1);
+  await btn("CA");
   await choose(verifyWith, "+ Create trust store");
   await page.getByRole("dialog").getByRole("button", { name: "Cancel", exact: true }).click();
   assert.equal(await field("Console URL").inputValue(), "https://office.example");
@@ -1722,7 +1722,7 @@ try {
   await edit();
   if (!(await field(verifyWith).isVisible())) await panel.locator("summary").filter({ hasText: "General" }).click();
   assert.equal(await field(verifyWith).innerText(), "Lab CA");
-  await btn("Fingerprint");
+  await btn("PEM");
   const fingerprint = new X509Certificate(pem).fingerprint256.replaceAll(":", "").toLowerCase();
   await fill("Console certificate fingerprint", pem + "\n" + pem);
   await btn("Apply Changes");
