@@ -150,7 +150,11 @@ In each zone that holds a redirected network the edge therefore keeps one more p
 
 The same goes for the zone's block policies: they stay while UniFi leaves the zone out of its list. For such
 a zone the edge makes no new policy, and if `DNS-GW` or `DNS-Ext` is missing it doesn't count DNS as protected. When a zone
-is deleted, UniFi deletes its policies and the edge forgets them.
+is deleted, UniFi deletes its policies and the edge forgets them a minute later.
+
+A list can also lack policies that are there. The edge keeps a minute what it recorded of them, also that an
+administrator took one over, and makes none again before. Until then the zone doesn't count as protected, and a
+redirect keeps its port. A policy that an administrator deleted is back after that.
 
 When the edge can't put the policy in place, finds no zone for a network, or finds a policy above
 its own that blocks the port, it raises `unifi_nat:dns_firewall_redirect_blocked`. The alert names

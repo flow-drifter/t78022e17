@@ -5997,7 +5997,21 @@ mod nat_rules {
         redirects: &Redirects,
         gate: &dyn dns_firewall::Gate,
     ) -> dns_firewall::Outcome {
-        dns_firewall::reconcile(c, site, tracked, redirects, &Default::default(), gate).await
+        let (stuck, absent) = Default::default();
+        dns_firewall::reconcile(c, site, tracked, redirects, &stuck, &absent, gate).await
+    }
+
+    /// A pass `boot` seconds after the machine started, after one that found `since`.
+    async fn reconcile_at(
+        c: &ControllerClient,
+        tracked: &[TrackedResource],
+        redirects: &Redirects,
+        boot: i64,
+        since: BTreeMap<String, i64>,
+    ) -> dns_firewall::Outcome {
+        let absent = dns_firewall::Absent { boot, since };
+        let stuck = Default::default();
+        dns_firewall::reconcile(c, "default", tracked, redirects, &stuck, &absent, &AlwaysGate).await
     }
 
     /// `s1n2` ("Kids"), redirected to `target`.
@@ -6653,6 +6667,232 @@ mod nat_rules {
         }
     }
 
+    /// Lists that lack all policies or some of them, with a restart of the edge between them, for less than a
+    /// minute: nothing is written, none counts as in place, and all are as before once UniFi lists them again,
+    /// one that an administrator took over too.
+    #[tokio::test]
+    async fn policies_missing_from_the_list_arent_made_twice() {
+        for all in [true, false] {
+            let f = with_zone_firewall().await;
+            let c = client(&f.config());
+            let kids = kids_redirected("192.168.20.1:5335", &[]);
+            let out = reconcile(&c, "default", &[], &kids, &AlwaysGate).await;
+            edit_policy(&f, "PicketEdge:DNS-Ext:Internal", |p| {
+                p["name"] = "Ours now".into()
+            });
+            let before = reconcile(&c, "default", &out.tracked, &kids, &AlwaysGate).await;
+            let policies = firewall_policies(&f);
+            let writes = f.writes_seen().len();
+            f.with(|s| {
+                s.sites[0]
+                    .firewall_policies
+                    .retain(|p| !all && p["source"]["zoneId"] != "zone-internal")
+            });
+            let (mut tracked, mut since) = (before.tracked.clone(), BTreeMap::new());
+            for (boot, restarted) in [(100, false), (159, false), (200, true), (259, false)] {
+                if restarted {
+                    since.clear();
+                }
+                let out = reconcile_at(&c, &tracked, &kids, boot, since).await;
+                assert_eq!(out.error, None, "{all}, {boot}");
+                assert_eq!(f.writes_seen().len(), writes, "{all}, {boot}");
+                assert!(!out.external_dot_armed && !out.gateway_dns_armed && out.retry);
+                let blocked = out.redirects_blocked.unwrap();
+                assert_eq!(blocked[0].networks, ["Kids"], "{blocked:?}");
+                assert_eq!(out.tracked, before.tracked, "{all}, {boot}");
+                (tracked, since) = (out.tracked, out.absent);
+            }
+
+            f.with(|s| s.sites[0].firewall_policies.clone_from(&policies));
+            let out = reconcile_at(&c, &tracked, &kids, 300, since).await;
+            assert_eq!(firewall_policies(&f), policies, "{all}");
+            assert_eq!(f.writes_seen().len(), writes, "{all}");
+            assert!(
+                out.gateway_dns_armed && !out.retry && out.absent.is_empty(),
+                "{all}"
+            );
+            assert_eq!(out.redirects_blocked, Some(vec![]));
+            assert_eq!(out.tracked, before.tracked);
+        }
+    }
+
+    /// UniFi lists the policies under other ids, as an update can: after a minute they are found by their marks,
+    /// and nothing is written.
+    #[tokio::test]
+    async fn policies_under_new_ids_are_found_by_their_marks() {
+        let f = with_zone_firewall().await;
+        let c = client(&f.config());
+        let kids = kids_redirected("192.168.20.1:5335", &[]);
+        let old = reconcile(&c, "default", &[], &kids, &AlwaysGate).await;
+        let writes = f.writes_seen().len();
+        f.with(|s| {
+            let s = &mut s.sites[0];
+            for p in &mut s.firewall_policies {
+                p["id"] = format!("{}-new", p["id"].as_str().unwrap()).into();
+            }
+            let order = s.firewall_policy_ordering.values_mut();
+            for id in order.flat_map(|(before, after)| before.iter_mut().chain(after)) {
+                id.push_str("-new");
+            }
+        });
+        let out = reconcile_at(&c, &old.tracked, &kids, 100, BTreeMap::new()).await;
+        assert!(!out.gateway_dns_armed && out.retry);
+        let out = reconcile_at(&c, &out.tracked, &kids, 100 + nat::UNLISTED_S, out.absent).await;
+        assert_eq!(f.writes_seen().len(), writes, "{:?}", f.writes_seen());
+        assert!(out.external_dot_armed && out.gateway_dns_armed && !out.retry);
+        assert_eq!(out.redirects_blocked, Some(vec![]));
+        assert!(out.tracked.iter().all(|t| t.unifi_id.ends_with("-new")));
+        let networks = |o: &dns_firewall::Outcome| {
+            o.tracked
+                .iter()
+                .find(|t| !t.networks.is_empty())
+                .unwrap()
+                .networks
+                .clone()
+        };
+        assert_eq!(networks(&out), networks(&old));
+    }
+
+    /// An administrator's copy of a policy still has Picket's marks. A list that lacks only the original, at the
+    /// start of a pass or within it, doesn't make the copy Picket's: it stays as it is.
+    #[tokio::test]
+    async fn a_copy_isnt_taken_for_a_policy_that_one_list_lacks() {
+        let name = "PicketEdge:DNS-Ext:Internal";
+        for within in [false, true] {
+            let f = with_zone_firewall().await;
+            let c = client(&f.config());
+            let none = Redirects::default();
+            let out = reconcile(&c, "default", &[], &none, &AlwaysGate).await;
+            let id = out
+                .tracked
+                .iter()
+                .find(|t| t.name.as_deref() == Some(name))
+                .unwrap()
+                .unifi_id
+                .clone();
+            f.with(|s| {
+                let policies = &mut s.sites[0].firewall_policies;
+                let mut copy = policies.iter().find(|p| p["id"] == id.as_str()).unwrap().clone();
+                copy["id"] = "fp-copy".into();
+                copy["enabled"] = false.into();
+                policies.push(copy);
+            });
+            let policies = firewall_policies(&f);
+            let missing = || f.with(|s| s.sites[0].firewall_policies.retain(|p| p["id"] != id.as_str()));
+            let out = if within {
+                edit_policy(&f, "PicketEdge:DNS-GW:Dmz", |p| p["enabled"] = false.into());
+                edit_policy(&f, "PicketEdge:DNS-GW:Hotspot", |p| p["enabled"] = false.into());
+                let gate = BeforeWrite(missing);
+                reconcile(&c, "default", &out.tracked, &none, &gate).await
+            } else {
+                missing();
+                reconcile(&c, "default", &out.tracked, &none, &AlwaysGate).await
+            };
+            assert!(out.retry && !out.external_dot_armed, "{within}");
+            let copy = |all: &[Value]| all.iter().find(|p| p["id"] == "fp-copy").unwrap().clone();
+            assert_eq!(copy(&firewall_policies(&f)), copy(&policies), "{within}");
+            f.with(|s| s.sites[0].firewall_policies.clone_from(&policies));
+            let out = reconcile(&c, "default", &out.tracked, &none, &AlwaysGate).await;
+            assert_eq!(firewall_policies(&f), policies, "{within}");
+            assert!(out.external_dot_armed && out.gateway_dns_armed, "{within}");
+        }
+    }
+
+    /// The first list of each pass lacks a policy, and the last one has it: it isn't missing, however long that
+    /// goes on.
+    #[tokio::test]
+    async fn a_policy_that_a_later_list_has_is_not_missing() {
+        let name = "PicketEdge:DNS-Ext:Internal";
+        let f = with_zone_firewall().await;
+        let c = client(&f.config());
+        let none = Redirects::default();
+        let mut out = reconcile(&c, "default", &[], &none, &AlwaysGate).await;
+        let policies = firewall_policies(&f);
+        for boot in [100, 200, 300] {
+            f.with(|s| s.sites[0].firewall_policies.retain(|p| p["name"] != name));
+            edit_policy(&f, "PicketEdge:DNS-GW:Dmz", |p| p["enabled"] = false.into());
+            let gate = BeforeWrite(|| f.with(|s| s.sites[0].firewall_policies.clone_from(&policies)));
+            let absent = dns_firewall::Absent {
+                boot,
+                since: out.absent,
+            };
+            let stuck = Default::default();
+            out = dns_firewall::reconcile(&c, "default", &out.tracked, &none, &stuck, &absent, &gate).await;
+            assert!(out.absent.is_empty() && out.retry, "{boot}");
+            assert_eq!(firewall_policies(&f).len(), policies.len(), "{boot}");
+        }
+    }
+
+    /// An administrator deletes a policy, and one they had taken over: after a minute both are made again, and
+    /// nothing else is written.
+    #[tokio::test]
+    async fn a_deleted_policy_is_made_again_after_a_minute() {
+        let f = with_zone_firewall().await;
+        let c = client(&f.config());
+        let none = Redirects::default();
+        let out = reconcile(&c, "default", &[], &none, &AlwaysGate).await;
+        edit_policy(&f, "PicketEdge:DNS-Ext:Internal", |p| {
+            p["name"] = "Ours now".into()
+        });
+        let out = reconcile(&c, "default", &out.tracked, &none, &AlwaysGate).await;
+        let writes = f.writes_seen().len();
+        f.with(|s| {
+            let gone = ["Ours now", "PicketEdge:DNS-GW:Dmz"];
+            let policies = &mut s.sites[0].firewall_policies;
+            policies.retain(|p| !gone.contains(&p["name"].as_str().unwrap()));
+        });
+        let out = reconcile_at(&c, &out.tracked, &none, 100, out.absent).await;
+        assert!(out.retry && !out.external_dot_armed && !out.gateway_dns_armed);
+        assert_eq!((f.writes_seen().len(), out.tracked.len()), (writes, 12));
+        let out = reconcile_at(&c, &out.tracked, &none, 100 + nat::UNLISTED_S, out.absent).await;
+        assert!(!out.retry && out.external_dot_armed && out.gateway_dns_armed);
+        assert_eq!((f.writes_seen().len(), out.tracked.len()), (writes + 2, 12));
+        assert!(out.absent.is_empty());
+        let mut names: Vec<_> = firewall_policies(&f).iter().map(|p| p["name"].clone()).collect();
+        names.sort_by_key(ToString::to_string);
+        names.dedup();
+        assert_eq!(names.len(), 12);
+        assert!(names.iter().all(|n| n != "Ours now"));
+    }
+
+    /// While UniFi doesn't list the policy for redirected DNS, the redirect ends, or its port changes: the
+    /// policy is deleted or follows once it is listed again, and until then the redirect keeps its port. The
+    /// second list of a pass may be the one that lacks it.
+    #[tokio::test]
+    async fn an_unlisted_policy_follows_the_redirect_once_it_is_back() {
+        let name = "PicketEdge:DNS-Allow4:Internal";
+        let missing = |f: &Fixture| f.with(|s| s.sites[0].firewall_policies.retain(|p| p["name"] != name));
+        for (wanted, second_list) in [(None, false), (None, true), (Some(5400), false)] {
+            let f = with_zone_firewall().await;
+            let c = client(&f.config());
+            let kids = kids_redirected("192.168.20.1:5335", &[]);
+            let out = reconcile(&c, "default", &[], &kids, &AlwaysGate).await;
+            let policies = firewall_policies(&f);
+            let now = wanted.map_or_else(Redirects::default, |port| {
+                kids_redirected(&format!("192.168.20.1:{port}"), &[])
+            });
+            let out = if second_list {
+                edit_policy(&f, "PicketEdge:DNS-GW:Dmz", |p| p["enabled"] = false.into());
+                let gate = BeforeWrite(|| missing(&f));
+                reconcile(&c, "default", &out.tracked, &now, &gate).await
+            } else {
+                missing(&f);
+                reconcile(&c, "default", &out.tracked, &now, &AlwaysGate).await
+            };
+            assert!(allow_policies(&f).is_empty() && out.retry);
+            assert_eq!(out.redirects_outdated.contains("s1n2"), wanted.is_some());
+
+            f.with(|s| s.sites[0].firewall_policies = policies);
+            let out = reconcile(&c, "default", &out.tracked, &now, &AlwaysGate).await;
+            let ports: Vec<_> = allow_policies(&f).iter().map(policy_ports).collect();
+            assert_eq!(
+                ports,
+                wanted.map(|port| vec![port]).into_iter().collect::<Vec<_>>()
+            );
+            assert!(out.redirects_outdated.is_empty() && !out.retry);
+        }
+    }
+
     /// Lets every write through, after doing this.
     struct BeforeWrite<F>(F);
 
@@ -6750,6 +6990,8 @@ mod nat_rules {
         let out = reconcile(&c, "default", &[], &kids, &AlwaysGate).await;
         let name = "PicketEdge:DNS-Allow4:Hotspot";
         f.with(|s| s.sites[0].firewall_policies.retain(|p| p["name"] != name));
+        let mut tracked = out.tracked;
+        tracked.retain(|t| t.name.as_deref() != Some(name));
         for drifted in ["PicketEdge:DNS-GW:Internal", "PicketEdge:DNS-Ext:Internal"] {
             edit_policy(&f, drifted, |p| p["enabled"] = false.into());
         }
@@ -6761,7 +7003,7 @@ mod nat_rules {
                 }
             });
         });
-        let out = reconcile(&c, "default", &out.tracked, &kids, &gate).await;
+        let out = reconcile(&c, "default", &tracked, &kids, &gate).await;
         assert!(out.tracked.iter().any(|t| t.released));
         edit_policy(&f, "", |p| p["name"] = name.into());
         f.with(|s| {
@@ -6840,7 +7082,16 @@ mod nat_rules {
         let redirects = kids_redirected("192.168.20.1:5335", &[]);
         let none = Default::default();
         let no_fields = std::collections::BTreeSet::<String>::new();
-        let mut out = dns_firewall::reconcile(&c, "default", &[], &redirects, &none, &AlwaysGate).await;
+        let mut out = dns_firewall::reconcile(
+            &c,
+            "default",
+            &[],
+            &redirects,
+            &none,
+            &Default::default(),
+            &AlwaysGate,
+        )
+        .await;
         assert_eq!(firewall_policies(&f)[0]["reportFlowEnabled"], true);
         let in_place = |out: &dns_firewall::Outcome| {
             assert_eq!(out.error, None);
@@ -6861,8 +7112,16 @@ mod nat_rules {
         });
         let policies = firewall_policies(&f).len();
         for _ in 0..3 {
-            out = dns_firewall::reconcile(&c, "default", &out.tracked, &redirects, &out.stuck, &AlwaysGate)
-                .await;
+            out = dns_firewall::reconcile(
+                &c,
+                "default",
+                &out.tracked,
+                &redirects,
+                &out.stuck,
+                &Default::default(),
+                &AlwaysGate,
+            )
+            .await;
             in_place(&out);
             assert_eq!(
                 out.unknown_fields,
@@ -6874,14 +7133,31 @@ mod nat_rules {
         // Another change of such a policy is still put back, and the write isn't repeated.
         for _ in 0..2 {
             edit_policy(&f, "PicketEdge:DNS-GW:Internal", |p| p["enabled"] = false.into());
-            out = dns_firewall::reconcile(&c, "default", &out.tracked, &redirects, &out.stuck, &AlwaysGate)
-                .await;
+            out = dns_firewall::reconcile(
+                &c,
+                "default",
+                &out.tracked,
+                &redirects,
+                &out.stuck,
+                &Default::default(),
+                &AlwaysGate,
+            )
+            .await;
             in_place(&out);
         }
         edit_policy(&f, "PicketEdge:DNS-GW:Internal", |p| {
             p["reportFlowEnabled"] = false.into()
         });
-        out = dns_firewall::reconcile(&c, "default", &out.tracked, &redirects, &out.stuck, &AlwaysGate).await;
+        out = dns_firewall::reconcile(
+            &c,
+            "default",
+            &out.tracked,
+            &redirects,
+            &out.stuck,
+            &Default::default(),
+            &AlwaysGate,
+        )
+        .await;
         in_place(&out);
         assert_eq!(f.writes_seen().len(), writes + policies + 2);
 
@@ -6890,7 +7166,16 @@ mod nat_rules {
         edit_policy(&f, "PicketEdge:DNS-GW:Internal", |p| {
             p["ipsecFilter"] = json!("MATCH_ENCRYPTED");
         });
-        out = dns_firewall::reconcile(&c, "default", &out.tracked, &redirects, &out.stuck, &AlwaysGate).await;
+        out = dns_firewall::reconcile(
+            &c,
+            "default",
+            &out.tracked,
+            &redirects,
+            &out.stuck,
+            &Default::default(),
+            &AlwaysGate,
+        )
+        .await;
         assert!(out.error.as_ref().unwrap().detail.contains("ipsecFilter"));
         assert!(!out.gateway_dns_armed);
         f.with(|s| s.sites[0].kept_by_put = None);
@@ -6911,6 +7196,7 @@ mod nat_rules {
             "default",
             &out.tracked,
             &redirects,
+            &Default::default(),
             &Default::default(),
             &AlwaysGate,
         )
@@ -6943,6 +7229,7 @@ mod nat_rules {
                 &out.tracked,
                 &Default::default(),
                 &stuck,
+                &Default::default(),
                 &AlwaysGate,
             )
             .await;
@@ -7025,15 +7312,32 @@ mod nat_rules {
         let c = client(&f.config());
         let redirects = kids_redirected("192.168.20.1:5335", &[]);
         let none = Default::default();
-        let mut out = dns_firewall::reconcile(&c, "default", &[], &redirects, &none, &AlwaysGate).await;
+        let mut out = dns_firewall::reconcile(
+            &c,
+            "default",
+            &[],
+            &redirects,
+            &none,
+            &Default::default(),
+            &AlwaysGate,
+        )
+        .await;
         let names = ["DNS-GW", "DNS-Ext", "DNS-Allow4"].map(|n| format!("PicketEdge:{n}:Internal"));
         for name in &names {
             edit_policy(&f, name, |p| p["ipsecFilter"] = json!("MATCH_ENCRYPTED"));
         }
         let writes = f.writes_seen().len();
         for _ in 0..3 {
-            out = dns_firewall::reconcile(&c, "default", &out.tracked, &redirects, &out.stuck, &AlwaysGate)
-                .await;
+            out = dns_firewall::reconcile(
+                &c,
+                "default",
+                &out.tracked,
+                &redirects,
+                &out.stuck,
+                &Default::default(),
+                &AlwaysGate,
+            )
+            .await;
             let e = out.error.as_ref().unwrap();
             assert_eq!(e.code, code::MISMATCH);
             assert!(e.detail.contains("ipsecFilter"), "{e:?}");
@@ -7045,7 +7349,16 @@ mod nat_rules {
 
         // Another change is still put back.
         edit_policy(&f, &names[0], |p| p["enabled"] = false.into());
-        out = dns_firewall::reconcile(&c, "default", &out.tracked, &redirects, &out.stuck, &AlwaysGate).await;
+        out = dns_firewall::reconcile(
+            &c,
+            "default",
+            &out.tracked,
+            &redirects,
+            &out.stuck,
+            &Default::default(),
+            &AlwaysGate,
+        )
+        .await;
         assert_eq!(f.writes_seen().len(), writes + 4);
         assert!(!out.gateway_dns_armed);
 
@@ -7054,8 +7367,16 @@ mod nat_rules {
             for name in &names {
                 edit_policy(&f, name, |p| p["ipsecFilter"] = value.clone());
             }
-            out = dns_firewall::reconcile(&c, "default", &out.tracked, &redirects, &out.stuck, &AlwaysGate)
-                .await;
+            out = dns_firewall::reconcile(
+                &c,
+                "default",
+                &out.tracked,
+                &redirects,
+                &out.stuck,
+                &Default::default(),
+                &AlwaysGate,
+            )
+            .await;
             assert_eq!(out.external_dot_armed && out.gateway_dns_armed, value.is_null());
             assert_eq!(out.error.is_none(), value.is_null());
             assert_eq!(f.writes_seen().len(), writes + more);
@@ -7541,9 +7862,12 @@ mod nat_rules {
                 .firewall_policies
                 .retain(|p| p["name"] != "PicketEdge:DNS-GW:Dmz")
         });
-        let out = reconcile(&c, "default", &out.tracked, &none, &AlwaysGate).await;
+        let out = reconcile_at(&c, &out.tracked, &none, 100, out.absent).await;
         assert_eq!(f.writes_seen().len(), writes);
         assert!(out.external_dot_armed && !out.gateway_dns_armed);
+        let out = reconcile_at(&c, &out.tracked, &none, 100 + nat::UNLISTED_S, out.absent).await;
+        assert_eq!(f.writes_seen().len(), writes);
+        assert!(!out.gateway_dns_armed);
 
         f.with(|s| s.sites[0].firewall_zones = zones);
         let out = reconcile(&c, "default", &out.tracked, &none, &AlwaysGate).await;
@@ -7902,8 +8226,16 @@ mod nat_rules {
                 .retain(|p| p["source"]["zoneId"] != "zone-iot");
         });
 
-        let out3 = reconcile(&c, "default", &out2.tracked, &Default::default(), &AlwaysGate).await;
-        assert!(out3.read_ok && out3.error.is_none(), "{out3:?}");
+        let none = Redirects::default();
+        let out3 = reconcile_at(&c, &out2.tracked, &none, 100, out2.absent).await;
+        assert_eq!(
+            out3.absent.len(),
+            3,
+            "one list alone doesn't show that they are gone"
+        );
+        assert!(out3.gateway_dns_armed, "the other zones' are in place");
+        let out3 = reconcile_at(&c, &out3.tracked, &none, 100 + nat::UNLISTED_S, out3.absent).await;
+        assert!(out3.read_ok && out3.error.is_none() && !out3.retry, "{out3:?}");
         // IoT's 3 policies are gone -> 12 remain (including the 1 released policy).
         assert_eq!(out3.tracked.len(), 12);
         assert!(out3.untracked.is_empty(), "{:?}", out3.untracked);

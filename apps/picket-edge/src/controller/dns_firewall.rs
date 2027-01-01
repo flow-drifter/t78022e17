@@ -45,6 +45,7 @@ use picket_unifi::ledger::{
 
 use super::client::{ControllerClient, MAX_SMALL, code, decode, error};
 use super::dns_allow::{self, Blocked, Redirects, Source, ZoneRedirects};
+use super::nat::UNLISTED_S;
 use super::read::{MAX_META_BYTES, legacy_list};
 
 /// DPI application display name for DNS over HTTPS in UniFi Network.
@@ -951,6 +952,15 @@ pub struct Stuck {
     unknown: BTreeMap<String, BTreeMap<String, Value>>,
 }
 
+/// Since when the recorded policies have been missing from UniFi's lists.
+#[derive(Clone, Debug, Default)]
+pub struct Absent {
+    /// Seconds since the machine started, now.
+    pub boot: i64,
+    /// By the policy's `id`, when a list first lacked it ([`Outcome::absent`] of the last pass that read them).
+    pub since: BTreeMap<String, i64>,
+}
+
 /// Outcome of one managed DNS firewall policy reconciliation pass.
 #[derive(Clone, Debug, Default)]
 pub struct Outcome {
@@ -983,11 +993,13 @@ pub struct Outcome {
     /// The redirected networks whose DNS the zone firewall may drop. `None` when the pass couldn't
     /// tell.
     pub redirects_blocked: Option<Vec<Blocked>>,
-    /// The redirected networks, by `_id`, whose policy is in UniFi but couldn't be brought up to
-    /// date: it may let through only the port their redirect goes to now.
+    /// The redirected networks, by `_id`, whose policy is in UniFi, or may be though UniFi doesn't list it, but
+    /// couldn't be brought up to date: it may let through only the port their redirect goes to now.
     pub redirects_outdated: BTreeSet<String>,
     /// What the next pass gets as `stuck`.
     pub stuck: Stuck,
+    /// The next pass gets this as [`Absent::since`].
+    pub absent: BTreeMap<String, i64>,
     /// The fields in use in Picket's policies that it doesn't know. `None` when the pass couldn't tell.
     pub unknown_fields: Option<BTreeSet<String>>,
     /// Whether the pass should be retried soon.
@@ -1018,6 +1030,7 @@ async fn refresh_live_ownership(
     integration_site_id: &str,
     live_by_id: &mut BTreeMap<String, FirewallPolicy>,
     tracked: &mut [TrackedResource],
+    absent: &mut BTreeMap<String, i64>,
 ) -> Result<(), ControllerError> {
     let Some(fresh) = list_firewall_policies(client, integration_site_id).await? else {
         return Err(ControllerError::new(
@@ -1026,6 +1039,7 @@ async fn refresh_live_ownership(
         ));
     };
     *live_by_id = fresh.into_iter().map(|p| (p.id.clone(), p)).collect();
+    absent.retain(|id, _| !live_by_id.contains_key(id));
     for entry in tracked.iter_mut() {
         if let Some(live) = live_by_id.get(&entry.unifi_id) {
             entry.name = Some(live.name.clone());
@@ -1195,6 +1209,8 @@ struct ReconcileCtx<'a> {
     integration_site_id: &'a str,
     legacy_site_name: &'a str,
     tracked: Vec<TrackedResource>,
+    /// [`Outcome::absent`]: without those that a later list of this pass has.
+    absent: BTreeMap<String, i64>,
     live_by_id: BTreeMap<String, FirewallPolicy>,
     owned_by_pair: BTreeMap<(String, String), Vec<String>>,
     armed_ext_zones: BTreeSet<String>,
@@ -1252,6 +1268,7 @@ impl<'a> ReconcileCtx<'a> {
             self.integration_site_id,
             &mut self.live_by_id,
             &mut self.tracked,
+            &mut self.absent,
         )
         .await
         {
@@ -1264,6 +1281,7 @@ impl<'a> ReconcileCtx<'a> {
     }
 
     fn find_or_adopt_tracked(&mut self, want: &DesiredPolicy) -> Result<Option<usize>, ()> {
+        // Also one that isn't listed and waits ([`still_recorded`]): another with its marks may be a copy.
         if let Some(idx) = self
             .tracked
             .iter()
@@ -1369,20 +1387,23 @@ impl<'a> ReconcileCtx<'a> {
 
     async fn repair_tracked_policy(&mut self, idx: usize, want: &DesiredPolicy) -> Option<String> {
         let id = self.tracked[idx].unifi_id.clone();
-        let drifted = self
-            .live_by_id
-            .get(&id)
-            .is_some_and(|live| self.needs_write(live, want));
-        if !drifted {
+        let Some(listed) = self.live_by_id.get(&id) else {
+            self.retry = true;
+            return None;
+        };
+        if !self.needs_write(listed, want) {
             return Some(id);
         }
         if !self.refresh_if_wrote().await {
             return None;
         }
-        if self.tracked[idx].released || !self.live_by_id.contains_key(&id) {
+        if self.tracked[idx].released {
             return None;
         }
-        let live = self.live_by_id[&id].clone();
+        let Some(live) = self.live_by_id.get(&id).cloned() else {
+            self.retry = true;
+            return None;
+        };
         if !self.needs_write(&live, want) || self.is_stuck(&live, want) {
             return Some(id);
         }
@@ -1535,7 +1556,10 @@ impl<'a> ReconcileCtx<'a> {
     fn preserve_incomplete_dpi_policies(&mut self, target_zones: &[FirewallZone], external_id: &str) {
         for zone in target_zones {
             let key = PolicyKind::ExternalDpiDns.logical_key(&zone.id);
-            if let Some(entry) = self.tracked.iter().find(|t| t.logical_key == key && !t.released) {
+            let own = |t: &&TrackedResource| {
+                t.logical_key == key && !t.released && self.live_by_id.contains_key(&t.unifi_id)
+            };
+            if let Some(entry) = self.tracked.iter().find(own) {
                 self.owned_by_pair
                     .entry((zone.id.clone(), external_id.to_owned()))
                     .or_default()
@@ -1552,7 +1576,7 @@ impl<'a> ReconcileCtx<'a> {
             return;
         }
         if !self.live_by_id.contains_key(id) {
-            self.tracked.retain(|t| t.unifi_id != id);
+            self.retry = true;
             return;
         }
         let path = firewall_policies_path(self.integration_site_id, Some(id));
@@ -1799,7 +1823,7 @@ impl<'a> ReconcileCtx<'a> {
     }
 
     /// What of `z`'s redirected DNS the zone firewall may drop, and `z`'s networks if its policy is
-    /// in UniFi but out of date.
+    /// out of date, or isn't listed and may be.
     fn blocked_redirects(
         &self,
         z: &ZoneRedirects,
@@ -1812,7 +1836,7 @@ impl<'a> ReconcileCtx<'a> {
         let own = own.filter(|t| !t.released).map(|t| t.unifi_id.as_str());
         let written = self.verified(desired, live_by_id, PolicyKind::RedirectDns, zone);
         let placed = written && self.ordered_gw_zones.contains(zone);
-        let outdated = if !written && own.is_some_and(|id| live_by_id.contains_key(id)) {
+        let outdated = if !written && own.is_some() {
             z.ids.keys().cloned().collect()
         } else {
             BTreeSet::new()
@@ -1840,6 +1864,29 @@ impl<'a> ReconcileCtx<'a> {
         }
         (blocked, outdated)
     }
+}
+
+/// Whether `entry`'s record stays. `live` is its policy, if UniFi lists it. One that is missing may only be left
+/// out of this list: it stays recorded, and isn't made again, until it has been missing for as long as a redirect
+/// may be ([`UNLISTED_S`]). Otherwise there would be two, and one that an administrator took over would get
+/// Picket's beside it.
+fn still_recorded(
+    entry: &mut TrackedResource,
+    live: Option<&FirewallPolicy>,
+    absent: &Absent,
+    since: &mut BTreeMap<String, i64>,
+) -> bool {
+    if let Some(live) = live {
+        entry.name = Some(live.name.clone());
+        entry.released = !entry_is_owned(entry, live);
+        return true;
+    }
+    let first = absent.since.get(&entry.unifi_id).copied().unwrap_or(absent.boot);
+    let waits = absent.boot.saturating_sub(first) < UNLISTED_S;
+    if waits {
+        since.insert(entry.unifi_id.clone(), first);
+    }
+    waits
 }
 
 /// The zones that UniFi didn't list though a policy made for them is still there: with a zone that is
@@ -1923,13 +1970,14 @@ fn place_redirects(
 ///
 /// `existing_tracked` holds the `ResourceKind::FirewallPolicy` entries currently recorded for
 /// `legacy_site_name` in `unifi-state.json`. Every mutating request calls `gate.may_write()`
-/// immediately beforehand. `stuck` is the [`Outcome::stuck`] of the last pass that read the policies.
+/// immediately beforehand. `stuck` and `absent` tell what the last pass that read the policies found.
 pub async fn reconcile(
     client: &ControllerClient,
     legacy_site_name: &str,
     existing_tracked: &[TrackedResource],
     redirects: &Redirects,
     stuck: &Stuck,
+    absent: &Absent,
     gate: &dyn Gate,
 ) -> Outcome {
     let mut out = Outcome {
@@ -1963,13 +2011,9 @@ pub async fn reconcile(
         .into_iter()
         .map(|p| (p.id.clone(), p))
         .collect();
-    tracked.retain_mut(|entry| {
-        let Some(live) = live_by_id.get(&entry.unifi_id) else {
-            return false;
-        };
-        entry.name = Some(live.name.clone());
-        entry.released = !entry_is_owned(entry, live);
-        true
+    tracked.retain_mut(|t| {
+        let live = live_by_id.get(&t.unifi_id);
+        still_recorded(t, live, absent, &mut out.absent)
     });
     let own = tracked
         .iter()
@@ -2039,7 +2083,8 @@ pub async fn reconcile(
         ordered_gw_zones: BTreeSet::new(),
         gw_order: BTreeMap::new(),
         redirect_errors: BTreeMap::new(),
-        retry: dpi_error.is_some() || networks_error.is_some(),
+        retry: dpi_error.is_some() || networks_error.is_some() || !out.absent.is_empty(),
+        absent: std::mem::take(&mut out.absent),
         first_error: dpi_error,
         allow_error: networks_error.clone(),
         about: None,
@@ -2075,6 +2120,8 @@ pub async fn reconcile(
     let (live_policies, refreshed_ok) = ctx.final_policies().await;
     let live_by_id: BTreeMap<&str, &FirewallPolicy> =
         live_policies.iter().map(|p| (p.id.as_str(), p)).collect();
+    ctx.absent.retain(|id, _| !live_by_id.contains_key(id.as_str()));
+    out.absent = std::mem::take(&mut ctx.absent);
     out.stuck.narrowed = if refreshed_ok {
         ctx.tried.retain(|id, _| live_by_id.contains_key(id.as_str()));
         ctx.find_stuck(&desired, &live_by_id)
