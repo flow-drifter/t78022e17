@@ -1593,8 +1593,8 @@ small .profile {
   transition: visibility 0s 0.45s;
 }
 .detail-tabs:has(.tab-body[data-panel="Records"] :is(.inline-footer, [data-dirty])) .tabs [role="tab"][aria-label="Records"]::after,
-.detail-tabs:has(.tab-body[data-panel="Feeds"] .inline-footer) .tabs [role="tab"][aria-label="Feeds"]::after,
-.detail-tabs:has(.tab-body[data-panel="Settings"] .inline-footer) .tabs [role="tab"][aria-label="Settings"]::after {
+.detail-tabs:has(.tab-body[data-panel="Feeds"] .inline-footer):not(:has(.tab-body[data-panel="Feeds"] [data-unedited])) .tabs [role="tab"][aria-label="Feeds"]::after,
+.detail-tabs:has(.tab-body[data-panel="Settings"] .inline-footer):not(:has(.tab-body[data-panel="Settings"] [data-unedited])) .tabs [role="tab"][aria-label="Settings"]::after {
   content: "";
   position: absolute;
   left: 25%;

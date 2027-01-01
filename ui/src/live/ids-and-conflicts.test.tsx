@@ -212,7 +212,8 @@ describe("stable hidden identifiers for new manual feeds, feed providers and bun
     const bundleId = (bundlePosts[0]?.body as { id: string }).id;
     expect(bundleId).toMatch(UUID_V4_RE);
     expect((bundlePosts[1]?.body as { id: string }).id).toBe(bundleId);
-    expect(window.location.pathname).toBe(`/bundles/${bundleId}`);
+    // An empty bundle opens where its feeds are added.
+    expect(window.location.pathname).toBe(`/bundles/${bundleId}/feeds`);
     bView.unmount();
 
     const bView2 = renderLive("/bundles");
