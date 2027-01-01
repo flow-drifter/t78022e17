@@ -819,7 +819,7 @@ function DnssecSettingsSection({
         <InheritedField
           inline
           label="DNSSEC upstream group"
-          help="Encrypted upstream group Core asks for DNSSEC keys."
+          help="Core asks these servers for the keys that signatures are checked with. They can see the names that Core checks."
           baseline={options.find((o) => o.value === "cloudflare")?.label ?? "cloudflare"}
           reset={ctx.resetAction("dnssec.group")}
         >
@@ -911,7 +911,7 @@ function CrosscheckOptionFields({
         <InheritedField
           inline
           label="Independent upstream group"
-          description="Choose an encrypted group independent of every device forwarding path."
+          description="It sees the names that are checked. Choose an encrypted group that no device uses."
           reset={ctx.resetAction("crosscheck.group")}
         >
           <Choice
@@ -948,7 +948,7 @@ function CrosscheckOptionFields({
       <InheritedField
         inline
         label="Check sinkhole answers"
-        help="Cross-check unsigned replies that point to an unspecified or sinkhole address."
+        help="Cross-check replies that point to an unspecified or sinkhole address, signed or not."
         baseline="Enabled"
         reset={ctx.resetAction("crosscheck.sinkhole")}
       >
@@ -1019,7 +1019,7 @@ function CrosscheckSettingsSection({
       <InheritedField
         inline
         label="Cross-check unsigned answers"
-        help="Ask a second, independent encrypted provider when an unsigned reply is missing or sinkholed."
+        help="When a reply points to a block page, or an unsigned one says that a name doesn’t exist, Core asks a second provider in the background. If the two disagree, Picket raises an alert. The device keeps the answer it got."
         baseline="Off"
         reset={ctx.resetAction("crosscheck.enabled")}
       >
@@ -1480,7 +1480,7 @@ function SettingsEditor({
               inline
               label="Resolve service hostnames"
               description={settingDescription("resolver")}
-              help="Core does not fall back to system DNS if an encrypted group fails."
+              help="Only Core’s own connections use it, such as downloads of feeds. The DNS of your devices stays as it is. If an encrypted group fails, Core doesn’t fall back to system DNS."
               baseline="System DNS"
               reset={resetAction("resolver")}
             >
