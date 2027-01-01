@@ -693,11 +693,11 @@ function addProfileSettingHits(map: Map<string, LiveSettingHit>, profiles: reado
   for (const profile of profiles) {
     if (!profile.id) continue;
     const customIp = profile.block_response?.type === "custom_ip";
-    const specs = customIp
-      ? PROFILE_SETTINGS
-      : PROFILE_SETTINGS.filter(
-          (spec) => spec.field !== "Custom block IPv4 address" && spec.field !== "Custom block IPv6 address",
-        );
+    const beforeAnswer = profile.lookup_providers?.some((a) => a.timing === "before_answer") ?? false;
+    const specs = PROFILE_SETTINGS.filter(({ field }) => {
+      if (field === "Custom block IPv4 address" || field === "Custom block IPv6 address") return customIp;
+      return field !== "Lookup time budget (ms)" || beforeAnswer;
+    });
     addResourceSpecs(map, specs, { id: profile.id, name: escapeControl(profile.name || profile.id) });
   }
 }
@@ -1249,7 +1249,13 @@ function collectSettingFinderResults(data: FinderData, needle: string): FinderRe
     const bExact = Number(b.name.toLowerCase().replaceAll("-", " ") === words);
     return bExact - aExact;
   });
-  return out.slice(0, 10);
+  return out;
+}
+
+/** The first matching settings. The rest stay one step away. */
+function capSettingResults(matches: FinderResult[]): FinderResult[] {
+  if (matches.length <= 10) return matches;
+  return [...matches.slice(0, 10), { page: "settings", name: `Show all ${fmt(matches.length)} matching settings`, all: true, detail: "More" }];
 }
 
 export function collectChosenSettingTargets(chosen: LiveSettingHit, objectTerm: string): FinderResult[] {
@@ -1363,11 +1369,13 @@ export function buildFinderResults(term: string, data: FinderData, only?: Page):
       "plugins", "Plugin", needle, (p) => [p.version, ...p.providers.map((used) => used.name)],
     )],
   ];
+  const settings = collectSettingFinderResults(data, needle);
+  if (only === "settings") return settings;
   if (only) return groups.find(([page]) => page === only)?.[1] ?? [];
   const shown = displayText(unfanged, flagged);
   return [
     ...pageHits.slice(0, 8),
-    ...collectSettingFinderResults(data, needle),
+    ...capSettingResults(settings),
     ...groups.flatMap(([page, matches]) => capFinderGroup(page, matches, trimmed)),
     {
       page: "queries",
