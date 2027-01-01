@@ -6,6 +6,7 @@ import { client, saveBlob, unwrap } from "@/api/http";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
+import { useCoverage } from "@/api/queries/metrics";
 import { qk } from "@/api/queries/keys";
 import { useKnownDevices, useUnifiNetworks } from "@/api/queries/unifi";
 import { session, type SessionMark } from "@/api/session";
@@ -22,7 +23,7 @@ import type {
 import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
 import { isIpAddress } from "@/lib/ip";
 import { escapeControl } from "@/lib/text";
-import { ChartBars, expiredChartPoints, type ChartPart, type ChartPoint } from "../../console/charts";
+import { ChartBars, expiredChartPoints, markBeforeLog, type ChartPart, type ChartPoint } from "../../console/charts";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
 import { DECISIONS } from "../../console/decisions";
 import { ListSearch, Note, Pop } from "../../console/primitives";
@@ -997,18 +998,20 @@ function QueriesVolumeChart({
       </section>
     );
   }
-  const expired = points[0]?.expiredBefore;
-  if (points.length === 0 || (visibleTotal === 0 && !zoomed && !expired)) return null;
+  const first = points[0];
+  const last = points.at(-1);
+  if (!first || (visibleTotal === 0 && !zoomed && !first.expiredBefore && !last?.beforeData)) return null;
+  const uneven = first.expiredBefore ?? first.beforeData;
   const max = Math.max(1, ...points.map((p) => p.total ?? 0));
   const time = tickTime(range);
   const ticks = CHART_TICK_SLOTS.map((slot) => {
     const bucket = points[Math.floor((slot * points.length) / 4)];
-    const tick = expired || !bucket ? range.from + ((range.to - range.from) * slot) / 4 : bucket.time;
+    const tick = uneven || !bucket ? range.from + ((range.to - range.from) * slot) / 4 : bucket.time;
     return <span key={slot}>{timestamp(tick, time(tick), { inline: true })}</span>;
   });
-  const summary = points.at(-1)?.expiredBefore
-    ? "Query logs expired"
-    : buildChartSummary(totals, range, selectedDecisions, visibleTotal);
+  let summary = buildChartSummary(totals, range, selectedDecisions, visibleTotal);
+  if (last?.expiredBefore) summary = "Query logs expired";
+  else if (last?.beforeData) summary = "No query logs yet";
 
   return (
     <section className="volume" aria-label="Queries over time">
@@ -2269,10 +2272,7 @@ export function LiveQueriesPage({
     [scopeFilter, serializedDecision],
   );
 
-  const coverageQuery = useQuery({
-    queryKey: qk.coverage,
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/coverage", { signal })),
-  });
+  const logs = useCoverage().data;
   const edgesQuery = useEdges();
   const bundlesQuery = useEntities("bundles");
   const profilesQuery = useEntities("profiles");
@@ -2522,12 +2522,17 @@ export function LiveQueriesPage({
     [totals, selectedDecisions],
   );
   const rejectedFrom = usingFollowFallback ? null : retainedFromOf(totalsQuery.error) ?? retainedFromOf(logsQuery.error);
-  const retainedFrom = rejectedFrom ?? coverageQuery.data?.query_logs.retained_from;
+  // What complete totals count from says how far back logs are kept, however late the oldest one is.
+  const retainedFrom = rejectedFrom ?? (totals?.complete ? totals.from : logs?.query_logs.retained_from);
   const chartPoints = useMemo(
-    () => (validBounds ? buildQueryChartPoints(totals, displayedSpan, selectedDecisions, retainedFrom) : []),
-    [validBounds, totals, displayedSpan, selectedDecisions, retainedFrom],
+    () =>
+      validBounds
+        ? markBeforeLog(buildQueryChartPoints(totals, displayedSpan, selectedDecisions, retainedFrom), logs?.logs_began)
+        : [],
+    [validBounds, totals, displayedSpan, selectedDecisions, retainedFrom, logs?.logs_began],
   );
   const fullyExpired = !!chartPoints.at(-1)?.expiredBefore;
+  const explained = fullyExpired || !!chartPoints.at(-1)?.beforeData;
   const canZoom = canZoomQuerySpan(validBounds, usingFollowFallback, displayedSpan);
 
   return (
@@ -2568,7 +2573,7 @@ export function LiveQueriesPage({
       <QueriesNotices
         validBounds={validBounds}
         totals={totals}
-        totalsError={fullyExpired && isRangeNotRetained(totalsQuery.error) ? null : totalsQuery.error}
+        totalsError={explained && isRangeNotRetained(totalsQuery.error) ? null : totalsQuery.error}
         onRetryTotals={() => void totalsQuery.refetch()}
         exportError={exportError}
         exportNotice={exportNotice}
@@ -2578,7 +2583,7 @@ export function LiveQueriesPage({
       />
 
       <QueriesLogsErrorBanner
-        error={fullyExpired && isRangeNotRetained(logsQuery.error) ? null : logsQuery.error}
+        error={explained && isRangeNotRetained(logsQuery.error) ? null : logsQuery.error}
         usingFollowFallback={usingFollowFallback}
         isFetchNextPageError={logsQuery.isFetchNextPageError}
         isFetching={logsQuery.isFetching}

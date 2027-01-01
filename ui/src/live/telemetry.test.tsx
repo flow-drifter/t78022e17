@@ -1,3 +1,4 @@
+import { QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
@@ -284,7 +285,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     /** One reading for each 5 minutes from 00:00, `null` for none. Each has as many added records. */
     function renderChanges(
       readings: readonly (number | null)[],
-      { oldest = null, expiredBefore }: { oldest?: string | null; expiredBefore?: string } = {},
+      { oldest = null, expiredBefore, logsBegan }: { oldest?: string | null; expiredBefore?: string; logsBegan?: string } = {},
     ) {
       const line = (name: string, value: (added: number) => number) => ({
         name, labels: {}, edge: null,
@@ -303,7 +304,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
             : makeChartRange(from, to, 300),
           series: [line("core_disk_used", () => 4096), line("feed_records_added", (added) => added)],
         }),
-        extra: [{ path: "/coverage", body: { query_logs: {}, metrics: { retained_from: oldest, retention_s: 86_400 } } }],
+        extra: [{ path: "/coverage", body: { query_logs: {}, metrics: { retained_from: oldest, retention_s: 86_400 }, logs_began: logsBegan } }],
       }));
       renderLive(`/overview?from=${from}&to=${to}`);
     }
@@ -365,6 +366,18 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
       noNotice();
     });
 
+    it("has one area on a new Core also where the range reaches past the retention time", async () => {
+      renderChanges([null, null, null, null, null, null, null, null, null, 2, 0, 3], {
+        oldest: "2026-11-24T00:45:10Z",
+        expiredBefore: "2026-11-24T00:00:05Z",
+        logsBegan: "2026-11-24T00:45:02Z",
+      });
+      const chart = await findChart();
+      await waitFor(() => expect(areas(chart)).toEqual([["No data yet", 10]]));
+      expect(steps(chart)).toEqual([...times("No data yet", 10), "Changes 2", "Changes 0", "Changes 3"]);
+      expect(chart.querySelector(".chart-expired")).toBeNull();
+    });
+
     it("has an area for each when the range reaches past retention and the first reading came later", async () => {
       renderChanges([null, null, null, null, null, null, 6, 0, null, 0, 0, 2], {
         oldest: "2026-11-24T00:31:00Z",
@@ -377,6 +390,16 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
         "Changes 6", "Changes 0", "Data unavailable", "Changes 0", "Changes 0", "Changes 2",
       ]);
       noNotice();
+    });
+
+    it("names no gap after what expired on a Core that had readings before, though the range starts before its setup", async () => {
+      renderChanges([null, null, null, null, null, null, 6, 0, 0, 0, 0, 2], {
+        oldest: "2026-11-24T00:20:10Z",
+        expiredBefore: "2026-11-24T00:20:00Z",
+        logsBegan: "2026-11-24T00:10:00Z",
+      });
+      const chart = await findChart();
+      await waitFor(() => expect(areas(chart)).toEqual([["No data yet", 2], ["Expired", 2], [null, 2]]));
     });
 
     it("says so in words when there is no data at all", async () => {
@@ -1161,8 +1184,12 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
         points: [[start / 1000, 7], [start / 1000 + 300, 0], [start / 1000 + 600, null]] as [number, number | null][],
       }],
     };
+    mockApi([]);
+    const qc = makeQueryClient({ retry: false });
     const summary = (complete: boolean, to = range.to) => (
-      <LiveDecisionSummary totals={{ ...totals, complete }} range={{ ...range, to }} summaryLabel="Device DNS activity" />
+      <QueryClientProvider client={qc}>
+        <LiveDecisionSummary totals={{ ...totals, complete }} range={{ ...range, to }} summaryLabel="Device DNS activity" />
+      </QueryClientProvider>
     );
     const view = render(summary(true));
     const chart = screen.getByRole("slider", { name: /Device DNS activity/ });
@@ -1180,6 +1207,44 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     view.rerender(summary(false));
     expect(screen.getByText("Partial log totals")).toBeInTheDocument();
     expect(chart.querySelector(".chart-expired")).toBeNull();
+  });
+
+  it.each([
+    { core: "a new Core", began: 2, kept: 0, labels: ["No data yet"], steps: ["No data yet", "No data yet", "Queries 0", "Queries 7"] },
+    { core: "a Core older than the retention time", began: -99, kept: 1, labels: ["Expired"], steps: ["Expired before", "Queries 0", "Queries 0", "Queries 7"] },
+    { core: "a Core set up in the range whose first logs are deleted", began: 1, kept: 2, labels: ["No data yet", "Expired"], steps: ["No data yet", "Expired before", "Queries 0", "Queries 7"] },
+  ])("names the time without query logs in the activity of $core", async ({ began, kept, labels, steps }) => {
+    const start = Date.parse("2026-11-24T00:00:00Z");
+    const at = (step: number) => new Date(start + step * 300_000).toISOString();
+    mockApi([{
+      path: "/coverage",
+      body: { query_logs: {}, metrics: {}, logs_began: at(began) },
+    }]);
+    render(
+      <QueryClientProvider client={makeQueryClient({ retry: false })}>
+        <LiveDecisionSummary
+          totals={{
+            from: at(kept), to: at(4), total: 7, by_decision: { allow: 7 }, complete: true, step_s: 300,
+            over_time: [{
+              name: "decisions", labels: { decision: "allow" },
+              points: [0, 0, 0, 7].map((n, i): [number, number] => [start / 1000 + i * 300, n]).slice(kept),
+            }],
+          }}
+          range={{ from: start, to: start + 4 * 300_000 }}
+          summaryLabel="Profile DNS activity"
+        />
+      </QueryClientProvider>,
+    );
+    const chart = screen.getByRole("slider", { name: /Profile DNS activity/ });
+    await waitFor(() => {
+      expect(Array.from(chart.querySelectorAll(".missing-label"), (el) => el.textContent)).toEqual(labels);
+      expect(chart.querySelectorAll(".missing .bucket")).toHaveLength(steps.filter((step) => !step.startsWith("Queries")).length);
+    });
+    fireEvent.focus(chart);
+    for (const step of steps) {
+      expect(chart.getAttribute("aria-valuetext")).toContain(step);
+      fireEvent.keyDown(chart, { key: "ArrowRight" });
+    }
   });
 
   it("buildDecisionLinePoints preserves null gaps and drops exact-boundary trailing buckets", () => {

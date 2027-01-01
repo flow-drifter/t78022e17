@@ -52,14 +52,21 @@ export function useCoverage(opts: { enabled?: boolean } = {}) {
     enabled: opts.enabled ?? true,
     staleTime: 60_000,
     // A Core that has just started has nothing yet. Ask again until it has.
-    refetchInterval: ({ state }) => (state.data && !state.data.metrics.retained_from ? 60_000 : false),
+    refetchInterval: ({ state: { data } }) =>
+      data && !(data.metrics.retained_from && data.query_logs.retained_from) ? 60_000 : false,
   });
 }
 
-/** When the oldest metric that Core holds is from, in ms. */
+/**
+ * From when on Core can have had metrics, in ms: since its oldest one or, where older ones have expired, since its
+ * query log began. Metrics are kept as long as that.
+ */
 export function useFirstReading(): number | undefined {
-  const from = useCoverage().data?.metrics.retained_from;
-  return from ? Date.parse(from) : undefined;
+  const coverage = useCoverage().data;
+  const oldest = coverage?.metrics.retained_from;
+  if (!oldest) return undefined;
+  const began = coverage.logs_began ?? oldest;
+  return Math.min(Date.parse(oldest), Date.parse(began));
 }
 
 /** Background queue status and windowed drop counts (`GET /api/ui/v1/queues`) over `[from, to)`. */

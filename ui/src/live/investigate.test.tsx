@@ -191,7 +191,7 @@ describe("live query investigations, timelines, expired logs, and coverage (#100
           total: c.query.get("would_block") === "trial-strict" ? 1 : 9,
           by_decision: { allow: 1, block: 0, rewrite: 0, refused: 0, servfail: 0 },
           complete: true,
-          from: c.query.get("from") ?? "2026-11-24T00:00:00Z",
+          from: "2026-11-24T01:00:00Z",
           to: c.query.get("to") ?? "2026-11-24T02:00:00Z",
           over_time: [{
             labels: { decision: "allow" },
@@ -491,6 +491,74 @@ describe("live query investigations, timelines, expired logs, and coverage (#100
     expect(chart.getAttribute("aria-valuetext")).toContain("Data unavailable");
     fireEvent.keyDown(chart, { key: "ArrowRight" });
     expect(chart.getAttribute("aria-valuetext")).toContain("Queries 0");
+  });
+
+  describe("time before the first query log", () => {
+    const at = (hour: number) => new Date(Date.UTC(2026, 10, 24, hour)).toISOString();
+
+    /** Queries from 00:00 to 06:00 with 5 in the last hour, of a Core that keeps what it has from `kept` on. */
+    async function renderHours(
+      labels: string[],
+      { began, kept = 0 }: { began: string; kept?: number },
+    ) {
+      mockApi([
+        { path: "/coverage", body: { query_logs: {}, metrics: {}, logs_began: began } },
+        { path: "/logs", body: { items: [], next_cursor: null } },
+        {
+          path: "/logs/totals",
+          body: {
+            total: 5, by_decision: { allow: 5 }, complete: true, from: at(kept), to: at(6), step_s: 3600,
+            over_time: [{
+              labels: { decision: "allow" },
+              points: Array.from({ length: 6 - kept }, (_, i) => [Date.parse(at(kept + i)) / 1000, kept + i === 5 ? 5 : 0]),
+            }],
+          },
+        },
+      ]);
+      renderLive(`/queries?from=${at(0)}&to=${at(6)}`);
+      const chart = await screen.findByRole("slider", { name: /5 queries/ });
+      await waitFor(() =>
+        expect(Array.from(chart.querySelectorAll(".missing-label"), (el) => el.textContent)).toEqual(labels),
+      );
+      fireEvent.focus(chart);
+      const steps = Array.from({ length: Number(chart.getAttribute("aria-valuemax")) }, () => {
+        const text = chart.querySelector(".chart-tip")?.textContent ?? "";
+        fireEvent.keyDown(chart, { key: "ArrowRight" });
+        return /No data yet|Expired before|Data unavailable|Queries\d+/.exec(text)?.[0];
+      });
+      return { steps: [...new Set(steps)], chart };
+    }
+
+    it("is no data yet on a new Core, and the hour of the first log counts", async () => {
+      const { steps, chart } = await renderHours(["No data yet"], { began: "2026-11-24T04:20:00Z" });
+      expect(steps).toEqual(["No data yet", "Queries0", "Queries5"]);
+      expect(chart.querySelectorAll(".missing .bucket")).toHaveLength(4);
+    });
+
+    it("is no data yet on a new Core also where the range reaches past the retention time", async () => {
+      const { steps } = await renderHours(["No data yet"], { began: at(4), kept: 2 });
+      expect(steps).toEqual(["No data yet", "Queries0", "Queries5"]);
+    });
+
+    it("is expired on a Core older than the retention time", async () => {
+      const { steps } = await renderHours(["Expired"], { began: "2026-11-01T00:00:00Z", kept: 2 });
+      expect(steps).toEqual(["Expired before", "Queries0", "Queries5"]);
+    });
+
+    it("has both where the log began in the range and its start has been deleted", async () => {
+      const { steps } = await renderHours(["No data yet", "Expired"], { began: at(1), kept: 3 });
+      expect(steps).toEqual(["No data yet", "Expired before", "Queries0", "Queries5"]);
+    });
+
+    it("hides no count from before the log began, which a gateway can deliver in its first hour", async () => {
+      const { steps } = await renderHours(["No data yet"], { began: at(6) });
+      expect(steps).toEqual(["No data yet", "Queries5"]);
+    });
+
+    it("counts 0 where an old Core logged nothing within the retention time", async () => {
+      const { steps } = await renderHours([], { began: "2026-11-01T00:00:00Z" });
+      expect(steps).toEqual(["Queries0", "Queries5"]);
+    });
   });
 
   it("shows a wholly expired window once when both log requests reject the range", async () => {

@@ -4,7 +4,7 @@ import { retainedFromOf } from "@/api/errors";
 import { useAlertKinds, useAttention } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
-import { useFirstReading, useMetricsRange } from "@/api/queries/metrics";
+import { useCoverage, useFirstReading, useMetricsRange } from "@/api/queries/metrics";
 import { useLogTotals, useSeenDevices } from "@/api/queries/telemetry";
 import { useUnifiClients } from "@/api/queries/unifi";
 import type { AlertGroup, TopItem, UnifiClientView, Waiting, WatchedCondition } from "@/api/types";
@@ -21,7 +21,7 @@ import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { humanize } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
-import { ChangeChart, ChartBars, expiredChartPoints, type ChangeSeriesPoint, type ChartPart, type ChartPoint } from "../../console/charts";
+import { ChangeChart, ChartBars, expiredChartPoints, markBeforeLog, type ChangeSeriesPoint, type ChartPart, type ChartPoint } from "../../console/charts";
 import { DeviceArt } from "../../console/art";
 import { DECISIONS } from "../../console/decisions";
 import { useDecisions } from "../../console/view-state";
@@ -100,7 +100,12 @@ function useOverviewMetrics(series: readonly string[], range: TimeSpan) {
   const chart = metricsQuery.isPlaceholderData && data?.range.clipped ? undefined : data;
   const clippedFrom = chart?.range.clipped ? chart.range.retained_from : null;
   const cutoff = error ? retainedFromOf(error) : clippedFrom;
-  const expired = useMemo(() => expiredChartPoints(range, cutoff, chart?.step_s), [range, cutoff, chart?.step_s]);
+  // Metrics are kept as long as query logs, so nothing expired from before those began.
+  const logsBegan = useCoverage().data?.logs_began;
+  const expired = useMemo(
+    () => markBeforeLog(expiredChartPoints(range, cutoff, chart?.step_s), logsBegan),
+    [range, cutoff, chart?.step_s, logsBegan],
+  );
   return { metricsQuery, chart, error, expired };
 }
 
