@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Alert, AllowGrant, EdgeStatusView, TempAllowView, UnifiDeviceView } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
+import { expectHint } from "@/test/hints";
 import { mockApi, reply, type Route } from "@/test/mock-api";
 import { openSocket, socket } from "@/test/sockets";
 import { LiveApp } from "./app";
@@ -504,6 +505,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
 
     const view = renderLive("/unifi-devices/e1");
     const flushTrigger = await screen.findByRole("button", { name: "Flush cache" });
+    await expectHint("Flush cache", /^Forget this gateway’s stored DNS answers/);
     fireEvent.click(flushTrigger);
 
     // Confirmation modal explains gateway & scope; Cancel performs no write.

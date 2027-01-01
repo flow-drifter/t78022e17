@@ -917,6 +917,7 @@ export function EdgeDetails({ edge, ctx }: Readonly<Props>) {
           <Action
             icon={<Eraser />}
             label="Flush cache"
+            hint="Forget this gateway’s stored DNS answers, so that it asks the upstream servers again."
             title="Flush the DNS answer cache?"
             submit="Flush cache"
             apply={() => {

@@ -334,11 +334,24 @@ export function FeedParserAction({ feedId, parser }: Readonly<{ feedId: string; 
   }
 
   return held ? (
-    <Action label="Approve changes" title="Approve these changes?" submit="Approve changes" icon={<Check size={15} />} apply={apply}>
+    <Action
+      label="Approve changes"
+      hint="Put the listed rule changes into use."
+      title="Approve these changes?"
+      submit="Approve changes"
+      icon={<Check size={15} />}
+      apply={apply}
+    >
       <p>Picket reads the feed&apos;s current file again and applies every change listed, including those that let more through.</p>
     </Action>
   ) : (
-    <Action label="Try again" title="Read the feed again?" submit="Try again" apply={apply}>
+    <Action
+      label="Try again"
+      hint="Read Picket’s copy of this feed again, without asking the provider."
+      title="Read the feed again?"
+      submit="Try again"
+      apply={apply}
+    >
       <p>Picket reads its copy of the feed&apos;s current file again. The provider is not asked.</p>
     </Action>
   );
@@ -486,6 +499,7 @@ export function FeedPendingReviewActions({
       {canAccept && (
         <Action
           label="Accept update"
+          hint="Put the held update into use in place of the current entries."
           title="Accept held update?"
           submit="Accept update"
           icon={<Check size={15} />}
@@ -497,7 +511,13 @@ export function FeedPendingReviewActions({
         </Action>
       )}
       {canDiscard && (
-        <Action label="Discard update" title="Discard pending update?" submit="Discard" apply={handleDiscard}>
+        <Action
+          label="Discard update"
+          hint="Keep the current entries and drop the held update. Later checks go on."
+          title="Discard pending update?"
+          submit="Discard"
+          apply={handleDiscard}
+        >
           <p>Discard run #{pending.run}. The current active entries remain unchanged.</p>
         </Action>
       )}
