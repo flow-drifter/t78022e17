@@ -94,10 +94,16 @@ struct State {
     version_etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     version_last_modified: Option<String>,
+    /// The digest of the final redirect target that the version's validators belong to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version_target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archive_etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archive_last_modified: Option<String>,
+    /// As `version_target`, for the archive's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive_target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archive_md5: Option<String>,
     #[serde(default)]
@@ -106,7 +112,41 @@ struct State {
     missing: BTreeSet<String>,
 }
 
+/// What a later request for the same file can be conditional on.
+#[derive(Clone, Debug, Default)]
+struct Validators {
+    etag: Option<String>,
+    last_modified: Option<String>,
+    target: Option<String>,
+}
+
+impl Validators {
+    fn of(resp: &Resp) -> Self {
+        Self {
+            etag: etag_of(resp),
+            last_modified: last_modified_of(resp).map(|(s, _)| s),
+            target: Some(url_key_digest(&resp.url)),
+        }
+    }
+}
+
 impl State {
+    fn version_validators(&self) -> Validators {
+        Validators {
+            etag: self.version_etag.clone(),
+            last_modified: self.version_last_modified.clone(),
+            target: self.version_target.clone(),
+        }
+    }
+
+    fn archive_validators(&self) -> Validators {
+        Validators {
+            etag: self.archive_etag.clone(),
+            last_modified: self.archive_last_modified.clone(),
+            target: self.archive_target.clone(),
+        }
+    }
+
     fn parse(state: &Value) -> Option<Self> {
         serde_json::from_value(state.clone()).ok()
     }
@@ -238,19 +278,48 @@ impl Module {
         })
         .await
     }
+
+    /// A GET of `url`, conditional on `held`: `None` when the server confirms that file. Only a `304` from the
+    /// redirect target that gave the validators does; any other says nothing about it.
+    async fn get_unless(
+        &self,
+        ctx: &Ctx,
+        url: &Url,
+        held: Option<&Validators>,
+    ) -> Result<Option<Resp>, CheckError> {
+        if let Some(held) =
+            held.filter(|h| h.target.is_some() && (h.etag.is_some() || h.last_modified.is_some()))
+        {
+            let mut req = Req::get(url.clone());
+            if let Some(etag) = &held.etag {
+                req = req.header("if-none-match", etag)?;
+            }
+            if let Some(lm) = &held.last_modified {
+                req = req.header("if-modified-since", lm)?;
+            }
+            let resp = self.send(ctx, req).await?;
+            if resp.status != http::StatusCode::NOT_MODIFIED {
+                return Ok(Some(resp));
+            }
+            if held.target == Some(url_key_digest(&resp.url)) {
+                return Ok(None);
+            }
+            resp.discard();
+        }
+        self.send(ctx, Req::get(url.clone())).await.map(Some)
+    }
 }
 
 enum VersionProbe {
     Unchanged {
         bytes: u64,
         method: &'static str,
-        etag: Option<String>,
-        last_modified: Option<String>,
+        /// The version file's, when it came again.
+        validators: Option<Validators>,
     },
     FetchArchive {
         version: Option<String>,
-        version_etag: Option<String>,
-        version_last_modified: Option<String>,
+        validators: Validators,
         /// True when `version.txt` returned 404/410, so the archive GET may use conditional headers.
         conditional_archive: bool,
     },
@@ -264,23 +333,15 @@ impl Module {
         previous: Option<&State>,
         all_confirmed: bool,
     ) -> Result<VersionProbe, CheckError> {
-        let mut req = Req::get(version_url.clone());
-        if all_confirmed && let Some(prev) = previous {
-            if let Some(etag) = &prev.version_etag {
-                req = req.header("if-none-match", etag)?;
-            }
-            if let Some(lm) = &prev.version_last_modified {
-                req = req.header("if-modified-since", lm)?;
-            }
-        }
-        let resp = self.send(ctx, req).await?;
-        match resp.status {
-            http::StatusCode::NOT_MODIFIED if all_confirmed => Ok(VersionProbe::Unchanged {
+        let held = previous.filter(|_| all_confirmed).map(State::version_validators);
+        let Some(resp) = self.get_unless(ctx, version_url, held.as_ref()).await? else {
+            return Ok(VersionProbe::Unchanged {
                 bytes: HEAD_COST,
                 method: "conditional",
-                etag: previous.and_then(|p| p.version_etag.clone()),
-                last_modified: previous.and_then(|p| p.version_last_modified.clone()),
-            }),
+                validators: None,
+            });
+        };
+        match resp.status {
             http::StatusCode::OK => {
                 if resp.is_html() {
                     return Err(CheckError::from(Fault::Refused(
@@ -288,8 +349,7 @@ impl Module {
                             .into(),
                     )));
                 }
-                let etag = etag_of(&resp);
-                let lm = last_modified_of(&resp).map(|(s, _)| s);
+                let validators = Validators::of(&resp);
                 let bytes = ctx.bytes_limited(resp, MAX_VERSION_BYTES).await?;
                 let text = std::str::from_utf8(&bytes)
                     .map_err(|_| CheckError::Failed(anyhow::anyhow!("version.txt is not valid UTF-8")))?;
@@ -300,21 +360,18 @@ impl Module {
                     return Ok(VersionProbe::Unchanged {
                         bytes: bytes.len() as u64 + HEAD_COST,
                         method: "version",
-                        etag,
-                        last_modified: lm,
+                        validators: Some(validators),
                     });
                 }
                 Ok(VersionProbe::FetchArchive {
                     version: Some(version),
-                    version_etag: etag,
-                    version_last_modified: lm,
+                    validators,
                     conditional_archive: false,
                 })
             }
             http::StatusCode::NOT_FOUND | http::StatusCode::GONE => Ok(VersionProbe::FetchArchive {
                 version: None,
-                version_etag: None,
-                version_last_modified: None,
+                validators: Validators::default(),
                 conditional_archive: all_confirmed,
             }),
             _ => Err(bad_status(&resp)),
@@ -426,50 +483,41 @@ impl DownloadModule for Module {
         let probe = self
             .probe_version(ctx, &version_url, previous.as_ref(), all_confirmed)
             .await?;
-        let (version, version_etag, version_last_modified, conditional_archive) = match probe {
+        let (version, validators, conditional_archive) = match probe {
             VersionProbe::Unchanged {
                 bytes,
                 method,
-                etag,
-                last_modified,
+                validators,
             } => {
                 let mut kept = previous.unwrap_or_default();
-                if etag.is_some() {
-                    kept.version_etag = etag;
-                }
-                if last_modified.is_some() {
-                    kept.version_last_modified = last_modified;
+                if let Some(v) = validators {
+                    kept.version_etag = v.etag;
+                    kept.version_last_modified = v.last_modified;
+                    kept.version_target = v.target;
                 }
                 return Ok(kept.unchanged(feeds, bytes, method));
             }
             VersionProbe::FetchArchive {
                 version,
-                version_etag,
-                version_last_modified,
+                validators,
                 conditional_archive,
-            } => (version, version_etag, version_last_modified, conditional_archive),
+            } => (version, validators, conditional_archive),
         };
 
-        let mut req = Req::get(archive_url);
-        if conditional_archive && let Some(prev) = &previous {
-            if let Some(etag) = &prev.archive_etag {
-                req = req.header("if-none-match", etag)?;
-            }
-            if let Some(lm) = &prev.archive_last_modified {
-                req = req.header("if-modified-since", lm)?;
-            }
-        }
-        let resp = self.send(ctx, req).await?;
-        if conditional_archive && resp.status == http::StatusCode::NOT_MODIFIED {
+        let held = previous
+            .as_ref()
+            .filter(|_| conditional_archive)
+            .map(State::archive_validators);
+        let Some(resp) = self.get_unless(ctx, &archive_url, held.as_ref()).await? else {
             return Ok(previous
                 .unwrap_or_default()
                 .unchanged(feeds, HEAD_COST, "conditional"));
-        }
+        };
         if resp.status != http::StatusCode::OK {
             return Err(bad_status(&resp));
         }
-        let archive_etag = etag_of(&resp);
-        let archive_lm = last_modified_of(&resp);
+        let archive_validators = Validators::of(&resp);
+        let exact = last_modified_of(&resp).map(|(_, t)| t);
         let mut hasher = md5::Md5::new(); // NOSONAR: Emerging Threats Open publishes MD5 sidecars for transfer integrity over HTTPS
         let staged_archive =
             archive::download(ctx, resp, &cfg.archive_limits, |chunk| hasher.update(chunk)).await?;
@@ -487,7 +535,6 @@ impl DownloadModule for Module {
         let needed: BTreeSet<_> = feeds.iter().map(|f| f.file.clone()).collect();
         let extracted =
             archive::extract_staged(ctx, staged_archive, Format::Tar, &cfg.archive_limits, needed).await?;
-        let exact = archive_lm.as_ref().map(|(_, t)| *t);
         let outcomes = archive::build_outcomes(ctx, transfer_bytes, exact, extracted.staged, feeds)?;
         // If `version.txt` advanced ahead of CDN propagation of `emerging.rules.tar.gz`, the
         // archive MD5 still matches the previous run: keep the previous version metadata so the
@@ -501,23 +548,19 @@ impl DownloadModule for Module {
                 .as_ref()
                 .and_then(|p| p.ruleset_version.as_deref())
                 .is_some_and(|prev_ver| Some(prev_ver) != version.as_deref());
-        let (ruleset_version, version_etag, version_last_modified) = if stale_archive {
-            let prev = previous.as_ref();
-            (
-                prev.and_then(|p| p.ruleset_version.clone()),
-                prev.and_then(|p| p.version_etag.clone()),
-                prev.and_then(|p| p.version_last_modified.clone()),
-            )
-        } else {
-            (version, version_etag, version_last_modified)
+        let (ruleset_version, validators) = match previous.as_ref().filter(|_| stale_archive) {
+            Some(prev) => (prev.ruleset_version.clone(), prev.version_validators()),
+            None => (version, validators),
         };
         let new_state = State {
             source: Some(source),
             ruleset_version,
-            version_etag,
-            version_last_modified,
-            archive_etag,
-            archive_last_modified: archive_lm.map(|(s, _)| s),
+            version_etag: validators.etag,
+            version_last_modified: validators.last_modified,
+            version_target: validators.target,
+            archive_etag: archive_validators.etag,
+            archive_last_modified: archive_validators.last_modified,
+            archive_target: archive_validators.target,
             archive_md5: Some(actual_md5),
             versions: outcomes.versions,
             missing: outcomes.missing,

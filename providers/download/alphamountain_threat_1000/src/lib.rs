@@ -6,7 +6,8 @@
 //!   the provider's id and its default name the provider's name (feeds.md §1). **Location:** the
 //!   URL. **Lists files:** no.
 //! - **Check:** a conditional GET as in `http` (`If-None-Match` / `If-Modified-Since`; a server
-//!   without validators is compared by the CSV's SHA-256). On a change the CSV is converted into
+//!   without validators is compared by the CSV's SHA-256). A `304` counts only from the redirect target that
+//!   gave the validators. On a change the CSV is converted into
 //!   a `plain` file with one `hostname` per line for rows with `risk_score ≥ min_risk_score`; a
 //!   cell holding CR or LF is rejected and counted. The feed's format must be `plain`, whose
 //!   parser rejects and counts any line that isn't a name, IP or CIDR.
@@ -34,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use picket_provider_sdk::download::http::{
-    HEAD_COST, Req, bad_status, check_url, etag_of, last_modified_of, origin_scope,
+    HEAD_COST, Req, bad_status, check_url, etag_of, last_modified_of, origin_scope, url_key_digest,
 };
 use picket_provider_sdk::download::{
     ChangeTime, CheckError, CheckOutcome, Ctx, DownloadModule, FileCheck, LastRun, Normalized, ProviderCheck,
@@ -74,6 +75,9 @@ pub struct State {
     pub etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_modified: Option<String>,
+    /// The digest of the final redirect target the validators belong to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_hash: Option<String>,
     /// SHA-256 of the CSV.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub csv_sha256: Option<String>,
@@ -107,8 +111,13 @@ impl Module {
             .and_then(|l| serde_json::from_value(l.state.clone()).ok())
             .unwrap_or_default();
         let same_min = st.min_risk_score == Some(c.min_risk_score);
-        let mut req = Req::get(url).header("accept", "text/csv, text/plain;q=0.9, */*;q=0.1")?;
-        if last.is_some() && same_min {
+        let get = || Req::get(url.clone()).header("accept", "text/csv, text/plain;q=0.9, */*;q=0.1");
+        let mut req = get()?;
+        let conditional = last.is_some()
+            && same_min
+            && st.target_hash.is_some()
+            && (st.etag.is_some() || st.last_modified.is_some());
+        if conditional {
             if let Some(e) = &st.etag {
                 req = req.header("if-none-match", e)?;
             }
@@ -116,13 +125,19 @@ impl Module {
                 req = req.header("if-modified-since", lm)?;
             }
         }
-        let resp = ctx.send(req).await?;
-        if resp.status == http::StatusCode::NOT_MODIFIED && last.is_some() && same_min {
-            return Ok(CheckOutcome::unchanged(HEAD_COST, "conditional"));
+        let mut resp = ctx.send(req).await?;
+        if conditional && resp.status == http::StatusCode::NOT_MODIFIED {
+            if st.target_hash == Some(url_key_digest(&resp.url)) {
+                return Ok(CheckOutcome::unchanged(HEAD_COST, "conditional"));
+            }
+            // The redirect leads elsewhere now, and the validators say nothing about that list.
+            resp.discard();
+            resp = ctx.send(get()?).await?;
         }
         if resp.status != http::StatusCode::OK {
             return Err(bad_status(&resp));
         }
+        let target_hash = url_key_digest(&resp.url);
         let etag = etag_of(&resp);
         let lm = last_modified_of(&resp);
         let csv_file = ctx.stage(resp).await?;
@@ -131,6 +146,7 @@ impl Module {
         let mut new_state = State {
             etag: etag.clone(),
             last_modified: lm.as_ref().map(|(s, _)| s.clone()),
+            target_hash: Some(target_hash),
             csv_sha256: Some(csv_sha.clone()),
             min_risk_score: Some(c.min_risk_score),
             csv: st.csv.clone(),
