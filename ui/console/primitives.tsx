@@ -873,11 +873,16 @@ export function SettingsGroup({
   title: string;
   icon: LucideIcon;
   summary?: ReactNode;
+  /** Opens or folds it. Left out, it stays as the user has it, also once an error that opened it is gone. */
   open?: boolean;
   children: ReactNode;
 }>) {
+  const details = useRef<HTMLDetailsElement>(null);
+  useLayoutEffect(() => {
+    if (open !== undefined && details.current) details.current.open = open;
+  }, [open]);
   return (
-    <details className="section edge-group settings-group" open={open}>
+    <details ref={details} className="section edge-group settings-group">
       <summary>
         <Icon size={16} />
         <span className="group-heading">{title}</span>

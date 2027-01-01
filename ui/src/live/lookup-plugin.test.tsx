@@ -120,7 +120,9 @@ describe("a lookup provider of a plugin", () => {
     expect(document.body.innerHTML).not.toContain("${secret:");
     type("Server", "https://b.example");
     type("Lowest score", "90");
+    expect(screen.getByLabelText("Background timeout (ms)")).not.toBeVisible();
     type("Background timeout (ms)", "5000");
+    expect(screen.getByText("Timeouts & failure handling").closest("summary")).toHaveTextContent(/1 overridden$/);
     save();
     await waitFor(() => expect(sent("PUT")).toHaveLength(1));
     expect(sent("PUT")[0]).toEqual({
