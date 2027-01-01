@@ -37,7 +37,7 @@ async function pickChoice(label: string | RegExp, optionName: string | RegExp) {
 
 const DEFAULT_INHERITED = {
   query_log: "all",
-  before_answer_budget_ms: 150,
+  before_answer_budget_ms: 10_000,
   block_response: { type: "null_ip", ttl: 10 },
   temporary_allows: { self_service: false, ips: false, max_duration: "1d" },
   traffic_alerts: { feed_categories: ["security"], lookup_providers: null },
@@ -157,12 +157,11 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     fireEvent.click(await screen.findByRole("option", { name: /lab\.internal.*Local Router/i }));
     fireEvent.click(screen.getByRole("button", { name: "Done" }));
 
-    // Attach two lookup providers, set Quad9 Threat to After answering, configure per-profile scope, and set
-    // before_answer_budget_ms.
+    // Attach two lookup providers and set Quad9 Threat to After answering. Their limits are set at the provider.
     await toggleChoices("Lookup providers", "Cloudflare Security", "Quad9 Threat");
     await pickChoice("Phase for Quad9 Threat", "After answering");
-    await toggleChoices("Cloudflare Security include only bundles", "Watch scope");
-    fireEvent.change(screen.getByLabelText("Lookup time budget (ms)"), { target: { value: "250" } });
+    expect(screen.queryByText("Limits of this profile")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/budget/i)).not.toBeInTheDocument();
 
     // Query logging -> Blocked and problem queries.
     expect(screen.queryByText(/DNSSEC audit and the comparison/)).not.toBeInTheDocument();
@@ -222,10 +221,10 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     expect(sent?.trial_bundles).toEqual(["b-trial"]);
     expect(sent?.forward_zones).toEqual(["lab-zone"]);
     expect(sent?.lookup_providers).toEqual([
-      { provider: "cf-sec", timing: "before_answer", include_bundles: ["s-watch"], exclude_bundles: [] },
+      { provider: "cf-sec", timing: "before_answer", include_bundles: [], exclude_bundles: [] },
       { provider: "q9", timing: "after_answer", include_bundles: [], exclude_bundles: [] },
     ]);
-    expect(sent?.before_answer_budget_ms).toBe(250);
+    expect(sent).not.toHaveProperty("before_answer_budget_ms");
     expect(sent?.query_log).toBe("blocked_and_problems");
     expect(sent?.block_response).toEqual({
       type: "custom_ip",
@@ -1218,9 +1217,8 @@ describe("live profile creation routes and a stored ID 'new' (#1064)", () => {
   });
 });
 
-describe("effective profile lookup scopes (#1188)", () => {
-  it("renders Core effective scopes, shared-profile warnings, missing providers, retry recovery, local Check a name, draft distinction, and attachment preservation", async () => {
-    let scopesFail = true;
+describe("the lookups of a profile", () => {
+  it("names missing providers, checks a name by Core's word, and lists, keeps and removes the limits that the profile has itself", async () => {
     let providerExtraExclude = false;
     const savedPutBodies: Record<string, unknown>[] = [];
 
@@ -1249,6 +1247,7 @@ describe("effective profile lookup scopes (#1188)", () => {
       name: "Work",
       colour: "teal",
       upstream_group: "cloudflare",
+      before_answer_budget_ms: 250,
       allow: [],
       block: [],
       forward_zones: [],
@@ -1299,7 +1298,7 @@ describe("effective profile lookup scopes (#1188)", () => {
             ttl: { min: 0, max: 86400 },
             response_checks: "all",
             private_reverse: "nxdomain",
-            before_answer_budget_ms: 150,
+            before_answer_budget_ms: 10_000,
             traffic_alerts: { lookup_providers: "all_security" },
           },
           effective: workProfile,
@@ -1340,72 +1339,6 @@ describe("effective profile lookup scopes (#1188)", () => {
       { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
       { method: "GET", path: "/unifi/profiles/work/usage", pure: true, body: [] },
       { method: "GET", path: "/unifi/profiles/guest/usage", pure: true, body: [] },
-      {
-        method: "GET",
-        path: "/profiles/work/lookup-scopes",
-        refuses: true,
-        body: () => {
-          if (scopesFail) {
-            return reply(503, { error: { code: "unavailable", message: "scope resolver busy" } });
-          }
-          return {
-            profile: "work",
-            items: [
-              {
-                provider: "prov-shared",
-                timing: "before_answer",
-                exists: true,
-                shared_profiles: ["guest"],
-                provider_exclude_bundles: providerExtraExclude ? ["b-prov-exc", "b-new-exc"] : ["b-prov-exc"],
-                attachment_include_bundles: ["b-prof-inc"],
-                attachment_exclude_bundles: ["b-prof-exc"],
-                effective_scope: {
-                  exclude_bundles: providerExtraExclude ? ["b-prov-exc", "b-new-exc", "b-prof-exc"] : ["b-prov-exc", "b-prof-exc"],
-                  include_all_of: [
-                    { from: "provider", bundles: ["b-prov-inc"] },
-                    { from: "attachment", bundles: ["b-prof-inc"] },
-                  ],
-                  qtypes: ["A", "AAAA"],
-                },
-              },
-              {
-                provider: "prov-missing",
-                timing: "before_answer",
-                exists: false,
-                shared_profiles: [],
-                provider_exclude_bundles: [],
-                attachment_include_bundles: [],
-                attachment_exclude_bundles: [],
-                effective_scope: null,
-              },
-            ],
-          };
-        },
-      },
-      {
-        method: "GET",
-        path: "/profiles/guest/lookup-scopes",
-        pure: true,
-        body: {
-          profile: "guest",
-          items: [
-            {
-              provider: "prov-shared",
-              timing: "after_answer",
-              exists: true,
-              shared_profiles: ["work"],
-              provider_exclude_bundles: ["b-prov-exc"],
-              attachment_include_bundles: [],
-              attachment_exclude_bundles: [],
-              effective_scope: {
-                exclude_bundles: ["b-prov-exc"],
-                include_all_of: [{ from: "provider", bundles: ["b-prov-inc"] }],
-                qtypes: ["A", "AAAA"],
-              },
-            },
-          ],
-        },
-      },
       checkRoute("work", (asked) =>
         nameCheck(asked, {
           steps: [lookupStep("prov-shared", providerExtraExclude ? "skipped" : "asked", providerExtraExclude ? "out_of_scope" : null), lookupStep("prov-missing", "skipped", "missing")],
@@ -1440,30 +1373,18 @@ describe("effective profile lookup scopes (#1188)", () => {
     expect(await within(overviewPanel).findByText(/No blocking rule matched in this profile's saved lists/i)).toBeInTheDocument();
     expect(within(overviewPanel).queryByText(/Shared Intel will also be asked/i)).not.toBeInTheDocument();
 
-    // 3. Settings has the scopes. A failed /lookup-scopes read shows a warning with Retry.
+    // 3. Settings shows what the profile itself limits. The names that the provider skips are the provider's to change.
     fireEvent.click(within(inspector).getByRole("tab", { name: "Settings" }));
     const settingsPanel = await within(inspector).findByRole("tabpanel", { name: "Settings" });
     const nameInput = await within(settingsPanel).findByLabelText("Profile name");
-    expect(within(settingsPanel).getByText("Could not load effective lookup scopes")).toBeInTheDocument();
-    scopesFail = false;
-    fireEvent.click(within(settingsPanel).getByRole("button", { name: "Retry" }));
+    const limits = () => [...settingsPanel.querySelectorAll(".own-limits li > span")].map((limit) => limit.textContent);
+    await waitFor(() => expect(limits()).toEqual([
+      "Shared Intel checks only names in Work Include.",
+      "Shared Intel skips names in Work Skip.",
+      "A query waits at most 250 ms for all providers asked before answering.",
+    ]));
 
-    // 4. Core's combined include and exclude, where each comes from, the profiles that share it, and what is missing.
-    expect(await within(settingsPanel).findByText(/Must match both — Provider scope: Provider Include and This profile: Work Include/i)).toBeInTheDocument();
-    expect(within(settingsPanel).getByText(/Provider Skip \(provider\).*Work Skip \(profile\)/i)).toBeInTheDocument();
-    expect(within(settingsPanel).getByText(/Extra Provider Skip \(provider\)/i)).toBeInTheDocument();
-    expect(within(settingsPanel).getByRole("link", { name: "Guest" })).toHaveAttribute("href", "/profiles/guest");
-    expect(within(settingsPanel).getByText(/Changing provider-wide scope affects those shared profiles too/i)).toBeInTheDocument();
-    expect(within(settingsPanel).getByText("Lookup provider missing")).toBeInTheDocument();
-    expect(within(settingsPanel).queryByText("Unsaved scope changes")).not.toBeInTheDocument();
-
-    // Edit attachment scope -> shows Unsaved scope changes warning distinguishing saved Core scope from draft.
-    await toggleChoices("Shared Intel include only bundles", "Work Include");
-    expect(await within(settingsPanel).findByText("Unsaved scope changes")).toBeInTheDocument();
-
-    // Revert attachment edit and make an unrelated rename -> saved include/exclude bundles are preserved on PUT.
-    await toggleChoices("Shared Intel include only bundles", "Work Include");
-    expect(within(settingsPanel).queryByText("Unsaved scope changes")).not.toBeInTheDocument();
+    // 4. They are kept by a save for another reason.
     fireEvent.change(nameInput, { target: { value: "Work Renamed" } });
     fireEvent.click(within(settingsPanel).getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(savedPutBodies).toHaveLength(1));
@@ -1483,11 +1404,18 @@ describe("effective profile lookup scopes (#1188)", () => {
       ],
     });
 
-    // 5. The link to Guest opens that profile, whose scope is the provider's alone.
-    fireEvent.click(within(settingsPanel).getByRole("link", { name: "Guest" }));
-    fireEvent.click(await within(inspector).findByRole("tab", { name: "Settings" }));
-    const guestSettings = await within(inspector).findByRole("tabpanel", { name: "Settings" });
-    expect(await within(guestSettings).findByText("Provider scope: Provider Include")).toBeInTheDocument();
-    expect(within(guestSettings).getByRole("link", { name: "Work" })).toHaveAttribute("href", "/profiles/work");
+    expect(savedPutBodies[0]).toHaveProperty("before_answer_budget_ms", 250);
+
+    // 5. Each can be removed, and then counts no longer.
+    await waitFor(() => expect(within(settingsPanel).queryByRole("button", { name: "Apply Changes" })).not.toBeInTheDocument());
+    fireEvent.click(within(settingsPanel).getByRole("button", { name: /^Remove: Shared Intel skips/ }));
+    fireEvent.click(within(settingsPanel).getByRole("button", { name: /^Remove: A query waits/ }));
+    expect(limits()).toEqual(["Shared Intel checks only names in Work Include."]);
+    fireEvent.click(within(settingsPanel).getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(savedPutBodies).toHaveLength(2));
+    expect(savedPutBodies[1]).not.toHaveProperty("before_answer_budget_ms");
+    expect(savedPutBodies[1]).toMatchObject({
+      lookup_providers: [{ provider: "prov-shared", include_bundles: ["b-prof-inc"], exclude_bundles: [] }, { provider: "prov-missing" }],
+    });
   });
 });

@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 
-use picket_api::edge_config::{BlockResponseType, LookupTiming, UpstreamProtocol};
+use picket_api::edge_config::{BEFORE_ANSWER_MAX_MS, BlockResponseType, LookupTiming, UpstreamProtocol};
 use picket_api::edge_limits;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -1501,10 +1501,9 @@ fn profile_rules(m: &Model, o: &mut Out) {
                         Some("before_answer_budget_ms"),
                         "timeout_exceeds_budget",
                         format!(
-                            "lookup provider {:?} has before_answer_timeout_ms {} ms above profile {id:?}'s before_answer_budget_ms {} ms; all before_answer providers run in parallel from query start and this provider is effectively capped at {} ms",
+                            "lookup provider {:?} may take {} ms before the answer (before_answer_timeout_ms), but profile {id:?} sets a shorter limit of its own (before_answer_budget_ms), so it gets {} ms here",
                             a.provider,
                             lp.settings.before_answer_timeout_ms,
-                            ep.before_answer_budget_ms,
                             ep.before_answer_budget_ms
                         ),
                     );
@@ -1546,13 +1545,13 @@ fn profile_rules(m: &Model, o: &mut Out) {
                 format!("no upstream group {:?}", ep.upstream_group),
             );
         }
-        if !(1..=10_000).contains(&ep.before_answer_budget_ms) {
+        if !(1..=BEFORE_ANSWER_MAX_MS).contains(&ep.before_answer_budget_ms) {
             o.err(
                 e,
                 id,
                 Some("before_answer_budget_ms"),
                 "range",
-                "before_answer_budget_ms must be 1–10000".into(),
+                format!("before_answer_budget_ms must be 1–{BEFORE_ANSWER_MAX_MS}"),
             );
         }
         if ep.ttl.min > ep.ttl.max || ep.ttl.max > edge_limits::TTL_MAX_S {
@@ -3750,7 +3749,7 @@ fn provider_rules(m: &Model, o: &mut Out) {
             );
         }
         let s = &p.settings;
-        if !(1..=10_000).contains(&s.before_answer_timeout_ms)
+        if !(1..=BEFORE_ANSWER_MAX_MS).contains(&s.before_answer_timeout_ms)
             || !(1..=120_000).contains(&s.after_answer_timeout_ms)
         {
             o.err(
@@ -3758,7 +3757,9 @@ fn provider_rules(m: &Model, o: &mut Out) {
                 id,
                 Some("timeouts"),
                 "range",
-                "before_answer_timeout_ms 1–10000, after_answer_timeout_ms 1–120000".into(),
+                format!(
+                    "before_answer_timeout_ms 1–{BEFORE_ANSWER_MAX_MS}, after_answer_timeout_ms 1–120000"
+                ),
             );
         }
         if !(1..=50).contains(&s.after_answer_max_attempts) {
@@ -3885,7 +3886,7 @@ fn provider_rules(m: &Model, o: &mut Out) {
                 Some("settings.before_answer_timeout_ms"),
                 "timeout_exceeds_budget",
                 format!(
-                    "before_answer_timeout_ms ({} ms) exceeds before_answer_budget_ms on profile(s) {}; all before_answer providers run in parallel from query start and are capped at min(before_answer_timeout_ms, before_answer_budget_ms)",
+                    "before_answer_timeout_ms is {} ms, but these profiles set a shorter limit of their own (before_answer_budget_ms), which counts there: {}",
                     p.settings.before_answer_timeout_ms,
                     list.join(", ")
                 ),

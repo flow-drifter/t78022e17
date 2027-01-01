@@ -41,7 +41,6 @@ describe.each(Object.keys(SAMPLES) as Sample[])("in the sample %s", (sample) => 
     const { body: profiles } = await get<Page<{ id: string }>>("/profiles?limit=500");
     for (const { id } of profiles.items.slice(0, 12)) {
       await get(`/profiles/${id}/resolved`);
-      await get(`/profiles/${id}/lookup-scopes`);
     }
     const { body: edges } = await get<Page<{ id: string }>>("/edges");
     for (const { id } of edges.items) {

@@ -39,7 +39,7 @@ function known(v: Rec, shape: Rec, leaves: readonly string[] = [], prefix = ""):
 /** `ProfileDef`'s defaults (config/model.rs), less its own fields. */
 function profileDefaults(): Rec {
   return {
-    before_answer_budget_ms: 150,
+    before_answer_budget_ms: 10_000,
     block_response: { ttl: 10, type: "null_ip" },
     private_reverse: "nxdomain",
     query_log: "all",

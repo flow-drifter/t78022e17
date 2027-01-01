@@ -19151,8 +19151,8 @@
             "type": "array"
           },
           "before_answer_budget_ms": {
-            "default": 150,
-            "description": "Maximum time in milliseconds (1–10000) the edge waits for `before_answer` lookup providers before\nanswering; each provider also has its own `before_answer_timeout_ms`.",
+            "default": 10000,
+            "description": "Maximum time in milliseconds (1–10000) the edge waits for any of the profile's `before_answer`\nlookup providers before answering. Each provider has its own `before_answer_timeout_ms`, and the\nshorter of the two counts: the default is the longest that a provider can have, so that\na profile that sets nothing leaves each provider its own time.",
             "format": "uint32",
             "maximum": 4294967295,
             "minimum": 0,

@@ -34,7 +34,7 @@ const base = (over: Partial<ProfileDef> = {}, overrides: string[] = []): Profile
 describe("a profile's values", () => {
   it("fills in core's defaults, and sends back the saved profile's own keys", () => {
     const v = valuesOf({ id: "kids", name: "Kids" });
-    expect(v).toMatchObject({ upstream_group: "cloudflare-security", query_log: "all", before_answer_budget_ms: 150, block_response: { type: "null_ip", ttl: 10, ipv4: null, ipv6: null }, ttl: { min: 0, max: 300 }, traffic_alerts: { lookup_providers: null } });
+    expect(v).toMatchObject({ upstream_group: "cloudflare-security", query_log: "all", before_answer_budget_ms: 10_000, block_response: { type: "null_ip", ttl: 10, ipv4: null, ipv6: null }, ttl: { min: 0, max: 300 }, traffic_alerts: { lookup_providers: null } });
     // A save sends the profile's intent (#71): its identity and relationships, nothing it inherits.
     expect(bodyOf({ ...v, name: " Kids " }, { id: "kids", system: true })).toEqual({ id: "kids", name: "Kids", dns_name: "kids", colour: "teal", allow: [], block: [], forward_zones: [], lookup_providers: [], trial_bundles: [] });
     // A list set to empty stays empty: it is a choice, not a missing value.
@@ -252,7 +252,7 @@ describe("what a save sends", () => {
   it("sends core's default where there is no saved profile to take the value from", () => {
     const v = valuesOf({ id: "new", name: "New" }, ["before_answer_budget_ms", "temporary_allows.max_duration", "ttl"]);
     const body = bodyOf({ ...v, before_answer_budget_ms: null, temporary_allows: { ...v.temporary_allows, max_duration: null }, ttl: { min: null, max: null } });
-    expect(body).toMatchObject({ before_answer_budget_ms: 150, temporary_allows: { max_duration: "1d" }, ttl: { min: 0, max: 300 } });
+    expect(body).toMatchObject({ before_answer_budget_ms: 10_000, temporary_allows: { max_duration: "1d" }, ttl: { min: 0, max: 300 } });
   });
 });
 

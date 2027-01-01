@@ -2293,16 +2293,10 @@ function LookupPolicySections({
       >
         {beforeAnswer && (
           <>
-            <Note title="Before-answer budget">
-              <p>
-                When a profile runs this provider before answering, the effective wait is bounded by the profile’s combined
-                before-answer budget (default 150 ms) as well as this provider’s timeout.
-              </p>
-            </Note>
             <InheritedField
               inline
               label="Before-answer timeout (ms)"
-              help="How long a device waits for this provider before its answer goes out, where a profile asks before answering." reset={resetFor(["before_answer_timeout_ms"])}>
+              help="How long a device waits for this provider before its answer goes out, where a profile asks before answering. All providers are asked at the same time, so the slowest one sets the wait." reset={resetFor(["before_answer_timeout_ms"])}>
               <SettingInput
                 aria-label="Before-answer timeout (ms)"
                 aria-invalid={beforeError || timeoutsError ? true : undefined}

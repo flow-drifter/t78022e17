@@ -34,6 +34,7 @@ export const UNANSWERED = [
   "GET /jobs",
   "GET /openapi.json",
   "POST /preview",
+  "GET /profiles/{id}/lookup-scopes",
   "GET /query-summary",
   "GET /queues/{id}",
   "GET /rollout",

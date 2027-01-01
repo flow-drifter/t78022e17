@@ -96,7 +96,7 @@ export const TIER: Terms = {
 
 /** When an attached lookup provider is asked (`LookupAttachment.timing`). */
 export const LOOKUP_TIMING = {
-  before_answer: { label: "Before answering", help: "The edge waits for the verdict, within the time budget, and can block the query.", mode: "enforcing" },
+  before_answer: { label: "Before answering", help: "The gateway waits for the verdict, as long as the provider may take, and can block the query.", mode: "enforcing" },
   after_answer: { label: "After answering", help: "Core asks after the device got its answer, whether or not the query log keeps the query. It can raise an alert but not block.", mode: "observing" },
 } satisfies Terms;
 

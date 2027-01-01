@@ -1,11 +1,8 @@
-import { useMemo, type ReactNode } from "react";
+import { useMemo } from "react";
 import type {
   BundleDef,
   EdgeView,
   LookupProviderDef,
-  LookupScopeItem,
-  ProfileDef,
-  ProfileLookupScopes,
   ProxyDef,
   UpstreamDef,
   UpstreamGroupDef,
@@ -13,10 +10,8 @@ import type {
 import { nameIn } from "./entity-name";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
-import { loadingFacts } from "./loading";
 import { OrderedRow, useOrderedRows } from "./ordered-row";
 import { lookupProviderRouteProblem } from "./dns-groups";
-import { scopeRefusal } from "@/features/lookup-providers/policy";
 import {
   MAX_TRIAL_BUNDLES,
   isSet,
@@ -29,7 +24,6 @@ import {
   type LookupTiming,
   type ProfileValues,
 } from "@/features/profiles/model";
-import { deepEqual } from "@/lib/merge";
 import { hasOwnLookupForm } from "@/lib/plugins";
 import {
   BLOCK_RESPONSE,
@@ -44,20 +38,17 @@ import {
 import { escapeControl } from "@/lib/text";
 import {
   Choice,
-  FactList,
   InheritedField,
   Note,
   Section,
   SettingInput,
   SettingLabel,
   Toggle,
-  type FactRow,
   MultiChoice,
 } from "../../console/primitives";
 import type { Go } from "../../console/routes";
 import { ReadErrorNote } from "./read-note";
 import { formatAllowDurationCompact, longestAllowOptions, parseProfileTemporaryAllowPolicy } from "./temporary-allow";
-import { ProfileNames } from "./profile-label";
 
 export interface ResourceReadState {
   pending: boolean;
@@ -345,233 +336,12 @@ export function ProfileTrialBundlesField({
   );
 }
 
-function LookupAttachmentScopeDetails({
-  attachment,
-  displayName,
-  bundles,
-  bundlesStatus,
-  trialBundles,
-  onChange,
-}: Readonly<{
-  attachment: Attachment;
-  displayName: string;
-  bundles: readonly BundleDef[];
-  bundlesStatus?: ResourceReadState;
-  trialBundles: readonly string[];
-  onChange: (next: Attachment) => void;
-}>) {
-  const eligibleBundles = useMemo(
-    () => bundles.filter((b) => Boolean(b.id) && !b.trial_profile && scopeRefusal(b) === null),
-    [bundles],
-  );
-  const byId = useMemo(() => new Map(bundles.map((b) => [b.id ?? "", b])), [bundles]);
-  const trialSet = useMemo(() => new Set(trialBundles), [trialBundles]);
-  const isBefore = attachment.timing === "before_answer";
-  const scopeCount = attachment.include_bundles.length + attachment.exclude_bundles.length;
-  const confirmed = isResourceConfirmed(bundlesStatus);
-
-  function renderScopeList(
-    title: string,
-    selected: readonly string[],
-    onUpdate: (next: string[]) => void,
-  ) {
-    return (
-      <fieldset className="field">
-        <legend>{title}</legend>
-        <BundleChoice
-          label={`${displayName} ${title.toLowerCase()}`}
-          available={eligibleBundles}
-          byId={byId}
-          selected={selected}
-          confirmed={confirmed}
-          empty="No eligible bundles available."
-          unavailable={(id) => isBefore && trialSet.has(id) && !selected.includes(id) ? "On trial" : undefined}
-          onChange={onUpdate}
-        />
-      </fieldset>
-    );
-  }
-
-  return (
-    <details className="field">
-      <summary>
-        Per-profile scope{scopeCount > 0 ? ` (${scopeCount} selected)` : ""}
-      </summary>
-      <ResourceReadNote label="bundles" status={bundlesStatus} />
-      {renderScopeList("Include only bundles", attachment.include_bundles, (include_bundles) =>
-        onChange({ ...attachment, include_bundles }),
-      )}
-      {renderScopeList("Skip bundles", attachment.exclude_bundles, (exclude_bundles) =>
-        onChange({ ...attachment, exclude_bundles }),
-      )}
-    </details>
-  );
-}
-
-export interface ProfileLookupScopesContext {
-  data: ProfileLookupScopes | undefined;
-  isPending: boolean;
-  error: unknown;
-  onRetry: () => void;
-}
-
-function bundleDisplayName(bundleId: string, bundleNames: ReadonlyMap<string, string>): string {
-  return escapeControl(bundleNames.get(bundleId) || bundleId);
-}
-
-function formatEffectiveInclude(
-  item: LookupScopeItem,
-  bundleNames: ReadonlyMap<string, string>,
-): string {
-  const groups = item.effective_scope?.include_all_of ?? [];
-  if (groups.length === 0) return "All names not excluded";
-  const parts = groups.map((group) => {
-    const src = group.from === "provider" ? "Provider scope" : "This profile";
-    const names = group.bundles.map((bid) => bundleDisplayName(bid, bundleNames)).join(", ");
-    return `${src}: ${names}`;
-  });
-  if (parts.length > 1) {
-    return `Must match both — ${parts.join(" and ")}`;
-  }
-  return parts[0] ?? "All names not excluded";
-}
-
-function formatEffectiveExclude(
-  item: LookupScopeItem,
-  bundleNames: ReadonlyMap<string, string>,
-): string {
-  const excluded = item.effective_scope?.exclude_bundles ?? [];
-  if (excluded.length === 0) return "None";
-  const attSet = new Set(item.attachment_exclude_bundles);
-  const provSet = new Set(item.provider_exclude_bundles);
-  return excluded
-    .map((bid) => {
-      const name = bundleDisplayName(bid, bundleNames);
-      const inAtt = attSet.has(bid);
-      const inProv = provSet.has(bid);
-      let tag = "provider";
-      if (inAtt && inProv) tag = "provider & profile";
-      else if (inAtt) tag = "profile";
-      return `${name} (${tag})`;
-    })
-    .join(", ");
-}
-
-function renderSharedProfilesValue(
-  sharedIds: readonly string[],
-  profiles: readonly ProfileDef[],
-  go: Go,
-): ReactNode {
-  return (
-    <span className="profile-names">
-      {sharedIds.map((pid) => (
-        <a key={pid} {...go.link("profiles", pid)}>
-          <ProfileNames ids={[pid]} profiles={profiles} />
-        </a>
-      ))}
-    </span>
-  );
-}
-
-export function LookupScopeLoading() {
-  return (
-    <div className="field">
-      <FactList rows={loadingFacts(["Effective include", "Effective exclude", "Query types", "Shared with profiles"])} />
-    </div>
-  );
-}
-
-export function EffectiveLookupScopeSummary({
-  item,
-  bundles,
-  profiles,
-  isDirtyAttachment,
-  go,
-}: Readonly<{
-  item: LookupScopeItem;
-  bundles: readonly BundleDef[];
-  profiles: readonly ProfileDef[];
-  isDirtyAttachment?: boolean;
-  go: Go;
-}>) {
-  const bundleNames = useMemo(
-    () => new Map(bundles.map((b) => [b.id ?? "", b.name || b.id || ""])),
-    [bundles],
-  );
-
-  if (!item.exists || !item.effective_scope) {
-    return (
-      <Note severity="warning" title="Lookup provider missing">
-        <p>
-          Core has no saved lookup provider <code>{escapeControl(item.provider)}</code>. Nothing is asked until the
-          provider exists or is removed from this profile.
-        </p>
-      </Note>
-    );
-  }
-
-  const qtypesText =
-    item.effective_scope.qtypes.length > 0
-      ? item.effective_scope.qtypes.map(escapeControl).join(", ")
-      : "None (cached verdicts only)";
-
-  const rows: FactRow[] = [
-    { label: "Effective include", value: formatEffectiveInclude(item, bundleNames) },
-    { label: "Effective exclude", value: formatEffectiveExclude(item, bundleNames) },
-    { label: "Query types", value: qtypesText },
-  ];
-  if (item.shared_profiles.length > 0) {
-    rows.push({
-      label: "Shared with profiles",
-      value: renderSharedProfilesValue(item.shared_profiles, profiles, go),
-    });
-  }
-
-  return (
-    <div className="field">
-      <FactList rows={rows} />
-      {item.shared_profiles.length > 0 && (
-        <small>
-          Changing provider-wide scope affects those shared profiles too; per-profile restrictions here apply only to this
-          profile.
-        </small>
-      )}
-      {isDirtyAttachment && (
-        <Note title="Unsaved scope changes">
-          <p>
-            The effective scope above reflects the saved configuration on Core. Apply Changes to recalculate with your
-            draft edits.
-          </p>
-        </Note>
-      )}
-    </div>
-  );
-}
-
-function isAttachmentChanged(current: Attachment, saved: Attachment | undefined): boolean {
-  if (!saved) return true;
-  return (
-    current.timing !== saved.timing ||
-    !deepEqual(current.include_bundles, saved.include_bundles) ||
-    !deepEqual(current.exclude_bundles, saved.exclude_bundles)
-  );
-}
-
 function LookupAttachmentRow({
   attachment,
   provider,
   isPlugin,
   isUnavailable,
   routeProblem,
-  scopeItem,
-  scopePending,
-  isDirtyAttachment,
-  isUnsavedAttachment,
-  bundles,
-  bundlesStatus,
-  profiles,
-  trialBundles,
-  go,
   onUpdate,
 }: Readonly<{
   attachment: Attachment;
@@ -580,15 +350,6 @@ function LookupAttachmentRow({
   isPlugin: boolean;
   isUnavailable: boolean;
   routeProblem?: string | null;
-  scopeItem?: LookupScopeItem;
-  scopePending?: boolean;
-  isDirtyAttachment?: boolean;
-  isUnsavedAttachment?: boolean;
-  bundles: readonly BundleDef[];
-  bundlesStatus?: ResourceReadState;
-  profiles?: readonly ProfileDef[];
-  trialBundles: readonly string[];
-  go: Go;
   onUpdate: (next: Attachment) => void;
 }>) {
   const displayName = provider?.name || attachment.provider;
@@ -618,76 +379,67 @@ function LookupAttachmentRow({
           <p>{routeProblem}</p>
         </Note>
       )}
-      {scopeItem && (
-        <EffectiveLookupScopeSummary
-          item={scopeItem}
-          bundles={bundles}
-          profiles={profiles ?? []}
-          isDirtyAttachment={isDirtyAttachment}
-          go={go}
-        />
-      )}
-      {!scopeItem && scopePending && !isUnsavedAttachment && <LookupScopeLoading />}
-      {!scopeItem && isUnsavedAttachment && (
-        <small>Effective scope will be calculated by Core after you save this attachment.</small>
-      )}
-      <LookupAttachmentScopeDetails
-        attachment={attachment}
-        displayName={displayName}
-        bundles={bundles}
-        bundlesStatus={bundlesStatus}
-        trialBundles={trialBundles}
-        onChange={onUpdate}
-      />
     </div>
+  );
+}
+
+/** A sentence about a limit, and the way to be rid of it. */
+type OwnLimit = { key: string; text: string; remove: () => void };
+
+/**
+ * What the profile itself limits about its lookups. Limits are set at the provider; those that a profile has from
+ * an earlier version or the API still count, and can only be removed here.
+ */
+function OwnLookupLimits({ limits }: Readonly<{ limits: readonly OwnLimit[] }>) {
+  if (limits.length === 0) return null;
+  return (
+    <Note title="Limits of this profile">
+      <p>They count here beside those that each lookup provider has in its own settings.</p>
+      <ul className="own-limits">
+        {limits.map(({ key, text, remove }) => (
+          <li key={key}>
+            <span>{text}</span>
+            <button type="button" className="text-link" aria-label={`Remove: ${text}`} onClick={remove}>
+              Remove
+            </button>
+          </li>
+        ))}
+      </ul>
+    </Note>
   );
 }
 
 export function ProfileLookupProvidersField({
   values,
   savedAttachments,
-  defaults,
   providers,
   providersStatus,
-  lookupScopesCtx,
-  profiles,
   groups,
   upstreams,
   proxies,
   edges,
   bundles,
-  bundlesStatus,
   fieldErrors,
   onChangeAttachments,
-  onEditBudget,
   onResetBudget,
   go,
 }: Readonly<{
   values: ProfileValues;
   savedAttachments?: readonly Attachment[];
-  defaults: ProfileValues;
   providers: readonly LookupProviderDef[];
   providersStatus: ResourceReadState;
-  lookupScopesCtx?: ProfileLookupScopesContext;
-  profiles?: readonly ProfileDef[];
   groups?: readonly UpstreamGroupDef[];
   upstreams?: readonly UpstreamDef[];
   proxies?: readonly ProxyDef[];
   edges?: readonly EdgeView[];
   bundles: readonly BundleDef[];
-  bundlesStatus: ResourceReadState;
   fieldErrors: Record<string, string>;
   onChangeAttachments: (next: Attachment[]) => void;
-  onEditBudget: (next: number | null) => void;
   onResetBudget: () => void;
   go: Go;
 }>) {
   const providersConfirmed = isResourceConfirmed(providersStatus);
   const byId = useMemo(() => new Map(providers.map((p) => [p.id ?? "", p])), [providers]);
-  const scopeByProvider = useMemo(
-    () => new Map((lookupScopesCtx?.data?.items ?? []).map((item) => [item.provider, item])),
-    [lookupScopesCtx?.data],
-  );
   const isPlugin = (id: string) => {
     const provider = byId.get(id);
     return provider !== undefined && !hasOwnLookupForm(provider.module);
@@ -707,143 +459,104 @@ export function ProfileLookupProvidersField({
     [providers, values.lookup_providers, byId, providersConfirmed],
   );
 
-  const hasBeforeAnswer = values.lookup_providers.some((a) => a.timing === "before_answer");
-  const budgetMs = values.before_answer_budget_ms;
-  const cappedProviders = useMemo(() => {
-    if (!hasBeforeAnswer || typeof budgetMs !== "number") return [];
-    return values.lookup_providers
-      .filter((a) => a.timing === "before_answer")
-      .map((a) => byId.get(a.provider))
-      .filter(
-        (p): p is LookupProviderDef =>
-          Boolean(p && typeof p.before_answer_timeout_ms === "number" && p.before_answer_timeout_ms > budgetMs),
-      );
-  }, [hasBeforeAnswer, budgetMs, values.lookup_providers, byId]);
+  function change(provider: string, patch: Partial<Attachment>) {
+    onChangeAttachments(values.lookup_providers.map((a) => (a.provider === provider ? { ...a, ...patch } : a)));
+  }
+  const limits = values.lookup_providers.flatMap((a): OwnLimit[] => {
+    const name = escapeControl(byId.get(a.provider)?.name || a.provider);
+    const names = (ids: readonly string[]) => ids.map((id) => escapeControl(nameIn(bundles, id))).join(", ");
+    return [
+      ...(a.include_bundles.length > 0
+        ? [{ key: `${a.provider}:include`, text: `${name} checks only names in ${names(a.include_bundles)}.`, remove: () => change(a.provider, { include_bundles: [] }) }]
+        : []),
+      ...(a.exclude_bundles.length > 0
+        ? [{ key: `${a.provider}:exclude`, text: `${name} skips names in ${names(a.exclude_bundles)}.`, remove: () => change(a.provider, { exclude_bundles: [] }) }]
+        : []),
+    ];
+  });
+  if (isSet("before_answer_budget_ms", values)) {
+    limits.push({
+      key: "budget",
+      text: `A query waits at most ${values.before_answer_budget_ms ?? 0} ms for all providers asked before answering.`,
+      remove: onResetBudget,
+    });
+  }
 
   const lookupError =
     fieldErrors.lookup_providers ||
     fieldErrors["lookup_providers.include_bundles"] ||
-    fieldErrors["lookup_providers.exclude_bundles"];
+    fieldErrors["lookup_providers.exclude_bundles"] ||
+    fieldErrors.before_answer_budget_ms;
 
   return (
-    <>
-      <fieldset className="field">
-        <legend>
-          <SettingLabel
-            label="Lookup providers"
-            help="All are asked at the same time. Those asked before answering run on the gateway within the lookup time budget and can block. Those asked after answering run on Core and only raise alerts."
-          />
-        </legend>
-        <ResourceReadNote label="lookup providers" status={providersStatus} />
-        {Boolean(lookupScopesCtx?.error) && values.lookup_providers.length > 0 && (
-          <ReadErrorNote
-            title="Could not load effective lookup scopes"
-            error={lookupScopesCtx?.error}
-            onRetry={lookupScopesCtx?.onRetry}
-          />
-        )}
-        {providersConfirmed && providers.length === 0 && values.lookup_providers.length === 0 && (
-          <p>
-            No lookup providers configured.{" "}
-            <a className="text-link" {...go.link("lookups")}>
-              Manage lookup providers
-            </a>
-          </p>
-        )}
-        {providerOptions.length > 0 && (
-          <MultiChoice
-            label="Lookup providers"
-            noun="lookup providers"
-            options={providerOptions}
-            value={values.lookup_providers.map((a) => a.provider)}
-            onChange={(ids) =>
-              onChangeAttachments(
-                ids.map(
-                  (id) =>
-                    values.lookup_providers.find((a) => a.provider === id) ??
-                    savedByProvider.get(id) ?? {
-                      provider: id,
-                      timing: isPlugin(id) ? "after_answer" : "before_answer",
-                      include_bundles: [],
-                      exclude_bundles: [],
-                    },
-                ),
-              )
+    <fieldset className="field">
+      <legend>
+        <SettingLabel
+          label="Lookup providers"
+          help="All are asked at the same time. Those asked before answering run on the gateway and can block. How long a query waits, and which names are checked, is set at each provider. Those asked after answering run on Core and only raise alerts."
+        />
+      </legend>
+      <ResourceReadNote label="lookup providers" status={providersStatus} />
+      {providersConfirmed && providers.length === 0 && values.lookup_providers.length === 0 && (
+        <p>
+          No lookup providers configured.{" "}
+          <a className="text-link" {...go.link("lookups")}>
+            Manage lookup providers
+          </a>
+        </p>
+      )}
+      {providerOptions.length > 0 && (
+        <MultiChoice
+          label="Lookup providers"
+          noun="lookup providers"
+          options={providerOptions}
+          value={values.lookup_providers.map((a) => a.provider)}
+          onChange={(ids) =>
+            onChangeAttachments(
+              ids.map(
+                (id) =>
+                  values.lookup_providers.find((a) => a.provider === id) ??
+                  savedByProvider.get(id) ?? {
+                    provider: id,
+                    timing: isPlugin(id) ? "after_answer" : "before_answer",
+                    include_bundles: [],
+                    exclude_bundles: [],
+                  },
+              ),
+            )
+          }
+        />
+      )}
+      {values.lookup_providers.map((attachment, idx) => {
+        const provider = byId.get(attachment.provider);
+        const isUnavailable = providersConfirmed && !provider;
+        const routeProblem =
+          provider && groups && upstreams && proxies && edges
+            ? lookupProviderRouteProblem(provider, {
+                groups,
+                upstreams,
+                proxies,
+                edges,
+                timing: attachment.timing,
+              })
+            : null;
+        return (
+          <LookupAttachmentRow
+            key={attachment.provider}
+            attachment={attachment}
+            provider={provider}
+            isPlugin={isPlugin(attachment.provider)}
+            isUnavailable={isUnavailable}
+            routeProblem={routeProblem}
+            onUpdate={(next) =>
+              onChangeAttachments(values.lookup_providers.map((item, i) => (i === idx ? next : item)))
             }
           />
-        )}
-        {values.lookup_providers.map((attachment, idx) => {
-          const provider = byId.get(attachment.provider);
-          const scopeItem = scopeByProvider.get(attachment.provider);
-          const isUnavailable = (providersConfirmed && !provider) || scopeItem?.exists === false;
-          const savedMatch = savedByProvider.get(attachment.provider);
-          const isDirtyAttachment = savedAttachments !== undefined && isAttachmentChanged(attachment, savedMatch);
-          const isUnsavedAttachment = savedAttachments !== undefined && !savedMatch;
-          const routeProblem =
-            provider && groups && upstreams && proxies && edges
-              ? lookupProviderRouteProblem(provider, {
-                  groups,
-                  upstreams,
-                  proxies,
-                  edges,
-                  timing: attachment.timing,
-                })
-              : null;
-          return (
-            <LookupAttachmentRow
-              key={attachment.provider}
-              attachment={attachment}
-              provider={provider}
-              isPlugin={isPlugin(attachment.provider)}
-              isUnavailable={isUnavailable}
-              routeProblem={routeProblem}
-              scopeItem={scopeItem}
-              scopePending={lookupScopesCtx?.isPending}
-              isDirtyAttachment={isDirtyAttachment}
-              isUnsavedAttachment={isUnsavedAttachment}
-              bundles={bundles}
-              bundlesStatus={bundlesStatus}
-              profiles={profiles}
-              trialBundles={values.trial_bundles}
-              go={go}
-              onUpdate={(next) =>
-                onChangeAttachments(values.lookup_providers.map((item, i) => (i === idx ? next : item)))
-              }
-            />
-          );
-        })}
-        <FieldError message={lookupError} />
-      </fieldset>
-
-      {hasBeforeAnswer && (
-        <InheritedField
-          label="Lookup time budget (ms)"
-          help="Maximum time in milliseconds (1–10,000) the edge waits for before-answer lookup providers before answering."
-          baseline={`${defaults.before_answer_budget_ms ?? 150} ms`}
-          reset={isSet("before_answer_budget_ms", values) ? onResetBudget : undefined}
-        >
-          <div className="field">
-            <SettingInput
-              aria-label="Lookup time budget (ms)"
-              type="number"
-              step="any"
-              value={values.before_answer_budget_ms ?? ""}
-              onChange={(e) => onEditBudget(e.target.value === "" ? null : Number(e.target.value))}
-            />
-            <FieldError message={fieldErrors.before_answer_budget_ms} />
-            {cappedProviders.length > 0 && (
-              <Note severity="warning">
-                <p>
-                  {cappedProviders.map((p) => escapeControl(p.name || p.id || "")).join(", ")}{" "}
-                  {cappedProviders.length === 1 ? "has a timeout" : "have timeouts"} above this budget and will be capped at{" "}
-                  {budgetMs} ms.
-                </p>
-              </Note>
-            )}
-          </div>
-        </InheritedField>
-      )}
-    </>
+        );
+      })}
+      <OwnLookupLimits limits={limits} />
+      <FieldError message={lookupError} />
+    </fieldset>
   );
 }
 

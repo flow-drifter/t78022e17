@@ -8872,8 +8872,10 @@ export type ProfileDef = {
      */
     allow?: Array<string>;
     /**
-     * Maximum time in milliseconds (1–10000) the edge waits for `before_answer` lookup providers before
-     * answering; each provider also has its own `before_answer_timeout_ms`.
+     * Maximum time in milliseconds (1–10000) the edge waits for any of the profile's `before_answer`
+     * lookup providers before answering. Each provider has its own `before_answer_timeout_ms`, and the
+     * shorter of the two counts: the default is the longest that a provider can have, so that
+     * a profile that sets nothing leaves each provider its own time.
      */
     before_answer_budget_ms?: number;
     /**
