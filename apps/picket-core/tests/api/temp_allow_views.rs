@@ -886,6 +886,11 @@ async fn events_notify_offline_grant_expiry_extended_expiry_policy_refusal_and_a
     let rec_ref = id_of("refuse.example");
     let g_ref = post_grant(&rec_ref, 300).await;
     let _ = wait_granted(&mut events).await;
+    let mut named = common::unifi::assigned_read(c, "p1");
+    named["read_id"] = json!("named");
+    named["site"]["clients"][0]["name"] = json!("Kids tablet");
+    let (st, v) = common::unifi::post_read(c, &s.edge, &named).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
 
     set_p1(false).await;
     let mut saw_grant = false;
@@ -907,6 +912,12 @@ async fn events_notify_offline_grant_expiry_extended_expiry_policy_refusal_and_a
     .await
     .expect("expected both temp_allow and temporary_allow_refused alert events");
     let aid = alert_id.expect("alert id");
+    let (_, refused) = get(c, &format!("/alerts/{aid}")).await;
+    let title = refused["alert"]["title"].as_str().unwrap_or_default();
+    assert!(
+        title.starts_with("Temporary allow refused for Kids tablet on "),
+        "{refused}"
+    );
 
     let enc_rec = rec_ref.replace(':', "%3A");
     let (_, by_rec) = get(c, &format!("/allow-grants?record={enc_rec}")).await;

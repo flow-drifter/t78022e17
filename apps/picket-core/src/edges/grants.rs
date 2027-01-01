@@ -620,10 +620,18 @@ fn raise_refusal_alert_in(
     ch: &mut Changes,
 ) -> rusqlite::Result<Option<i64>> {
     let target_s = crate::util::sanitize_for_message(m.target, 120);
-    let subject = m
-        .device
-        .map(|d| crate::util::sanitize_for_message(d, 64))
-        .unwrap_or_else(|| crate::util::sanitize_for_message(m.source_addr, 64));
+    let name = crate::unifi::topology::device_display_name(
+        tx,
+        &crate::logs::record::Rec {
+            edge: m.edge.into(),
+            ts: alerts.now_ts(),
+            client_ip: m.source_addr.into(),
+            mac: m.device.map(Into::into),
+            ..Default::default()
+        },
+    )?;
+    let subject = name.as_deref().or(m.device).unwrap_or(m.source_addr);
+    let subject = crate::util::sanitize_for_message(subject, 128);
     let spec = RaiseSpec::new(
         "temporary_allow_refused",
         Severity::Warning,
