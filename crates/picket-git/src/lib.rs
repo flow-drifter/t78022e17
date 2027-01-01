@@ -33,6 +33,42 @@ fn failed(msg: impl std::fmt::Display) -> CheckError {
     CheckError::Failed(anyhow::anyhow!("{msg}"))
 }
 
+/// What a preset says of its source. Core adds it to a module's config for a check; it is no setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Known {
+    /// The number of the account that the repository has to belong to.
+    pub account: u64,
+}
+
+impl Known {
+    /// Refuses it, a `null` too, in the config that somebody sets.
+    pub fn refuse(config: &Value) -> Result<(), String> {
+        config
+            .get("known")
+            .map_or(Ok(()), |_| Err("unknown field `known`".into()))
+    }
+
+    /// [`OtherAccount`] unless `found`, which the host gives for the repository `what`, is the account.
+    pub fn check(&self, what: &str, found: u64) -> Result<(), CheckError> {
+        if found == self.account {
+            return Ok(());
+        }
+        Err(CheckError::Failed(
+            OtherAccount(format!(
+                "{what} belongs to account {found} now, not to {}: nothing is read from it",
+                self.account
+            ))
+            .into(),
+        ))
+    }
+}
+
+/// In a check's error: the repository belongs to another account than the preset's ([`Known`]).
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct OtherAccount(pub String);
+
 /// A repository that git reads over HTTPS.
 pub struct Remote {
     /// `https://<host>/<path>.git`.

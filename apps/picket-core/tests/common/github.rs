@@ -74,6 +74,17 @@ fn past(path: &str, n: usize) -> &str {
         .unwrap_or("")
 }
 
+/// Whose the repository is, for the presets'.
+fn account(owner: &str) -> Reply {
+    let known = match owner {
+        "hagezi" => 104343908,
+        "sjhgvr" => 51121527,
+        "AdguardTeam" => 8361145,
+        _ => 1,
+    };
+    Reply::ok(json!({"id": 1, "owner": {"id": known}}).to_string())
+}
+
 fn ls_refs(repo: &Repo) -> Reply {
     // `main` and `gh-pages` (a preset's branch) at the head.
     let answer = format!(
@@ -101,7 +112,12 @@ pub fn handle(r: &Repo, s: &Seen) -> Reply {
     match s.host.as_str() {
         "github.com" => ls_refs(r),
         "api.github.com" => {
-            let rest = past(&s.path, 3);
+            // By its number, or by its owner and name.
+            let by_number = s.path.starts_with("/repositories/");
+            let rest = past(&s.path, if by_number { 2 } else { 3 });
+            if rest.is_empty() {
+                return account(past(&s.path, 1).split('/').next().unwrap());
+            }
             if rest == "commits" {
                 return Reply::ok(serde_json::to_string(&r.commits).unwrap())
                     .header("content-type", "application/json");

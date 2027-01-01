@@ -31,7 +31,18 @@ pub struct GitLab {
     pub other_blob: Option<String>,
     /// Every answer is a 503.
     pub down: bool,
+    /// The account the project belongs to; the project's own number is [`NUMBER`].
+    pub account: u64,
+    /// The account that the project belongs to after [`Self::push`], if another one.
+    pub pushed_by: Option<u64>,
+    /// The project has another name now: the API leads from the old one to its number.
+    pub renamed: bool,
 }
+
+/// The project's number.
+pub const NUMBER: u64 = 77;
+/// The account of a new project.
+pub const ACCOUNT: u64 = 53554079;
 
 #[derive(Clone)]
 pub struct Entry {
@@ -61,6 +72,7 @@ impl GitLab {
     pub fn new(project: &str, files: &[(&str, &str)]) -> Self {
         let mut g = Self {
             project: project.into(),
+            account: ACCOUNT,
             commits: vec![("2026-12-31T09:17:17.000+01:00".into(), true)],
             ..Self::default()
         };
@@ -91,6 +103,7 @@ impl GitLab {
             && let Some((_, new, forget)) = self.push.take()
         {
             let old = std::mem::replace(&mut self.head, new);
+            self.account = self.pushed_by.unwrap_or(self.account);
             if forget {
                 self.trees.remove(&old);
             }
@@ -126,16 +139,24 @@ impl GitLab {
             }
             *left -= 1;
         }
-        let api = format!(
-            "{}/api/v4/projects/{}/repository/",
-            self.root,
-            self.project.replace('/', "%2F")
-        );
-        let Some(rest) = s.path.strip_prefix(&api) else {
+        let projects = format!("{}/api/v4/projects/", self.root);
+        let Some(asked) = s.path.strip_prefix(&projects) else {
             return Reply::status(404);
         };
+        let (project, rest) = asked.split_once("/repository/").unwrap_or((asked, ""));
+        let by_number = project == NUMBER.to_string();
+        if !by_number && project != self.project.replace('/', "%2F") {
+            return Reply::status(404);
+        }
+        if self.renamed && !by_number {
+            let to = s.path.replacen(project, &NUMBER.to_string(), 1);
+            return Reply::status(301).header("location", &format!("https://{}{to}", s.host));
+        }
         if !allowed(given, format!("Bearer {token}")) {
             return Reply::status(if given.is_some() { 401 } else { 404 });
+        }
+        if rest.is_empty() {
+            return Reply::ok(json!({"id": NUMBER, "namespace": {"id": self.account}}).to_string());
         }
         let query: BTreeMap<String, String> =
             url::form_urlencoded::parse(s.query.as_deref().unwrap_or("").as_bytes())

@@ -10,7 +10,7 @@ use picket_provider_sdk::testkit::{ManualClock, Seen, Staging, TestServer};
 use serde_json::json;
 
 use super::*;
-use fake::{Entry, GitLab, blob_id, handler, head};
+use fake::{ACCOUNT, Entry, GitLab, NUMBER, blob_id, handler, head};
 
 const PUSHED: &str = "2026-12-31T08:17:17Z";
 const NOW: &str = "2026-12-31T10:00:00Z";
@@ -529,6 +529,97 @@ async fn a_token_and_a_server_of_ones_own() {
     );
 }
 
+/// What Core adds to the config of a preset's project.
+fn known(cfg: &Value) -> Value {
+    let mut cfg = cfg.clone();
+    cfg["known"] = json!({"account": ACCOUNT});
+    cfg
+}
+
+/// A preset's project is asked whose it is before anything is read at a new head, also by a provider whose
+/// lists are from before that, and then asked for by its number. Nothing is taken from another account's.
+#[tokio::test]
+async fn a_project_of_another_account_is_not_read() {
+    let mut c = Case::mirror().await;
+    let pc = c.check(&Value::Null, &[("adblock/tif.txt", None)]).await.unwrap();
+    let (tif, _) = kept(&pc.files[0].1, None);
+    let state = pc.state.clone();
+    c.cfg = known(&c.cfg);
+
+    c.gitlab.lock().unwrap().account = 1;
+    let feeds = [("adblock/tif.txt", Some(tif.clone()))];
+    let pc = c.check(&state, &feeds).await.unwrap();
+    assert_eq!(kept(&pc.files[0].1, Some(&tif)).1, "ls-refs", "nothing is taken");
+    assert_eq!(c.srv.seen().len(), 1);
+
+    // At the same head too, if a file has no list yet: the check fails as a whole.
+    let more = [feeds[0].clone(), ("adblock/ultimate.txt", None)];
+    let e = c.check(&state, &more).await.unwrap_err();
+    assert!(e.to_string().contains("belongs to account 1 now"), "{e}");
+
+    c.gitlab.lock().unwrap().commit(2, &[(TIF, "||google.com^\n")]);
+    for (state, last) in [(&state, Some(tif.clone())), (&Value::Null, None)] {
+        let e = c.check(state, &[("adblock/tif.txt", last)]).await.unwrap_err();
+        let CheckError::Failed(e) = e else { panic!("{e}") };
+        assert!(e.is::<picket_git::OtherAccount>(), "{e}");
+        let paths: Vec<String> = c.srv.seen().into_iter().map(|s| s.path).collect();
+        assert_eq!(paths[1..], ["/api/v4/projects/some%2Fmirror"]);
+    }
+    assert!(
+        Module
+            .history(&c.ctx(None), &c.cfg, "adblock/tif.txt")
+            .await
+            .is_err()
+    );
+
+    c.gitlab.lock().unwrap().account = ACCOUNT;
+    let pc = c.check(&state, &feeds).await.unwrap();
+    assert_eq!(kept(&pc.files[0].1, Some(&tif)).1, "changed");
+    let by_number = format!("/api/v4/projects/{NUMBER}/repository/");
+    let seen = c.srv.seen();
+    assert!(seen.len() > 3 && seen[2..].iter().all(|s| s.path.starts_with(&by_number)));
+}
+
+/// A head that moves during a check is asked whose it is again.
+#[tokio::test]
+async fn a_push_by_another_account_during_a_check() {
+    let mut c = Case::mirror().await;
+    c.cfg = known(&c.cfg);
+    {
+        let mut g = c.gitlab.lock().unwrap();
+        g.commit(2, &[(TIF, "||stranger.example^\n")]);
+        g.head = head(1);
+        g.push = Some(("/tree", head(2), true));
+        g.pushed_by = Some(1);
+    }
+    let e = c
+        .check(&Value::Null, &[("adblock/tif.txt", None)])
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("belongs to account 1 now"), "{e}");
+}
+
+/// A project that the same account renamed is read on. The token stays with the first request.
+#[tokio::test]
+async fn a_renamed_project_of_the_account() {
+    let mut c = Case::mirror().await;
+    c.gitlab.lock().unwrap().renamed = true;
+    c.cfg = known(&c.cfg);
+    let feeds = [("adblock/tif.txt", None)];
+    let pc = c.check(&Value::Null, &feeds).await.unwrap();
+    assert_eq!(kept(&pc.files[0].1, None).1, "changed");
+
+    c.cfg["token"] = json!("glpat-good");
+    c.gitlab.lock().unwrap().token = Some("glpat-good".into());
+    let e = c.check(&Value::Null, &feeds).await.unwrap_err().to_string();
+    assert!(e.contains("not found"), "private without the token: {e}");
+    let seen = c.srv.seen();
+    assert_eq!(seen[1].path, "/api/v4/projects/some%2Fmirror");
+    assert!(seen[1].header("authorization").is_some());
+    let to: Vec<&Seen> = seen.iter().filter(|s| s.path.ends_with("/projects/77")).collect();
+    assert!(to.len() == 1 && to[0].header("authorization").is_none());
+}
+
 /// The project is there, the folder isn't: the check says so, and asks for the head once more at most.
 #[tokio::test]
 async fn a_folder_that_isnt_there() {
@@ -618,6 +709,16 @@ fn the_config_is_checked_and_normalised() {
     let long = "f".repeat(MAX_PATH);
     assert!(Module.check_file(&json!({}), &long, false).is_ok());
     assert!(Module.check_file(&full, &long, false).is_err());
+}
+
+#[test]
+fn what_a_preset_knows_is_no_setting() {
+    let cfg = known(&json!({"project": "some/mirror"}));
+    assert!(Module.normalize_config(&cfg).unwrap_err().contains("known"));
+    let null = json!({"project": "some/mirror", "known": null});
+    assert!(Module.normalize_config(&null).is_err());
+    let schema = serde_json::to_string(&Module.config_schema()).unwrap();
+    assert!(!schema.contains("known"), "{schema}");
 }
 
 #[test]

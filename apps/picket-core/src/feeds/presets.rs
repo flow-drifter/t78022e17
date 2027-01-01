@@ -58,6 +58,11 @@ pub struct Preset {
     /// The feed provider it creates (editable), whose `files` select its feeds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<Value>,
+    /// The number of the account that its provider's repository belongs to, at the repository's host. A
+    /// check reads nothing of another one's ([`super::source`]).
+    #[serde(default, skip_serializing)]
+    #[schemars(skip)]
+    pub account: Option<u64>,
     /// A manual preset's feed definition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed: Option<Value>,
@@ -1351,6 +1356,9 @@ mod tests {
                 "block-common"
             };
             assert_eq!(x.bundle.as_deref(), Some(bundle), "{}", x.id);
+            let module = x.provider.as_ref().and_then(|p| p["module"].as_str());
+            let on_git_host = matches!(module, Some("github" | "gitlab"));
+            assert_eq!(x.account.is_some(), on_git_host, "{}", x.id);
             match (&x.provider, &x.feed) {
                 (Some(pv), None) => {
                     // A provider inherits its preset's trigger (#70): never an SQS one, so an

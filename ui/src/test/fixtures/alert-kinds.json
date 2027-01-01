@@ -1791,6 +1791,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "feed_provider_other_account",
+  "title": "Feed provider's source has another owner",
+  "description": "The account behind a bundled feed preset's source isn't the one that Picket knows. Picket takes no list from it, and the lists in place stay.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised by the first check that finds another account."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved by the provider's next check that reads its source, or when the provider is disabled or deleted."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "built_in_module",
   "title": "Built-in module or plugin",
   "description": "At a start, Picket's own version of a module took the place of a plugin with the same name, or couldn't, so that the plugin stays.",

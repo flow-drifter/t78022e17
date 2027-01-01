@@ -87,6 +87,7 @@ pub mod retention;
 mod review;
 pub mod schedule;
 pub mod select;
+pub mod source;
 pub mod sqs;
 pub mod stale;
 pub mod store;
@@ -3021,6 +3022,7 @@ impl Feeds {
                 "feed_provider_down",
                 "feed_files_failing",
                 "feed_provider_listing_incomplete",
+                "feed_provider_other_account",
             ] {
                 resolve.push((format!("{kind}:{p}"), by));
             }
@@ -3034,6 +3036,7 @@ impl Feeds {
             }
         }
         for p in &retargeted {
+            resolve.push((format!("feed_provider_other_account:{p}"), "source edited"));
             for f in model
                 .feeds
                 .values()

@@ -28618,6 +28618,7 @@
                 "proxy_unreachable",
                 "release_invalid",
                 "feed_provider_down",
+                "feed_provider_other_account",
                 "built_in_module",
                 "plugin_missing",
                 "feed_down",

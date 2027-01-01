@@ -2123,6 +2123,7 @@ dependencies = [
  "picket-download-http",
  "picket-download-misp",
  "picket-edge",
+ "picket-git",
  "picket-lookup",
  "picket-lookup-dns",
  "picket-lookup-http-json",

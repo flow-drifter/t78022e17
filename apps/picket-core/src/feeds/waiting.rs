@@ -158,7 +158,7 @@ fn failing(c: &Connection) -> rusqlite::Result<Vec<(String, String, String)>> {
             COALESCE(f.provider_id, substr(a.dedupe_key, length(a.kind) + 2)) FROM alerts a
          LEFT JOIN feeds f ON a.kind = 'feed_down' AND a.dedupe_key = 'feed_down:' || f.id
          WHERE a.state = 'open' AND a.kind IN ('feed_provider_down', 'feed_files_failing',
-            'feed_provider_listing_incomplete', 'feed_down', 'lookup_provider_down',
+            'feed_provider_listing_incomplete', 'feed_provider_other_account', 'feed_down', 'lookup_provider_down',
             'lookup_provider_auth_failed', 'lookup_self_test_failed')",
     )?
     .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
