@@ -12,7 +12,7 @@ import { appendLines, exportFeed, exportSize, feedOf, fileOf, importInto, import
 import { glob, literal } from "./glob";
 import { picketRules, switchPicketRule } from "./picket";
 import { acceptedSubdomains } from "./review";
-import type { Rule, RuleType } from "./rules";
+import { blockedTarget, type Rule, type RuleType } from "./rules";
 import { allStatuses, formats, statusOf } from "./status";
 import { keepsRule, stateOf, type FeedState, type ListsState, type RunRow } from "./state";
 
@@ -20,15 +20,18 @@ const reversed = (name: string) => name.split(".").reverse().join(".");
 /** Where the entries that left the source come after the others. */
 const LEFT = 10 ** 9;
 
-function entryView(def: FeedDef, r: Rule, at: { first: RunRow | undefined; last: string }): Schemas["EntryView"] {
+function entryView(def: FeedDef, r: Rule, at: { first: RunRow | undefined; last: string; ignoring: boolean }): Schemas["EntryView"] {
   const named = r.effect === "block" && !r.conditional && ["dns_exact", "dns_subdomains", "ip_literal"].includes(r.kind) && !r.target.includes(":");
   return {
     id: r.line * 10, rule_type: r.type, key: r.type === "dns" && !r.matches ? reversed(r.target) : r.target, kind: kindOf(r), flags: 3, raw: r.raw, line_no: r.line,
-    effect: r.effect, source: def.provider ? "provider" : "manual", disabled: false,
+    effect: r.effect, ignores: at.ignoring ? takesOut(def, r) : null, source: def.provider ? "provider" : "manual", disabled: false,
     first_run: at.first?.id ?? 0, first_seen_at: at.first?.confirmed_at ?? at.last, last_seen_at: at.last, dropped_at: null, expires_at: null,
     permanent_allow_eligible: named, ...(named ? { permanent_allow_name: r.target } : {}),
   };
 }
+
+/** Whether a rule of an ignore bundle takes rules out: a plain block of a name, an address or a range, in a manual feed. */
+const takesOut = (def: FeedDef, r: Rule) => !def.provider && !r.conditional && blockedTarget(r) !== undefined;
 
 const isRuleType = (v: string | undefined): v is RuleType => v === "dns" || v === "ip" || v === "browser";
 
@@ -37,12 +40,14 @@ interface Wanted {
   limit: number;
   text: string;
   type: RuleType | undefined;
+  /** An ignore bundle holds the feed. */
+  ignoring: boolean;
 }
 const pageOfEntries = (items: readonly Schemas["EntryView"][], limit: number): Schemas["EntryViewPage"] =>
   ({ items: items.slice(0, limit), next_cursor: items.length > limit ? String(Math.floor((items[limit - 1]?.id ?? 0) / 10)) : null });
 
 /** The signatures of a Suricata feed as they are in its file. */
-function signatures(def: FeedDef, { content, runs }: FeedState, { after, limit, text }: Wanted): Schemas["EntryViewPage"] {
+function signatures(def: FeedDef, { content, runs }: FeedState, { after, limit, text, ignoring }: Wanted): Schemas["EntryViewPage"] {
   const first = runs.findLast((r) => r.status === "accepted");
   const at = first?.confirmed_at ?? "";
   const items: Schemas["EntryView"][] = [];
@@ -50,7 +55,7 @@ function signatures(def: FeedDef, { content, runs }: FeedState, { after, limit, 
     const sig = content.signature(n);
     if (!sig?.raw.toLowerCase().includes(text)) continue;
     items.push({
-      id: (n + 1) * 10, rule_type: "suricata", key: /sid:(\d+)/.exec(sig.raw)?.[1] ?? "", kind: "signature", flags: 0, raw: sig.raw, line_no: sig.line, effect: sig.raw.split(" ")[0] ?? "alert",
+      id: (n + 1) * 10, rule_type: "suricata", key: /sid:(\d+)/.exec(sig.raw)?.[1] ?? "", kind: "signature", flags: 0, raw: sig.raw, line_no: sig.line, effect: sig.raw.split(" ")[0] ?? "alert", ignores: ignoring ? false : null,
       source: def.provider ? "provider" : "manual", disabled: sig.disabled, first_run: first?.id ?? 0, first_seen_at: at, last_seen_at: runs[0]?.confirmed_at ?? at, permanent_allow_eligible: false,
     });
   }
@@ -58,30 +63,31 @@ function signatures(def: FeedDef, { content, runs }: FeedState, { after, limit, 
 }
 
 /** The entries that left the source and stay for a time. They come after all others. */
-function leftEntries(def: FeedDef, { dropped = [], runs }: FeedState, { after, text, type }: Wanted): Schemas["EntryView"][] {
+function leftEntries(def: FeedDef, { dropped = [], runs }: FeedState, { after, text, type, ignoring }: Wanted): Schemas["EntryView"][] {
   if (type !== undefined && type !== "dns") return [];
   return dropped.flatMap(({ raw, at }, i) => {
     const [r] = new Content(def, { text: raw }).parsed.rules;
     if (!r || LEFT + i < after || !raw.includes(text)) return [];
-    const view = entryView(def, { ...r, line: LEFT + i + 1 }, { first: runs.at(-1), last: iso(at) });
+    const view = entryView(def, { ...r, line: LEFT + i + 1 }, { first: runs.at(-1), last: iso(at), ignoring });
     return [{ ...view, line_no: null, dropped_at: iso(at), expires_at: def.modes?.dns?.expire_after ? iso(at + 7 * DAY) : null }];
   });
 }
 
-function wanted(q: { q?: string; rule_type?: string; cursor?: string; limit?: string }): Wanted {
+function wanted(q: { q?: string; rule_type?: string; cursor?: string; limit?: string }, ignoring: boolean): Wanted {
   const limit = Number(q.limit ?? 100);
   const after = Number(q.cursor ?? 0);
   if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new Refusal(400, "bad_request", "limit: 1 to 500");
   if (!Number.isInteger(after) || after < 0) throw new Refusal(400, "bad_request", "bad cursor");
   if (q.rule_type && q.rule_type !== "suricata" && !isRuleType(q.rule_type)) throw new Refusal(400, "bad_request", "rule_type: dns, ip, browser or suricata");
-  return { after, limit, text: (q.q ?? "").trim().toLowerCase(), type: isRuleType(q.rule_type) ? q.rule_type : undefined };
+  return { ignoring, after, limit, text: (q.q ?? "").trim().toLowerCase(), type: isRuleType(q.rule_type) ? q.rule_type : undefined };
 }
 
 /** A page of a feed's records. They are made as they are read, and the cursor is the last line given. */
 function entries(s: ListsState, id: string, q: Parameters<typeof wanted>[0]): Schemas["EntryViewPage"] {
   const def = feedOf(s, id);
   const state = s.feed(id);
-  const want = wanted(q);
+  const ignoring = s.bundlesOf(id).some((b) => b.purpose === "ignore");
+  const want = wanted(q, ignoring);
   if (q.rule_type === "suricata") return signatures(def, state, want);
   const accepted = state.runs.filter((r) => r.status === "accepted");
   const last = accepted[0]?.confirmed_at ?? iso(s.core.now());
@@ -92,7 +98,7 @@ function entries(s: ListsState, id: string, q: Parameters<typeof wanted>[0]): Sc
   };
   const items: Schemas["EntryView"][] = [];
   for (const r of state.content.rows(want.after, want.text, want.type, keepsRule(def))) {
-    const view = entryView(def, r, { first: firstOf(r.line), last });
+    const view = entryView(def, r, { first: firstOf(r.line), last, ignoring });
     const before = items.at(-1);
     // A line of a hosts file can hold several names.
     items.push(before?.line_no === r.line ? { ...view, id: before.id + 1 } : view);

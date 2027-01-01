@@ -101,6 +101,13 @@ const onCore = (test: (c: Query["checks"][number]) => boolean, labels: Record<st
   return providers(s.core).map((provider) => s.line(name, { provider, ...labels }, null, (i) => (s.measured(i) ? of(provider, i) : null)));
 };
 
+/** The time of a gateway's calls to each lookup provider, in the steps that have any. */
+const lookupTime = (usual: number): Make => (s, name) => {
+  const { of } = s.tally((q) => checks(true, () => true)(q).map((provider) => `${q.edge} ${provider}`));
+  return providers(s.core).flatMap((provider) => s.ofGateways(name, { provider }, (edge, i) =>
+    (of(`${edge} ${provider}`, i) > 0 ? level(usual, 0.2)(s.at(i), s.stepS, name + provider + edge) : null), "mean"));
+};
+
 /** A time that only steps with a query have. */
 const latency = (usual: number): Make => (s, name) => {
   const { of } = s.tally((q) => [q.edge]);
@@ -180,7 +187,7 @@ const SERIES: Record<Name, Make> = {
   "lookups.cache_hits": onGateway((c) => c.cached),
   "lookups.timeouts": onGateway((c) => c.verdict === "timeout"),
   "lookups.late": onGateway((c) => c.verdict === "timeout"),
-  "lookups.call_ms": eachOnGateways(providers, "provider", level(15, 0.2)),
+  "lookups.call_ms": lookupTime(15),
   "lookups.entries": eachOnGateways(providers, "provider", level(640, 0.1)),
   "lookups.bytes": eachOnGateways(providers, "provider", level(92_000, 0.1)),
   ...(Object.fromEntries(["errors", "rejected", "refused", "auth_errors", "breaker_open", "paused", "set_hits", "evictions", "inflight"]
@@ -312,15 +319,33 @@ function countsOf(s: Steps, base: Name, name: string): ChartLine[] {
   return SERIES[counted[base] ?? base](s, name);
 }
 
+/** The median over a range: the middle of its steps' medians, each counted as often as something was timed. */
+function medianOf(points: ChartLine["points"], counts: ChartLine["points"] = []): number | null {
+  const timed = points.flatMap(([, ms], i) => {
+    const calls = counts[i]?.[1] ?? 0;
+    return typeof ms === "number" && calls > 0 ? [{ ms, calls }] : [];
+  }).sort((a, b) => a.ms - b.ms);
+  let left = timed.reduce((n, { calls }) => n + calls, 0) / 2;
+  return timed.find(({ calls }) => (left -= calls) <= 0)?.ms ?? null;
+}
+
 function linesOf(s: Steps, requested: string): ChartLine[] {
   const [, base = requested, of] = /^(.*)\.(p50|p99|count)$/.exec(requested) ?? [];
   const [, family = "", key = "", field = ""] = isName(base) ? [] : (/^(upstream|lookups|cold)\.(.+)\.([a-z_]+)$/.exec(base) ?? []);
   const name = family ? `${family}.${field}` : base;
   if (!isName(name) || TIMES.has(name) !== (of !== undefined)) throw new Refusal(400, "bad_request", `unknown series "${requested}"`);
-  const made = of === "count" ? countsOf(s, name, requested) : SERIES[name](s, requested);
-  const lines = family ? made.filter((l) => l.labels[KEYED[family] ?? ""] === key) : made;
-  if (of !== "p99") return lines;
-  return lines.map((l) => ({ ...l, points: l.points.map(([t, v]) => [t, typeof v === "number" ? v * SLOWEST : null]) }));
+  const asked = (made: ChartLine[]) => (family ? made.filter((l) => l.labels[KEYED[family] ?? ""] === key) : made);
+  if (of === "count") return asked(countsOf(s, name, requested));
+  const lines = asked(SERIES[name](s, requested));
+  if (of === undefined) return lines;
+  const counts = asked(countsOf(s, name, requested));
+  const times = of === "p99" ? SLOWEST : 1;
+  return lines.map((l) => {
+    const points = l.points.map(([t, v]): ChartLine["points"][number] => [t, typeof v === "number" ? v * times : null]);
+    const counted = counts.find((c) => c.edge === l.edge && Object.entries(l.labels).every(([label, value]) => c.labels[label] === value));
+    const overall = medianOf(points, counted?.points);
+    return { ...l, points, ...(overall === null ? {} : { overall }) };
+  });
 }
 
 /** The lines worth drawing beside a series: where Core raises an alert, and what there is at most. */

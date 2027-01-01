@@ -182,6 +182,16 @@ describe("the charts", () => {
     expect(calls).toBeGreaterThan(0);
     expect(counted).toBe(calls);
     expect(slow).toBeGreaterThan(usual ?? 0);
+    const [, , median, slowest] = body.series.map((l) => l.overall);
+    expect(median).toBeGreaterThan(0);
+    expect(slowest).toBeGreaterThan(median ?? 0);
+    expect(body.series[0]?.overall).toBeUndefined();
+    // A gateway that called nobody has no time, and all together aren't slower than each.
+    const { body: together } = await get<Chart>(`/metrics?series=lookups.${LOOKUP.quad9}.call_ms.p50`);
+    const { body: each } = await get<Chart>(`/metrics?series=lookups.${LOOKUP.quad9}.call_ms.p50&edge=each`);
+    const times = each.series.flatMap((l) => l.overall ?? []);
+    expect(together.series[0]?.overall).toBeGreaterThan(0);
+    expect(together.series[0]?.overall).toBeLessThan(Math.max(...times) * 1.5);
     for (const series of ["nonsense", "latency_us", "queries.p50", ""]) expect((await get(`/metrics?series=${series}`)).status).toBe(400);
   });
 });

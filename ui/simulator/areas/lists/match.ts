@@ -3,7 +3,7 @@ import type { BundleDef, FeedDef } from "../../../src/api/types";
 import { ignoreBundleOf } from "../../../src/features/bundles/picket";
 import { found, Refusal, type Schemas } from "../../routes";
 import type { Listed } from "../../world";
-import { isAddress, ruleTarget, type Rule } from "./rules";
+import { blockedTarget, isAddress, type Rule } from "./rules";
 import { keepsRule, type ListsState } from "./state";
 
 interface Found {
@@ -42,7 +42,7 @@ function cancelling(s: ListsState, bundle: BundleDef, members: readonly Member[]
 function isIgnored(s: ListsState, bundle: BundleDef, target: string): boolean {
   if ((bundle.purpose ?? "block") !== "block") return false;
   const ignore = s.core.config.bundles.get(ignoreBundleOf(bundle));
-  return ignore?.purpose === "ignore" && membersOf(s, ignore).some((m) => s.feed(m.id).content.blocksOf(target).length > 0);
+  return ignore?.purpose === "ignore" && membersOf(s, ignore).some((m) => !m.def.provider && s.feed(m.id).content.ignores(target));
 }
 
 function rewritten({ answer = "" }: Rule) {
@@ -62,8 +62,8 @@ function matching(s: ListsState, bundle: BundleDef, name: string, ignoring: stri
   const members = membersOf(s, bundle);
   const isCancelled = cancelling(s, bundle, members);
   const ignored = (r: Rule) => {
-    const target = ruleTarget(r.raw) ?? "";
-    return r.effect === "block" && (target === ignoring || isIgnored(s, bundle, target));
+    const target = blockedTarget(r);
+    return target !== undefined && (target === ignoring || isIgnored(s, bundle, target));
   };
   // The admin's own rules are never ignored. Those for some clients or query types decide nothing for everyone.
   return members.flatMap((m) => s.feed(m.id).content.matching(name)
