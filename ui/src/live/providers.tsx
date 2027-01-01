@@ -2939,6 +2939,15 @@ function isProviderDraftDirty(
   );
 }
 
+/** Whether this edit left a text other than the saved one. It may be a space or a new line at the end, which a save leaves out, but which more can follow. */
+function typedText(provider: FeedProviderDef, prev: ProviderSettingsDraft, next: ProviderSettingsDraft): boolean {
+  return (
+    (next.name !== prev.name && next.name !== (provider.name ?? "")) ||
+    (next.patterns !== prev.patterns && next.patterns !== patternText(provider)) ||
+    (next.leftOut !== prev.leftOut && next.leftOut !== leftOutText(provider))
+  );
+}
+
 function materializePresetLeaves(
   config: Record<string, unknown>,
   inheritedConfig: Record<string, unknown>,
@@ -3052,6 +3061,7 @@ function AutomaticFeedsSection({
   draft,
   errors,
   onChange,
+  onLeave,
 }: Readonly<{
   provider: FeedProviderDef;
   /** Undefined until the provider’s status is known. */
@@ -3059,6 +3069,7 @@ function AutomaticFeedsSection({
   draft: Pick<ProviderSettingsDraft, "patterns" | "leftOut">;
   errors: Record<string, string>;
   onChange: (next: Pick<ProviderSettingsDraft, "patterns" | "leftOut">) => void;
+  onLeave: () => void;
 }>) {
   const value = draft.patterns ?? patternText(provider);
   const leftOut = draft.leftOut ?? leftOutText(provider);
@@ -3089,6 +3100,7 @@ function AutomaticFeedsSection({
           value={value}
           placeholder="lists/*.txt"
           onChange={(e) => onChange({ patterns: e.target.value })}
+          onBlur={onLeave}
         />
       </Field>
       {templates.map(({ match, sets }) => (
@@ -3114,6 +3126,7 @@ function AutomaticFeedsSection({
           value={leftOut}
           placeholder="lists/old-*.txt"
           onChange={(e) => onChange({ leftOut: e.target.value })}
+          onBlur={onLeave}
         />
       </Field>
     </Section>
@@ -3266,7 +3279,7 @@ function ProviderSettingsForm({
       const baseEffective = prev.editSnapshot?.effective ?? liveEffective;
       const baseStored = prev.editSnapshot?.base.stored ?? liveStored;
       const inherited = Boolean(baseEffective.preset && baseStored.trigger === undefined);
-      if (!isProviderDraftDirty(baseEffective, next, inherited)) {
+      if (!isProviderDraftDirty(baseEffective, next, inherited) && !typedText(baseEffective, prev.draft, next)) {
         return initialProviderSettingsState();
       }
       return {
@@ -3284,6 +3297,11 @@ function ProviderSettingsForm({
 
   function resetForm() {
     onSettingsStateChange(initialProviderSettingsState());
+  }
+
+  /** Without an edit, a field that is left shows what is saved again. */
+  function leaveField() {
+    if (!dirty && !copy) resetForm();
   }
 
   async function handleSaveFailure(e: unknown, base: IntentBaseline<FeedProviderDef>, mine: FeedProviderDef) {
@@ -3429,7 +3447,7 @@ function ProviderSettingsForm({
             onKeepPreset={() => updateDraft((d) => ({ ...d, detached: false }))}
           />
           <Field label="Name" error={serverErrors.name}>
-            <input value={name} maxLength={100} onChange={(e) => updateDraft((d) => ({ ...d, name: e.target.value }))} />
+            <input value={name} maxLength={100} onChange={(e) => updateDraft((d) => ({ ...d, name: e.target.value }))} onBlur={leaveField} />
           </Field>
           <Toggle label="Enabled" value={enabled} onChange={(v) => updateDraft((d) => ({ ...d, enabled: v }))} />
           <ProviderSource
@@ -3465,6 +3483,7 @@ function ProviderSettingsForm({
             draft={draft}
             errors={serverErrors}
             onChange={(next) => updateDraft((d) => ({ ...d, ...next }))}
+            onLeave={leaveField}
           />
         )}
       </InlineEdit>
