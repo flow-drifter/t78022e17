@@ -514,6 +514,9 @@ function PastedContent({
   );
 }
 
+/** A feed without a file yet. */
+const isMissing = (error: unknown) => error instanceof ApiError && error.status === 404;
+
 function ImportFeedPanel({
   launcher,
   route,
@@ -532,6 +535,14 @@ function ImportFeedPanel({
   const [opened, setOpened] = useState(false);
   const isManualExisting = Boolean(feed && !feed.provider);
   const fileQuery = useFeedFile(feed?.id, opened && isManualExisting);
+  // The version the person decided on. What is read again in the background may hold somebody's edit, which an import must not replace unasked.
+  const [base, setBase] = useState<{ version?: string; problem?: unknown } | null>(null);
+  async function readBase() {
+    setBase(null);
+    const { data, error, isSuccess } = await fileQuery.refetch();
+    if (isSuccess) setBase({ version: data.version });
+    else setBase(isMissing(error) ? {} : { problem: error ?? new Error("Could not read the current file.") });
+  }
   const mispStatusQuery = useFeedStatus(feed?.format === "misp-warninglist" ? feed.id : undefined, {
     enabled: opened && feed?.format === "misp-warninglist",
   });
@@ -562,9 +573,8 @@ function ImportFeedPanel({
 
   const maxMib = settingsQuery.data?.settings.feeds?.max_download_mib ?? DEFAULT_DOWNLOAD_MIB;
   const cap = useMemo(() => ({ bytes: maxMib * MIB, fromSettings: Boolean(settingsQuery.data) }), [maxMib, settingsQuery.data]);
-  const loadingBaseVersion = isManualExisting && (fileQuery.isPending || fileQuery.isFetching);
-  const fileNotFound = fileQuery.error instanceof ApiError && fileQuery.error.status === 404;
-  const fileReadError = isManualExisting && Boolean(fileQuery.error) && !fileNotFound && !fileQuery.isSuccess;
+  const loadingBaseVersion = isManualExisting && !base;
+  const fileReadError = base?.problem !== undefined;
 
   const runMispType = mispStatusQuery.data?.latest_run?.parse?.misp_type;
   const currentFileContent = fileQuery.data?.content;
@@ -676,7 +686,7 @@ function ImportFeedPanel({
         category,
         categoryTouched,
         replace,
-        baseVersion: isManualExisting && fileQuery.isSuccess ? fileQuery.data.version : undefined,
+        baseVersion: base?.version,
       });
 
       const result = await importFeed.mutateAsync({ id: feed?.id, body, query });
@@ -684,9 +694,7 @@ function ImportFeedPanel({
       notify(`Imported into ${feed?.name || name.trim() || declared?.name || result.feed}${leftOut}`);
       if (!feed) go("feeds", result.feed);
     } catch (e) {
-      if (isManualExisting && e instanceof ApiError && e.status === 409) {
-        void fileQuery.refetch();
-      }
+      if (isManualExisting && e instanceof ApiError && e.status === 409) void readBase();
       throw new Error(mapWriteError(e).message, { cause: e });
     } finally {
       setSubmitting(false);
@@ -728,7 +736,7 @@ function ImportFeedPanel({
           setCategory(feed?.category ?? "mixed");
           setCategoryTouched(false);
           setReplace(false);
-          if (isManualExisting) void fileQuery.refetch();
+          if (isManualExisting) void readBase();
         }
       }}
       apply={handleImport}
@@ -737,8 +745,8 @@ function ImportFeedPanel({
       {fileReadError && (
         <ReadErrorNote
           title="Could not check current file version"
-          error={fileQuery.error}
-          onRetry={() => void fileQuery.refetch()}
+          error={base.problem}
+          onRetry={() => void readBase()}
         />
       )}
       {!feed && (
