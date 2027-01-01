@@ -4,6 +4,7 @@ import type { AlertDetail } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
+import { chooseComboboxOption } from "./provider-test-helpers";
 
 afterEach(cleanup);
 
@@ -465,7 +466,7 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
       });
       const api = mockApi([
         { method: "GET", path: "/alerts", body: { items: [detail.alert], next_cursor: null } },
-        { method: "GET", path: "/alerts/206", body: detail },
+        { method: "GET", path: "/alerts/206", pure: true, body: () => structuredClone(detail) },
         { method: "GET", path: "/feeds", body: { items: SHARED_FEEDS, next_cursor: null } },
         { method: "GET", path: "/bundles", body: { items: SHARED_BUNDLES, next_cursor: null } },
         { method: "GET", path: "/profiles", body: { items: [{ ...SHARED_PROFILES[0], response_checks: responseChecks }], next_cursor: null } },
@@ -480,8 +481,8 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
           },
         },
       ]);
-      renderLive("/alerts/206");
-      return api;
+      const { qc } = renderLive("/alerts/206");
+      return { ...api, qc, detail };
     }
     const alias = { stage: "cname", value: "tracker.example" };
     const address = { stage: "answer_ip", value: "192.0.2.7" };
@@ -522,6 +523,26 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
       expect((await screen.findAllByRole("option")).map((o) => o.textContent)).toEqual(["Exact name · a.ads.example", "Exact name · b.ads.example"]);
       await waitFor(() => expect(api.calls.some((c) => c.path.endsWith("/explain"))).toBe(true));
       expect(api.calls.find((c) => c.path.endsWith("/explain"))?.query.get("answer")).toBeNull();
+    });
+
+    it("keeps the name that was chosen when a new hit takes it off the list", async () => {
+      const { qc, detail } = open({ cause: "answer_policy", hop: alias }, "skip_after_allow");
+      const dialog = await openDialog();
+      expect(await dialog.findByText("@@||shop.example^")).toBeInTheDocument();
+      const hits = (...now: string[]) => {
+        const examples = now.map((name, i) => ({ record: `r-${i}`, at: "2026-12-19T09:30:00Z", name, qtype: "A" }));
+        detail.alert.details = { ...(detail.alert.details as object), examples };
+        return act(() => qc.invalidateQueries());
+      };
+      // The one that was offered stays as well: it is what the person reads.
+      await hits("www.shop.example", "other.example");
+      const scope = await dialog.findByRole("combobox", { name: "Rule scope" });
+      expect(dialog.getByText("@@||shop.example^")).toBeInTheDocument();
+      await chooseComboboxOption("Rule scope", "Exact name · other.example");
+      expect(await dialog.findByText("@@||other.example^")).toBeInTheDocument();
+      await hits("www.shop.example", "last.example");
+      expect(dialog.getByText("@@||other.example^")).toBeInTheDocument();
+      expect(scope).toHaveTextContent("other.example");
     });
 
     it("passes over a name that no rule can be written for", async () => {
