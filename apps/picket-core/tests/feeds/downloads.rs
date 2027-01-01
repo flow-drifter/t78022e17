@@ -53,6 +53,10 @@ impl DownloadModule for Source {
     fn max_concurrent(&self) -> usize {
         1
     }
+    /// Else a check whose download goes on for ten seconds of real time gives its place to the next.
+    fn keeps_slot_while_downloading(&self) -> bool {
+        true
+    }
     async fn check(
         &self,
         ctx: &Ctx,
@@ -344,12 +348,26 @@ async fn a_check_that_waited_for_its_slot_when_core_was_killed_starts_again_at_o
     create_feed(&c, feed("p", json!({"url": url("slow")}))).await;
     asked(&srv, "/slow", 1).await;
     let light = &c.state.scheduler.light;
-    for id in ["second", "third"] {
-        let before = light.depth();
+    // The checks there are then, all in this lane. Its depth before each isn't what to count from: that can
+    // include a short job of Core's own, which ends meanwhile. Such a job can end the wait early: then the check
+    // may not have asked for its slot yet, and the next start treats it the same.
+    for (all, id) in [(2, "second"), (3, "third")] {
         create_feed(&c, feed(id, json!({"url": url("slow")}))).await;
         // The module's only slot is taken.
-        wait_until("the wait for the slot", || async { light.depth() > before }).await;
-        assert!(c.state.feeds.is_checking(id));
+        let feeds = &c.state.feeds;
+        let waits = || async { feeds.is_checking(id) && light.depth() >= all };
+        if !common::wait::poll_within(Duration::from_secs(120), waits).await {
+            // A check that ends before it asks for its slot is put off by a time that this clock doesn't reach.
+            panic!(
+                "{id} doesn't wait for the slot: checking {}, depth {}, now {}, due {:?}, retry {:?}, recorded {:?}",
+                feeds.is_checking(id),
+                light.depth(),
+                time.now(),
+                feeds.next_due(id),
+                feeds.retry_pending(id),
+                recorded(&c, id).await,
+            );
+        }
     }
     let c = again(c, &srv, &time, Killed).await;
     assert!(c.state.feeds.retry_pending("p").is_some());
