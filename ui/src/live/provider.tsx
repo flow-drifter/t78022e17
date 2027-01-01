@@ -33,6 +33,7 @@ import {
   type SessionView,
 } from "@/api/session";
 import type { AccountPreferences, AccountView, IdentityInfo } from "@/api/types";
+import { hrefOf, pageAddress } from "@/lib/address";
 import { makeQueryClient } from "@/lib/query-client";
 import { useApplyTheme, useBrowserDark, type Theme } from "../../console/shell";
 import { formatRetryAfter } from "./write-feedback";
@@ -106,12 +107,9 @@ export function useLiveSession(): LiveSessionContextValue {
 }
 
 function resetRootLocation() {
-  if (
-    typeof window !== "undefined" &&
-    (window.location.pathname !== "/" || window.location.search !== "" || window.location.hash !== "")
-  ) {
-    window.history.replaceState(window.history.state, "", "/");
-  }
+  if (typeof window === "undefined") return;
+  const { pathname, search, hash } = pageAddress();
+  if (pathname !== "/" || search !== "" || hash !== "") window.history.replaceState(window.history.state, "", hrefOf("/"));
 }
 
 export function clearProtectedCache(qc: QueryClient) {

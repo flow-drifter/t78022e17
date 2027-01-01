@@ -32,6 +32,7 @@ import {
   useUnifiNetworkPolicies,
   useUnifiNetworks,
 } from "@/api/queries/unifi";
+import { hrefOf, pageAddress } from "@/lib/address";
 import { escapeControl } from "@/lib/text";
 import { hasDraft, useDiscardPrompt } from "../../console/drafts";
 import { handleFinderInputKey, showFirstResult } from "../../console/finder-input";
@@ -1159,9 +1160,10 @@ function pinnedWindow({ page, filters }: LiveRoute): QueryWindow | undefined {
 
 /** Puts today's address in the place of one of 1.0.5. */
 function replaceOldAddress() {
-  const { pathname, search } = currentAddress(window.location);
-  if (pathname === window.location.pathname && search === window.location.search) return;
-  history.replaceState(history.state, "", pathname + search + window.location.hash);
+  const shown = pageAddress();
+  const { pathname, search } = currentAddress(shown);
+  if (pathname === shown.pathname && search === shown.search) return;
+  history.replaceState(history.state, "", hrefOf(pathname + search + shown.hash));
 }
 
 /** The route of the address, with what its history entry keeps beside it. */
@@ -1180,7 +1182,8 @@ function currentRoute(): LiveRoute {
 
 function syncHistoryUrl(current: LiveRoute, next: LiveRoute, replace: boolean) {
   const nextPath = livePathOf(next);
-  const curPath = window.location.pathname + window.location.search;
+  const shown = pageAddress();
+  const curPath = shown.pathname + shown.search;
   const picketWindow = pinnedWindow(next);
   if (nextPath === curPath) {
     history.replaceState({ ...(history.state as object | null), picketId: next.id, ...(picketWindow && { picketWindow }) }, "");
@@ -1197,7 +1200,7 @@ function syncHistoryUrl(current: LiveRoute, next: LiveRoute, replace: boolean) {
   }
   if (!replace) liveHistoryIndex++;
   const state = { picketIndex: liveHistoryIndex, ...(next.id && { picketId: next.id }), ...(list && { picketList: list }), ...(picketWindow && { picketWindow }) };
-  history[replace ? "replaceState" : "pushState"](state, "", nextPath);
+  history[replace ? "replaceState" : "pushState"](state, "", hrefOf(nextPath));
 }
 
 const LEAVE_PENDING_ROOT_CONFIRM =

@@ -17,13 +17,16 @@ interface Network {
   report: (error: unknown) => void;
 }
 
+/** Where a request goes. Windows puts the drive before the paths that a page from disk asks for: "file:///C:/api/…". */
+const addressOf = (request: Request) => new URL(request.url.replace(/^file:\/\/\/[a-z]:\//i, "file:///"));
+
 async function send({ core, dispatcher, report }: Network, request: Request): Promise<Response> {
   const body = await bodyOf(request);
   await pause(core.faults.has("slow") ? SLOW_MS : ANSWER_MS);
   request.signal.throwIfAborted();
   if (core.faults.has("unreachable")) throw new TypeError("Failed to fetch");
   try {
-    return dispatcher.answer(core, request.method, new URL(request.url), body);
+    return dispatcher.answer(core, request.method, addressOf(request), body);
   } catch (error) {
     report(error);
     return Response.json({ error: { code: "demo", message: "The demo has no sample data for this." } }, { status: 501 });
