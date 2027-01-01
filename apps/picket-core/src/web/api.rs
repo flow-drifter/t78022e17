@@ -1085,7 +1085,7 @@ async fn allow_grants(
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct MetricsQuery {
     /// Series names, comma-separated (at most 32): the MetricSeries names, with map keys and
-    /// .p50/.p99 added as MetricSeries describes
+    /// .p50/.p99/.count added as MetricSeries describes
     pub series: String,
     /// 1h, 6h, 24h or 72h, ending now (default 24h); not with from and to
     #[schemars(extend("enum" = crate::metrics::query::WINDOWS))]

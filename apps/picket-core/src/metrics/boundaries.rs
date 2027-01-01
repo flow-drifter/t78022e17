@@ -90,7 +90,7 @@ pub fn for_chart(
     let settings = state.settings();
     let views = kinds::views(&settings, disk_total);
     let mut out = Vec::new();
-    for req in reqs.iter().filter(|r| r.pct.is_none()) {
+    for req in reqs.iter().filter(|r| r.of_hist.is_none()) {
         for v in &views {
             let Some(b) = &v.boundary else { continue };
             if b.series.as_deref() != Some(req.name.as_str()) {

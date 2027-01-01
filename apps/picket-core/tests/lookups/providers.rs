@@ -885,6 +885,14 @@ async fn core_call_durations_are_charted() {
         line["points"].as_array().unwrap().iter().any(|p| !p[1].is_null()),
         "{line}"
     );
+    let (st, body) = common::bundles::get(&s.c, "/metrics?series=lookup_call_ms.count&window=1h").await;
+    assert_eq!(st, 200, "{body}");
+    let points = body["series"][0]["points"].as_array().unwrap().clone();
+    assert_eq!(
+        points.iter().filter_map(|p| p[1].as_f64()).sum::<f64>(),
+        1.0,
+        "{body}"
+    );
 }
 
 /// `lookup_provider_down` refreshes retry times and per-sender pause state in place while open

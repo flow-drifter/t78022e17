@@ -758,7 +758,7 @@ fn metric_series_schema() -> Value {
         "description": "A series core records, by its base name: a heartbeat field path \
             with map keys left out (`upstream.queries`; ask `upstream.<id>.queries` for one key), or \
             core's own series name. A histogram (`histogram`, `corehistogram`) is charted as \
-            `<name>.p50` or `<name>.p99`. `x-picket-series` gives each one's kind, label keys and \
+            `<name>.p50`, `<name>.p99` or `<name>.count` (how many values). `x-picket-series` gives each one's kind, label keys and \
             Prometheus family in `GET /metrics`; `x-picket-export-only` the families only the export \
             holds (the job lanes, `GET jobs`; each bundle's current version's statistics, `GET \
             bundles/{id}/versions`).",
