@@ -120,6 +120,8 @@ import {
   InspectorErrorState,
   LiveDeleteSection,
   LiveReferences,
+  useEntityConflictReload,
+  type ReloadEntity,
 } from "./references";
 import { isResourceConflict, mapWriteError } from "./write-feedback";
 
@@ -896,7 +898,7 @@ function LookupSettingsForm({
 }: Readonly<{
   provider: LookupProviderDef;
   resolved: ResolvedView;
-  onReloadResolved: () => void;
+  onReloadResolved?: ReloadEntity;
   modules: LookupModuleInfo[];
   modulesState?: LookupChoiceQueryState;
   groups: UpstreamGroupDef[];
@@ -928,6 +930,7 @@ function LookupSettingsForm({
     inherited: Record<string, unknown>;
   } | null>(null);
   const [staleEntity, setStaleEntity] = useState<StaleEntity<ResolvedView> | null>(null);
+  const conflictReload = useEntityConflictReload(onReloadResolved, () => resetDraft(), staleEntity);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState("");
   const draft = draftOverride ?? initialDraft;
@@ -1057,7 +1060,7 @@ function LookupSettingsForm({
       submit={copy && "Create provider"}
       error={saveError}
       cancel={copy ? copy.cancel : resetDraft}
-      saving={saveProvider.isPending}
+      saving={saveProvider.isPending || conflictReload.reloading}
       apply={() => handleSave(false)}
       footerNote={
         staleEntity && (
@@ -1065,10 +1068,9 @@ function LookupSettingsForm({
             title="Lookup provider changed elsewhere"
             message={staleEntity.message}
             busy={saveProvider.isPending}
-            onReload={() => {
-              resetDraft();
-              onReloadResolved();
-            }}
+            reloading={conflictReload.reloading}
+            reloadError={conflictReload.reloadError}
+            onReload={conflictReload.reload}
             onOverwrite={() => void handleSave(true).catch((err: unknown) => setSaveError(errorMessage(err)))}
           />
         )
@@ -1780,7 +1782,6 @@ export function LiveLookupInspector({
             {...choices}
             provider={copy.provider}
             resolved={copy.resolved}
-            onReloadResolved={() => {}}
             requireEdges={false}
             copy={{ providers: providersQuery.data ?? [], missing: copy.missing, onCreated: (id) => go("lookups", id), cancel: close }}
           />
@@ -1926,8 +1927,8 @@ export function LiveLookupInspector({
           provider={provider}
           resolved={resolvedQuery.data}
           onReloadResolved={() => {
-            void resolvedQuery.refetch();
             void providersQuery.refetch();
+            return resolvedQuery.refetch();
           }}
           {...choices}
           requireEdges={requireEdges}

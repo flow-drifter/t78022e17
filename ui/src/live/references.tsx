@@ -218,12 +218,18 @@ function summarizeUsers(usedBy: readonly RefItem[]): string {
   return `In use by ${firstNames(usedBy.map(formatRefUser), { sentence: true })}. Update or remove those references first.`;
 }
 
+/** Reads again what a form edits, for its "Reload" after a conflict. */
+export type ReloadEntity = () => Promise<{ isError: boolean; status: string; data: unknown; error: unknown }>;
+
 export function useEntityConflictReload(
-  refetch: (() => Promise<{ isError: boolean; status: string; data: unknown; error: unknown }>) | undefined,
+  refetch: ReloadEntity | undefined,
   onReset: () => void,
+  /** The conflict that the form shows: an error belongs to the one it was met at. */
+  conflict?: unknown,
 ) {
   const [reloading, setReloading] = useState(false);
-  const [reloadError, setReloadError] = useState("");
+  const [failed, setFailed] = useState({ conflict, error: "" });
+  const setReloadError = (error: string) => setFailed({ conflict, error });
 
   async function reload() {
     if (!refetch) {
@@ -243,7 +249,7 @@ export function useEntityConflictReload(
 
   return {
     reloading,
-    reloadError,
+    reloadError: failed.conflict === conflict ? failed.error : "",
     clearReloadError: () => setReloadError(""),
     reload: () => void reload(),
   };
