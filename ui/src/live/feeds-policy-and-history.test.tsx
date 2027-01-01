@@ -377,6 +377,11 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     expect(screen.getByRole("switch", { name: "Strict hostnames" })).toHaveAttribute("aria-checked", "true");
     expect(screen.queryByRole("combobox", { name: "Browser rules" })).not.toBeInTheDocument();
 
+    // Of the other thresholds, only those set on this feed are there.
+    for (const name of ["Changes always allowed", "Unreadable lines (%)", "Large drop applies from", "Most entries"]) {
+      expect(screen.queryByLabelText(name)).not.toBeInTheDocument();
+    }
+
     // Client validation blocks invalid values (including malformed "1e" in Fewest entries) before sending PUT.
     fireEvent.change(minEntries, { target: { value: "1e" } });
     expect(await screen.findByText(/whole number of 0 or more/i)).toBeInTheDocument();
@@ -436,6 +441,9 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     await waitFor(() => {
       expect(screen.queryByRole("button", { name: "Apply Changes" })).not.toBeInTheDocument();
     });
+    // Reset, it is Core's default again and shows no more.
+    expect(screen.queryByLabelText("Large drop (%)")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Fewest entries")).toBeInTheDocument();
 
     // Core 422 field error renders inline beside the field and opens the thresholds group.
     failNextPut = true;
@@ -524,6 +532,13 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     failResolved = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     const suricataSelect = await screen.findByRole("combobox", { name: "Original Suricata signatures" });
+
+    // A feed that sets no threshold offers two.
+    const thresholds = screen.getByText("Update thresholds").closest("details")!;
+    expect(within(thresholds).getAllByRole("textbox").map((input) => input.getAttribute("aria-label"))).toEqual([
+      "Change limit (%)",
+      "Confirmation delay",
+    ]);
 
     // Switch Suricata mode to Keep adding (aggregate), validate bad expiry, then save valid expiry.
     fireEvent.click(suricataSelect);

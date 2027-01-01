@@ -88,7 +88,7 @@ const GATE_SPEC_BY_KEY: Record<GateKey, GateSpec> = {
     kind: "percent",
     providerOnly: true,
     label: "Change limit (%)",
-    help: "Additions plus removals per rule type. An update is held when changes exceed both this share of the previous count and the minimum changes allowed.",
+    help: "Additions plus removals per rule type. An update is held when they exceed this share of the previous count.",
   },
   min_change_allowance: {
     key: "min_change_allowance",
@@ -160,6 +160,9 @@ const GATE_SPECS: readonly GateSpec[] = [
   GATE_SPEC_BY_KEY.min_entries,
   GATE_SPEC_BY_KEY.max_entries,
 ];
+
+/** The thresholds every downloaded feed offers. Core applies the others with their defaults, and one set on the feed shows too. */
+const OFFERED_GATES: ReadonlySet<GateKey> = new Set(["max_change_ratio", "confirm_after"]);
 
 const MANUAL_GATE_SPECS: readonly GateSpec[] = GATE_SPECS.filter((g) => !g.providerOnly);
 
@@ -910,11 +913,12 @@ function GateInputField({
   const overridden = fieldIsOverridden(draftValue, storedOverride, edited);
   const baseline = inherited.trim() === "" ? (spec.baselineEmpty ?? "None") : inherited;
   const isPercent = spec.kind === "percent" || spec.kind === "nullable_percent";
+  const allowed = spec.key === "max_change_ratio" ? layers.effective.update_gates?.min_change_allowance : undefined;
 
   return (
     <InheritedField
       label={spec.label}
-      help={spec.help}
+      help={allowed ? `${spec.help} Up to ${fmt(allowed)} changes are always allowed.` : spec.help}
       baseline={baseline}
       reset={overridden ? onReset : undefined}
     >
@@ -1280,9 +1284,12 @@ function FeedSettingsForm({
   const shownPolicies = isManual
     ? policyEntries.filter(({ spec }) => fieldErrors[`rule_policy.${spec.key}`] || policyDiffersFromDefault(layers, spec.key))
     : policyEntries;
-  const gates = isManual
-    ? MANUAL_GATE_SPECS.filter((spec) => fieldErrors[`update_gates.${spec.key}`] || isStoredOverride(layers.stored, "update_gates", spec.key))
-    : GATE_SPECS;
+  const gates = (isManual ? MANUAL_GATE_SPECS : GATE_SPECS).filter(
+    ({ key }) =>
+      (!isManual && OFFERED_GATES.has(key)) ||
+      fieldErrors[`update_gates.${key}`] ||
+      isStoredOverride(layers.stored, "update_gates", key),
+  );
 
   const name = draft.name ?? activeFeed.name ?? "";
   const enabled = draft.enabled ?? activeFeed.enabled !== false;
