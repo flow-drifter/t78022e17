@@ -66,8 +66,8 @@ elevated access only where needed (unselected jobs skip before allocating a runn
 - The `decision` job in `dependency-changes.yml` uses `issues: write` and `pull-requests: write`
   to report findings with the built-in GitHub token. It has no checkout and runs no project code.
 - Other jobs with `issues: write` include `dependency-health.yml` `report`
-  (`issues: write` only) and `roots` (`contents: read`, `issues: write`), `rustsec-advisories.yml` `advisories`
-  (`contents: read`, `issues: write`), `fuzz.yml` `report` (`contents: read`, `actions: read`,
+  (`issues: write` only) and `roots` (`contents: read`, `issues: write`), `rustsec-advisories.yml` `report`
+  (`issues: write` only), `fuzz.yml` `report` (`contents: read`, `actions: read`,
   `issues: write`), `packages.yml` `report` (`issues: write` only), `activation-gates.yml`
   `report` (`issues: write` only), `live-parity.yml` `report` (`issues: write` only), and
   `unused-rust.yml` `report` (`issues: write` only).
