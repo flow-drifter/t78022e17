@@ -823,7 +823,7 @@ function useBundleDraft({ bundle, bundles, feedsQuery, formats, copy, go }: Read
           feeds: cur.filter((m) => m.feed !== feedId),
         };
       }
-      const restored = prev.rememberedMembers[feedId];
+      const restored = Object.hasOwn(prev.rememberedMembers, feedId) ? prev.rememberedMembers[feedId] : undefined;
       // One that was removed goes back to its place, so the draft is again what is saved.
       const order = (prev.base.feeds ?? []).map((m) => m.feed);
       const place = (m: BundleFeed) => (order.includes(m.feed) ? order.indexOf(m.feed) : order.length);

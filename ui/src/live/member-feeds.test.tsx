@@ -161,6 +161,13 @@ describe("a feed of the bundle", () => {
     await waitFor(() => expect(order()).toEqual(["alpha", "charlie", "Not in this bundle", "bravo"]));
   });
 
+  it("can have an id that every object has as a property", async () => {
+    const { sent } = await open("/bundles/main/feeds", { feeds: ["alpha", "constructor"].map(plain) });
+    fireEvent.click(await screen.findByRole("button", { name: "Add constructor" }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(sent()).toEqual([[{ feed: "alpha" }, { feed: "constructor" }]]));
+  });
+
   it.each([
     ["block", "45,020", "30"], ["allow", "45,020", "30"], ["ids", "45,000", "0"], ["reference", "20", "30"], ["lookup_scope", "20", "30"],
   ] as const)("counts the signatures that a bundle takes from it: %s", async (purpose, ids, off) => {
