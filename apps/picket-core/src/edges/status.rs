@@ -1633,7 +1633,10 @@ async fn firmware_check(state: &AppState, edge: &crate::config::model::EdgeDef, 
     let now = state.clock.now();
     let since = problem.as_ref().map(|_| now);
     #[expect(clippy::let_underscore_must_use, reason = "best-effort alert state update")]
-    let _ = state.alerts.condition(spec, since, Duration::ZERO, now).await;
+    let _ = state
+        .alerts
+        .condition_following(spec, since, Duration::ZERO, now)
+        .await;
 }
 
 // ---------------------------------------------------------------------------------------------

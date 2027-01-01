@@ -546,6 +546,14 @@ impl Changes {
     }
 }
 
+/// Which difference brings an open alert to what holds now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Follow {
+    Title,
+    /// Or its details.
+    Details,
+}
+
 /// A spec checked and bounded for storage.
 struct Prepared {
     title: String,
@@ -1107,10 +1115,12 @@ impl Alerts {
                 let since = picket_api::time::clamp_to_now(since, now);
                 let held = std::time::Duration::try_from(now - since).unwrap_or_default();
                 if held >= threshold && !open {
-                    Ok(self.raise_in(tx, spec, ch)?.is_some())
-                } else {
-                    Ok(open)
+                    return Ok(self.raise_in(tx, spec, ch)?.is_some());
                 }
+                if open {
+                    self.refresh_in(tx, spec, Follow::Title, ch)?;
+                }
+                Ok(open)
             }
         }
     }
@@ -1124,13 +1134,29 @@ impl Alerts {
         spec: &RaiseSpec,
         ch: &mut Changes,
     ) -> rusqlite::Result<bool> {
+        self.refresh_in(tx, spec, Follow::Details, ch)
+    }
+
+    fn refresh_in(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        spec: &RaiseSpec,
+        follow: Follow,
+        ch: &mut Changes,
+    ) -> rusqlite::Result<bool> {
         let Some(prep) = prepare(tx, spec)? else {
             return Ok(false);
         };
         let n = tx.execute(
             "UPDATE alerts SET title = ?2, details_json = ?3
-              WHERE dedupe_key = ?1 AND state = 'open' AND (title IS NOT ?2 OR details_json IS NOT ?3)",
-            params![spec.dedupe_key, prep.title, prep.details],
+              WHERE dedupe_key = ?1 AND state = 'open'
+                AND (title IS NOT ?2 OR (?4 AND details_json IS NOT ?3))",
+            params![
+                spec.dedupe_key,
+                prep.title,
+                prep.details,
+                follow == Follow::Details
+            ],
         )?;
         if n == 0 {
             return Ok(false);
@@ -1613,7 +1639,10 @@ impl Alerts {
 
     /// Feeds a condition's state: `since` is when it started holding (from the edge or the
     /// check), `None` when it doesn't hold. Raises once it has held for the kind's threshold,
-    /// resolves when it clears. Returns whether the alert is open afterwards.
+    /// resolves when it clears. An open alert whose title isn't `spec`'s any more (an edge was renamed, or has
+    /// another version) takes its title and details in place. Changed details alone don't count, as they may be
+    /// counters: [`Alerts::condition_following`] follows those too. Returns whether the alert is open
+    /// afterwards.
     pub async fn condition(
         &self,
         spec: RaiseSpec,
@@ -1640,10 +1669,12 @@ impl Alerts {
                 let held = std::time::Duration::try_from(now - since).unwrap_or_default();
                 if held >= threshold && !open {
                     self.raise(spec).await?;
-                    Ok(true)
-                } else {
-                    Ok(open)
+                    return Ok(true);
                 }
+                if open {
+                    self.refresh(spec, Follow::Title).await?;
+                }
+                Ok(open)
             }
         }
     }
@@ -1663,6 +1694,12 @@ impl Alerts {
         if since.is_none() || self.cached(&spec.dedupe_key).await? != Some(true) {
             return self.condition(spec, since, threshold, now).await;
         }
+        self.refresh(spec, Follow::Details).await?;
+        Ok(true)
+    }
+
+    /// Brings an open alert to `spec` where what it follows differs, writing only then.
+    async fn refresh(&self, spec: RaiseSpec, follow: Follow) -> CoreResult<()> {
         let key = spec.dedupe_key.clone();
         let changed = self
             .db
@@ -1677,12 +1714,14 @@ impl Alerts {
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
-                let same = row.is_none_or(|(title, details)| title == prep.title && details == prep.details);
+                let same = row.is_none_or(|(title, details)| {
+                    title == prep.title && (follow == Follow::Title || details == prep.details)
+                });
                 Ok::<_, CoreError>((!same).then_some(prep))
             })
             .await?;
         let Some(prep) = changed else {
-            return Ok(true);
+            return Ok(());
         };
         let details: Value = serde_json::from_str(&prep.details).unwrap_or(Value::Null);
         let me = self.clone();
@@ -1701,7 +1740,7 @@ impl Alerts {
             })
             .await?;
         self.announce(ch);
-        Ok(true)
+        Ok(())
     }
 
     /// Reads an alert, its kept history, and its dropped-history count on `c`. Call inside a read
@@ -2887,6 +2926,56 @@ mod tests {
 
     // An alert resolved by hand whose cause then clears can't be reopened: nothing would resolve
     // it again. Each way a condition is fed clears the mark, while the cause holds it stays.
+
+    /// An open condition whose title changes says what holds now, in place. Other details alone, such as a counter,
+    /// don't touch it.
+    #[tokio::test]
+    async fn an_open_condition_follows_its_title() {
+        let (_d, a, _rx) = engine();
+        let now = Timestamp::from_second(1_800_000_000).unwrap();
+        let none = std::time::Duration::ZERO;
+        let spec = |title: &str, n: u32| {
+            RaiseSpec::new(
+                "edge_offline",
+                Severity::Warning,
+                "edge_offline:e1",
+                title,
+                serde_json::json!({"n": n}),
+            )
+        };
+        let shown = async || {
+            let x = a.get_by_key("edge_offline:e1").await.unwrap().unwrap();
+            let changes = a.get(x.id).await.unwrap().1.len();
+            (x.title, x.details["n"].as_u64().unwrap(), x.count, changes)
+        };
+        for in_tx in [false, true] {
+            let feed = async |title: &str, n: u32, since: Option<Timestamp>| {
+                let spec = spec(title, n);
+                if !in_tx {
+                    return a.condition(spec, since, none, now).await.unwrap();
+                }
+                let me = a.clone();
+                a.db.write(move |c| {
+                    let tx = c.transaction()?;
+                    let mut ch = Changes::default();
+                    let open = me.condition_in(&tx, &spec, since, none, now, &mut ch)?;
+                    tx.commit()?;
+                    me.committed(&ch);
+                    Ok::<_, CoreError>(open)
+                })
+                .await
+                .unwrap()
+            };
+            assert!(feed("one", 1, Some(now)).await);
+            let (_, _, count, changes) = shown().await;
+            assert!(feed("one", 2, Some(now)).await);
+            assert_eq!(shown().await, ("one".into(), 1, count, changes));
+            assert!(feed("two", 3, Some(now)).await);
+            assert_eq!(shown().await, ("two".into(), 3, count, changes));
+            assert!(!feed("three", 4, None).await);
+            assert_eq!(shown().await.0, "two", "resolved, it keeps what it said");
+        }
+    }
 
     fn held_spec(key: &str) -> RaiseSpec {
         RaiseSpec::new("feed_held", Severity::Warning, key, "Feed held", Value::Null)

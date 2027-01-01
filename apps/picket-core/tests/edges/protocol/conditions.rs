@@ -382,6 +382,76 @@ async fn alerts_of_an_open_session_use_the_edges_new_name() {
     }
 }
 
+/// An edge is renamed, and gets another version of UniFi OS, while alerts about it are open: they say what
+/// holds now, as the same alerts, and count nothing twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn open_alerts_follow_the_edges_name_and_version() {
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_796_500_000).unwrap());
+    let c = common::start_core_at(plain(), &time).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let report = async |boot: &str, firmware: &str| {
+        let mut h = hello(boot);
+        h["firmware"] = json!(firmware);
+        let (mut ws, _) = a.session(h).await;
+        let mut hb = heartbeat(boot, time.now(), 1000, 0);
+        hb["guard"] = json!({"state": "not_installed", "installed": false});
+        send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+        ws
+    };
+    let titled = async |kind: &str, title: &str| {
+        let key = format!("{kind}:{}", a.id);
+        let now = || async { c.state.alerts.get_by_key(&key).await.unwrap() };
+        common::wait::poll(title, || async { now().await.is_some_and(|a| a.title == title) }).await;
+        let alert = now().await.unwrap();
+        assert_eq!(alert.state, picket_core::alerts::AlertState::Open, "{kind}");
+        (alert.id, alert.count, alert.last_seen)
+    };
+    let ws = report("b1", "TEST.soc.v3.1.2.abc").await;
+    let guard = titled("guard_missing", "Picket Guard is not installed on edge-a").await;
+    let firmware = "edge_firmware_unsupported";
+    let version = titled(
+        firmware,
+        "Edge edge-a: UniFi OS TEST.soc.v3.1.2.abc is not supported",
+    )
+    .await;
+    assert_eq!(a.post_logs(&repaired(time.now(), 1..12)).await.status(), 200);
+    drop(ws);
+    assert!(eventually(|| async { c.state.edges.hub.session(&a.id).is_none() }).await);
+    // As after a restart: core itself hasn't seen the edge.
+    c.state.edges.hub.update_live(&a.id, |l| l.last_seen_mono = None);
+    time.advance(Duration::from_secs(301));
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    let offline = titled("edge_offline", "Edge edge-a is offline").await;
+    let kept = "Picket's firewall rules keep being repaired";
+    let repairs = titled("edge_fw_repairs", &format!("Edge edge-a: {kept}")).await;
+
+    let mut def = c.state.config.model().await.unwrap().edges[&a.id].clone();
+    def.name = "edge-b".into();
+    let op = Op::Update(a.id.clone(), serde_json::to_value(&def).unwrap());
+    c.state
+        .config
+        .apply(EntityKind::Edge, op, Actor::cli(), None)
+        .await
+        .unwrap();
+    time.advance(Duration::from_secs(60));
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    assert_eq!(titled("edge_offline", "Edge edge-b is offline").await, offline);
+    assert_eq!(
+        titled("edge_fw_repairs", &format!("Edge edge-b: {kept}")).await,
+        repairs
+    );
+    let _ws = report("b2", "TEST.soc.v3.2.0.abc").await;
+    let now = titled("guard_missing", "Picket Guard is not installed on edge-b").await;
+    assert_eq!(now, guard);
+    let now = titled(
+        firmware,
+        "Edge edge-b: UniFi OS TEST.soc.v3.2.0.abc is not supported",
+    )
+    .await;
+    assert_eq!(now, version);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn update_outcomes_raise_once_and_only_a_later_success_resolves() {
     let c = common::start_core(plain()).await;
