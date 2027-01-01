@@ -1232,7 +1232,7 @@ function DnsRuleCard({
           <small className={VERDICT_TONE[rule.verdict]}>{VERDICT_LABEL[rule.verdict]}</small>
           <ChevronDown size={15} aria-hidden />
         </summary>
-        <Field label="Verdict" help="What Picket takes from an answer that meets every condition below. Unknown leaves the decision to the other rules and providers.">
+        <Field label="Verdict" help="What Picket takes from an answer that meets every condition below. The first rule whose conditions are met decides, also with Unknown: no further rule of this provider is tried, and other providers can still decide.">
           <Choice
             label={`Rule ${num} verdict`}
             value={rule.verdict}
