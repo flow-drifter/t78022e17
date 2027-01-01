@@ -427,12 +427,19 @@ pub fn ahead_params(now: jiff::Timestamp, wrong_after: jiff::Timestamp) -> [Stri
     [now, wrong_after, last_try].map(|t| crate::util::ts(&t))
 }
 
-/// Due items, earliest first.
-pub fn due(c: &rusqlite::Connection, now: &str, limit: usize) -> rusqlite::Result<Vec<Item>> {
+/// Due items, earliest first. Those that wait for an upstream only while one may be `reachable`.
+pub fn due(
+    c: &rusqlite::Connection,
+    now: &str,
+    limit: usize,
+    reachable: bool,
+) -> rusqlite::Result<Vec<Item>> {
     let mut st = c.prepare(&format!(
-        "SELECT {ITEM_COLS} FROM dnssec_queue WHERE next_at <= ?1 ORDER BY next_at, id LIMIT ?2"
+        "SELECT {ITEM_COLS} FROM dnssec_queue WHERE next_at <= ?1 AND (?3 OR waiting_upstream = 0)
+         ORDER BY next_at, id LIMIT ?2"
     ))?;
-    let rows = st.query_map(params![now, i64::try_from(limit).unwrap_or(64)], item_row)?;
+    let limit = i64::try_from(limit).unwrap_or(64);
+    let rows = st.query_map(params![now, limit, reachable], item_row)?;
     rows.collect()
 }
 

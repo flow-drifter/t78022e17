@@ -6985,11 +6985,11 @@ async fn stamps_and_drops_send_dnssec_queued() {
 }
 
 /// K5 (api.md §7, core.md §8 "items that need a request wait"): while no member of the audit's
-/// group is reachable, each reschedule of a due item moves its `next_at` on, first 30 s and then 5 min, which
-/// `GET dnssec/queue` shows (and orders by), so each sends `dnssec_queued` (`waiting`); a turn with nothing due
-/// moves nothing and sends nothing. The Queues page counts it as waiting for an upstream, due or not.
+/// group is reachable, an item is put off once, which `GET dnssec/queue` shows (and orders by), so it sends
+/// `dnssec_queued` (`waiting`). Then it stays as it is, due or not, and the Queues page counts it as waiting for
+/// an upstream. It is checked once one is reachable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_waiting_reschedule_moves_next_at_in_the_queue_view() {
+async fn an_item_that_waits_for_an_upstream_is_written_once() {
     let s = Setup::new(None).await;
     let mut events = s.c.state.events.subscribe();
     let mut sums = BTreeMap::new();
@@ -7020,23 +7020,18 @@ async fn a_waiting_reschedule_moves_next_at_in_the_queue_view() {
     // Not due yet: a turn moves nothing.
     picket_core::dnssec::turn(&s.c.state).await.unwrap();
     assert_eq!(next_at().await, first);
-    // Due again and still unreachable: it waits again, its `next_at` moves on, and the view
-    // changes with it.
+    // Due again and still unreachable: nothing is written.
     due_now(&s, "dnssec_queue").await;
     let due = next_at().await;
+    picket_core::dnssec::turn(&s.c.state).await.unwrap();
+    assert_eq!(next_at().await, due);
     let upstream = Some(picket_core::queues::WaitingReason::UpstreamUnreachable);
     assert_eq!(queue_counts(&s, "dnssec").await, (0, 1, upstream, None));
-    picket_core::dnssec::turn(&s.c.state).await.unwrap();
-    let again = next_at().await;
-    assert!(again > due && again != first, "{due} → {again} (first {first})");
-    let [first, again] = [first, again].map(|t| t.parse::<Timestamp>().unwrap());
-    assert!(
-        again - first >= jiff::SignedDuration::from_secs(270),
-        "{first} → {again}"
-    );
-    assert_eq!(queue_counts(&s, "dnssec").await, (0, 1, upstream, None));
-    queued_until(&mut events, &mut sums, |m| n(m, "waiting") >= 2).await;
-    assert_eq!(n(&sums, "waiting"), 2, "{sums:?}");
+    s.world
+        .unreachable
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    picket_core::dnssec::drain(&s.c.state).await.unwrap();
+    assert_eq!(s.outcome("www.test").await, "secure");
 }
 
 // ---------------------------------------------------------------------------------------------
