@@ -136,6 +136,12 @@ export function AlertLogsLink({ go, alert, search }: Readonly<{ go: Go; alert: A
   );
 }
 
+/** Nothing of its state while the gateways couldn't be read. */
+function gatewayMeta(edge: EdgeView | undefined): string {
+  if (!edge) return "Gateway";
+  return edge.status?.online ? "Gateway · Online" : "Gateway · Offline";
+}
+
 export function AlertGatewayRow({
   edgeId,
   edges,
@@ -159,7 +165,7 @@ export function AlertGatewayRow({
       page="unifi"
       id={edgeId}
       label={formatAlertEdgeName(edges, edgeId)}
-      meta={edge?.status?.online ? "Gateway · Online" : "Gateway · Offline"}
+      meta={gatewayMeta(edge)}
       icon={<Router size={16} />}
     />
   );

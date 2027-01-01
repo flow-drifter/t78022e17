@@ -98,6 +98,7 @@ import {
   UpstreamDisagreesDetailsBlock,
 } from "./alert-dns-trust";
 import {
+  AlertGatewayRow,
   alertLogRange,
   AlertLogsLink,
   BroadRuleSection,
@@ -674,42 +675,6 @@ function AlertHistoryPanel({
   );
 }
 
-function gatewayRowMeta(showOnline: boolean, online: boolean | undefined): string {
-  if (!showOnline) return "Gateway";
-  return online ? "Gateway · Online" : "Gateway · Offline";
-}
-
-function GatewayRelatedRow({
-  edgeId,
-  edges,
-  showOnline = false,
-  go,
-}: Readonly<{
-  edgeId: string;
-  edges: EdgeView[] | undefined;
-  showOnline?: boolean;
-  go: Go;
-}>) {
-  const edge = edges?.find((e) => e.id === edgeId);
-  if (edges !== undefined && !edge) {
-    return (
-      <Note title={`Gateway · ${escapeControl(edgeId)}`}>
-        <p>This gateway has been removed from Picket.</p>
-      </Note>
-    );
-  }
-  return (
-    <LinkRow
-      go={go}
-      page="unifi"
-      id={edgeId}
-      label={edgeName(edges, edgeId)}
-      meta={gatewayRowMeta(showOnline, edge?.status?.online)}
-      icon={<Router size={16} />}
-    />
-  );
-}
-
 function ActivationFailureSection({
   alert,
   history,
@@ -751,7 +716,7 @@ function ActivationFailureSection({
         <p>{activationSummaryText(open, alert.resolved_by_hand, clearedByEdgeDeleted)}</p>
       </Section>
       <Section title="Affected resources">
-        {edgeId && <GatewayRelatedRow edgeId={edgeId} edges={edges} showOnline go={go} />}
+        {edgeId && <AlertGatewayRow edgeId={edgeId} edges={edges} go={go} />}
         {bundleId && (
           <VerifiedEntityRow kind="bundles" id={bundleId} page="bundles" meta="Bundle" icon={<Layers size={16} />} go={go} />
         )}
@@ -1181,16 +1146,7 @@ function RefusedAllowSection({
         )}
       </Section>
       <Section title="Verified links">
-        {edgeId && (
-          <LinkRow
-            go={go}
-            page="unifi"
-            id={edgeId}
-            label={edgeName(edges, edgeId)}
-            meta={edge?.status?.online ? "Gateway · Online" : "Gateway · Offline"}
-            icon={<Router size={16} />}
-          />
-        )}
+        {edgeId && <AlertGatewayRow edgeId={edgeId} edges={edges} go={go} />}
         {verifiedDevice && (
           <LinkRow
             go={go}
@@ -1783,16 +1739,7 @@ function FwAckLateSection({
         )}
       </Section>
       <Section title="Affected gateway and logs">
-        {edgeId && (
-          <LinkRow
-            go={go}
-            page="unifi"
-            id={edgeId}
-            label={edgeName(edges, edgeId)}
-            meta={edge?.status?.online ? "Gateway · Online" : "Gateway · Offline"}
-            icon={<Router size={16} />}
-          />
-        )}
+        {edgeId && <AlertGatewayRow edgeId={edgeId} edges={edges} go={go} />}
         <LinkRow
           go={go}
           page="diagnostics"
@@ -2228,7 +2175,7 @@ function SecurityAlertSection({
             icon={verifiedDevice.page === "clients" ? <Monitor size={16} /> : <Router size={16} />}
           />
         )}
-        {edgeId && <GatewayRelatedRow edgeId={edgeId} edges={edges} showOnline go={go} />}
+        {edgeId && <AlertGatewayRow edgeId={edgeId} edges={edges} go={go} />}
         <TrafficAlertRelatedPolicyLinks alert={alert} go={go} />
         {alert.bundle && (
           <VerifiedEntityRow kind="bundles" id={alert.bundle} page="bundles" meta="Bundle" icon={<Layers size={16} />} go={go} />
@@ -2320,7 +2267,7 @@ function AlertRelatedItems({
   return (
     <Section title="Related">
       {inPlaceOf && <AlertPluginInPlace module={inPlaceOf} />}
-      {alert.edge && <GatewayRelatedRow edgeId={alert.edge} edges={edges} go={go} />}
+      {alert.edge && <AlertGatewayRow edgeId={alert.edge} edges={edges} go={go} />}
       {alert.edge && networkId && <AlertNetworkLinkRow edgeId={alert.edge} networkId={networkId} go={go} />}
       {alert.bundle && (
         <VerifiedEntityRow kind="bundles" id={alert.bundle} page="bundles" meta="Bundle" icon={<Layers size={16} />} go={go} />
