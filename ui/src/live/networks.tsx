@@ -94,6 +94,7 @@ import {
   NONE_PROFILE_LABEL,
   primaryBindingOf,
   profileDisplayName,
+  protectionDetailsAreFine,
   type NatRuleView,
   type NetworkProtectionSummary,
   type NetworkSortColumn,
@@ -147,6 +148,24 @@ function tableProfileText(
 function ProtectionState({ summary }: Readonly<{ summary: NetworkProtectionSummary }>) {
   if (summary.loading) return <Loading layout="text">Loading verification…</Loading>;
   return <State tone={summary.tone}>{summary.label}</State>;
+}
+
+interface ReadState {
+  loading: boolean;
+  error: boolean;
+  hasData: boolean;
+}
+
+/**
+ * How far what a network's protection rests on is read. Without the gateways nobody knows whether one is offline, and
+ * what an offline one last reported isn't current.
+ */
+function protectionRead(policies: ReadState, edgesPending: boolean, edgesFailed: boolean): ReadState {
+  return {
+    loading: policies.loading || edgesPending,
+    error: policies.error || edgesFailed,
+    hasData: policies.hasData && !edgesPending,
+  };
 }
 
 function NetworksTableRow({
@@ -302,9 +321,10 @@ export function LiveNetworksPage({
 
   const protectionOf = useMemo(() => {
     const offline = new Set((edgesQuery.data ?? []).filter((e) => e.status?.online === false).map((e) => e.id));
+    const read = protectionRead(policyState, edgesQuery.isPending, edgesQuery.isError);
     return (row: UnifiedNetworkRow) =>
-      networkProtectionSummary(row.policyRow, { ...policyState, edgeOffline: offline.has(row.edge) });
-  }, [policyState, edgesQuery.data]);
+      networkProtectionSummary(row.policyRow, { ...read, edgeOffline: offline.has(row.edge) });
+  }, [policyState, edgesQuery.isPending, edgesQuery.isError, edgesQuery.data]);
   const protections = useMemo(() => new Map(allRows.map((r) => [r.key, protectionOf(r)])), [allRows, protectionOf]);
 
   const gatewayOptions = useMemo(() => {
@@ -1826,8 +1846,24 @@ function buildNetworkInspectorFacts(params: {
     // What is assigned is on Settings and in Related. Here is only what keeps it from being in force.
     ...(statusBadge ? [{ label: "Profile assignment", value: <State tone={statusBadge.tone}>{statusBadge.label}</State> }] : []),
     ...(policyRow?.suspended ? [{ label: "Destination firewall", value: <State tone="amber">Suspended</State> }] : []),
-    { label: "Redirect verification", value: <ProtectionState summary={protection} /> },
+    ...redirectVerificationFact(policyRow, protection, network),
   ];
+}
+
+/** Nothing while the redirect is proven: a network whose DNS is protected needs no row that says so. */
+function redirectVerificationFact(
+  policyRow: PolicyRow | undefined,
+  protection: NetworkProtectionSummary,
+  network: NetworkView | undefined,
+): FactRow[] {
+  const row = (value: ReactNode) => [{ label: "Redirect verification", value }];
+  if (policyRow) {
+    const proven = protection.verified && protectionDetailsAreFine(policyRow, protection);
+    return proven ? [] : row(<ProtectionState summary={protection} />);
+  }
+  if (protection.loading || protection.needsAttention) return row(<ProtectionState summary={protection} />);
+  // Core reports every network of a gateway but the WAN.
+  return network?.purpose === "wan" ? [] : row(<State tone="amber">Not reported</State>);
 }
 
 function absentNetworkMessage(
@@ -1997,11 +2033,15 @@ function NetworkInspectorReadErrors({
   bindingsQuery,
   policiesQuery,
   profilesQuery,
+  edgesQuery,
+  statusQuery,
 }: Readonly<{
   networksQuery: InspectorRead;
   bindingsQuery: InspectorRead;
   policiesQuery: InspectorRead;
   profilesQuery: InspectorRead;
+  edgesQuery: InspectorRead;
+  statusQuery: InspectorRead;
 }>) {
   return (
     <>
@@ -2039,6 +2079,24 @@ function NetworkInspectorReadErrors({
           error={profilesQuery.error}
           retrying={profilesQuery.isFetching}
           onRetry={() => void profilesQuery.refetch()}
+        />
+      )}
+      {Boolean(edgesQuery.error) && (
+        <ReadErrorNote
+          title={edgesQuery.data ? "Showing last loaded gateway state" : "Could not load gateway state"}
+          prefix={edgesQuery.data ? "Could not refresh gateways: " : undefined}
+          error={edgesQuery.error}
+          retrying={edgesQuery.isFetching}
+          onRetry={() => void edgesQuery.refetch()}
+        />
+      )}
+      {Boolean(statusQuery.error) && (
+        <ReadErrorNote
+          title={statusQuery.data ? "Showing last loaded assignment state" : "Could not load assignment state"}
+          prefix={statusQuery.data ? "Could not refresh assignment state: " : undefined}
+          error={statusQuery.error}
+          retrying={statusQuery.isFetching}
+          onRetry={() => void statusQuery.refetch()}
         />
       )}
     </>
@@ -2275,7 +2333,10 @@ export function LiveNetworkInspector({
     hasData: policiesQuery.data !== undefined,
   };
   const edgeOffline = edgesQuery.data?.find((e) => e.id === parsed?.edge)?.status?.online === false;
-  const protection = networkProtectionSummary(policyRow, { ...policyState, edgeOffline });
+  const protection = networkProtectionSummary(policyRow, {
+    ...protectionRead(policyState, edgesQuery.isPending, edgesQuery.isError),
+    edgeOffline,
+  });
   const title = resolveNetworkInspectorTitle(network, policyRow, primary, additional, parsed?.networkId || networkKey);
 
   if (!parsed) {
@@ -2343,8 +2404,11 @@ export function LiveNetworkInspector({
       bindingsQuery={bindingsQuery}
       policiesQuery={policiesQuery}
       profilesQuery={profilesQuery}
+      edgesQuery={edgesQuery}
+      statusQuery={statusQuery}
     />
   );
+  const showProtectionDetails = policyRow !== undefined && !protection.loading && !protectionDetailsAreFine(policyRow, protection);
   // Another gateway can have a network of the same ID.
   const queriesFilters = { network: parsed.networkId, ...((edgesQuery.data?.length ?? 0) > 1 ? { edge: parsed.edge } : {}) };
   const overview = (
@@ -2374,19 +2438,8 @@ export function LiveNetworkInspector({
       >
         <FactList rows={facts} />
       </Section>
-      {/* A network with a profile normally sends its DNS to the gateway, and these say how that stands. */}
-      {policiesQuery.isPending && primary && (
-        <>
-          <Section title="Gateway helper verification">
-            <Loading rows={10}>Loading gateway verification…</Loading>
-          </Section>
-          <Section title="UniFi controller NAT rules">
-            <Loading rows={6}>Loading NAT rules…</Loading>
-          </Section>
-        </>
-      )}
-      {policyRow && <HelperVerificationSection policyRow={policyRow} protection={protection} />}
-      {policyRow && policyRow.nat.length > 0 && (
+      {showProtectionDetails && <HelperVerificationSection policyRow={policyRow} protection={protection} />}
+      {showProtectionDetails && policyRow.nat.length > 0 && (
         <Section title="UniFi controller NAT rules">
           {policyRow.nat.map((r, i) => (
             <NatRuleCard

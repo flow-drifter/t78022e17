@@ -476,9 +476,39 @@ export function networkProtectionSummary(
   const fault = summarizeNatFault(policyRow.nat, staleSuffix, missingNatFamilies, helper.missingHelperFamilies);
   if (fault) return fault;
 
-  if (!policyRow.redirect) return unredirectedSummary(unread, staleSuffix, missingNatFamilies, helper);
+  if (!policyRow.redirect) {
+    // An offline gateway's firewall isn't checked any more, whatever it last reported.
+    const destProblem = helper.destProblem || (opts.edgeOffline && effectiveDestination !== "off");
+    return unredirectedSummary(unread, staleSuffix, missingNatFamilies, { ...helper, destProblem });
+  }
 
   return summarizeRedirectVerification(policyRow, unread || opts.edgeOffline, staleSuffix, missingNatFamilies, helper);
+}
+
+/**
+ * Whether the details of a network's DNS protection leave nothing to act on: the gateway reported each part as it
+ * should be and added nothing. A state this console doesn't know counts as something to show.
+ */
+export function protectionDetailsAreFine(policyRow: PolicyRow, protection: NetworkProtectionSummary): boolean {
+  if (protection.needsAttention || policyRow.suspended) return false;
+  const { status, redirect, nat } = policyRow;
+  const firewall = (policyRow.policy.destination ?? "off") !== "off";
+  if (!status) return !redirect && !firewall && nat.length === 0;
+  const expectedDns = redirect ? { ipv4: "redirect", ipv6: "reject" } : { ipv4: "off", ipv6: "off" };
+  return (
+    Boolean(policyRow.status_at) &&
+    !status.ingress_reason &&
+    (["ipv4", "ipv6"] as const).every((family) => {
+      const reported = status.families?.find((f) => f.family === family);
+      return (
+        reported?.dns === expectedDns[family] &&
+        reported.destination === (firewall ? "active" : "off") &&
+        !reported.dns_reason &&
+        !reported.destination_reason
+      );
+    }) &&
+    nat.every((r) => r.state === "verified" && !r.repaired && !r.drift && !r.error && !r.conflicts?.length)
+  );
 }
 
 export function buildUnifiedNetworkRows(params: {
