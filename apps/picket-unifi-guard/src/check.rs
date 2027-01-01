@@ -2733,6 +2733,47 @@ mod tests {
         assert_eq!(edge.read(), None);
     }
 
+    /// The guard runs as root, and must not be led elsewhere by a link in the place of `edge.json` or the data
+    /// directory. Links further up aren't looked at.
+    #[test]
+    fn the_edges_data_is_read_where_edge_json_says_unless_either_is_a_link() {
+        use std::os::unix::fs::symlink;
+        let edge = EdgeFiles::new();
+        fs::write(&edge.summary, edge_summary(2, &[]).to_string()).unwrap();
+        let moved = edge.data.with_file_name("moved");
+        fs::create_dir_all(moved.join("ap-guards")).unwrap();
+        fs::write(
+            moved.join("ap-guards/summary.json"),
+            edge_summary(3, &[]).to_string(),
+        )
+        .unwrap();
+        let link = edge.data.with_file_name("link");
+        symlink(&moved, &link).unwrap();
+
+        let (moved, link) = (moved.to_str().unwrap(), link.to_str().unwrap());
+        for (data_dir, targets) in [
+            (moved, Some(3)),
+            ("", Some(2)),
+            ("moved", Some(2)),
+            (&format!("{moved}/../moved"), Some(2)),
+            (link, None),
+        ] {
+            fs::write(
+                &edge.edge_json,
+                serde_json::json!({ "data_dir": data_dir }).to_string(),
+            )
+            .unwrap();
+            assert_eq!(edge.read().map(|aps| aps.targets), targets, "{data_dir:?}");
+        }
+
+        fs::write(&edge.edge_json, "{}").unwrap();
+        assert!(edge.read().is_some());
+        let real = edge.edge_json.with_file_name("real.json");
+        fs::rename(&edge.edge_json, &real).unwrap();
+        symlink(&real, &edge.edge_json).unwrap();
+        assert_eq!(edge.read(), None, "a link to edge.json");
+    }
+
     /// The edge passes this report on to Core, and raises the gateway guard's alert by it.
     #[test]
     fn access_points_change_nothing_else_in_the_report_and_are_not_in_the_public_one() {
