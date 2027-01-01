@@ -419,7 +419,7 @@ function trimSlashes(value: string): string {
 }
 
 /** The pages whose records can be duplicated. */
-const LIVE_DUPLICATE_PAGES: ReadonlySet<Page> = new Set<Page>(["profiles", "groups", "upstreams", "bundles"]);
+const LIVE_DUPLICATE_PAGES: ReadonlySet<Page> = new Set<Page>(["profiles", "groups", "upstreams", "bundles", "lookups"]);
 
 export const LIVE_CREATE_PAGES: ReadonlySet<Page> = new Set<Page>([
   "unifi",

@@ -2,8 +2,11 @@ import { useState, type ReactNode } from "react";
 import { Copy } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import type { ResolvedView } from "@/api/types";
+import { generateEntityId } from "@/lib/ids";
 import { isPlainObject } from "@/lib/merge";
+import { escapeControl } from "@/lib/text";
 import { Note } from "../../console/primitives";
+import { asRecord } from "./helpers";
 import { InspectorShell } from "./inspector-shell";
 
 /** What the form for a copy starts from: `read` as it was when the form opened, or undefined while nothing can be read. */
@@ -108,4 +111,64 @@ export function freeId(id: string, records: readonly Named[]): string {
     free = `${id.slice(0, 44)}-${n}`.replace(/-{2,}/, "-");
   }
   return free;
+}
+
+/** What Core shows in place of a credential that an old release stored in clear. It refuses a save with it. */
+const PLACEHOLDER = "<redacted>";
+
+/** `value` with each setting that holds a placeholder left empty, and the paths of those. */
+function withoutPlaceholders(value: unknown, path: readonly string[] = []): { value: unknown; missing: string[][] } {
+  if (typeof value === "string" && value.includes(PLACEHOLDER)) return { value: "", missing: [[...path]] };
+  if (Array.isArray(value)) {
+    const items = value.map((item, i) => withoutPlaceholders(item, [...path, String(i)]));
+    return { value: items.map((item) => item.value), missing: items.flatMap((item) => item.missing) };
+  }
+  if (!isPlainObject(value)) return { value, missing: [] };
+  const fields = Object.entries(value).map(([key, field]) => [key, withoutPlaceholders(field, [...path, key])] as const);
+  return {
+    value: Object.fromEntries(fields.map(([key, field]) => [key, field.value])),
+    missing: fields.flatMap(([, field]) => field.missing),
+  };
+}
+
+export interface ProviderCopy<T> {
+  provider: T & { id: string; name: string };
+  resolved: ResolvedView;
+  /** The paths of the secrets that only the original has. */
+  missing: string[][];
+}
+
+/**
+ * A provider and its settings as they are read, as those of a new one: what the original sets, the copy sets, and
+ * what it inherits, the copy inherits. `own` is what the copy has of its own.
+ */
+export function providerCopy<T extends Named>(source: T, view: ResolvedView, records: readonly Named[], own: Partial<T> = {}): ProviderCopy<T> {
+  const mine = { ...own, id: generateEntityId(), name: copyName(source, records) };
+  const { value: stored, missing } = withoutPlaceholders(view.stored);
+  const effective = { ...asRecord(withoutPlaceholders(view.effective).value), ...mine };
+  return {
+    provider: { ...source, ...effective },
+    resolved: { ...view, revision: null, stored: { ...asRecord(stored), ...mine }, effective },
+    missing,
+  };
+}
+
+const secretName = (path: readonly string[]) => escapeControl(path.filter((key) => key !== "config").join(" › "));
+
+/** Asks for the secrets that the copy can't take over. */
+export function MissingSecretsNote({ missing }: Readonly<{ missing: readonly string[][] }>) {
+  if (missing.length === 0) return null;
+  return (
+    <Note severity="warning" title="Enter these values again">
+      <p>
+        Core keeps them hidden, so the copy doesn’t have them: {missing.map(secretName).join(", ")}.
+      </p>
+    </Note>
+  );
+}
+
+/** Which of the `missing` secrets `body` still leaves empty, if any. One that was removed isn't needed. */
+export function missingSecretProblem(body: unknown, missing: readonly string[][]): string | undefined {
+  const empty = missing.filter((path) => path.reduce<unknown>((node, key) => (node as Record<string, unknown> | undefined)?.[key], body) === "");
+  return empty.length > 0 ? `Enter a value for ${empty.map(secretName).join(", ")}.` : undefined;
 }
