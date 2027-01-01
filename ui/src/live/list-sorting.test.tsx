@@ -1,9 +1,9 @@
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mockApi } from "@/test/mock-api";
+import { type Call, mockApi } from "@/test/mock-api";
 import { CLIENT_COLUMNS, type ClientRowContext } from "./client-model";
 import { renderLive } from "./clients-test-fixtures";
-import { chooseFilter } from "./provider-test-helpers";
+import { chooseComboboxOption, chooseFilter } from "./provider-test-helpers";
 import { sortedList, stateValue, timeValue, type SortableColumn } from "./sorting";
 
 afterEach(cleanup);
@@ -170,8 +170,7 @@ it("shows a bundle's records, memory and last build, and sorts by them", async (
 });
 
 it("keeps the filters and the open bundle when the order changes", async () => {
-  const detail = { ...buildStatus("a", 9000, 2_097_152, "2026-12-01T10:00:00Z"), edges: {}, shards: [], ip_shards: [], safety_checks: [], dry_run: null };
-  mockApi([...bundleRoutes(), { path: "/bundles/a/status", body: detail }]);
+  mockApi([...bundleRoutes(), { path: "/bundles/a/status", body: detailOf(buildStatus("a", 9000, 2_097_152, "2026-12-01T10:00:00Z")) }]);
   renderLive("/bundles/a?sort=-records");
   await screen.findByRole("row", { selected: true });
   await chooseFilter("Big list", "Feeds");
@@ -182,6 +181,20 @@ it("keeps the filters and the open bundle when the order changes", async () => {
   expect(rowNames()).toEqual(["Ads", "Malware"]);
   expect(screen.getByRole("row", { selected: true })).toHaveTextContent("Ads");
   expect(screen.getByRole("button", { name: "Clear feed filter Big list" })).toBeVisible();
+});
+
+const detailOf = (status: object) => ({ ...status, edges: {}, shards: [], ip_shards: [], safety_checks: [], dry_run: null });
+
+it("has no counts in the details of a reference bundle, as Core has none", async () => {
+  const [bundles, statuses, ...rest] = bundleRoutes();
+  const reference = (statuses?.body as object[])[2] as object;
+  mockApi([...[bundles, statuses].filter((r) => r !== undefined), ...rest, { path: "/bundles/c/status", body: detailOf(reference) }]);
+  renderLive("/bundles/c");
+  expect(await screen.findByText("Not published (reference bundle)")).toBeInTheDocument();
+  await waitFor(() => expect(cells("Last built")[3]).not.toBe("—"));
+  expect(screen.queryByText("DNS keys")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("link", { name: "Ads" }));
+  expect(await screen.findByText("DNS keys")).toBeInTheDocument();
 });
 
 it("explains the records of a bundle beside the heading without sorting by them", async () => {
@@ -224,4 +237,115 @@ it("sorts feeds with equal records by the signatures shown after them", async ()
   ]);
   renderLive("/feeds?sort=-records");
   await waitFor(() => expect(cells("Records")).toEqual(["1", "0 (+45,000 IDS)", "0 (+20 IDS)"]));
+});
+
+describe("the feeds of a bundle", () => {
+  const total = (id: string, dns: number, ip = 0) => ({ ...feedStatus(id, 0), totals: { dns, ip, browser: 0 } });
+  const open = async (path: string) => {
+    const detail = detailOf(buildStatus("main", 10, 1024, "2026-12-01T10:00:00Z"));
+    let bundle: object = {
+      id: "main", name: "Main", purpose: "block", revision: "1", feeds: [{ feed: "alpha", tier: "cold" }, { feed: "bravo" }, { feed: "charlie", tier: "auto" }],
+    };
+    mockApi([
+      { path: "/bundles", pure: true, body: () => list([bundle]) },
+      { method: "GET", path: "/bundles/main", pure: true, body: () => bundle },
+      { path: "/bundle-status", body: [detail] },
+      { path: "/bundles/main/status", body: detail },
+      { path: "/feeds", body: list(["alpha", "bravo", "charlie", "delta", "echo"].map((id) => ({ id, name: id, format: "plain", category: "mixed" }))) },
+      { path: "/feed-status", body: list([total("alpha", 900), total("bravo", 9), total("charlie", 1000, 500), total("delta", 20), total("echo", 100)]) },
+      {
+        method: "PUT",
+        path: "/bundles/main",
+        body: (call: Call) => {
+          bundle = { ...(call.body as object), revision: "2" };
+          return { entity: bundle };
+        },
+      },
+    ]);
+    renderLive(path);
+    await screen.findByText("900");
+  };
+  const table = () => within(screen.getByRole("tabpanel")).getByRole("table", { name: "Feeds" });
+  const names = () => [...table().querySelectorAll("[data-feed]")].map((row) => row.querySelector("strong")?.textContent);
+  const sort = (name: string) => fireEvent.click(within(table()).getByRole("button", { name }));
+  const tier = (name: string, value: string) => {
+    fireEvent.click(within(table()).getByRole("button", { name: new RegExp(`^${name}`) }));
+    return chooseComboboxOption(`${name}: storage tier`, value);
+  };
+
+  it("sort by name, storage and records, those not in the bundle below them in the same order", async () => {
+    await open("/bundles/main/feeds");
+    expect(names()).toEqual(["alpha", "bravo", "charlie", "delta", "echo"]);
+    sort("Records");
+    expect(names()).toEqual(["charlie", "alpha", "bravo", "echo", "delta"]);
+    expect(address()).toBe("/bundles/main/feeds?order=-records");
+    expect(within(table()).getByRole("columnheader", { name: "Records" })).toHaveAttribute("aria-sort", "descending");
+    sort("Storage");
+    expect(names()).toEqual(["bravo", "charlie", "alpha", "delta", "echo"]);
+    sort("Feed");
+    expect(address()).toBe("/bundles/main/feeds");
+  });
+
+  it("go up to the others of the bundle at the next click on a heading, once added", async () => {
+    await open("/bundles/main/feeds?order=-records");
+    fireEvent.click(within(table()).getByRole("button", { name: "Add echo" }));
+    expect(names()).toEqual(["charlie", "alpha", "bravo", "echo", "delta"]);
+    sort("Records");
+    expect(names()).toEqual(["bravo", "echo", "alpha", "charlie", "delta"]);
+  });
+
+  it("stay where they are while they are edited, until the next click on a heading or the save", async () => {
+    await open("/bundles/main/feeds?order=storage");
+    const before = ["bravo", "charlie", "alpha", "delta", "echo"];
+    expect(names()).toEqual(before);
+    await tier("alpha", "In memory");
+    expect(names()).toEqual(before);
+    fireEvent.click(within(table()).getByRole("button", { name: "Remove from bundle" }));
+    expect(names()).toEqual(before);
+    fireEvent.click(within(table()).getByRole("button", { name: "Undo removing alpha" }));
+    await tier("bravo", "On disk");
+    expect(names()).toEqual(before);
+
+    sort("Storage");
+    sort("Storage");
+    expect(names()).toEqual(["alpha", "charlie", "bravo", "delta", "echo"]);
+    await tier("charlie", "In memory");
+    expect(names()).toEqual(["alpha", "charlie", "bravo", "delta", "echo"]);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(names()).toEqual(before));
+
+    await tier("bravo", "On disk");
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(names()).toEqual(["charlie", "alpha", "bravo", "delta", "echo"]));
+  });
+
+  it("sort in the form of a copy too", async () => {
+    await open("/bundles/main/duplicate");
+    fireEvent.click(within(screen.getByRole("table", { name: "Feeds" })).getByRole("button", { name: "Records" }));
+    const copy = screen.getByRole("table", { name: "Feeds" });
+    expect([...copy.querySelectorAll("[data-feed] strong")].map((el) => el.textContent)).toEqual(["charlie", "alpha", "bravo", "echo", "delta"]);
+  });
+});
+
+it("has nothing of a build for an ignore bundle, last in every order, also while the statuses are read", async () => {
+  let answer!: (body: unknown) => void;
+  const [bundles, statuses] = bundleRoutes();
+  const ignore = { id: "e", name: "Aside", purpose: "ignore", feeds: [] };
+  mockApi([
+    { path: "/bundles", body: list([ignore, ...(bundles?.body as { items: object[] }).items.slice(0, 2)]) },
+    { path: "/bundle-status", body: () => new Promise((resolve) => (answer = resolve)) },
+  ]);
+  renderLive("/bundles?sort=status");
+  await screen.findByRole("link", { name: "Aside" });
+  const row = () => within(screen.getByRole("link", { name: "Aside" }).closest("tr")!).getAllByRole("cell").slice(1).map((cell) => cell.textContent);
+  expect(row()).toEqual(["Ignore", "—", "—", "—", "0", "—"]);
+  answer(statuses?.body);
+  await waitFor(() => expect(rowNames()).toEqual(["Ads", "Malware", "Aside"]));
+  for (const column of ["Records", "Memory", "Last built"]) {
+    sortBy(column);
+    expect(rowNames().at(-1)).toBe("Aside");
+    sortBy(column);
+    expect(rowNames().at(-1)).toBe("Aside");
+  }
+  expect(row()).toEqual(["Ignore", "—", "—", "—", "0", "—"]);
 });

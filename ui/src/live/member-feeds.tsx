@@ -9,9 +9,12 @@ import { label as termLabel, options, RULE_TYPE, TIER } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { Choice, editMark, HeaderLink, ListSearch, Toggle } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
+import { useView } from "../../console/view-state";
 import { type BundleTier, memberTier, sameBundleFeeds } from "./bundle-helpers";
 import { feedFormatLabel } from "./download-url";
+import { ColumnHeader } from "./list-page";
 import { availableFeedRuleTypes, effectiveMemberRuleTypes, type FeedMemberRuleType } from "./permanent-rule";
+import { type SortableColumn, sortedList } from "./sorting";
 
 export type CompatibleFeed = FeedDef & { id: string };
 
@@ -36,7 +39,24 @@ interface Row {
   available: FeedMemberRuleType[];
   types: FeedMemberRuleType[];
   records: number | undefined;
+  /** What it is sorted by, which an edit leaves as it is. */
+  order: { tier: BundleTier; records: number | undefined };
 }
+
+const NAME: SortableColumn<Row> = { column: "name", name: "Feed", value: (row) => row.name };
+const STORAGE: SortableColumn<Row> = {
+  column: "storage",
+  name: "Storage",
+  className: "member-storage",
+  value: (row) => Object.keys(TIER).indexOf(row.order.tier),
+};
+const RECORDS: SortableColumn<Row> = {
+  column: "records",
+  name: "Records",
+  className: "member-records",
+  value: (row) => row.order.records,
+  desc: true,
+};
 
 /** How many of a feed's records the bundle takes: those of its rule types, and the signatures for its rules file. */
 function recordsOf(feed: FeedDef, status: FeedStatus | undefined, types: readonly FeedMemberRuleType[], purpose: BundlePurpose = "block") {
@@ -122,7 +142,7 @@ function AddFeed({ row: { name, picket, saved }, onAdd }: Readonly<{ row: Row; o
 
 /**
  * The feeds of a bundle, and below them those that it can take. One search finds both. It all edits
- * the bundle's draft, so a feed that is changed, added or removed stays in its place until the save.
+ * the bundle's draft, so a feed that is changed, added or removed stays in its place until the save or the next click on a heading.
  */
 export function MemberFeeds({ saved, current, picket, compatible, purpose, formats, edits, go, hidden }: Readonly<{
   saved: readonly BundleFeed[];
@@ -141,6 +161,10 @@ export function MemberFeeds({ saved, current, picket, compatible, purpose, forma
   const statuses = useFeedStatuses().data;
   const [search, setSearch] = useState("");
   const [open, setOpen] = useState<string | null>(null);
+  const [order, setOrder] = useView("order");
+  /** The draft of the last click on a heading. Without one the rows are sorted by what is saved. */
+  const [sorted, setSorted] = useState<readonly BundleFeed[] | null>(null);
+  if (sorted && current === saved) setSorted(null);
   const table = useRef<HTMLTableElement>(null);
   const toggled = useRef<string | null>(null);
   // The control that was used is gone, so the focus goes to the one that the feed has now.
@@ -155,13 +179,12 @@ export function MemberFeeds({ saved, current, picket, compatible, purpose, forma
 
   const hasStorage = (purpose ?? "block") === "block";
   const term = search.trim().toLowerCase();
-  const [members, savedMembers, statusOf] = [byFeed(current), byFeed(saved), byFeed(statuses)];
+  const [members, savedMembers, sortedMembers, statusOf] = [byFeed(current), byFeed(saved), byFeed(sorted), byFeed(statuses)];
   const known = new Set(compatible.map(({ id }) => id));
   const gone = [...new Set([...savedMembers.keys(), ...members.keys()])].filter((id) => !known.has(id));
   const names = new Map<string, number>();
   for (const { name = "" } of compatible) names.set(name, (names.get(name) ?? 0) + 1);
-  const columns = hasStorage ? 4 : 3;
-  const rows = [...compatible, ...gone.map((id): CompatibleFeed => ({ id, name: id }))]
+  const matching = [...compatible, ...gone.map((id): CompatibleFeed => ({ id, name: id }))]
     .filter((feed) =>
       [feed.name, feed.id, feedSource(feed, sources), feedFormatLabel(feed.format)].join(" ").toLowerCase().includes(term),
     )
@@ -169,18 +192,27 @@ export function MemberFeeds({ saved, current, picket, compatible, purpose, forma
       const missing = !known.has(feed.id);
       const member = members.get(feed.id);
       const before = savedMembers.get(feed.id);
+      const placed = sortedMembers.get(feed.id) ?? before;
       const status = missing ? undefined : statusOf.get(feed.id);
-      const types = missing ? [] : effectiveMemberRuleTypes(feed, member ?? before, purpose, formats);
+      const typesOf = (of: BundleFeed | undefined) => (missing ? [] : effectiveMemberRuleTypes(feed, of, purpose, formats));
+      const types = typesOf(member ?? before);
       return {
         feed, member, saved: before, types, missing,
-        placed: before !== undefined,
+        placed: placed !== undefined,
         name: escapeControl(feed.name || feed.id),
         picket: picket.has(feed.id),
         available: missing ? [] : availableFeedRuleTypes(feed, purpose, formats),
         records: recordsOf(feed, status, types, purpose),
+        order: { tier: memberTier(placed ?? {}), records: recordsOf(feed, status, typesOf(placed), purpose) },
       };
-    })
-    .toSorted((a, b) => a.name.localeCompare(b.name));
+    });
+  const { rows, columns } = sortedList(matching, hasStorage ? [NAME, STORAGE, RECORDS] : [NAME, RECORDS], {
+    filters: { sort: order },
+    onRouteChange: ({ filters }) => {
+      setSorted(current);
+      setOrder(filters?.sort ?? "");
+    },
+  });
   const others = rows.filter((row) => !row.placed);
 
   function toggle(id: string) {
@@ -223,7 +255,7 @@ export function MemberFeeds({ saved, current, picket, compatible, purpose, forma
       </tr>,
       expanded && (
         <tr key={feed.id + ":details"} className="member-details" {...editMark(isEdited(row))}>
-          <td colSpan={columns}><MemberDetails row={row} tier={tier} edits={{ ...edits, toggle }} go={go} /></td>
+          <td colSpan={columns.length + 1}><MemberDetails row={row} tier={tier} edits={{ ...edits, toggle }} go={go} /></td>
         </tr>
       ),
     ];
@@ -244,16 +276,14 @@ export function MemberFeeds({ saved, current, picket, compatible, purpose, forma
         <table ref={table} aria-label="Feeds" className="grid records member-feeds">
           <thead>
             <tr>
-              <th>Feed</th>
-              {hasStorage && <th className="member-storage">Storage</th>}
-              <th className="member-records">Records</th>
+              {columns.map((column) => <ColumnHeader key={column.name} column={column} />)}
               <th className="member-use" aria-label="Details" />
             </tr>
           </thead>
           <tbody>{rows.filter((row) => row.placed).map(renderRow)}</tbody>
           {others.length > 0 && (
             <tbody>
-              <tr className="member-others"><td colSpan={columns}>Not in this bundle</td></tr>
+              <tr className="member-others"><td colSpan={columns.length + 1}>Not in this bundle</td></tr>
               {others.map(renderRow)}
             </tbody>
           )}

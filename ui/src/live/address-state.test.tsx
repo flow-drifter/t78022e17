@@ -162,7 +162,7 @@ describe("the state of a page in its address", () => {
   });
 
   it("shows no list's filters under a key that its inspector uses", () => {
-    const taken: [Page, string][] = [["clients", "Activity"], ["unifi", "Activity"], ["profiles", "Overview"], ["feeds", "Records"], ["feeds", "History"], ["providers", "Files"], ["bundles", "Safety"]];
+    const taken: [Page, string][] = [["clients", "Activity"], ["unifi", "Activity"], ["profiles", "Overview"], ["feeds", "Records"], ["feeds", "History"], ["providers", "Files"], ["bundles", "Feeds"], ["bundles", "Safety"]];
     const lists = ["state", "category", "purpose", "type", "severity", "area", "connection", "temporary", "sort", "edge", "network", "feed"];
     for (const [page, tab] of taken) for (const key of viewKeys(page, "id", tab)) expect(lists).not.toContain(key);
   });
