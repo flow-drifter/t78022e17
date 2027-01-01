@@ -486,6 +486,117 @@ fn a_proxy_s_new_route_reaches_the_providers_that_use_it() {
     assert!(matches!(e, CoreError::Conflict(_)), "{e}");
 }
 
+/// Core uses a proxy while something it runs, and that isn't switched off, connects through it.
+#[test]
+fn a_proxy_is_in_use_while_an_enabled_user_needs_it() {
+    let (_dir, mut c) = db();
+    let proxy = |id: &str| json!({"id": id, "name": id, "address": "192.0.2.1:1080"});
+    let group =
+        |id: &str| json!({"id": id, "name": id, "upstreams": ["up"], "strategy": "failover", "proxy": id});
+    let upstream = json!({"id": "up", "name": "up", "protocol": "dot", "ip": "192.0.2.53", "tls_host": "dns.example", "operator": "test"});
+    ok(&mut c, EntityKind::Upstream, Op::Create(upstream));
+    c.execute(
+        "INSERT INTO secrets(name, value_enc, revision, updated_at) VALUES ('sqs', x'00', 'r', '2026-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    for id in ["feed", "queue", "http", "names", "dns", "own"] {
+        ok(&mut c, EntityKind::Proxy, Op::Create(proxy(id)));
+    }
+    for id in ["names", "dns", "own"] {
+        ok(&mut c, EntityKind::UpstreamGroup, Op::Create(group(id)));
+    }
+    let used = |c: &Connection| -> Vec<String> {
+        let refs = crate::config::shared::load_refs(c).unwrap();
+        refs.proxies_in_use.into_iter().collect()
+    };
+    assert!(used(&c).is_empty(), "{:?}", used(&c));
+
+    let queue = json!({"id": "q", "name": "q", "queue_url": "https://sqs.us-east-1.amazonaws.com/123456789012/q",
+        "access_key_id": "${secret:sqs}", "secret_access_key": "${secret:sqs}", "proxy": "queue"});
+    ok(&mut c, EntityKind::SqsQueue, Op::Create(queue));
+    let feed = |enabled: bool| {
+        json!({"id": "lists", "name": "Lists", "module": "http", "enabled": enabled, "proxy": "feed",
+            "trigger": {"kind": "sqs", "queue": "q"}, "config": {"url": "https://lists.example/a.txt"},
+            "files": [{"match": "response", "feed": {"format": "plain"}}]})
+    };
+    ok(&mut c, EntityKind::FeedProvider, Op::Create(feed(true)));
+    assert_eq!(used(&c), ["feed", "queue"]);
+    // Nothing runs its module, a plugin that is switched off. Its queue is still polled.
+    for sql in [
+        "UPDATE feed_providers SET module = 'a_plugin'",
+        "INSERT INTO plugins(module, identity, description_json, version, protocol, file_name, size, uploaded_at,
+             core_release, off) VALUES ('a_plugin', 'x', '{}', '1', 1, 'x', 1, 'x', 'x', 1)",
+    ] {
+        c.execute(sql, []).unwrap();
+    }
+    assert_eq!(used(&c), ["queue"]);
+    c.execute("UPDATE plugins SET off = 0, removed = 1", []).unwrap();
+    assert_eq!(used(&c), ["queue"]);
+    c.execute("UPDATE feed_providers SET module = 'http'", [])
+        .unwrap();
+    ok(
+        &mut c,
+        EntityKind::FeedProvider,
+        Op::Update("lists".into(), feed(false)),
+    );
+    assert!(used(&c).is_empty(), "switched off");
+
+    let http = |route: Value| {
+        let mut p = json!({"id": "api", "name": "api", "module": "http_json", "config": {
+            "url": "https://api.example/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}}});
+        p.as_object_mut()
+            .unwrap()
+            .extend(route.as_object().unwrap().clone());
+        p
+    };
+    ok(
+        &mut c,
+        EntityKind::LookupProvider,
+        Op::Create(http(json!({"proxy": "http"}))),
+    );
+    assert_eq!(used(&c), ["http"]);
+    let by_group = http(json!({"proxy": null, "dns_group": "names"}));
+    ok(
+        &mut c,
+        EntityKind::LookupProvider,
+        Op::Update("api".into(), by_group),
+    );
+    assert_eq!(used(&c), ["names"]);
+    ok(&mut c, EntityKind::LookupProvider, Op::Delete("api".into()));
+    let dns =
+        json!({"id": "filter", "name": "Filter", "module": "dns", "config": {"servers": {"group": "dns"}}});
+    ok(&mut c, EntityKind::LookupProvider, Op::Create(dns));
+    assert_eq!(used(&c), ["dns"]);
+
+    for (settings, want) in [
+        (json!({"resolver": {"group": "own"}}), vec!["dns", "own"]),
+        (
+            json!({"crosscheck.enabled": true, "crosscheck.group": "own"}),
+            vec!["dns", "own"],
+        ),
+        (
+            json!({"crosscheck.enabled": false, "crosscheck.group": "own"}),
+            vec!["dns"],
+        ),
+        (json!({"dnssec.group": "own"}), vec!["dns", "own"]),
+        (
+            json!({"dnssec.group": "own", "dnssec.audit.enabled": false}),
+            vec!["dns"],
+        ),
+    ] {
+        for (key, value) in settings.as_object().unwrap() {
+            c.execute(
+                "INSERT INTO settings(key, value_json) VALUES (?1, ?2)",
+                [key, &value.to_string()],
+            )
+            .unwrap();
+        }
+        assert_eq!(used(&c), want, "{settings}");
+        c.execute("DELETE FROM settings", []).unwrap();
+    }
+}
+
 /// The newest journal row of one entity.
 fn last_diff(c: &Connection, kind: EntityKind, id: &str) -> Value {
     let raw: String = c
