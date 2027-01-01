@@ -931,6 +931,8 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       expect(applyCalls[0]?.body).toEqual({ source_version: "1", ignore: ["v1.txt"] });
     });
 
+    // The selection goes once the answer is in.
+    await waitFor(() => expect(screen.getByRole("checkbox", { name: "Select v1.txt" })).not.toBeChecked());
     // Source changes to v2 while /status remains unavailable; next selection must bind to v2.
     sourceVersion = "2";
     await qc.invalidateQueries({ queryKey: ["feed-providers", "rebind", "listing"] });

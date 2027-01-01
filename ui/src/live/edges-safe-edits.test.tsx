@@ -4,6 +4,7 @@ import type { ControllerView, PendingEdge, PolicyRow, UnifiEdgeStatus } from "@/
 import { makeQueryClient } from "@/lib/query-client";
 import { expirableSession } from "@/test/helpers";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
+import { saveEnded } from "@/test/save-bar";
 import { hasDraft } from "../../console/drafts";
 import { revealSetting } from "../../console/setting-focus";
 import { LiveApp } from "./app";
@@ -890,6 +891,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     await waitFor(() => expect(controllerPutCount).toBe(2));
     expect(lastPutBody).toMatchObject({ url: "https://198.51.100.3" });
 
+    await saveEnded();
     // 4. An overwrite whose read finds a newer controller only after the same account signed in again
     //    reports the ended session instead of asking to replace it.
     await findController();
@@ -1491,8 +1493,6 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       fireEvent.change(urlInput, { target: { value: "https://198.51.100.3" } });
       controllerPutMode = "500";
       fireEvent.click(within(ctlSection).getByRole("button", { name: "Save mine over it" }));
-      fireEvent.click(await screen.findByRole("button", { name: "Change address" }));
-      // Overwrite fetches latest controller (gen-2) and prompts replacement confirmation against latest.
       fireEvent.click(await screen.findByRole("button", { name: "Change address" }));
       expect(await within(ctlSection).findByText(/Controller write failed/i)).toBeInTheDocument();
       expect(urlInput).toHaveValue("https://198.51.100.3");

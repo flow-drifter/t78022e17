@@ -5,7 +5,7 @@ import openapi from "@/api/openapi.json";
 import { qk } from "@/api/queries/keys";
 import { rootCertificate } from "@/lib/pem";
 import { makeQueryClient } from "@/lib/query-client";
-import { saveBar } from "@/test/save-bar";
+import { saveBar, saveEnded } from "@/test/save-bar";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { HOME_CA_PEM } from "../../demo/home-ca";
 import { LiveApp } from "./app";
@@ -1341,6 +1341,7 @@ describe("alert delays on Settings", () => {
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(sent).toEqual([{ alerts: { delays: { edge_offline: "0s", feed_down: "2h" } } }]));
 
+    await saveEnded();
     const row = within((await field(/offline/i)).closest("fieldset")!);
     fireEvent.click(await row.findByRole("button", { name: /^Reset/ }));
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
