@@ -61,10 +61,6 @@ impl Sources {
         whole: bool,
     ) -> Self {
         let on_backup = st.backup_since.is_some();
-        let first = Source {
-            def: first(reg, p, on_backup),
-            module,
-        };
         let backup = backup_of(reg, p).and_then(|b| {
             let mut def = p.clone();
             def.module.clone_from(&b.module);
@@ -74,6 +70,11 @@ impl Sources {
             let module = reg.get(&b.module).filter(|_| reg.plugin(&b.module).is_none())?;
             Some(Source { def, module })
         });
+        // Without a backup the first source is the one in use, whose older content is taken like any other.
+        let first = Source {
+            def: first(reg, p, on_backup && backup.is_some()),
+            module,
+        };
         // A time later than now was dated by a clock that was ahead.
         let since = |t: Option<Timestamp>| t.map(|t| now.duration_since(t));
         match (backup, on_backup) {
@@ -348,6 +349,38 @@ mod tests {
         reg.remove_plugin("gitlab");
         assert_eq!(known(), want);
     }
+
+    /// Without a backup any more, the first source is read like any other, its older content too.
+    #[test]
+    fn only_a_source_with_a_backup_leaves_older_content_alone() {
+        let reg = crate::modules::download::builtin().clone();
+        let p = provider(json!({"project": "hagezi/mirror", "folder": "dns-blocklists"}));
+        let st = ProviderState {
+            backup_since: Some(Timestamp::UNIX_EPOCH),
+            ..ProviderState::default()
+        };
+        let of = |p: &FeedProviderDef| {
+            let module = reg.get("gitlab").unwrap();
+            let s = Sources::of(&reg, p, module, &st, Cause::CheckNow, Timestamp::UNIX_EPOCH, true);
+            let no_older = |s: &Source| s.def.config.pointer("/known/no_older").and_then(Value::as_bool);
+            (
+                s.in_use.def.module.clone(),
+                no_older(&s.in_use),
+                s.other.as_ref().and_then(no_older),
+            )
+        };
+        assert_eq!(of(&p), ("github".into(), Some(false), Some(true)));
+        let mut detached = p.clone();
+        detached.preset = None;
+        let first = ("gitlab".to_owned(), Some(false), None);
+        assert_eq!(of(&detached), first);
+
+        let description = ModuleDescription::of(reg.built_in("github").unwrap());
+        let plugin = Plugin::new("a".into(), description, [], Err("It is off".into()));
+        reg.set_plugin(Arc::new(plugin)).unwrap();
+        assert_eq!(of(&p), first);
+    }
+
     #[test]
     fn a_source_takes_over_with_every_list_it_has() {
         let works = |files: Vec<Result<CheckOutcome, CheckError>>| {
