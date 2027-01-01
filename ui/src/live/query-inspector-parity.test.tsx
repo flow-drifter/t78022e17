@@ -953,10 +953,22 @@ describe("an upstream's SERVFAIL", () => {
   });
 });
 
+it("says why an upstream's REFUSED has no DNSSEC check", async () => {
+  const id = "2026112401_e-home_boot1_209";
+  mockApi(
+    inspectorRoutes(makeDetail({ id, qname: "phishing.example", qtype: "MX", decision: "allow", rcode: "REFUSED", answer_id: "ans-3" }), [
+      { path: "/dnssec/results", body: { items: [], next_cursor: null } },
+    ]),
+  );
+  renderLive("/queries/" + id);
+  const dnssec = (await screen.findByRole("heading", { name: "DNSSEC validation" })).closest("section")!;
+  expect(await within(dnssec).findByText(/The upstream refused the query/)).toBeInTheDocument();
+});
+
 describe("an upstream's block", () => {
   it.each([
     [[{ code: 16, name: "Censored", text: "" }], "The upstream blocked this name. It said with its answer: Censored (EDE 16). Picket has not checked this."],
-    [[], "The upstream gave only the address 0.0.0.0 or ::, as it does for a name that it blocks. It gave no reason."],
+    [[], "The upstream gave only an address that stands for a blocked name: 0.0.0.0, :: or a block page. It gave no reason."],
   ])("gives the upstream's reason (%#)", async (errors, sentence) => {
     const id = "2026112401_e-home_boot1_208";
     const answer = { id: "ans-2", received_at: "2026-11-24T01:30:00Z", age_s: 0, wire: "", records: [], decoded: null, errors, blocked: true };

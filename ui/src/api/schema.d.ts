@@ -737,7 +737,7 @@ export type AnswerView = {
     age_s?: number | null;
     /**
      * The upstream blocked the name: one of `errors` says so (code 15, 16 or 17), or the answer's addresses
-     * are only `0.0.0.0` or `::`, unsigned.
+     * are only `0.0.0.0`, `::` or a block page address that an upstream has now, unsigned.
      */
     blocked: boolean;
     /**
@@ -11838,7 +11838,8 @@ export type TrafficAlerts = {
 export type TrialCoverage = {
     /**
      * The profile's `query_log` now: `all` (every query is logged), `blocked_and_problems` (blocks, rewrites,
-     * REFUSED, SERVFAIL, and allowed queries only after a lookup failure or an unchecked cold lookup: a
+     * REFUSED, SERVFAIL, and allowed queries only when the upstream blocked the name, or after a lookup
+     * failure or an unchecked cold lookup: a
      * selective subset of allowed traffic). `null`: no such
      * profile (records already stored are still checked).
      */
@@ -12321,7 +12322,8 @@ export type UploadRequest = {
 export type UpstreamDef = {
     /**
      * Addresses it answers with when it blocks a name (its block page), at most 16: the
-     * cross-check treats an answer holding one like a sinkhole answer. Its preset
+     * cross-check treats an answer holding one like a sinkhole answer, and an unsigned answer with nothing
+     * else counts as the upstream's block of the name. Its preset
      * says what the service does; empty when it blocks without a block page.
      */
     block_page_ips?: Array<string>;

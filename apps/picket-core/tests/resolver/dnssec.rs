@@ -989,11 +989,21 @@ fn filtered(
 }
 
 /// An answer by which the upstream blocks a name has no signature, also in a signed zone: it isn't
-/// checked, and raises no alert. A denial without a code may be forged, so it still does.
+/// checked, and raises no alert. Nor is a refusal, which gives the client no answer. A denial without a code may
+/// be forged, so it still does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upstreams_block_is_no_candidate() {
-    use ResponseCode::{NXDomain, NoError};
+    use ResponseCode::{NXDomain, NoError, Refused};
     let s = Setup::new(None).await;
+    put_entity(
+        &s.c,
+        "upstreams",
+        "pages",
+        json!({"id": "pages", "name": "Pages", "protocol": "dot", "ip": "192.0.2.53", "port": 853,
+            "tls_host": "pages.example", "operator": "pages", "block_page_ips": ["203.0.113.5"]}),
+    )
+    .await;
+    let page = [RData::A(A(Ipv4Addr::new(203, 0, 113, 5)))];
     let null = [RData::A(A(Ipv4Addr::UNSPECIFIED))];
     let a = |n| (n, RecordType::A);
     s.post(
@@ -1002,6 +1012,8 @@ async fn an_upstreams_block_is_no_candidate() {
             filtered(&s, a("denied.test"), NXDomain, &[], Some(17)),
             filtered(&s, ("nodata.test", RecordType::HTTPS), NoError, &[], Some(15)),
             filtered(&s, a("null.test"), NoError, &null, None),
+            filtered(&s, a("page.test"), NoError, &page, None),
+            filtered(&s, ("www.test", RecordType::MX), Refused, &[], None),
         ]
         .concat(),
     )
@@ -1011,8 +1023,10 @@ async fn an_upstreams_block_is_no_candidate() {
         .sql("SELECT coalesce(group_concat(qname || ' ' || qtype || ' ' || outcome, ', '), '') FROM dnssec_results")
         .await;
     assert_eq!(found, "");
+    let refused = [("class", "upstream_refused")];
+    assert_eq!(s.metric("dnssec_coverage", &refused).await, 1.0);
     let blocked = [("class", "upstream_blocked")];
-    assert_eq!(s.metric("dnssec_coverage", &blocked).await, 4.0);
+    assert_eq!(s.metric("dnssec_coverage", &blocked).await, 5.0);
     // A signature that doesn't fit the address, and an address beside the null one, are checked too.
     let mut forged = s.world.answer_message(&name("www.test."), RecordType::A);
     for r in &mut forged.answers {
@@ -1034,7 +1048,7 @@ async fn an_upstreams_block_is_no_candidate() {
     for n in ["gone.test", "two.test", "www.test"] {
         assert_eq!(s.outcome(n).await, "bogus", "{n}");
     }
-    assert_eq!(s.metric("dnssec_coverage", &blocked).await, 4.0);
+    assert_eq!(s.metric("dnssec_coverage", &blocked).await, 5.0);
 }
 
 /// A denial by which the upstream says that it blocked the name isn't validated, but the cross-check still
