@@ -137,6 +137,9 @@ pub(super) fn locate(
 /// Removes the guard from every recorded access point, or with `yes` false only says whether each
 /// could be reached. One that fails doesn't stop the others.
 pub async fn run(layout: &DataLayout, cfg: &ApGuardConfig, yes: bool) -> Result<Vec<Removal>> {
+    if yes {
+        super::summary::clear(&layout.root);
+    }
     let aps = recorded(layout)?;
     if aps.is_empty() {
         return Ok(Vec::new());
@@ -277,7 +280,12 @@ mod tests {
             enabled: false,
             ..Default::default()
         };
+        let summary = dir.path().join(DIR_NAME).join("summary.json");
+        std::fs::write(&summary, "{}").unwrap();
+        run(&l, &cfg, false).await.unwrap();
+        assert!(summary.try_exists().unwrap(), "a preview changes nothing");
         let r = run(&l, &cfg, true).await.unwrap();
+        assert!(!summary.try_exists().unwrap());
         assert_eq!(
             r.iter().map(|r| r.mac.as_str()).collect::<Vec<_>>(),
             [AP1, AP2, AP3]
