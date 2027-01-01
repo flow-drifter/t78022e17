@@ -150,6 +150,14 @@ async fn compare(c: &Core, r: &Release, skip: &[&str]) {
         } else if path == "/feeds" {
             let was = manual_lists_store_browser_rules(was.clone());
             differences(&was, &now, path, &mut found);
+        } else if path.ends_with("/resolved") {
+            differences(was, &now, path, &mut found);
+            // One that the profile sets only now doesn't follow its default any more.
+            for (k, v) in now["stored"].as_object().unwrap() {
+                if was["stored"].get(k).is_none() {
+                    found.push(format!("{path}.stored.{k}: was not set, is {v}"));
+                }
+            }
         } else {
             differences(was, &now, path, &mut found);
         }
@@ -203,15 +211,20 @@ async fn defaults_stay_as_they_were(c: &Core, r: &Release) {
     assert_eq!(alerts["items"], serde_json::json!([]));
 }
 
-/// The default profile of the recordings still follows Picket's default upstream group, and the rules of
-/// Picket's own lists, all on there, still are.
+/// The default profile of the recordings still follows Picket's default upstream group, and each rule of
+/// Picket's own lists is on or off as it was: all on in a recording that doesn't say.
 async fn defaults_stay_in_effect(c: &Core, r: &Release) {
     let (_, profile) = get(c, "/profiles/default/resolved").await;
     let stored = profile["stored"].as_object().unwrap();
     let group = stored.get("upstream_group").unwrap_or(&Value::Null);
     assert!(group.is_null(), "{}: {profile}", r.version);
     for list in ["picket--allow", "picket--block", "picket--lookup-exclude"] {
-        let (_, rules) = get(c, &format!("/feeds/{list}/picket-rules")).await;
+        let path = format!("/feeds/{list}/picket-rules");
+        // until-floor: 1.0.7
+        if r.answers.get(&path).is_some() {
+            continue; // compared with the others
+        }
+        let (_, rules) = get(c, &path).await;
         let rules = rules.as_array().unwrap();
         assert!(
             !rules.is_empty() && rules.iter().all(|r| r["on"] == true),
@@ -224,7 +237,7 @@ async fn defaults_stay_in_effect(c: &Core, r: &Release) {
 }
 
 /// An update ignores nothing by itself: each block bundle uses the common list, which is new and empty. One
-/// that the release had already is in its answers, with what the admin ignored.
+/// that the release had already is in its answers, with what the admin ignored and, from 1.0.7 on, where.
 async fn nothing_more_is_ignored(c: &Core, r: &Release) {
     if before_picket_defaults(r) {
         let (_, bundle) = get(c, "/bundles/ignore-common").await;
@@ -232,6 +245,15 @@ async fn nothing_more_is_ignored(c: &Core, r: &Release) {
         assert_eq!(bundle["feeds"], serde_json::json!([{"feed": "manual-ignore"}]));
         let (_, entries) = get(c, "/feeds/manual-ignore/entries").await;
         assert_eq!(entries["items"], serde_json::json!([]), "{entries}");
+    }
+    // One that follows the default says nothing, and still has to.
+    for was in r.answers["/bundles"]["items"].as_array().unwrap() {
+        let (_, now) = get(c, &format!("/bundles/{}", was["id"].as_str().unwrap())).await;
+        assert_eq!(now["ignore"], was["ignore"], "{}: {now}", r.version);
+    }
+    // until-floor: 1.0.7
+    if r.answers.get("/feeds/manual-ignore/uses").is_some() {
+        return;
     }
     let (_, uses) = get(c, "/feeds/manual-ignore/uses").await;
     let model = c.state.config.model().await.unwrap();
