@@ -30,7 +30,7 @@ import type {
   WireExample,
 } from "@/api/types";
 import { validateRecordedName } from "@/features/check/preview";
-import { asReason, reasonWords, stageText, type Reason } from "@/features/queries/reason";
+import { asReason, reasonWords, stageText, uncheckedWords, type Reason } from "@/features/queries/reason";
 import { assignmentReason } from "@/features/unifi/reasons";
 import { displayText } from "@/lib/defang";
 import { formatBytes } from "@/lib/format";
@@ -910,9 +910,11 @@ function buildCopyFactRows(params: {
   const profilesLoaded = !catalog.profilesPending && !catalog.profilesError;
   const edgeName = catalog.edges.find((e) => e.id === item.edge)?.name || item.edge;
   const parsedReason = asReason(item.reason);
-  const words = reasonWords(item.decision, item.reason, item.profile, item.lookups, (kind, id) =>
-    nameIn({ bundle: catalog.bundles, provider: catalog.providers, profile: catalog.profiles }[kind], id),
-  );
+  const nameOf = (kind: "bundle" | "provider" | "profile", id: string) =>
+    nameIn({ bundle: catalog.bundles, provider: catalog.providers, profile: catalog.profiles }[kind], id);
+  const words =
+    uncheckedWords(item.decision, item.reason, item.cold_unchecked, nameOf) ??
+    reasonWords(item.decision, item.reason, item.profile, item.lookups, nameOf);
   const triggerCtx = extractTriggerAlertContext(alert, item);
   const recordedClient = item.device || item.source_addr;
   const verifiedDevice = resolveVerifiedDeviceTarget({
