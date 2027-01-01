@@ -19,10 +19,18 @@ The events of a [MISP](https://www.misp-project.org/) server, one file per event
 - **Files:** one per event the key can see, named by the event's title. White space and control
   characters become single spaces, `/` becomes `-`, and the name is cut to 128 characters (a
   feed takes its file's name). Events that share a title are ordered by id: the first keeps it,
-  each later one gets ` [<uuid>]` after it, as does a title that already ends in another event's UUID. `files` selects which events become feeds; none do by
-  default. A renamed event is another file: the old one's feed reports it missing, and the new
-  title is listed in its place. Deleting or renaming the first of several events that share a
-  title gives the title to the next one.
+  each later one gets ` [<uuid>]` after it, as does a title that already ends in another event's
+  UUID. `files` selects which events become feeds; none do by default.
+- **Renamed events:** a feed stays with its event. The listing has the event under the name that the
+  feed knows, not under its new title, and `files` selects by that name, so a pattern adds no second
+  feed for it. Another event with the same title gets ` [<uuid>]` after it, also when the first event
+  is gone and its feed reports it missing. The event also keeps the name when the feed is deleted, so
+  the exclusion that Picket adds then still fits it.
+  - The state of a feed holds its event's UUID. The provider's state holds those of all feeds, because
+    a check is only given the feeds that are due. A new feed is in it from the listing that added it,
+    and the names of deleted feeds stay.
+  - Core clears both states when the provider's settings or connection are edited. After that, a feed
+    takes the event whose title is its file's name, and reports the file missing if there is none.
 - **Check:** one `GET /events/index` lists the events with their `timestamp`, the time the event
   or any of its attributes last changed. An event whose timestamp and filter are the ones its
   file was converted with is unchanged without another request. Any other is fetched

@@ -8,6 +8,7 @@ use picket_provider_sdk::testkit::{
     Reply, ReplyBody, Seen, Staging, TestServer, cancel_while_reading, checked,
 };
 
+mod followed;
 mod whole;
 
 const INDEX: &str = include_str!("index.json");
@@ -140,17 +141,6 @@ async fn converts_an_event_keeping_each_attributes_date() {
     );
     assert_eq!(srv.seen().len(), 1, "the index only");
 
-    // The title now names another event, with the same timestamp: fetched again.
-    let mut moved = last.clone();
-    moved.state["uuid"] = json!(UUID_5);
-    srv.clear();
-    let (out, _) = check(&ctx(&srv, &d), &cfg(), "Scanning infrastructure", Some(&moved)).await;
-    assert!(
-        matches!(out, Ok(CheckOutcome::Unchanged { state: Some(_), .. })),
-        "{out:?}"
-    );
-    assert_eq!(srv.seen().len(), 2, "the index and the event");
-
     // Another filter converts again.
     let mut ip_dst = cfg();
     ip_dst["types"] = json!(["ip-dst"]);
@@ -180,10 +170,10 @@ async fn converts_an_event_keeping_each_attributes_date() {
 }
 
 #[tokio::test]
-async fn a_renamed_or_removed_event_is_missing() {
+async fn an_unknown_or_removed_event_is_missing() {
     let srv = server().await;
     let d = Staging::new();
-    let (out, _) = check(&ctx(&srv, &d), &cfg(), "Old title", None).await;
+    let (out, _) = check(&ctx(&srv, &d), &cfg(), "No such title", None).await;
     assert!(matches!(out, Err(CheckError::Missing)), "{out:?}");
     // Listed, but gone when fetched.
     let (out, _) = check(&ctx(&srv, &d), &cfg(), "Phishing kit - login pages", None).await;
@@ -459,11 +449,14 @@ fn file_names() {
         published: true,
     };
     let long = "a".repeat(200);
-    let names = event::names(vec![
-        ev(9, UUID_5, &long),
-        ev(4, UUID_2, &long),
-        ev(1, "0f1e2d3c-4b5a-4968-8776-655443322104", " \t "),
-    ]);
+    let names = event::names(
+        vec![
+            ev(9, UUID_5, &long),
+            ev(4, UUID_2, &long),
+            ev(1, "0f1e2d3c-4b5a-4968-8776-655443322104", " \t "),
+        ],
+        &BTreeMap::new(),
+    );
     let got: Vec<(&str, &str)> = names.iter().map(|(n, e)| (n.as_str(), e.uuid.as_str())).collect();
     let cut = "a".repeat(event::MAX_NAME);
     let suffixed = format!("{} [{UUID_5}]", "a".repeat(event::MAX_NAME - 39));
@@ -493,8 +486,8 @@ fn file_names() {
     ];
     let mut reversed = events.clone();
     reversed.reverse();
-    let names = event::names(events);
-    assert_eq!(names, event::names(reversed));
+    let names = event::names(events, &BTreeMap::new());
+    assert_eq!(names, event::names(reversed, &BTreeMap::new()));
     let of = |name: &str| names.get(name).map(|e| e.id);
     assert_eq!(names.len(), 5);
     assert_eq!(of("test"), Some(Some(1)));

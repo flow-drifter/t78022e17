@@ -8,8 +8,8 @@
 //! - **Files:** one per event the key can see, named by its title ([`event::names`], over every
 //!   event, so publishing or unpublishing one never renames another); with `published_only`,
 //!   only the published ones are listed. A provider lists them, and `files` selects which
-//!   become feeds (none by default). A renamed event is another file: the old one is Missing.
-//!   **Location:** the URL.
+//!   become feeds (none by default). An event that a feed follows keeps the name that the feed
+//!   knows ([`ProviderState`]), whatever its title becomes. **Location:** the URL.
 //! - **Check:** one `GET /events/index` lists the events, with each event's `timestamp` (the
 //!   second it or any of its attributes last changed). An event whose timestamp and filter are
 //!   the ones its file was last converted with is `Unchanged` without a request; any other is
@@ -36,7 +36,7 @@
 
 pub mod event;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -128,6 +128,30 @@ pub struct State {
     /// SHA-256 of the list written.
     pub sha256: String,
     pub counts: Counts,
+}
+
+/// What the provider keeps between checks.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProviderState {
+    /// The UUID of the event behind each file name that a feed follows, or followed. A feed's own
+    /// [`State`] has it too, but a check is only given the feeds that are due, and can't tell a deleted
+    /// one from the others.
+    #[serde(default)]
+    pub followed: BTreeMap<String, String>,
+}
+
+/// The names that feeds know ([`ProviderState::followed`]), for a check of `feeds`.
+fn followed(state: Option<&Value>, feeds: &[FileCheck]) -> BTreeMap<String, String> {
+    let stored = state.and_then(|s| ProviderState::deserialize(s).ok());
+    let mut names = stored.unwrap_or_default().followed;
+    for f in feeds {
+        let state = f.last.as_ref().and_then(|l| State::deserialize(&l.state).ok());
+        if let Some(state) = state {
+            names.insert(f.file.clone(), state.uuid);
+        }
+    }
+    names.retain(|name, uuid| event::is_uuid(uuid) && !event::names_another(name, uuid));
+    names
 }
 
 #[derive(Default)]
@@ -433,14 +457,15 @@ impl DownloadModule for Module {
         &self,
         ctx: &Ctx,
         cfg: &Value,
-        _state: Option<&Value>,
+        state: Option<&Value>,
         feeds: &[FileCheck],
         _select: &[String],
     ) -> Result<ProviderCheck, CheckError> {
         let c: Config = config_of(cfg)?;
         let base = base_url(&c.url).map_err(failed)?;
         // Every event is named, so whether one is published never renames another.
-        let mut named = event::names(self.index(ctx, &c, &base).await?);
+        let mut followed = followed(state, feeds);
+        let mut named = event::names(self.index(ctx, &c, &base).await?, &followed);
         if c.published_only {
             named.retain(|_, e| e.published);
         }
@@ -449,16 +474,42 @@ impl DownloadModule for Module {
             whole: true,
             adds: false,
         };
+        let uuids: BTreeSet<&String> = followed.values().collect();
+        let by_uuid: BTreeMap<&String, &Event> = named
+            .values()
+            .filter(|e| uuids.contains(&e.uuid))
+            .map(|e| (&e.uuid, e))
+            .collect();
+        let events: Vec<Option<&Event>> = feeds
+            .iter()
+            .map(|f| match followed.get(&f.file) {
+                Some(uuid) => by_uuid.get(uuid).copied(),
+                None => named.get(&f.file),
+            })
+            .collect();
         let mut files = Vec::with_capacity(feeds.len());
-        for f in feeds {
-            let out = match named.get(&f.file) {
+        for (f, ev) in feeds.iter().zip(events) {
+            let out = match ev {
                 None => Err(CheckError::Missing),
-                Some(ev) => self.check_event(ctx, &c, &base, ev, f.last.as_ref()).await,
+                Some(ev) => {
+                    followed.insert(f.file.clone(), ev.uuid.clone());
+                    self.check_event(ctx, &c, &base, ev, f.last.as_ref()).await
+                }
             };
             files.push((f.file.clone(), out));
         }
+        if let Some(new) = ctx.new_files() {
+            // The files that get a feed now: their events may be renamed before a check has that feed.
+            let added: Vec<(String, String)> = named
+                .iter()
+                .filter(|(name, _)| !followed.contains_key(*name) && (new.wanted)(name))
+                .take(new.most)
+                .map(|(name, e)| (name.clone(), e.uuid.clone()))
+                .collect();
+            followed.extend(added);
+        }
         Ok(ProviderCheck {
-            state: Value::Object(Default::default()),
+            state: serde_json::to_value(ProviderState { followed }).unwrap_or_default(),
             files,
             listing: Some(listing),
             ..Default::default()
