@@ -105,13 +105,17 @@ it("has clients without temporary access last in both directions", () => {
   expect(sorted("-allows")).toEqual(["two", "one", "none"]);
 });
 
-it("puts the gateways first on UniFi Devices, and sorts both kinds together by another column", async () => {
+it.each([
+  ["with a controller", [{ edge: "e1" }], ["Barn", "Attic", "Office gateway"]],
+  ["without one, which refuses every query", [], ["Barn", "Office gateway", "Attic"]],
+])("puts the gateways first on UniFi Devices, and sorts both kinds together by another column: %s", async (_, controllers, byStatus) => {
   const device = (id: string, name: string, connected: boolean, last_seen: number) => ({
     edge: "e1", id, mac: `02:00:00:00:00:0${id}`, name, model: "U7PRO", type: "uap", connected, adoption: "adopted", last_seen, is_gateway: false,
     profiles: [], effective: [],
   });
   mockApi([
     { path: "/edges", body: list([{ id: "e1", name: "Office gateway", status: { edge: "e1", online: true, last_seen: "2026-12-01T10:00:00Z", conditions: [] } }]) },
+    { path: "/unifi/controllers", body: controllers },
     { path: "/unifi/devices", body: [device("1", "Attic", true, Date.parse("2026-12-01T11:00:00Z") / 1000), device("2", "Barn", false, Date.parse("2026-12-01T09:00:00Z") / 1000)] },
   ]);
   renderLive("/unifi-devices");
@@ -120,7 +124,8 @@ it("puts the gateways first on UniFi Devices, and sorts both kinds together by a
   sortBy("Last seen");
   expect(rowNames()).toEqual(["Attic", "Office gateway", "Barn"]);
   sortBy("Status");
-  expect(rowNames()).toEqual(["Barn", "Attic", "Office gateway"]);
+  await waitFor(() => expect(rowNames()).toEqual(byStatus));
+  expect(screen.queryAllByText("No controller")).toHaveLength(controllers.length ? 0 : 1);
 });
 
 it("shows and sorts the profiles of UniFi devices, and of a gateway's own queries", async () => {
@@ -138,6 +143,7 @@ it("shows and sorts the profiles of UniFi devices, and of a gateway's own querie
         device("1", "Attic", ["kids", "work"], { refusal: "group_conflict" }),
         device("2", "Barn", ["kids"], { profile: "kids" }),
         device("3", "Cellar", [], {}),
+        device("4", "Den", [], { refusal: "pending_adoption" }, { adoption: "pending" }),
       ],
     },
   ]);
@@ -146,8 +152,8 @@ it("shows and sorts the profiles of UniFi devices, and of a gateway's own querie
   const index = screen.getAllByRole("columnheader").findIndex((heading) => heading.textContent === "Profiles");
   const shown = () => screen.getAllByRole("row").slice(1).map((row) => within(row).getAllByRole("cell")[index]?.textContent);
   sortBy("Profiles");
-  await waitFor(() => expect(shown()).toEqual(["Kids", "KidsWork", "Unassigned", "Work", "—"]));
-  expect(rowNames()).toEqual(["Barn", "Attic", "Cellar", "Office gateway", "New gateway"]);
+  await waitFor(() => expect(shown()).toEqual(["Kids", "KidsWork", "Unassigned", "Work", "—", "—"]));
+  expect(rowNames()).toEqual(["Barn", "Attic", "Cellar", "Office gateway", "Den", "New gateway"]);
   expect(screen.getByRole("button", { name: /Conflicting default profiles\. Ordinary DNS is refused\./ })).toBeInTheDocument();
 });
 
