@@ -54,6 +54,8 @@ describe("the protection of a network", () => {
     expect(label(off, { edgeOffline: true })).toBe("Off");
     expect(label(off, { error: true })).toBe("Off (stale)");
     expect(label({ ...off, policy: { destination: "enforce" }, status: null })).toBe("Firewall unverified");
+    // An offline gateway's firewall isn't checked any more.
+    expect(label({ ...off, policy: { destination: "enforce" } }, { edgeOffline: true })).toBe("Firewall unverified (gateway offline)");
     // A suspended policy isn't in force, so no report of it is owed.
     expect(label({ ...off, policy: { destination: "enforce" }, suspended: SUSPENDED, status: null })).toBe("Off");
     expect(networkProtectionSummary(undefined, read).label).toBe("—");
