@@ -363,11 +363,12 @@ describe("live console #997 and #998 flows", () => {
     expect(screen.getByText("Refused")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "View alert" })).toHaveAttribute("href", "/alerts/99");
 
-    // Navigate to Profiles -> New profile and verify reserved "none" ID is rejected.
+    // A new profile never gets the reserved ID "none", and its DNS name can't be that either.
     fireEvent.click(screen.getByRole("link", { name: "Profiles" }));
     fireEvent.click(await screen.findByRole("link", { name: /New profile/i }));
     fireEvent.change(await screen.findByLabelText("Profile name"), { target: { value: "None" } });
-    fireEvent.change(screen.getByLabelText("Profile ID"), { target: { value: "none" } });
+    expect(screen.getByLabelText("DNS name")).toHaveValue("profile");
+    fireEvent.change(screen.getByLabelText("DNS name"), { target: { value: "none" } });
     fireEvent.click(screen.getByRole("button", { name: "Create profile" }));
     expect(await screen.findByText(/reserved/i)).toBeInTheDocument();
     expect(api.calls.some((c) => c.method === "POST" && c.path === "/profiles")).toBe(false);

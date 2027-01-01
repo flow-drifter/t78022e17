@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import openapi from "@/api/openapi.json";
+import { qk } from "@/api/queries/keys";
 import { makeQueryClient } from "@/lib/query-client";
 import { providerIntentView } from "@/test/feed-core";
 import { resolveIntent } from "@/test/lookup-core";
@@ -558,6 +559,32 @@ describe("duplicating a proxy", () => {
   });
 });
 
+describe("a new profile", () => {
+  it("doesn't become another one when its ID was taken since the name was typed", async () => {
+    const profiles = [{ id: "guests", name: "Guests" }];
+    const qc = makeQueryClient({ retry: false });
+    const api = mockApi([
+      { method: "GET", path: "/profiles", body: () => ({ items: [...profiles], next_cursor: null }) },
+      { method: "POST", path: "/profiles", body: {} },
+    ]);
+    window.history.replaceState(null, "", "/profiles/new");
+    render(<LiveApp queryClient={qc} />);
+    const name = await screen.findByLabelText("Profile name");
+    await waitFor(() => expect(qc.getQueryData(qk.config("profiles"))).toBeDefined());
+    fireEvent.change(name, { target: { value: "Guests" } });
+    expect(screen.getByLabelText("DNS name")).toHaveValue("guests-2");
+    fireEvent.change(name, { target: { value: "Attic" } });
+    expect(screen.getByLabelText("DNS name")).toHaveValue("attic");
+
+    profiles.push({ id: "attic", name: "Attic" });
+    await act(() => qc.invalidateQueries({ queryKey: qk.config("profiles") }));
+    await within(screen.getByRole("table", { name: "Profiles" })).findByText("Attic");
+    fireEvent.click(screen.getByRole("button", { name: "Create profile" }));
+    expect(await screen.findByText(/There is a profile with the ID attic now/)).toBeInTheDocument();
+    expect(api.calls.filter((c) => c.method === "POST" && c.path === "/profiles")).toEqual([]);
+  });
+});
+
 describe("duplicating a profile", () => {
   it("suggests a name and an ID that are free", async () => {
     const kids = { id: "kids", name: "Kids", upstream_group: "cloudflare" };
@@ -566,7 +593,34 @@ describe("duplicating a profile", () => {
       { method: "GET", path: "/profiles/kids/resolved", body: { revision: "r1", stored: kids, inherited: {}, effective: kids } },
     ]);
     expect(await screen.findByLabelText("Profile name")).toHaveValue("Kids copy 2");
-    expect(screen.getByLabelText("Profile ID")).toHaveValue("kids-copy-2-2");
+    expect(screen.getByLabelText("DNS name")).toHaveValue("kids-copy-2-2");
+  });
+
+  it("isn't made twice when the answer to the first try was lost", async () => {
+    const kids = { id: "kids", name: "Kids", upstream_group: "cloudflare" };
+    const profiles: { id: string; name: string }[] = [kids];
+    const made: unknown[] = [];
+    mockApi([
+      { method: "GET", path: "/profiles", body: () => ({ items: [...profiles], next_cursor: null }) },
+      { method: "GET", path: "/profiles/kids/resolved", body: { revision: "r1", stored: kids, inherited: {}, effective: kids } },
+      {
+        method: "POST",
+        path: "/profiles",
+        refuses: true,
+        body: ({ body }: Call) => {
+          made.push((body as Rec).id);
+          profiles.push({ id: "kids-copy", name: "Kids copy" });
+          return reply(503, { error: { code: "unavailable", message: "the answer was lost" } });
+        },
+      },
+    ]);
+    window.history.replaceState(null, "", "/profiles/kids/duplicate");
+    render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Create profile" }));
+    await within(screen.getByRole("table", { name: "Profiles" })).findByText("Kids copy");
+    fireEvent.click(await screen.findByRole("button", { name: "Create profile" }));
+    expect(await screen.findByText(/There is a profile with the ID kids-copy now/)).toBeInTheDocument();
+    expect(made).toEqual(["kids-copy"]);
   });
 
   it("copies what was saved last, and nothing while that can't be read", async () => {

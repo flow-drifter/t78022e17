@@ -1,5 +1,5 @@
-// The ids of new records: generated ones, and those of profiles and secrets, which are derived from a name, shown before
-// saving and editable. Core derives none for the UI and refuses an empty one (422).
+// The ids of new records: generated ones, and those of profiles and secrets, which are derived from a name.
+// Core derives none for the UI and refuses an empty one (422).
 
 /**
  * feeds.md §1's rule for new feed ids, used for every entity id core takes as a slug

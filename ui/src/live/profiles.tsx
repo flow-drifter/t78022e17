@@ -155,8 +155,8 @@ function normalizeProfileForSubmit(
   initialValues: ProfileValues,
   isNew: boolean,
 ): ProfileValues {
-  const finalId = (isNew ? activeValues.id : initialValues.id).trim().toLowerCase();
   const trimmedName = activeValues.name.trim();
+  const finalId = isNew ? activeValues.id : initialValues.id;
   const trimmedDns = (activeValues.dns_name.trim() || (isNew ? finalId : "")).toLowerCase();
   const rawDuration = (activeValues.temporary_allows.max_duration ?? "").trim();
   return {
@@ -232,7 +232,7 @@ function mapProfileSaveFailure(
   const fb = mapWriteError(e);
   if (fb.datasetReplaced) return { message: fb.message };
   if (ctx.isNew && e instanceof ApiError && e.status === 409) {
-    return { fields: { id: fb.message }, message: fb.message };
+    return { fields: { name: fb.message }, message: fb.message };
   }
   if (e instanceof StaleEntity) {
     const current = e.current as ResolvedView | undefined;
@@ -266,10 +266,13 @@ function validateMaxDuration(raw: string | null): string | null {
   return null;
 }
 
-function uniqueProfileId(baseSlug: string, existing: readonly ProfileDef[]): string {
+/** The ID that a new profile of this name gets, which is its DNS name too unless another is typed. */
+function newProfileId(name: string, existing: readonly ProfileDef[]): string {
+  if (!name.trim()) return "";
   const takenIds = new Set(existing.map((p) => (p.id ?? "").toLowerCase()));
   const takenDns = new Set(existing.map((p) => (p.dns_name ?? p.id ?? "").toLowerCase()));
-  const seed = isProfileId(baseSlug) ? baseSlug : "profile-copy";
+  const slug = profileIdFromName(name);
+  const seed = isProfileId(slug) ? slug : "profile";
   if (!takenIds.has(seed) && !takenDns.has(seed)) return seed;
   for (let n = 2; n < 1000; n += 1) {
     const suffix = `-${n}`;
@@ -342,9 +345,6 @@ function ProfilesTableRow({
       icon={ShieldCheck}
       name={<ProfileLabel profile={profile} />}
     >
-      <td className="col-secondary">
-        <code>{escapeControl(id)}</code>
-      </td>
       <td>{queryCount}</td>
       <td className="col-secondary">{escapeControl(groupLabel)}</td>
       <td className="col-secondary">{allowLabel}</td>
@@ -422,7 +422,6 @@ export function LiveProfilesPage({
     shown.rows,
     [
       { column: "name", name: "Profile", value: (p) => p.name || p.id },
-      { column: "id", name: "ID", className: "col-secondary", value: (p) => p.id },
       {
         column: "queries",
         name: "Queries",
@@ -750,12 +749,14 @@ function validateProfileSubmission(
     existingIds: options.existingProfiles.map((p) => p.id ?? "").filter(Boolean),
     existingDnsNames: otherProfiles.map((p) => p.dns_name ?? p.id ?? "").filter(Boolean),
   });
-  if (options.isNew && (values.id === "none" || values.id.endsWith("-all"))) {
-    errs.id = "The profile ID 'none' and IDs ending in '-all' are reserved.";
+  // The ID comes from the name, so what is wrong with it is said there. It can be taken since the name was typed,
+  // also by this very profile, if the answer to its creation was lost.
+  Reflect.deleteProperty(errs, "id");
+  if (options.isNew && values.id && options.existingProfiles.some((p) => p.id === values.id)) {
+    errs.name = `There is a profile with the ID ${values.id} now. Change the name if you want another.`;
+    if (values.dns_name === values.id) Reflect.deleteProperty(errs, "dns_name");
   }
-  if (options.isNew && errs.id && values.dns_name === values.id && errs.dns_name) {
-    Reflect.deleteProperty(errs, "dns_name");
-  }
+  if (options.isNew && !values.id && !values.dns_name) Reflect.deleteProperty(errs, "dns_name");
   if (!errs.trial_bundles) {
     for (const bid of values.trial_bundles) {
       const scopes = syncScopesNaming(bid, values, options.providers);
@@ -889,7 +890,7 @@ function buildInitialValues(params: {
   if (duplicateFrom) {
     const copied = copyOf(duplicateFrom.source);
     const name = copyName(duplicateFrom.source, existingProfiles);
-    const freshId = uniqueProfileId(profileIdFromName(name), existingProfiles);
+    const freshId = newProfileId(name, existingProfiles);
     const overrides = overridesOf(withoutSystem(duplicateFrom.stored));
     return valuesOf(
       {
@@ -1188,7 +1189,7 @@ function ProfileEditorForm({
   const loadedRevision = resolved?.revision ?? null;
   const defaults = useMemo(() => inheritedValues(resolved), [resolved]);
 
-  const initialValues = useMemo(
+  const currentValues = useMemo(
     () =>
       buildInitialValues({
         isNew,
@@ -1199,8 +1200,10 @@ function ProfileEditorForm({
       }),
     [isNew, duplicateFrom, effectiveSource, loadedStored, existingProfiles],
   );
+  // A copy is made once: a profile saved meanwhile, perhaps this very one, doesn't give it another name.
+  const [copiedValues] = useState(currentValues);
+  const initialValues = duplicateFrom ? copiedValues : currentValues;
 
-  const [idTouched, setIdTouched] = useState(false);
   const [dnsTouched, setDnsTouched] = useState(false);
   const [groupCreateReq, setGroupCreateReq] = useState<Dependency | null>(null);
   const [draft, setDraft] = useState<ProfileDraft | null>(null);
@@ -1444,39 +1447,15 @@ function ProfileEditorForm({
                 updateValues(
                   (cur) => {
                     if (!isNew) return { ...cur, name: next };
-                    const derivedSlug = duplicateFrom
-                      ? uniqueProfileId(profileIdFromName(next), existingProfiles)
-                      : profileIdFromName(next);
-                    const nextId = idTouched ? cur.id : derivedSlug;
-                    const nextDns = dnsTouched ? cur.dns_name : nextId;
-                    return { ...cur, name: next, id: nextId, dns_name: nextDns };
+                    const id = newProfileId(next, existingProfiles);
+                    return { ...cur, name: next, id, dns_name: dnsTouched ? cur.dns_name : id };
                   },
-                  ["name", "id", "dns_name"],
+                  ["name", "dns_name"],
                 );
               }}
             />
           </Field>
-          {isNew ? (
-            <Field label="Profile ID" help="Names this profile in UniFi device tags. It cannot be changed later." error={fieldErrors.id}>
-              <SettingInput
-                aria-label="Profile ID"
-                value={activeValues.id}
-                placeholder="kids"
-                onChange={(e) => {
-                  setIdTouched(true);
-                  const nextId = e.target.value;
-                  updateValues(
-                    (cur) => ({
-                      ...cur,
-                      id: nextId,
-                      dns_name: dnsTouched ? cur.dns_name : nextId,
-                    }),
-                    ["id", "dns_name"],
-                  );
-                }}
-              />
-            </Field>
-          ) : (
+          {!isNew && (
             <FactList
               rows={[
                 {
