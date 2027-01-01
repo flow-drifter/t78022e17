@@ -97,11 +97,12 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// proxy, the epoch of the endpoint the connection used ([`ProxyRef::epoch`]), and the outcome.
 pub type ReachChange = (String, u64, Result<(), String>);
 
-/// The epoch of proxy `id` as core may use it now: while it exists and is reachable from core.
+/// The epoch of proxy `id` as core uses it now: while it exists, is reachable from core and something core runs
+/// connects through it.
 fn epoch_now(refs: &Refs, id: &str) -> Option<u64> {
     refs.proxies
         .get(id)
-        .filter(|p| p.def.reachable_from.core)
+        .filter(|p| p.def.reachable_from.core && refs.proxies_in_use.contains(id))
         .map(|p| p.epoch)
 }
 
@@ -469,8 +470,8 @@ pub fn unreachable_key(id: &str) -> String {
 }
 
 /// Raises `proxy_unreachable` for a proxy core's connections can't reach and resolves it once
-/// one reaches it again, or once a commit deletes the proxy, moves its endpoint or leaves it out
-/// of core's reach (#66, module docs). Core knows nothing of a proxy's reach when it starts, so an alert an
+/// one reaches it again, or once a commit deletes the proxy, moves its endpoint, leaves it out
+/// of core's reach or ends the last use core makes of it (#66, module docs). Core knows nothing of a proxy's reach when it starts, so an alert an
 /// earlier run left open is resolved then; the next connection that fails raises it again.
 pub fn spawn_reach_alerts(state: crate::state::SharedState) {
     let Some(mut changes) = state.config.proxy_reach_changes() else {
@@ -580,11 +581,16 @@ mod tests {
     /// Publishes references that hold `proxy` alone, or no proxy, as a commit does, and returns
     /// the proxy's epoch.
     fn publish(refs: &ArcSwap<Refs>, proxy: Option<ProxyRef>) -> u64 {
+        publish_used(refs, proxy, true)
+    }
+
+    fn publish_used(refs: &ArcSwap<Refs>, proxy: Option<ProxyRef>, used: bool) -> u64 {
         let mut proxies = std::collections::BTreeMap::new();
         if let Some(p) = proxy {
             proxies.insert(p.def.id.clone(), p);
         }
         let mut next = Refs {
+            proxies_in_use: proxies.keys().filter(|_| used).cloned().collect(),
             proxies,
             loaded: true,
             ..Refs::default()
@@ -649,6 +655,25 @@ mod tests {
         reach.observe("relay", again, failed());
         assert_eq!(sent(&mut rx), [(again, false)], "its next failure is sent");
         assert!(reach.unreachable("relay"));
+    }
+
+    /// The last thing that used the proxy is switched off: what connections found is forgotten, and a late failure
+    /// changes nothing. Used again, its next failure is sent.
+    #[test]
+    fn a_proxy_that_nothing_uses_is_forgotten() {
+        let (refs, reach, mut rx) = reach();
+        let proxy = || Some(relay("Relay", "192.0.2.10:3128", true));
+        let on = publish(&refs, proxy());
+        reach.observe("relay", on, failed());
+        assert_eq!(sent(&mut rx), [(on, false)]);
+        publish_used(&refs, proxy(), false);
+        assert!(!reach.unreachable("relay"), "its alert ends");
+        reach.forget_stale();
+        reach.observe("relay", on, failed());
+        assert!(sent(&mut rx).is_empty());
+        let again = publish(&refs, proxy());
+        reach.observe("relay", again, failed());
+        assert_eq!(sent(&mut rx), [(again, false)]);
     }
 
     /// Commits that take the proxy out of core's reach and bring it back before core handles

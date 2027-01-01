@@ -833,6 +833,30 @@ async fn a_feed_providers_proxy_that_cant_be_reached_raises_proxy_unreachable() 
     );
 }
 
+/// "Core can't reach proxy" ends once the last provider that uses the proxy is switched off, and not before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proxy_that_nothing_uses_any_more_has_no_alert() {
+    let relay = Proxy::start(Kind::Http).await;
+    let c = common::start_core_with(Some(json!({"web": {"tls": "off"}})), options()).await;
+    let proxy =
+        json!({"id": "relay", "name": "Relay", "protocol": "http", "address": relay.addr.to_string()});
+    send(&c, Method::POST, "/proxies", proxy).await;
+    relay.offline().await;
+    for id in ["p1", "p2"] {
+        proxied_provider(&c, id, 443).await;
+    }
+    let open = || async { alert_open(&c, "proxy_unreachable:relay").await };
+    assert!(eventually(open).await);
+    for id in ["p1", "p2"] {
+        assert!(open().await, "{id}");
+        let off = json!({"id": id, "name": id, "enabled": false, "module": "http", "proxy": "relay",
+            "config": {"url": format!("https://lists.example:443/{id}.txt")},
+            "files": [{"match": "response", "feed": {"format": "plain"}}]});
+        send(&c, Method::PUT, &format!("/feed-providers/{id}"), off).await;
+    }
+    assert!(eventually(|| async { !open().await }).await);
+}
+
 /// #313: a `proxy_unreachable` raise that fails (Alerts at the kind's cap) is retried: once
 /// there is room, the next failed connection through the proxy raises it, though core had
 /// already seen the proxy unreachable.

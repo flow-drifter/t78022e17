@@ -482,6 +482,8 @@ pub struct Refs {
     pub block_page_ips: Vec<std::net::IpAddr>,
     /// Every proxy as core dials it (#66): what a routed connection reads when it opens.
     pub proxies: BTreeMap<String, ProxyRef>,
+    /// The proxies that something core runs connects through now ([`proxies_in_use`]).
+    pub proxies_in_use: BTreeSet<String>,
     /// Whether independent DNS checks are enabled and which group they name.
     pub crosscheck_enabled: bool,
     pub crosscheck_group: Option<String>,
@@ -552,6 +554,8 @@ pub fn refs(m: &Model) -> Refs {
                 )
             })
             .collect(),
+        // Read by `load_refs`.
+        proxies_in_use: BTreeSet::new(),
         groups: m
             .upstream_groups
             .keys()
@@ -585,8 +589,71 @@ pub fn load_refs(c: &rusqlite::Connection) -> anyhow::Result<Refs> {
         super::store::load_selected(&tx, Some(EntityKind::TrustStore), &Default::default())?.trust_stores;
     m.proxies = super::store::load_selected(&tx, Some(EntityKind::Proxy), &Default::default())?.proxies;
     m.secrets = super::store::load_selected(&tx, Some(EntityKind::Secret), &Default::default())?.secrets;
+    let proxies_in_use = proxies_in_use(&tx, &m.settings)?;
     drop(tx);
-    Ok(refs(&m))
+    Ok(Refs {
+        proxies_in_use,
+        ..refs(&m)
+    })
+}
+
+/// The proxies of what core runs and hasn't switched off: enabled feed providers, the queues they listen to, the
+/// lookup providers, and the groups these and core itself ask. Read from the columns, so that a provider
+/// that can't be read doesn't stop core's resolver.
+fn proxies_in_use(
+    c: &rusqlite::Connection,
+    settings: &crate::settings::Settings,
+) -> rusqlite::Result<BTreeSet<String>> {
+    let audit = &settings.dnssec;
+    let asked: Vec<&str> = [
+        settings.resolver.group(),
+        settings
+            .crosscheck
+            .group
+            .as_deref()
+            .filter(|_| settings.crosscheck.enabled),
+        audit.audit.enabled.then_some(audit.group.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    // Nothing runs the providers of a plugin that is switched off or removed, unless Picket has the module too.
+    let mut st = c.prepare("SELECT module, kind FROM plugins WHERE off OR removed")?;
+    let mut off: Vec<(String, String)> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    off.retain(|(module, kind)| match kind.as_str() {
+        "lookup" => crate::modules::lookup::builtin().get(module).is_none(),
+        _ => !crate::modules::download::builtin().has_built_in(module),
+    });
+    let off: Vec<String> = off.into_iter().map(|(module, _)| module).collect();
+    // As `provider_proxy`, `provider_dns_group` and `lookup_group` tell a lookup provider's route.
+    let mut st = c.prepare(
+        "WITH lookups AS (
+             SELECT * FROM lookup_providers WHERE module NOT IN (SELECT value FROM json_each(?3))),
+         asked(id) AS (
+             SELECT value FROM json_each(?1)
+             UNION SELECT dns_group_id FROM lookups WHERE module <> ?2 AND proxy_id IS NULL
+             UNION SELECT json_extract(config_json, '$.servers.group') FROM lookups
+                 WHERE module = ?2 AND json_valid(config_json))
+         SELECT proxy_id FROM upstream_groups WHERE proxy_id IS NOT NULL AND id IN (SELECT id FROM asked)
+         UNION SELECT proxy_id FROM lookups WHERE proxy_id IS NOT NULL AND module <> ?2
+         UNION SELECT proxy_id FROM feed_providers WHERE proxy_id IS NOT NULL AND enabled
+             AND module NOT IN (SELECT value FROM json_each(?3))
+         UNION SELECT proxy_id FROM sqs_queues q WHERE proxy_id IS NOT NULL
+             AND EXISTS (SELECT 1 FROM feed_providers f WHERE f.enabled AND json_valid(f.trigger_json)
+                 AND json_extract(f.trigger_json, '$.kind') = 'sqs'
+                 AND json_extract(f.trigger_json, '$.queue') = q.id)",
+    )?;
+    let ids = st.query_map(
+        rusqlite::params![
+            json!(asked).to_string(),
+            picket_lookup_dns::ID,
+            json!(off).to_string()
+        ],
+        |r| r.get(0),
+    )?;
+    ids.collect()
 }
 
 #[cfg(test)]
