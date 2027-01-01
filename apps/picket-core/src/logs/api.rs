@@ -453,6 +453,8 @@ pub struct DeviceQuery {
     /// counting, paging and combining across gateways. A device known only by its address is
     /// always kept. `inventory_complete` says whether every inventory needed was read.
     pub clients_only: Option<bool>,
+    /// Also each device's queries over the range, in at most about 24 steps. Only with a range (else 400).
+    pub activity: Option<bool>,
     #[schemars(length(min = 1))]
     pub cursor: Option<String>,
     /// Items per page (default 1000, 1 to 1000; else 400).
@@ -487,6 +489,11 @@ async fn devices(
         }
         None => (None, None),
     };
+    let activity = match (q.activity.unwrap_or(false), &range) {
+        (false, _) => None,
+        (true, Some(r)) => Some(query::ActivitySteps::over(r.from, r.to)),
+        (true, None) => return Err(ApiError::bad_request("activity: only with from")),
+    };
     let clients_only = q.clients_only.unwrap_or(false);
     let equipment = if clients_only {
         let state = s.clone();
@@ -517,6 +524,7 @@ async fn devices(
         equipment,
         from: range.map(|r| r.from),
         to: range.map(|r| r.to),
+        activity,
     };
     let query::DeviceScan {
         items,
@@ -545,6 +553,7 @@ async fn devices(
         complete,
         inventory_complete: clients_only.then_some(inventory_complete),
         range: used,
+        activity,
     }))
 }
 

@@ -389,6 +389,25 @@
         ],
         "type": "object"
       },
+      "ActivitySteps": {
+        "description": "The steps of each listed device's `activity`.",
+        "properties": {
+          "start": {
+            "description": "When the first step starts (Unix seconds): at or before the range's start.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "step_s": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "start",
+          "step_s"
+        ],
+        "type": "object"
+      },
       "AddFile": {
         "additionalProperties": false,
         "description": "**Add as feed**: a file to add to the provider's `files`, with the settings of its feed.",
@@ -4916,6 +4935,17 @@
       "Device": {
         "description": "One device the edges have seen.",
         "properties": {
+          "activity": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeviceActivity"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Both over time, with `activity`."
+          },
           "addresses": {
             "description": "Addresses it was seen with (most recent first, at most 32).",
             "items": {
@@ -4989,6 +5019,31 @@
           "key",
           "macs",
           "addresses",
+          "queries",
+          "blocked"
+        ],
+        "type": "object"
+      },
+      "DeviceActivity": {
+        "description": "A device's queries in each step of the list's `activity`, oldest first.",
+        "properties": {
+          "blocked": {
+            "description": "Of those, the blocked ones.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "queries": {
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
           "queries",
           "blocked"
         ],
@@ -5232,6 +5287,17 @@
       },
       "DeviceList": {
         "properties": {
+          "activity": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ActivitySteps"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `activity`."
+          },
           "complete": {
             "description": "False when the scan stopped at its bound (5,000 devices): `total` is then at least.",
             "type": "boolean"
@@ -31292,6 +31358,15 @@
       "get": {
         "operationId": "listDevices",
         "parameters": [
+          {
+            "description": "Also each device's queries over the range, in at most about 24 steps. Only with a range (else 400).",
+            "in": "query",
+            "name": "activity",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
           {
             "description": "Client devices only: leave out the records of the gateways, switches and access points\nthe edges' UniFi controllers list, each on the edge whose controller lists it, before\ncounting, paging and combining across gateways. A device known only by its address is\nalways kept. `inventory_complete` says whether every inventory needed was read.",
             "in": "query",

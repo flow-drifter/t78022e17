@@ -52,3 +52,18 @@ Median ms on one of the x86-64 runners:
 - **A network without records is the slowest list**, as the whole log is read to find none: 1.2 to 1.5 s
   for 72 hours, on all runners.
 - **The totals without a filter take 27 to 31 % less** since they don't count the traced records.
+
+## Each device's queries over time (#3114)
+
+`GET devices?activity=true` also gives each device's queries in at most about 24 steps, for the small charts in Client
+Devices. Measured in SQLite alone, on a made-up log of 24 hours with 125,000 records each (1,000 devices, 2 GB), as
+CPU time of the reads on a shared x86-64 machine:
+
+| range | steps | without | with | rows read from SQLite |
+|---|---|---:|---:|---:|
+| 24 hours (the same from 6 hours on) | whole hours | 4,795 ms | 4,795 ms | 94,103 |
+| 6 hours | 15 minutes | 1,180 ms | 1,385 ms | 23,558 → 75,201 |
+| 1 hour | 5 minutes | 193 ms | 262 ms | 3,926 → 25,865 |
+
+**Steps of whole hours cost nothing.** The list reads and groups each hour's file by itself anyway, so the same
+query answers both. Only a range of up to 6 hours groups finer. So the list's default range, 24 hours, is as fast as before.

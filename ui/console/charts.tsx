@@ -144,6 +144,20 @@ function nextChartIndex(key: string, current: number, length: number): number | 
   return null;
 }
 
+/** A small chart for a table, without an axis or a tooltip. Its highest bar is its own maximum. */
+export function MiniChart({ points, summary }: Readonly<{ points: readonly ChartPoint[]; summary: string }>) {
+  const peak = Math.max(1, ...points.map((p) => p.total ?? 0));
+  return (
+    <figure className="mini-chart" aria-label={summary} title={summary}>
+      {points.map((p) => (
+        <div key={p.time} className="bucket">
+          <BarStack peak={peak} values={p.parts} />
+        </div>
+      ))}
+    </figure>
+  );
+}
+
 function ChartTooltipPoint({ point, unit }: Readonly<{ point: ChartPoint; unit: string }>) {
   return (
     <>

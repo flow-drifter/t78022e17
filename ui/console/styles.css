@@ -5342,6 +5342,22 @@ input[type="number"]::-webkit-outer-spin-button {
     line-clamp: none;
   }
 }
+.mini-chart {
+  display: flex;
+  height: 20px;
+  max-width: 144px;
+  margin: 0 0 2px;
+}
+.grid.clients td:has(> .mini-chart) {
+  padding-block: 4px;
+}
+.mini-chart ~ span {
+  white-space: nowrap;
+}
+.compact .mini-chart {
+  height: 13px;
+  margin-bottom: 0;
+}
 .grid td:is(.wrap, :has(> .profile-names)) {
   white-space: normal;
   text-wrap: balance;
