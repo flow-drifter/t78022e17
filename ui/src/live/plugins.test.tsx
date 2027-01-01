@@ -94,7 +94,7 @@ describe("the page Plugins", () => {
     renderLive("/plugins/example_list");
     expect(await screen.findByRole("link", { name: "Example threats" })).toHaveAttribute("href", "/feed-providers/threats");
     const logs = decodeURIComponent(screen.getByRole("link", { name: "Plugin logs" }).getAttribute("href") ?? "");
-    expect(logs).toBe("/diagnostics/core?component=plugin:example_list");
+    expect(logs).toBe("/diagnostics?component=plugin:example_list");
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     expect(await screen.findByText("example_list-1.4.0")).toBeInTheDocument();
     expect(screen.getByText("9.0 MiB")).toBeInTheDocument();
@@ -205,7 +205,7 @@ describe("a plugin's name", () => {
 
   it("can change with an upload, whose summary says for which module it is", async () => {
     const { uploads } = setUp({ routes: [{ method: "PUT", path: "/plugin-uploads/up1", body: summary({ name: "GitHub" }) }] });
-    renderLive("/new/plugins");
+    renderLive("/plugins/new");
     const panel = await uploadPanel();
     await sendFile(panel);
     await (await begun(uploads)).answer();
@@ -382,7 +382,7 @@ describe("switching a plugin off and on", () => {
     confirm(dialog, "Switch off");
     expect(await within(dialog).findByText(/Late list/)).toBeInTheDocument();
     page.unmount();
-    renderLive("/new/plugins");
+    renderLive("/plugins/new");
     const panel = await uploadPanel();
     await sendFile(panel);
     await (await begun(uploads)).answer();
@@ -415,7 +415,7 @@ describe("uploading a plugin", () => {
         },
       ],
     });
-    renderLive("/new/plugins");
+    renderLive("/plugins/new");
     const panel = await uploadPanel();
     expect(panel).toHaveTextContent("A plugin can do everything that Picket can. Only upload a file that you trust.");
     fireEvent.click(within(panel).getByRole("button", { name: "Upload" }));
@@ -466,7 +466,7 @@ describe("uploading a plugin", () => {
 
   it("says when the file is older, and that a new plugin replaces none", async () => {
     const { uploads } = setUp({ routes: [{ method: "PUT", path: "/plugin-uploads/up1", body: summary({ version: "1.3.0", older: true }) }] });
-    const first = renderLive("/new/plugins");
+    const first = renderLive("/plugins/new");
     const panel = await uploadPanel();
     await sendFile(panel);
     await (await begun(uploads)).answer();
@@ -475,7 +475,7 @@ describe("uploading a plugin", () => {
     first.unmount();
 
     const next = setUp({ routes: [{ method: "PUT", path: "/plugin-uploads/up1", body: summary({ module: "new_list", replaces: null }) }] });
-    renderLive("/new/plugins");
+    renderLive("/plugins/new");
     const again = await uploadPanel();
     await sendFile(again);
     await (await begun(next.uploads)).answer();
@@ -485,7 +485,7 @@ describe("uploading a plugin", () => {
 
   it("has nothing to confirm when this very file is installed", async () => {
     const { uploads, made } = setUp({ routes: [{ method: "PUT", path: "/plugin-uploads/up1", body: summary({ already_installed: true }) }] });
-    renderLive("/new/plugins");
+    renderLive("/plugins/new");
     const panel = await uploadPanel();
     await sendFile(panel);
     await (await begun(uploads)).answer();
@@ -501,7 +501,7 @@ describe("uploading a plugin", () => {
     [507, "no_room", "there isn't enough free space on Picket's drive for this file"],
   ])("shows a refusal before anything is sent (%i %s)", async (status, code, message) => {
     const { uploads } = setUp({ routes: [{ method: "POST", path: "/plugin-uploads", body: () => refusal(status, code, message) }] });
-    renderLive("/new/plugins");
+    renderLive("/plugins/new");
     const panel = await uploadPanel();
     await sendFile(panel).catch(() => undefined);
     expect(await within(panel).findByRole("alert")).toHaveTextContent(message);
@@ -516,7 +516,7 @@ describe("uploading a plugin", () => {
     ["plugin_refuses", 'the plugin refuses the settings of "Example threats": url: not allowed'],
   ])("shows why Core or the plugin refuses the file (%s)", async (code, message) => {
     const { uploads } = setUp({ routes: [{ method: "PUT", path: "/plugin-uploads/up1", body: () => refusal(409, code, message) }] });
-    renderLive("/new/plugins");
+    renderLive("/plugins/new");
     const panel = await uploadPanel();
     await sendFile(panel);
     await (await begun(uploads)).answer();
@@ -529,7 +529,7 @@ describe("uploading a plugin", () => {
     [409, "configuration_changed", "the configuration kept changing while the plugin checked it: try again"],
   ])("goes back to the start when the installation is refused (%i %s)", async (status, code, message) => {
     const { uploads } = setUp({ routes: [{ method: "POST", path: "/plugin-uploads/up1/install", body: () => refusal(status, code, message) }] });
-    renderLive("/new/plugins");
+    renderLive("/plugins/new");
     const panel = await uploadPanel();
     await sendFile(panel);
     await (await begun(uploads)).answer();
@@ -542,7 +542,7 @@ describe("uploading a plugin", () => {
 
   it("says in plain words that a broken connection can be tried again", async () => {
     const { uploads, made } = setUp();
-    renderLive("/new/plugins");
+    renderLive("/plugins/new");
     const panel = await uploadPanel();
     await sendFile(panel);
     (await begun(uploads)).breakOff();
@@ -552,7 +552,7 @@ describe("uploading a plugin", () => {
 
   it("stops and drops the upload when it is cancelled while the file is sent", async () => {
     const { uploads, made } = setUp();
-    renderLive("/new/plugins");
+    renderLive("/plugins/new");
     const panel = await uploadPanel();
     await sendFile(panel);
     const upload = await begun(uploads);
@@ -565,7 +565,7 @@ describe("uploading a plugin", () => {
 
   it("drops what was uploaded when the panel is left before it is installed", async () => {
     const { uploads, made } = setUp();
-    renderLive("/new/plugins");
+    renderLive("/plugins/new");
     const panel = await uploadPanel();
     await sendFile(panel);
     await (await begun(uploads)).answer();
@@ -585,7 +585,7 @@ describe("uploading a plugin", () => {
     const { uploads, made } = setUp({
       routes: [{ method: "POST", path: "/plugin-uploads/up1/install", body: () => waits.then(() => reply(204, undefined)) }],
     });
-    renderLive("/new/plugins");
+    renderLive("/plugins/new");
     const panel = await uploadPanel();
     await sendFile(panel);
     await (await begun(uploads)).answer();
@@ -603,7 +603,7 @@ describe("uploading a plugin", () => {
     const { uploads } = setUp({
       routes: [{ method: "PUT", path: "/plugin-uploads/up1", body: () => refusal(401, "session_expired", "sign in again") }],
     });
-    renderLive("/new/plugins");
+    renderLive("/plugins/new");
     await sendFile(await uploadPanel());
     await (await begun(uploads)).answer();
     expect(await screen.findByRole("button", { name: "Sign in" })).toBeInTheDocument();
@@ -670,7 +670,7 @@ describe("a plugin in the place of a built-in module", () => {
 
   it("is named in the summary of an upload", async () => {
     const { uploads } = setUp({ routes: [{ method: "PUT", path: "/plugin-uploads/up1", body: summary({ module: "github", replaces: null, built_in: "1.0.4", older: true, version: "1.0.3" }) }] });
-    renderLive("/new/plugins");
+    renderLive("/plugins/new");
     const panel = await uploadPanel();
     await sendFile(panel);
     await (await begun(uploads)).answer();
@@ -775,7 +775,7 @@ describe("a plugin with many providers", () => {
     const moved = providers.slice(0, 5).map((p) => ({ ...p, from: "a.example", to: "b.example", secrets: ["key"] }));
     const answer = { method: "PUT", path: "/plugin-uploads/up1", body: summary({ providers, moved }) } as const;
     const { uploads } = setUp({ items: [plugin({ providers })], routes: [answer] });
-    renderLive("/new/plugins");
+    renderLive("/plugins/new");
     const panel = await uploadPanel();
     await sendFile(panel);
     await (await begun(uploads)).answer();

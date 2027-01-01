@@ -518,7 +518,7 @@ describe("live query investigations, timelines, expired logs, and coverage (#100
     fireEvent.keyDown(chart, { key: "ArrowLeft", shiftKey: true });
     fireEvent.keyDown(chart, { key: "Enter" });
     const params = new URLSearchParams(window.location.search);
-    expect(params.get("parentTo")).toBe(cutoff);
+    expect(params.get("parent_to")).toBe(cutoff);
     expect(params.get("from")).toBe("2026-11-24T01:56:00Z");
   });
 
@@ -800,7 +800,7 @@ describe("live alert evidence, snapshot export, defanging, replay, and correlati
     // Replay link carries exact verified edge, device_id, raw qname, and usable non-empty [from, to) around equal first_seen/last_seen.
     const replayLink = screen.getByRole("link", { name: /Open in Queries · malware\[\.\]example/i });
     const replayHref = replayLink.getAttribute("href") ?? "";
-    expect(replayHref).toContain("edge=e-home");
+    expect(replayHref).toContain("gateway=e-home");
     expect(replayHref).toContain("device=dev-tablet");
     expect(replayHref).toContain("qname=malware.example");
     expect(replayHref).toContain("from=2026-11-24T01:59:00Z");
@@ -1167,7 +1167,7 @@ describe("live alert evidence, snapshot export, defanging, replay, and correlati
     renderLive("/alerts/203");
     expect(await screen.findByText("Inspect helper\\u{202e}\\nCheck nftables latency")).toBeInTheDocument();
     expect(screen.getByText(/5 continuous minutes of healthy heartbeats/i)).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "View logs" }).getAttribute("href")).toMatch(/^\/diagnostics\/core\?(.*&)?q=e-home(&|$)/);
+    expect(screen.getByRole("link", { name: "View logs" }).getAttribute("href")).toMatch(/^\/diagnostics\?(.*&)?q=e-home(&|$)/);
     expect(screen.getByRole("link", { name: "View logs" }).getAttribute("href")).toMatch(/[?&]component=gateways(&|$)/);
     const helperLogsLink = screen.getByRole("link", { name: /Gateway helper logs/i });
     expect(helperLogsLink.getAttribute("href")).toContain("process=helper");
@@ -1354,7 +1354,7 @@ describe("live diagnostics retention expiry, gaps on empty searches, and unavail
       },
     ]);
 
-    renderLive("/diagnostics/e-home?q=never-matches");
+    renderLive("/diagnostics?gateway=e-home&q=never-matches");
     expect(await screen.findByText("No matching log entries.")).toBeInTheDocument();
     expect(screen.getByText("Retention expiry")).toBeInTheDocument();
     expect(screen.getByText("Unreadable diagnostic file")).toBeInTheDocument();
@@ -1384,7 +1384,7 @@ describe("live diagnostics retention expiry, gaps on empty searches, and unavail
       },
     ]);
 
-    renderLive("/diagnostics/e-offline");
+    renderLive("/diagnostics?gateway=e-offline");
     expect(await screen.findByText("Source unavailable")).toBeInTheDocument();
     expect(screen.getByLabelText("Log source")).toBeInTheDocument();
     expect(screen.getByLabelText("Log range")).toBeInTheDocument();
@@ -1415,12 +1415,12 @@ describe("live diagnostics retention expiry, gaps on empty searches, and unavail
       },
     ]);
 
-    const first = renderLive("/diagnostics/core?q=rare-needle");
+    const first = renderLive("/diagnostics?q=rare-needle");
     expect(await screen.findByText(/No matches in the newest scanned log slice/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Load more" })).toBeInTheDocument();
     first.unmount();
 
-    renderLive("/diagnostics/e-busy");
+    renderLive("/diagnostics?gateway=e-busy");
     expect(await screen.findByText("Source unavailable")).toBeInTheDocument();
     expect(screen.getByLabelText("Selected diagnostic scope")).toHaveTextContent(/Busy gateway.*Unavailable/i);
   });

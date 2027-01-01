@@ -343,7 +343,7 @@ describe("adding a provider with a plugin", () => {
       { path: "/feed-providers", method: "POST", body: (c: Call) => ({ id: (c.body as { id: string }).id }) },
       { path: "/feed-presets", body: [] },
     ]);
-    renderLive("/new/feed-providers");
+    renderLive("/feed-providers/new");
     const panel = await screen.findByRole("dialog", { name: "New feed provider" });
     fireEvent.click(await within(panel).findByRole("combobox", { name: "Module" }));
     await screen.findByRole("option", { name: "example_list · plugin" });
@@ -366,7 +366,7 @@ describe("adding a provider with a plugin", () => {
 
   it("keeps what is typed key by key in a new provider, where the defaults stand at first", async () => {
     const { sent } = setUp({}, undefined, [...TYPED, { path: "/feed-presets", body: [] }, { path: "/feed-providers", method: "POST", body: { id: "new" }, status: 201 }]);
-    renderLive("/new/feed-providers");
+    renderLive("/feed-providers/new");
     const panel = await screen.findByRole("dialog", { name: "New feed provider" });
     await chooseComboboxOption("Module", "example_list · plugin");
     fireEvent.change(within(panel).getByLabelText("Name"), { target: { value: "New" } });
@@ -388,7 +388,7 @@ describe("adding a provider with a plugin", () => {
       { path: "/feed-presets", body: [] },
       { path: "/feed-providers", method: "POST", body: { id: "new" }, status: 201 },
     ]);
-    renderLive("/new/feed-providers");
+    renderLive("/feed-providers/new");
     const panel = await screen.findByRole("dialog", { name: "New feed provider" });
     await chooseComboboxOption("Module", `${id} · plugin`);
     fireEvent.change(within(panel).getByLabelText("Name"), { target: { value: "New" } });
@@ -466,7 +466,7 @@ describe("adding a provider with a plugin", () => {
       { path: "/feed-presets", body: [] },
       { path: "/feed-providers", method: "POST", body: { id: "new" }, status: 201 },
     ]);
-    const { qc } = renderLive("/new/feed-providers");
+    const { qc } = renderLive("/feed-providers/new");
     const panel = await screen.findByRole("dialog", { name: "New feed provider" });
     await chooseComboboxOption("Module", "emerging_threats");
     const version = () => within(panel).getByLabelText("Suricata version");

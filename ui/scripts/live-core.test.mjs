@@ -581,7 +581,7 @@ test("embedded live UI completes first login, short password setup, theme save, 
 
   // 4. Save real session limit in Administration, reload to verify persistence, test inline validation failure,
   //    and verify an independent Core settings update pushes to the mounted screen over WebSocket without reload.
-  await page.goto(core.adminUrl + "/admin");
+  await page.goto(core.adminUrl + "/administration");
   await page.getByRole("heading", { name: "Administration" }).waitFor();
   const idleInput = page.getByRole("textbox", { name: "Idle timeout" });
   await idleInput.waitFor();
@@ -705,14 +705,14 @@ test("embedded live UI completes first login, short password setup, theme save, 
   await page.getByRole("button", { name: "Reset to last 24 hours" }).first().click();
   await page.getByText("Outside retained history").first().waitFor({ state: "detached" });
 
-  await page.goto(core.adminUrl + "/clients");
+  await page.goto(core.adminUrl + "/client-devices");
   await page.getByRole("heading", { name: "Client Devices" }).waitFor();
   assert.equal(await page.locator("tbody .time-trigger").count(), 0);
 
   await page.goto(core.adminUrl + "/profiles");
   await page.getByRole("heading", { name: "Profiles" }).waitFor();
 
-  await page.goto(core.adminUrl + "/diagnostics/core");
+  await page.goto(core.adminUrl + "/diagnostics");
   await page.getByRole("heading", { name: "Diagnostics" }).waitFor();
   await page.locator(".log-lines tbody tr").first().waitFor();
   assert.equal(await page.locator('.log-lines tbody .time-trigger[tabindex="0"]').count(), 1);
@@ -741,7 +741,7 @@ test("embedded live UI completes first login, short password setup, theme save, 
   assert.equal(await page.locator("tbody .time-trigger").count(), 0);
   await page.goBack();
   await page.getByRole("heading", { name: "Diagnostics" }).waitFor();
-  assert.equal(new URL(page.url()).pathname + new URL(page.url()).search, "/diagnostics/core?q=picket");
+  assert.equal(new URL(page.url()).pathname + new URL(page.url()).search, "/diagnostics?q=picket");
   assert.equal(await page.getByLabel("Search logs", { exact: true }).inputValue(), "picket");
   await page.goForward();
   await page.getByRole("heading", { name: "Alerts" }).waitFor();
@@ -952,8 +952,8 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
     await waitForSettledBundleHead(page, core.adminUrl, id, { expectedDnsKeys: 1 });
   }
 
-  // 3. Create a real test forward zone through the live UI (/new/forward-zones).
-  await page.goto(core.adminUrl + "/new/forward-zones");
+  // 3. Create a real test forward zone through the live UI (/forward-zones/new).
+  await page.goto(core.adminUrl + "/forward-zones/new");
   await page.getByRole("textbox", { name: "DNS zone", exact: true }).fill("lab.example");
   await pickChoice(page, "Upstream group", "Lab Resolver");
   await page.getByRole("button", { name: "Create forward zone" }).click();
@@ -1753,7 +1753,7 @@ test("session expiry dismisses open dialogs and preserves drafts, multi-tab repl
   await tab1.waitForFunction(() => !document.querySelector(".live-status"));
 
   // (a.1) Session expiry with a destructive confirmation alertdialog open ("Discard unsaved changes?").
-  await tab1.goto(`${core.adminUrl}/admin`);
+  await tab1.goto(`${core.adminUrl}/administration`);
   await tab1.getByRole("heading", { name: "Administration" }).waitFor();
   const idleInput = tab1.getByRole("textbox", { name: "Idle timeout" });
   await idleInput.waitFor();
@@ -1771,7 +1771,7 @@ test("session expiry dismisses open dialogs and preserves drafts, multi-tab repl
   await tab1.getByRole("heading", { name: "Session expired" }).waitFor({ state: "detached" });
 
   // Draft survives reauthentication and the pending destructive discard/navigation does NOT auto-resume.
-  assert.equal(new URL(tab1.url()).pathname, "/admin");
+  assert.equal(new URL(tab1.url()).pathname, "/administration");
   assert.equal(await idleInput.inputValue(), "95m");
   assert.equal(await tab1.getByRole("alertdialog").count(), 0);
   assert.equal(await tab1.getByText("Discard unsaved changes?").count(), 0);
@@ -1789,7 +1789,7 @@ test("session expiry dismisses open dialogs and preserves drafts, multi-tab repl
   await tab1.getByRole("button", { name: "Sign in" }).click();
   await tab1.getByRole("heading", { name: "Session expired" }).waitFor({ state: "detached" });
 
-  assert.equal(new URL(tab1.url()).pathname, "/admin");
+  assert.equal(new URL(tab1.url()).pathname, "/administration");
   assert.equal(await tab1.getByRole("dialog").count(), 0);
   assert.equal(await idleInput.inputValue(), "95m");
   await tab1.getByRole("button", { name: "Cancel" }).click();
@@ -2415,7 +2415,7 @@ async function exercisePendingGatewayKeys(page, adminUrl, edgePort, dismissId, a
     { desc: "two pending gateway keys recorded by Core" },
   );
 
-  await page.goto(`${adminUrl}/unifi`);
+  await page.goto(`${adminUrl}/unifi-devices`);
   await page.getByRole("heading", { name: "UniFi Devices" }).waitFor();
   await page.getByText(/2 pending gateway keys awaiting approval/i).waitFor();
   await page.getByRole("button", { name: "Review keys" }).click();
@@ -2458,7 +2458,7 @@ async function exerciseManualGatewayRegistration(page, adminUrl, manualId, appro
 }
 
 async function exerciseLiveEdgeSessionAndFlush(page, adminUrl, edgePort, approvedEdgeId, approveId) {
-  await page.goto(`${adminUrl}/unifi/${approvedEdgeId}`);
+  await page.goto(`${adminUrl}/unifi-devices/${approvedEdgeId}`);
   await page.getByText("Connect to Core").waitFor();
 
   const bootId = "e2e-boot-0001";
@@ -2633,7 +2633,7 @@ async function reportingPage(page, steps) {
 }
 
 async function exerciseGatewaySettingsAndKeyRotation(page, adminUrl, approvedEdgeId, approveId, rotatedId) {
-  await page.goto(`${adminUrl}/unifi/${approvedEdgeId}/settings`);
+  await page.goto(`${adminUrl}/unifi-devices/${approvedEdgeId}/settings`);
   const ackInput = page.getByRole("textbox", { name: "Firewall acknowledgement wait (ms)", exact: true });
   await ackInput.waitFor();
   await ackInput.fill("250");
@@ -2685,7 +2685,7 @@ async function exerciseGatewaySettingsAndKeyRotation(page, adminUrl, approvedEdg
     }
     await route.continue();
   });
-  await page.goto(`${adminUrl}/unifi/${approvedEdgeId}/settings`);
+  await page.goto(`${adminUrl}/unifi-devices/${approvedEdgeId}/settings`);
   await page.getByText("Could not load gateway settings").waitFor();
   assert.equal(
     await page.getByRole("textbox", { name: "Gateway name", exact: true }).count(),
@@ -2850,7 +2850,7 @@ test("live gateway lifecycle: pending keys, manual registration, first report, a
 });
 
 async function changePasswordInAdmin(page, adminUrl, currentPassword, nextPassword) {
-  await page.goto(adminUrl + "/admin");
+  await page.goto(adminUrl + "/administration");
   await page.getByRole("heading", { name: "Administration" }).waitFor();
   await page.getByRole("button", { name: "Change password" }).click();
   await page.getByLabel("Current password", { exact: true }).fill(currentPassword);
@@ -2952,7 +2952,7 @@ test("downloads a live backup archive, recovers offline with preserved admin pas
   const seedFeed = await seedFeedRes.json();
   assert.ok(typeof seedFeed?.version === "string" && seedFeed.version.length > 0, "expected manual feed version");
 
-  await openTab.goto(adminUrl + "/admin");
+  await openTab.goto(adminUrl + "/administration");
   await openTab.getByRole("heading", { name: "Administration" }).waitFor();
   const idleInput = openTab.getByRole("textbox", { name: "Idle timeout" });
   await idleInput.waitFor();
@@ -3002,7 +3002,7 @@ test("downloads a live backup archive, recovers offline with preserved admin pas
   await staleSignOutTab.getByRole("heading", { name: "Overview" }).waitFor();
 
   // Leave an unsaved draft open on openTab (still carrying datasetBefore) before stopping Core for recovery.
-  await openTab.goto(adminUrl + "/admin");
+  await openTab.goto(adminUrl + "/administration");
   await openTab.getByRole("heading", { name: "Administration" }).waitFor();
   assert.equal(await openTab.getByRole("textbox", { name: "Idle timeout" }).inputValue(), "45m");
   await openTab.getByRole("textbox", { name: "Idle timeout" }).fill("75m");
@@ -3105,7 +3105,7 @@ test("downloads a live backup archive, recovers offline with preserved admin pas
   );
 
   // Fresh write after reload carries datasetAfter and succeeds.
-  await openTab.goto(adminUrl + "/admin");
+  await openTab.goto(adminUrl + "/administration");
   await openTab.getByRole("heading", { name: "Administration" }).waitFor();
   await openTab.getByRole("textbox", { name: "Idle timeout" }).fill("50m");
   const freshWritePromise = openTab.waitForResponse(
@@ -3721,15 +3721,15 @@ async function verifyQueriesPagingFollowAndZoom(page, filteredUrl, fromIso, toIs
   await page.mouse.up();
   await page.getByRole("button", { name: "Reset zoom" }).waitFor();
   const zoomedSearch = new URL(page.url()).searchParams;
-  assert.equal(zoomedSearch.get("parentFrom"), fromIso);
-  assert.equal(zoomedSearch.get("parentTo"), toIso);
+  assert.equal(zoomedSearch.get("parent_from"), fromIso);
+  assert.equal(zoomedSearch.get("parent_to"), toIso);
   assert.notEqual(zoomedSearch.get("from"), fromIso);
 
   await page.getByRole("button", { name: "Reset zoom" }).click();
   await page.waitForFunction(
     ([wantFrom, wantTo]) => {
       const sp = new URLSearchParams(window.location.search);
-      return sp.get("from") === wantFrom && sp.get("to") === wantTo && sp.get("parentFrom") === null;
+      return sp.get("from") === wantFrom && sp.get("to") === wantTo && sp.get("parent_from") === null;
     },
     [fromIso, toIso],
   );
@@ -4987,7 +4987,7 @@ test("publishes browser subscriptions, original Suricata rules, and safety alert
   await waitForProfileBrowserLists(page, core.adminUrl, "pub-profile");
 
   // 2. Browser subscriptions: verify DNS-pruned vs Full generation, actual downloads, and reload persistence.
-  await page.goto(`${core.adminUrl}/browser`);
+  await page.goto(`${core.adminUrl}/browser-integration`);
   await page.getByRole("heading", { name: "Browser lists" }).waitFor();
   await pickChoice(page, "Profile", "Pub Profile");
 
@@ -5526,7 +5526,7 @@ test("populated Client Devices exercises inventory, Activity, related links, wri
   });
 
   // 1. Open /clients: verify Studio Laptop & Lab Tablet appear, Hallway AP is excluded, and named-only access is shown.
-  await page.goto(`${core.adminUrl}/clients`);
+  await page.goto(`${core.adminUrl}/client-devices`);
   await page.getByRole("heading", { name: "Client Devices", level: 1 }).waitFor();
   const laptopRow = page.locator("main.workspace tbody tr", { hasText: "Studio Laptop" }).first();
   const tabletRow = page.locator("main.workspace tbody tr", { hasText: "Lab Tablet" }).first();
@@ -5939,7 +5939,7 @@ test("dataset recovery takes precedence over stale gateway, controller, lookup a
     assert.equal(await page.getByText("Provider is reloading", { exact: true }).count(), 0);
   }
 
-  await page.goto(core.adminUrl + "/unifi/gate/settings");
+  await page.goto(core.adminUrl + "/unifi-devices/gate/settings");
   await page.getByLabel("Gateway name", { exact: true }).fill("Another name");
   await expectReload(button("Apply Changes"));
   await page.reload();
@@ -6244,7 +6244,7 @@ test("uploads a plugin, uses, replaces and removes it, and uploads it again in a
   await api("POST", "/trust-stores", { id: "list-ca", name: "List CA", pem: caCertPem, mozilla_roots: false });
 
   async function upload(version) {
-    await page.goto(core.adminUrl + "/new/plugins");
+    await page.goto(core.adminUrl + "/plugins/new");
     const panel = page.getByRole("dialog", { name: "Upload plugin" });
     await panel.getByLabel("Plugin file").setInputFiles(await fileOf(version));
     await panel.getByRole("button", { name: "Upload", exact: true }).click();
@@ -6256,7 +6256,7 @@ test("uploads a plugin, uses, replaces and removes it, and uploads it again in a
   }
   assert.match(await upload("1.0.0"), /1\.0\.0/);
   // Its module is there for a new provider, with a form of its own.
-  await page.goto(core.adminUrl + "/new/feed-providers");
+  await page.goto(core.adminUrl + "/feed-providers/new");
   const create = page.getByRole("dialog", { name: "New feed provider" });
   await create.getByRole("textbox", { name: "Name", exact: true }).fill("Listed");
   await create.getByRole("combobox", { name: "Module" }).click();

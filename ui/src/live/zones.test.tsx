@@ -137,9 +137,9 @@ describe("live Forward zones and profile routing (#1057)", () => {
     fireEvent.change(search, { target: { value: "" } });
     expect(await screen.findByText("corp.internal")).toBeInTheDocument();
 
-    // Click New forward zone -> /new/zones; invalid uppercase zone & missing group are caught inline.
+    // Click New forward zone -> /forward-zones/new; invalid uppercase zone & missing group are caught inline.
     fireEvent.click(screen.getByRole("link", { name: /New forward zone/i }));
-    await waitFor(() => expect(window.location.pathname).toBe("/new/forward-zones"));
+    await waitFor(() => expect(window.location.pathname).toBe("/forward-zones/new"));
 
     const zoneInput = await screen.findByLabelText("DNS zone");
     fireEvent.change(zoneInput, { target: { value: "Home.Arpa" } });
@@ -319,7 +319,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
     ]);
 
     // 1. Core 422 unknown_group when submitting a stale/deleted upstream group maps inline to the Upstream group field.
-    renderLive("/new/forward-zones");
+    renderLive("/forward-zones/new");
     fireEvent.change(await screen.findByLabelText("DNS zone"), { target: { value: "bad.internal" } });
     await pickChoice("Upstream group", "Recently Deleted Group");
     fireEvent.click(screen.getByRole("button", { name: "Create forward zone" }));
@@ -524,7 +524,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
 
     reloaded.unmount();
     mockApi(routes);
-    renderLive("/forward-zones/new");
+    renderLive("/forward-zones/new/overview");
     const newIdInspector = await screen.findByRole("complementary", { name: "Details" });
     expect(await within(newIdInspector).findByRole("heading", { name: "new.internal" })).toBeInTheDocument();
     expect(within(newIdInspector).queryByText("New forward zone")).not.toBeInTheDocument();
@@ -567,7 +567,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
       { method: "GET", path: "/references", body: { used_by: [], uses: [] } },
     ]);
 
-    renderLive("/new/forward-zones");
+    renderLive("/forward-zones/new");
     const zoneInput = await screen.findByLabelText("DNS zone");
     fireEvent.change(zoneInput, { target: { value: "home.arpa" } });
 
@@ -740,7 +740,7 @@ describe("live Forward zones #1333 parity (group preservation, reachability, war
 
     // Creating a new forward zone with Core warnings preserves the warning banner across inspector remount.
     fireEvent.click(screen.getByRole("link", { name: /New forward zone/i }));
-    await waitFor(() => expect(window.location.pathname).toBe("/new/forward-zones"));
+    await waitFor(() => expect(window.location.pathname).toBe("/forward-zones/new"));
     fireEvent.change(await screen.findByLabelText("DNS zone"), { target: { value: "warn.internal" } });
     await pickChoice("Upstream group", "Cloudflare");
     await pickChoice("While the group is down", "Use the profile's upstream group");
@@ -844,9 +844,9 @@ describe("live Forward zones #1333 parity (group preservation, reachability, war
     expect(await screen.findByRole("option", { name: "Core Only Group" })).not.toHaveAttribute("aria-disabled", "true");
     fireEvent.click(unusedCombo);
 
-    // 3. Start nested group creation in /new/zones, switch to /zones/unused-zone before POST settles: late response does not mutate newer draft.
+    // 3. Start nested group creation in /forward-zones/new, switch to /forward-zones/unused-zone before POST settles: late response does not mutate newer draft.
     fireEvent.click(screen.getByRole("link", { name: /New forward zone/i }));
-    await waitFor(() => expect(window.location.pathname).toBe("/new/forward-zones"));
+    await waitFor(() => expect(window.location.pathname).toBe("/forward-zones/new"));
     await pickChoice("Upstream group", /\+ Create upstream group/i);
     const dialog = await screen.findByRole("dialog", { name: "New upstream group" });
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Late Group" } });

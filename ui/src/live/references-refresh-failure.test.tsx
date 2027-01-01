@@ -41,7 +41,7 @@ describe("Uses after a failed references refetch (#1585)", () => {
       }),
     );
     const refReads = () => api.calls.filter((c) => c.method === "GET" && c.path === "/references").length;
-    const { qc } = renderLive("/unifi/e1");
+    const { qc } = renderLive("/unifi-devices/e1");
 
     await screen.findByRole("heading", { level: 3, name: "Related" });
     await waitFor(() => expect(within(uses()).getByText(USER.name)).toBeInTheDocument());

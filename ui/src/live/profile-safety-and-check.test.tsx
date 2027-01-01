@@ -180,7 +180,7 @@ describe("profile draft protection, conflicts, delete guard, and hosts check (#1
     unmount();
 
     // Creation duplicate ID 409 and dataset_replaced 409 never show stale-edit overwrite banner.
-    renderLive("/new/profiles");
+    renderLive("/profiles/new");
     const createGroup = await screen.findByRole("combobox", { name: /Upstream group/i });
     await waitFor(() => expect(createGroup).toHaveTextContent("Cloudflare"));
     const createName = screen.getByLabelText("Profile name");

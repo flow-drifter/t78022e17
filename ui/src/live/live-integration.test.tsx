@@ -243,7 +243,7 @@ describe("live identity bootstrap, dataset headers, and same-version reconnect",
       },
     ]);
 
-    renderLive("/admin");
+    renderLive("/administration");
     expect(await screen.findByRole("heading", { name: "Unable to load Core identity" })).toBeInTheDocument();
     expect(screen.getByText(/core starting up/i)).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Administration", level: 1 })).not.toBeInTheDocument();
@@ -476,11 +476,11 @@ describe("live in-flight Load more guard and API error isolation", () => {
     renderLive("/alerts");
     for (const [routePath, heading] of [
       ["/alerts", "Alerts"],
-      ["/unifi", "UniFi Devices"],
+      ["/unifi-devices", "UniFi Devices"],
       ["/bundles", "Bundles"],
       ["/lookup-providers", "Lookup providers"],
-      ["/diagnostics/core", "Diagnostics"],
-      ["/admin", "Administration"],
+      ["/diagnostics", "Diagnostics"],
+      ["/administration", "Administration"],
     ] as const) {
       act(() => {
         window.history.pushState(null, "", routePath);
@@ -505,7 +505,7 @@ describe("live in-flight Load more guard and API error isolation", () => {
       { method: "GET", path: "/alert-kinds", body: [] },
       { method: "GET", path: "/edges", body: [] },
     ]);
-    renderLive("/admin");
+    renderLive("/administration");
     expect(await screen.findByRole("heading", { name: "Administration", level: 1 })).toBeInTheDocument();
 
     // Dirty the session limits so leaving triggers the discard guard.

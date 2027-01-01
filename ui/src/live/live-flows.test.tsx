@@ -108,7 +108,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
       },
     ]);
 
-    renderLive("/admin");
+    renderLive("/administration");
     await screen.findByRole("heading", { name: "Administration" });
     const idleInput = await screen.findByLabelText("Idle timeout");
     expect((idleInput as HTMLInputElement).value).toBe("1h");
@@ -541,8 +541,8 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
     fireEvent.click(screen.getAllByRole("button", { name: "Retry" })[0]!);
     expect(await screen.findByText("Bundle not found")).toBeInTheDocument();
 
-    // Gateway diagnostics export hits Core's /diagnostics/gateways/{id}/export endpoint.
-    window.history.pushState(null, "", "/diagnostics/e-home");
+    // Gateway diagnostics export hits Core's /diagnostics/edges/{id}/export endpoint.
+    window.history.pushState(null, "", "/diagnostics?gateway=e-home");
     act(() => {
       window.dispatchEvent(new PopStateEvent("popstate"));
     });
@@ -596,7 +596,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
       },
     ]);
 
-    const { qc } = renderLive("/admin");
+    const { qc } = renderLive("/administration");
     const idleInput = await screen.findByLabelText("Idle timeout");
     fireEvent.change(idleInput, { target: { value: "90m" } });
 
@@ -701,7 +701,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
       },
     ]);
 
-    renderLive("/diagnostics/e-offline");
+    renderLive("/diagnostics?gateway=e-offline");
     expect(await screen.findByText(/Gateway logs are unavailable while disconnected/i)).toBeInTheDocument();
     expect(api.calls.some((c) => c.path === "/diagnostics/edges/e-offline")).toBe(false);
   });
@@ -1125,7 +1125,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
       },
     ]);
 
-    renderLive("/diagnostics/core?q=line&severity=info");
+    renderLive("/diagnostics?q=line&severity=info");
     expect(await screen.findByText("first line")).toBeInTheDocument();
     expect(screen.getByLabelText("Search logs")).toHaveValue("line");
 
@@ -1160,7 +1160,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
       { method: "GET", path: "/bundles/status", body: { items: [{ bundle: "b-block", status: "ready", head: "abcdef1234567890", built_at: "2026-11-24T01:00:00Z" }] } },
     ]);
 
-    renderLive("/unifi");
+    renderLive("/unifi-devices");
     expect(await screen.findByLabelText("Search UniFi devices")).toBeInTheDocument();
     expect(document.querySelectorAll("tbody .time-trigger")).toHaveLength(0);
 

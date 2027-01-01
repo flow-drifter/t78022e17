@@ -1675,7 +1675,7 @@ describe("Queries gateway-disambiguated devices, single-choice fields, and trial
     fireEvent.click(within(activeDeviceGroup).getByRole("button", { name: "Conference TV (Office gateway)" }));
     await waitFor(() => {
       const p = shownFilters();
-      expect(p.get("edge")).toBe("e-office");
+      expect(p.get("gateway")).toBe("e-office");
       expect(p.get("device")).toBe("dev-shared");
     });
     expect(
@@ -1721,7 +1721,7 @@ describe("Queries gateway-disambiguated devices, single-choice fields, and trial
     fireEvent.click(screen.getAllByRole("button", { name: /Clear gateway filter Office gateway/i })[0]!);
     await waitFor(() => {
       const p = shownFilters();
-      expect(p.get("edge")).toBeNull();
+      expect(p.get("gateway")).toBeNull();
       expect(p.get("device")).toBeNull();
     });
 
@@ -1729,11 +1729,11 @@ describe("Queries gateway-disambiguated devices, single-choice fields, and trial
     fireEvent.click(screen.getByRole("button", { name: /^Filter/i }));
     const deviceGroup2 = await screen.findByLabelText("Filter by device");
     fireEvent.click(within(deviceGroup2).getByRole("button", { name: "Conference TV (Office gateway)" }));
-    await waitFor(() => expect(shownFilters().get("edge")).toBe("e-office"));
+    await waitFor(() => expect(shownFilters().get("gateway")).toBe("e-office"));
     fireEvent.click(within(deviceGroup2).getByRole("button", { name: "Family tablet" }));
     await waitFor(() => {
       const p = shownFilters();
-      expect(p.get("edge")).toBeNull();
+      expect(p.get("gateway")).toBeNull();
       expect(p.get("device")).toBe("dev-tablet");
     });
 
@@ -1754,7 +1754,7 @@ describe("Queries gateway-disambiguated devices, single-choice fields, and trial
     fireEvent.click(screen.getByRole("button", { name: /^Filter/i }));
     fireEvent.click(await screen.findByRole("button", { name: /^Gateways/ }));
     fireEvent.click(within(await screen.findByLabelText("Filter by gateway")).getByRole("button", { name: "Office gateway" }));
-    await waitFor(() => expect(values("edge")).toBe("e-office"));
+    await waitFor(() => expect(values("gateway")).toBe("e-office"));
     expect(values("device")).toBeNull();
   });
 
@@ -1809,7 +1809,7 @@ describe("Queries gateway-disambiguated devices, single-choice fields, and trial
     );
 
     renderLive(
-      "/queries?window=1h&from=2026-11-24T01:00:00Z&to=2026-11-24T02:00:00Z&edge=e-office&device=dev-missing&would_block=ended-trial",
+      "/queries?window=1h&from=2026-11-24T01:00:00Z&to=2026-11-24T02:00:00Z&gateway=e-office&device=dev-missing&would_block=ended-trial",
     );
     expect(await screen.findByText("retained.example")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Clear device filter dev-missing/i })).toBeInTheDocument();
@@ -2004,7 +2004,7 @@ describe("Queries and Overview time bounds, retention presets, history, and scop
     setupFollowClockLogs("q-z1", "zoomed.example");
 
     const zoomedUrl =
-      "/queries?window=6h&from=2026-11-23T20%3A00%3A00Z&to=2026-11-23T23%3A00%3A00Z&parentFrom=2026-11-23T20%3A00%3A00Z&parentTo=2026-11-24T02%3A00%3A00Z";
+      "/queries?window=6h&from=2026-11-23T20%3A00%3A00Z&to=2026-11-23T23%3A00%3A00Z&parent_from=2026-11-23T20%3A00%3A00Z&parent_to=2026-11-24T02%3A00%3A00Z";
     renderLive(zoomedUrl);
     expect(await screen.findByRole("button", { name: "Reset zoom" })).toBeInTheDocument();
 
@@ -2016,7 +2016,7 @@ describe("Queries and Overview time bounds, retention presets, history, and scop
     fireEvent.click(followSwitch);
     expect(followSwitch).toHaveAttribute("aria-checked", "true");
     expect(pushSpy).toHaveBeenCalledTimes(1);
-    expect(shownFilters().get("parentFrom")).toBeNull();
+    expect(shownFilters().get("parent_from")).toBeNull();
     expect(shownFilters().get("window")).toBe("6h");
 
     await act(async () => {

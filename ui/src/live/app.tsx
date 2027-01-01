@@ -42,6 +42,7 @@ import {
   cleanLiveFilters,
   CREATE_ID,
   PANEL_PAGES,
+  currentAddress,
   link,
   livePathOf,
   lowerLabel,
@@ -1125,8 +1126,16 @@ function pinnedWindow({ page, filters }: LiveRoute): QueryWindow | undefined {
   return { window: filters.window, from: filters.from, to: filters.to };
 }
 
+/** Puts today's address in the place of one of 1.0.5. */
+function replaceOldAddress() {
+  const { pathname, search } = currentAddress(window.location);
+  if (pathname === window.location.pathname && search === window.location.search) return;
+  history.replaceState(history.state, "", pathname + search + window.location.hash);
+}
+
 /** The route of the address, with what its history entry keeps beside it. */
 function currentRoute(): LiveRoute {
+  replaceOldAddress();
   const kept = history.state as { picketWindow?: QueryWindow; picketId?: string } | null;
   const read = readLiveRoute();
   // The address leaves out the gateway of a client, device or network.

@@ -246,11 +246,11 @@ describe("live device inventory search (#1061)", () => {
     });
     const clientLinks = within(popup)
       .getAllByRole("link")
-      .filter((a) => a.getAttribute("href")?.startsWith("/clients/"));
+      .filter((a) => a.getAttribute("href")?.startsWith("/client-devices/"));
     expect(clientLinks.map((a) => a.getAttribute("href")).toSorted()).toEqual([
-      "/clients/c-dup",
-      "/clients/c-shared",
-      "/clients/c-shared",
+      "/client-devices/c-dup",
+      "/client-devices/c-shared",
+      "/client-devices/c-shared",
     ]);
     // Same-gateway duplicate names are disambiguated by MAC; cross-gateway duplicates show the gateway name.
     expect(within(popup).getByText("Client · Home gateway · 11:22:33:44:55:01")).toBeInTheDocument();
@@ -262,8 +262,8 @@ describe("live device inventory search (#1061)", () => {
     await waitFor(() => {
       const links = within(popup)
         .getAllByRole("link")
-        .filter((a) => a.getAttribute("href")?.startsWith("/clients/"));
-      expect(links.map((a) => a.getAttribute("href"))).toEqual(["/clients/c-shared"]);
+        .filter((a) => a.getAttribute("href")?.startsWith("/client-devices/"));
+      expect(links.map((a) => a.getAttribute("href"))).toEqual(["/client-devices/c-shared"]);
     });
 
     // Overlapping UniFi AP names across gateways and on the same gateway keep distinct authoritative IDs.
@@ -273,11 +273,11 @@ describe("live device inventory search (#1061)", () => {
     });
     const apLinks = within(popup)
       .getAllByRole("link")
-      .filter((a) => a.getAttribute("href")?.startsWith("/unifi/"));
+      .filter((a) => a.getAttribute("href")?.startsWith("/unifi-devices/"));
     expect(apLinks.map((a) => a.getAttribute("href")).toSorted()).toEqual([
-      "/unifi/ap-second",
-      "/unifi/ap-shared",
-      "/unifi/ap-shared",
+      "/unifi-devices/ap-second",
+      "/unifi-devices/ap-shared",
+      "/unifi-devices/ap-shared",
     ]);
     expect(within(popup).getByText("U6-Pro · Home gateway · aa:bb:cc:dd:ee:01")).toBeInTheDocument();
     expect(within(popup).getByText("U6-Pro · Home gateway · aa:bb:cc:dd:ee:02")).toBeInTheDocument();
@@ -289,7 +289,7 @@ describe("live device inventory search (#1061)", () => {
       const links = within(popup)
         .getAllByRole("link")
         .filter((a) => !a.getAttribute("href")?.startsWith("/queries"));
-      expect(links.map((a) => a.getAttribute("href"))).toEqual(["/unifi/ap-shared"]);
+      expect(links.map((a) => a.getAttribute("href"))).toEqual(["/unifi-devices/ap-shared"]);
     });
 
     // Searching a gateway by its authoritative controller gateway_id or MAC resolves to the gateway's edge route,
@@ -299,7 +299,7 @@ describe("live device inventory search (#1061)", () => {
       const links = within(popup)
         .getAllByRole("link")
         .filter((a) => !a.getAttribute("href")?.startsWith("/queries"));
-      expect(links.map((a) => a.getAttribute("href"))).toEqual(["/unifi/e1"]);
+      expect(links.map((a) => a.getAttribute("href"))).toEqual(["/unifi-devices/e1"]);
     });
 
     fireEvent.change(input, { target: { value: "Standby UDM" } });
@@ -307,16 +307,16 @@ describe("live device inventory search (#1061)", () => {
       const links = within(popup)
         .getAllByRole("link")
         .filter((a) => !a.getAttribute("href")?.startsWith("/queries"));
-      expect(links.map((a) => a.getAttribute("href"))).toEqual(["/unifi/gw-standby"]);
+      expect(links.map((a) => a.getAttribute("href"))).toEqual(["/unifi-devices/gw-standby"]);
     });
 
     // Clicking a UniFi AP result navigates to its inspector.
     fireEvent.change(input, { target: { value: "ap-second" } });
     const apSecondLink = await within(popup).findByRole("link", { name: /Hallway AP/i });
-    expect(apSecondLink).toHaveAttribute("href", "/unifi/ap-second");
+    expect(apSecondLink).toHaveAttribute("href", "/unifi-devices/ap-second");
     fireEvent.click(apSecondLink);
     expect(await screen.findByText("aa:bb:cc:dd:ee:02")).toBeInTheDocument();
-    expect(window.location.pathname).toBe("/unifi/ap-second");
+    expect(window.location.pathname).toBe("/unifi-devices/ap-second");
   });
 
   it("finds a client by its address, and looks for any other address on Queries", async () => {
@@ -329,7 +329,7 @@ describe("live device inventory search (#1061)", () => {
     await screen.findByRole("heading", { name: "Overview", level: 1 });
     await openFinder("192.0.2.50");
     const popup = screen.getByRole("dialog");
-    expect(await within(popup).findByRole("link", { name: /Living room TV/ })).toHaveAttribute("href", "/clients/c-tv");
+    expect(await within(popup).findByRole("link", { name: /Living room TV/ })).toHaveAttribute("href", "/client-devices/c-tv");
     fireEvent.change(screen.getByLabelText("Search everywhere"), { target: { value: "192.0.2.77" } });
     const search = await within(popup).findByRole("link", { name: /Search Queries for/ });
     expect(search).toHaveAttribute("href", "/queries?source_addr=192.0.2.77");
@@ -498,7 +498,7 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
       },
     ]);
 
-    const { qc, unmount } = renderLive("/admin/downloads-port");
+    const { qc, unmount } = renderLive("/administration/downloads-port");
     expect(await screen.findByRole("heading", { name: "Administration", level: 1 })).toBeInTheDocument();
     const loading = await screen.findByText("Loading Core settings…");
     expect(within(loading.closest("section")!).getByText("Core hostnames")).toBeInTheDocument();
@@ -534,7 +534,7 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
 
     await openFinder("Release verification keys");
     const keysLink = await screen.findByRole("link", { name: /^Release verification keys/i });
-    expect(keysLink).toHaveAttribute("href", "/admin/release-verification-keys");
+    expect(keysLink).toHaveAttribute("href", "/administration/release-verification-keys");
     fireEvent.click(keysLink);
     await waitFor(() => {
       expect(details?.open).toBe(true);
@@ -554,7 +554,7 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
     // Browser Back to /admin/downloads-port preserves draft and focuses Downloads port.
     act(() => {
       const currentIdx = (window.history.state as { picketIndex?: number } | null)?.picketIndex ?? 1;
-      window.history.replaceState({ picketIndex: currentIdx - 1 }, "", "/admin/downloads-port");
+      window.history.replaceState({ picketIndex: currentIdx - 1 }, "", "/administration/downloads-port");
       window.dispatchEvent(new PopStateEvent("popstate", { state: { picketIndex: currentIdx - 1 } }));
     });
     await waitFor(() => expect(dlPortInput).toHaveFocus());
@@ -562,7 +562,7 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
     unmount();
 
     // Unavailable field deep link (/admin/certificate-file when web.tls is managed) announces unavailability once loaded.
-    const unavail = renderLive("/admin/certificate-file");
+    const unavail = renderLive("/administration/certificate-file");
     expect(await screen.findByText("This setting is unavailable for the current configuration.")).toBeInTheDocument();
     unavail.unmount();
 
@@ -768,7 +768,7 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
       { method: "GET", path: "/allow-grants", body: { items: [], next_cursor: null } },
     ]);
 
-    const { unmount } = renderLive("/clients/e1%7Cc-1/settings/client-name");
+    const { unmount } = renderLive("/client-devices/e1%7Cc-1/settings/client-name");
     expect(await screen.findByLabelText("Client name")).toBeDisabled();
 
     // While /unifi/status is pending, must NOT prematurely report unavailable.
@@ -1109,9 +1109,9 @@ describe("live Finder resource names and page aliases", () => {
       ["SECOND-LABEL", "/profiles/p1"],
       ["Second resolver", "/forward-zones/z1"],
       ["FD00:2::1/64", "/networks/shared"],
-      ["Browser extension", "/browser"],
-      ["Browser lists", "/browser"],
-      ["Suricata rules", "/ids"],
+      ["Browser extension", "/browser-integration"],
+      ["Browser lists", "/browser-integration"],
+      ["Suricata rules", "/ids-integration"],
     ] as const) {
       if (!input.isConnected) input = await openFinder(query);
       else search(query);

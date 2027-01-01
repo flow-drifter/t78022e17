@@ -807,7 +807,7 @@ describe("live profile named encrypted DNS endpoints (#1068)", () => {
 
     // Keeps extension setup distinct from the profile DoH URL (#1012).
     const browserLink = within(overviewPanel).getByRole("link", { name: "Browser integration" });
-    expect(browserLink).toHaveAttribute("href", "/browser");
+    expect(browserLink).toHaveAttribute("href", "/browser-integration");
     expect(within(overviewPanel).getByText(/browser extension is set up separately in/i)).toBeInTheDocument();
 
     // Named permissions breakdown deduplicates roaming MACs and reports default/additional bindings and Default/Allow roles.
@@ -975,7 +975,7 @@ describe("live profile named encrypted DNS endpoints (#1068)", () => {
     let inspector = await screen.findByRole("complementary", { name: "Details" });
     let panel = await within(inspector).findByRole("tabpanel");
     expect(await within(panel).findByText(/Encrypted DNS is off\./)).toBeInTheDocument();
-    expect(within(panel).getByRole("link", { name: "Administration" })).toHaveAttribute("href", "/admin");
+    expect(within(panel).getByRole("link", { name: "Administration" })).toHaveAttribute("href", "/administration");
     expect(within(panel).queryByRole("button", { name: "Copy DoH URL" })).not.toBeInTheDocument();
     expect(within(panel).queryByRole("button", { name: "Copy DoT server" })).not.toBeInTheDocument();
 
@@ -1026,12 +1026,12 @@ describe("live profile named encrypted DNS endpoints (#1068)", () => {
   });
 });
 
-describe("live profile creation routes and legal ID 'new' (#1064)", () => {
+describe("live profile creation routes and a stored ID 'new' (#1064)", () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it("creates, opens, edits, reloads, and navigates Back with profile ID 'new' without colliding with /new/profiles", async () => {
+  it("gives a new profile another ID than 'new', and opens, edits, reloads, and navigates Back with one that an earlier release stored", async () => {
     const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
     const defaultStored: Record<string, unknown> = {
       id: "default",
@@ -1040,8 +1040,11 @@ describe("live profile creation routes and legal ID 'new' (#1064)", () => {
       colour: "teal",
       upstream_group: "g-cf",
     };
-    const storedById = new Map<string, Record<string, unknown>>([["default", defaultStored]]);
-    const revisionById = new Map<string, string>([["default", "rev-default-1"]]);
+    const storedById = new Map<string, Record<string, unknown>>([
+      ["default", defaultStored],
+      ["new", { id: "new", name: "Visitors", dns_name: "new", colour: "olive", upstream_group: "g-cf" }],
+    ]);
+    const revisionById = new Map<string, string>([["default", "rev-default-1"], ["new", "rev-new-1"]]);
     const postCalls: Record<string, unknown>[] = [];
     const putCalls: { id: string; body: Record<string, unknown>; baseRevision: string | null }[] = [];
 
@@ -1104,54 +1107,40 @@ describe("live profile creation routes and legal ID 'new' (#1064)", () => {
       { method: "GET", path: "/unifi/profile-usage", pure: true, body: [] },
     ];
 
-    // Before creation, /profiles/new is not a creation route; it reports Profile not found.
-    mockApi(routes);
-    const missingView = renderLive("/profiles/new");
-    const missingInspector = await screen.findByRole("complementary", { name: "Details" });
-    expect(await within(missingInspector).findByText("Core has no profile named new.")).toBeInTheDocument();
-    expect(within(missingInspector).queryByLabelText("Profile ID")).not.toBeInTheDocument();
-    missingView.unmount();
-
-    // 1. Start on /profiles, click New profile -> /new/profiles, create profile named "New" (ID "new").
+    // 1. Start on /profiles, click New profile -> /profiles/new, create a profile named "New".
     mockApi(routes);
     const first = renderLive("/profiles");
-    expect(await screen.findByRole("link", { name: /Default/i })).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("link", { name: /New profile/i }));
-    await waitFor(() => expect(window.location.pathname).toBe("/new/profiles"));
+    fireEvent.click(await screen.findByRole("link", { name: /New profile/i }));
+    await waitFor(() => expect(window.location.pathname).toBe("/profiles/new"));
     let inspector = await screen.findByRole("complementary", { name: "Details" });
     expect(within(inspector).getByText("New profile", { selector: "strong" })).toBeInTheDocument();
 
     fireEvent.change(within(inspector).getByLabelText("Profile name"), { target: { value: "New" } });
-    expect(within(inspector).getByLabelText<HTMLInputElement>("Profile ID").value).toBe("new");
-    expect(within(inspector).getByLabelText<HTMLInputElement>("DNS name").value).toBe("new");
+    expect(within(inspector).getByLabelText<HTMLInputElement>("Profile ID").value).toBe("new-2");
+    expect(within(inspector).getByLabelText<HTMLInputElement>("DNS name").value).toBe("new-2");
 
     fireEvent.click(within(inspector).getByRole("button", { name: "Create profile" }));
     expect(await screen.findByText("Profile created")).toBeInTheDocument();
-    await waitFor(() => expect(window.location.pathname).toBe("/profiles/new"));
-    expect(postCalls).toHaveLength(1);
-    expect(postCalls[0]?.id).toBe("new");
+    await waitFor(() => expect(window.location.pathname).toBe("/profiles/new-2"));
+    expect(postCalls.map((body) => body.id)).toEqual(["new-2"]);
 
-    // Creating navigates to the saved profile "new" (Overview tab), NOT another creation form.
-    inspector = await screen.findByRole("complementary", { name: "Details" });
-    const overviewPanel = await within(inspector).findByRole("tabpanel", { name: "Overview" });
-    expect(within(overviewPanel).getByRole("heading", { name: "New" })).toBeInTheDocument();
-    expect(within(overviewPanel).getByText("new", { selector: ".identity code" })).toBeInTheDocument();
-    expect(within(inspector).queryByRole("button", { name: "Create profile" })).not.toBeInTheDocument();
+    // Back right after creation goes to the list: the new profile took the place of its form.
+    window.history.back();
+    await waitFor(() => expect(window.location.pathname).toBe("/profiles"));
+    await waitFor(() => expect(screen.queryByRole("complementary", { name: "Details" })).not.toBeInTheDocument());
+    expect(confirmSpy).not.toHaveBeenCalled();
 
-    // The saved row links to /profiles/new and is selected.
+    // 2. Edit the stored profile "new" on its Settings tab. Its row doesn't link to the form.
     const table = screen.getByRole("table", { name: "Profiles" });
-    const newRowLink = await within(table).findByRole("link", { name: "New" });
-    expect(newRowLink).toHaveAttribute("href", "/profiles/new");
-    expect(newRowLink.closest("tr")).toHaveAttribute("aria-selected", "true");
-
-    // 2. Edit the saved profile "new" on Settings tab.
+    const row = await within(table).findByRole("link", { name: "Visitors" });
+    expect(row).toHaveAttribute("href", "/profiles/new/overview");
+    fireEvent.click(row);
+    inspector = await screen.findByRole("complementary", { name: "Details" });
     fireEvent.click(within(inspector).getByRole("tab", { name: "Settings" }));
     await waitFor(() => expect(window.location.pathname).toBe("/profiles/new/settings"));
     const settingsPanel = within(inspector).getByRole("tabpanel", { name: "Settings" });
     const nameInput = await within(settingsPanel).findByLabelText<HTMLInputElement>("Profile name");
-    expect(nameInput.value).toBe("New");
-    expect(within(settingsPanel).queryByLabelText("Profile ID")).not.toBeInTheDocument();
+    expect(nameInput.value).toBe("Visitors");
     expect(within(settingsPanel).getByText("Immutable ID").nextElementSibling).toHaveTextContent(
       "Picket:Default:new",
     );
@@ -1164,15 +1153,14 @@ describe("live profile creation routes and legal ID 'new' (#1064)", () => {
     expect(putCalls[0]?.baseRevision).toBe("rev-new-1");
     expect(putCalls[0]?.body.name).toBe("New Renamed");
 
-    // 3. Back right after creation goes to the list: the new profile took the place of its form.
+    // 3. Back closes it.
     window.history.back();
     await waitFor(() => expect(window.location.pathname).toBe("/profiles"));
     await waitFor(() => expect(screen.queryByRole("complementary", { name: "Details" })).not.toBeInTheDocument());
-    expect(confirmSpy).not.toHaveBeenCalled();
 
     // 4. Open saved profile "new" from list, navigate to Default, then press Back to return to saved profile "new" and Back to /profiles.
     fireEvent.click(within(table).getByRole("link", { name: "New Renamed" }));
-    await waitFor(() => expect(window.location.pathname).toBe("/profiles/new"));
+    await waitFor(() => expect(window.location.pathname).toBe("/profiles/new/overview"));
     inspector = await screen.findByRole("complementary", { name: "Details" });
     expect(await within(inspector).findByRole("heading", { name: "New Renamed" })).toBeInTheDocument();
     expect(within(inspector).queryByRole("button", { name: "Create profile" })).not.toBeInTheDocument();
@@ -1182,7 +1170,7 @@ describe("live profile creation routes and legal ID 'new' (#1064)", () => {
     expect(await within(inspector).findByRole("heading", { name: "Default" })).toBeInTheDocument();
 
     window.history.back();
-    await waitFor(() => expect(window.location.pathname).toBe("/profiles/new"));
+    await waitFor(() => expect(window.location.pathname).toBe("/profiles/new/overview"));
     inspector = await screen.findByRole("complementary", { name: "Details" });
     const backOverview = await within(inspector).findByRole("tabpanel", { name: "Overview" });
     expect(within(backOverview).getByRole("heading", { name: "New Renamed" })).toBeInTheDocument();
@@ -1194,9 +1182,9 @@ describe("live profile creation routes and legal ID 'new' (#1064)", () => {
     await waitFor(() => expect(screen.queryByRole("complementary", { name: "Details" })).not.toBeInTheDocument());
     first.unmount();
 
-    // 5. Full reload at /profiles/new and /profiles/new/settings reopens the saved profile, not creation.
+    // 5. Full reload at /profiles/new/overview and /profiles/new/settings reopens the saved profile, not creation.
     mockApi(routes);
-    const reloadedOverview = renderLive("/profiles/new");
+    const reloadedOverview = renderLive("/profiles/new/overview");
     inspector = await screen.findByRole("complementary", { name: "Details" });
     const reloadedOverviewPanel = await within(inspector).findByRole("tabpanel", { name: "Overview" });
     expect(within(reloadedOverviewPanel).getByRole("heading", { name: "New Renamed" })).toBeInTheDocument();
@@ -1212,9 +1200,9 @@ describe("live profile creation routes and legal ID 'new' (#1064)", () => {
     expect(within(reloadedPanel).queryByLabelText("Profile ID")).not.toBeInTheDocument();
     reloadedSettings.unmount();
 
-    // Direct load/reload of /new/profiles opens the creation form even when a profile with ID "new" exists.
+    // Direct load/reload of /profiles/new opens the creation form even when a profile with ID "new" exists.
     mockApi(routes);
-    const reloadedCreate = renderLive("/new/profiles");
+    const reloadedCreate = renderLive("/profiles/new");
     inspector = await screen.findByRole("complementary", { name: "Details" });
     expect(await within(inspector).findByText("New profile", { selector: "strong" })).toBeInTheDocument();
     expect(within(inspector).getByLabelText<HTMLInputElement>("Profile ID").value).toBe("");

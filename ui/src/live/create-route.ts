@@ -2,7 +2,7 @@ import { createContext, useContext } from "react";
 import type { PanelRoute } from "../../console/primitives";
 import type { LinkProps, PanelKind } from "../../console/routes";
 
-/** The panels of the page that have an address of their own, such as `/new/feeds`. */
+/** The panels of the page that have an address of their own, such as `/feeds/new`. */
 export interface CreateRoutes {
   /** The one that is open. */
   kind: PanelKind | undefined;

@@ -186,7 +186,7 @@ describe("gateway NAT cleanup dismissal guard (#1171)", () => {
       ),
     );
 
-    renderLive("/unifi/e1/settings");
+    renderLive("/unifi-devices/e1/settings");
     const heading = await screen.findByRole("heading", { name: "Pending NAT cleanup" });
     const cleanupSection = heading.closest("section");
     expect(cleanupSection).not.toBeNull();
@@ -316,7 +316,7 @@ describe("gateway NAT cleanup dismissal guard (#1171)", () => {
       ),
     );
 
-    renderLive("/unifi/e1/settings");
+    renderLive("/unifi-devices/e1/settings");
     const trigger = await screen.findByRole("button", { name: "Dismiss cleanup record" });
     fireEvent.click(trigger);
 
@@ -557,7 +557,7 @@ describe("alert inspector network navigation (#1174)", () => {
     expect(relatedSection).not.toBeNull();
     expect(within(relatedSection!).getByRole("link", { name: /Home gateway.*Gateway/i })).toHaveAttribute(
       "href",
-      "/unifi/e1",
+      "/unifi-devices/e1",
     );
     expect(within(relatedSection!).queryByRole("link", { name: /Network/i })).not.toBeInTheDocument();
     expect(api.calls.some((c) => c.path === "/unifi/networks")).toBe(false);

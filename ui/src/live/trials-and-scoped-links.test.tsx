@@ -743,14 +743,14 @@ describe("scoped Queries links from Overview, Client, and Profile DNS activity (
     const rangeQs = `from=${encodeURIComponent("2026-11-22T00:00:00.000Z")}&to=${encodeURIComponent("2026-11-22T03:00:00.000Z")}`;
 
     // 1. Client with controller ID + edge.
-    const c1Path = `/clients/dev-tv/activity?${rangeQs}`;
+    const c1Path = `/client-devices/dev-tv/activity?${rangeQs}`;
     const c1 = renderLive(c1Path);
     const c1Inspector = await screen.findByRole("complementary", { name: "Details" });
     const c1Dns = (await within(c1Inspector).findByRole("heading", { name: "DNS activity" })).closest("section")!;
     fireEvent.click(await within(c1Dns).findByRole("button", { name: /Blocked/i }));
     const c1Link = within(c1Dns).getByRole("link", { name: /View in Queries/i });
     const c1Params = new URL(c1Link.getAttribute("href") ?? "", window.location.origin).searchParams;
-    expect(c1Params.get("edge")).toBe("e-home");
+    expect(c1Params.get("gateway")).toBe("e-home");
     expect(c1Params.get("device")).toBe("dev-tv");
     expect(c1Params.get("source_addr")).toBeNull();
     expect(c1Params.get("decision")).toBe("block");
@@ -776,7 +776,7 @@ describe("scoped Queries links from Overview, Client, and Profile DNS activity (
     c1.unmount();
 
     // 2. A client to which UniFi gave no ID can't be looked up in the query log.
-    const c2 = renderLive(`/clients/aa%3Abb%3Acc%3Add%3Aee%3A77/activity?${rangeQs}`);
+    const c2 = renderLive(`/client-devices/aa%3Abb%3Acc%3Add%3Aee%3A77/activity?${rangeQs}`);
     const c2Inspector = await screen.findByRole("complementary", { name: "Details" });
     expect(await within(c2Inspector).findByText(/UniFi gave this client no ID/)).toBeInTheDocument();
     expect(within(c2Inspector).queryByRole("link", { name: /View in Queries/i })).toBeNull();

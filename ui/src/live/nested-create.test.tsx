@@ -743,7 +743,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
       { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
     ]);
 
-    renderLive("/new/forward-zones");
+    renderLive("/forward-zones/new");
     const zoneInput = await screen.findByLabelText("DNS zone");
     fireEvent.change(zoneInput, { target: { value: "corp.internal" } });
 
@@ -1110,8 +1110,8 @@ describe("nested dependency creation isolates child forms from parent forms", ()
       { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
     ]);
 
-    // 1. Standalone New proxy inspector (/new/proxies).
-    const first = renderLive("/new/proxies");
+    // 1. Standalone New proxy inspector (/proxies/new).
+    const first = renderLive("/proxies/new");
     await screen.findByLabelText("Name");
     expect(screen.queryByText("Unencrypted proxy credentials")).not.toBeInTheDocument();
 
@@ -1166,7 +1166,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     first.unmount();
 
     // 2. Nested Create proxy dialog inside New SQS queue.
-    renderLive("/new/sqs-queues");
+    renderLive("/sqs-queues/new");
     await screen.findByRole("combobox", { name: "Proxy" });
     await chooseOption("Proxy", "+ Create proxy");
     const nestedProxyDialog = await screen.findByRole("dialog", { name: "New proxy" });

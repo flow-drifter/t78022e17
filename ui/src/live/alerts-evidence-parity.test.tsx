@@ -1522,13 +1522,13 @@ describe("verified device destination for retained evidence and alerts (#1332 ch
     const { qc } = renderLive("/alerts/1201");
     // Overview links strictly to e-home|dev-1 (not e-office|dev-1).
     const overviewDeviceLink = await screen.findByRole("link", { name: /Family tablet/i });
-    expect(overviewDeviceLink).toHaveAttribute("href", "/clients/dev-1");
+    expect(overviewDeviceLink).toHaveAttribute("href", "/client-devices/dev-1");
     openSocket();
 
     // Evidence copy 1 links to verified client and retains recorded MAC label.
     fireEvent.click(screen.getByRole("tab", { name: "Recorded evidence" }));
     const evLink = await screen.findByRole("link", { name: "Family tablet" });
-    expect(evLink).toHaveAttribute("href", "/clients/dev-1");
+    expect(evLink).toHaveAttribute("href", "/client-devices/dev-1");
     expect(screen.getByText(/\(02:11:22:33:44:55\)/)).toBeInTheDocument();
 
     // The recorded identity survives inventory removal, but its live destination does not.

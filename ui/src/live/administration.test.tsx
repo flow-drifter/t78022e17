@@ -192,7 +192,7 @@ describe("Session limits exact durations, bounds, and immediate-expiry warnings 
       },
     ]);
 
-    renderLive("/admin");
+    renderLive("/administration");
     const idleInput = await screen.findByLabelText<HTMLInputElement>("Idle timeout");
     const lifetimeInput = screen.getByLabelText<HTMLInputElement>("Maximum session");
 
@@ -274,7 +274,7 @@ describe("Session limits exact durations, bounds, and immediate-expiry warnings 
         },
       ]);
 
-      renderLive("/admin");
+      renderLive("/administration");
       const lifetimeInput = await screen.findByLabelText<HTMLInputElement>("Maximum session");
       expect(screen.queryByText("This session will end immediately")).not.toBeInTheDocument();
 
@@ -345,7 +345,7 @@ describe("Access, advertised addresses, bind addresses, plain-HTTP port, and res
       },
     ]);
 
-    renderLive("/admin");
+    renderLive("/administration");
     const addrInput = await screen.findByLabelText<HTMLInputElement>("Advertised addresses");
     const accessSection = addrInput.closest("section")!;
     const webBindInput = screen.getByLabelText<HTMLInputElement>("Administration bind address");
@@ -355,7 +355,7 @@ describe("Access, advertised addresses, bind addresses, plain-HTTP port, and res
 
     // Identity guidance links directly to Advertised addresses when edge_api URL is absent.
     const guidanceLink = screen.getByRole("link", { name: "Advertised addresses" });
-    expect(guidanceLink.getAttribute("href")).toBe("/admin/advertised-addresses");
+    expect(guidanceLink.getAttribute("href")).toBe("/administration/advertised-addresses");
 
     // Rejects unspecified/multicast/broadcast web.addresses locally.
     fireEvent.change(addrInput, { target: { value: "::ffff:0.0.0.0" } });
@@ -430,7 +430,7 @@ describe("Access, advertised addresses, bind addresses, plain-HTTP port, and res
       },
     ]);
 
-    const { qc } = renderLive("/admin");
+    const { qc } = renderLive("/administration");
     const resetTlsBtn = await screen.findByRole("button", { name: "Reset HTTPS certificate to default" });
     const accessSection = resetTlsBtn.closest("section")!;
 
@@ -491,7 +491,7 @@ describe("Settings conflicts with failed reload and sibling Access/Core-ports sa
       },
     ]);
 
-    renderLive("/admin");
+    renderLive("/administration");
     const idleInput = await screen.findByLabelText<HTMLInputElement>("Idle timeout");
     fireEvent.change(idleInput, { target: { value: "2h" } });
 
@@ -557,7 +557,7 @@ describe("Settings conflicts with failed reload and sibling Access/Core-ports sa
         },
       ]);
 
-      const rendered = renderLive("/admin");
+      const rendered = renderLive("/administration");
       const addrInput = await screen.findByLabelText<HTMLInputElement>("Advertised addresses");
       const dlHttpInput = screen.getByLabelText<HTMLInputElement>("Plain-HTTP downloads port");
       const accessSection = addrInput.closest("section")!;
@@ -610,7 +610,7 @@ describe("Settings conflicts with failed reload and sibling Access/Core-ports sa
       },
     ]);
 
-    const { qc } = renderLive("/admin");
+    const { qc } = renderLive("/administration");
     const port = await screen.findByLabelText("Administration port");
     const hostname = screen.getByLabelText("Core hostnames");
     fireEvent.change(port, { target: { value: "9443" } });
@@ -670,7 +670,7 @@ describe("Settings conflicts with failed reload and sibling Access/Core-ports sa
       },
     ]);
 
-    renderLive("/admin");
+    renderLive("/administration");
     const webPortInput = await screen.findByLabelText<HTMLInputElement>("Administration port");
 
     // downloads.public_url (https://files.example -> port 443, https) must NOT trigger false
@@ -756,7 +756,7 @@ describe("Certificate restart guidance clears when the HTTPS mode is switched ba
 
   it("clears after managed -> file -> managed and keeps an unrelated pending listener change", async () => {
     const puts = mockTlsCore("managed");
-    renderLive("/admin");
+    renderLive("/administration");
     const portInput = await screen.findByLabelText<HTMLInputElement>("Administration port");
     fireEvent.change(portInput, { target: { value: "9443" } });
     await apply(portInput.closest("form")!, puts);
@@ -778,7 +778,7 @@ describe("Certificate restart guidance clears when the HTTPS mode is switched ba
 
   it("clears after file -> managed -> file with the same paths and stays pending with another path", async () => {
     const puts = mockTlsCore("file");
-    renderLive("/admin");
+    renderLive("/administration");
     const accessForm = (await screen.findByRole("combobox", { name: "HTTPS certificate" })).closest("form")!;
     expect(screen.queryByText(TLS_BANNER)).not.toBeInTheDocument();
 
@@ -836,7 +836,7 @@ describe("Gateway DNS ports", () => {
         },
       },
     ]);
-    renderLive("/admin");
+    renderLive("/administration");
     return puts;
   }
   const field = (name: string) => screen.findByLabelText<HTMLInputElement>(name);

@@ -47,13 +47,13 @@ describe("a value that still loads is shown as loading", () => {
   });
 
   it("not as a gateway without a report", async () => {
-    renderHolding(`/unifi/${gateway.id}/performance`, "/edges");
+    renderHolding(`/unifi-devices/${gateway.id}/performance`, "/edges");
     expect(await screen.findByText("Loading details…")).toBeInTheDocument();
     expect(screen.queryByText(/Waiting for the first gateway report|Never connected/)).not.toBeInTheDocument();
   });
 
   it("not as a client that UniFi doesn't list", async () => {
-    renderHolding("/clients", "/unifi/clients");
+    renderHolding("/client-devices", "/unifi/clients");
     expect(await screen.findByText("Loading client devices…")).toBeInTheDocument();
     expect(screen.queryByText(/^Observed$|Not listed by Picket/)).not.toBeInTheDocument();
   });

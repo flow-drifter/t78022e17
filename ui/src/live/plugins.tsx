@@ -94,7 +94,7 @@ function UploadForm({
   );
 }
 
-/** Opens at `/new/plugins`, once the largest size of a file is known. */
+/** Opens at `/plugins/new`, once the largest size of a file is known. */
 function NewPlugin({ maxSize, go }: Readonly<{ maxSize: number | undefined; go: Go }>) {
   const { open, link, close } = useCreateRoute();
   if (maxSize === undefined) return null;

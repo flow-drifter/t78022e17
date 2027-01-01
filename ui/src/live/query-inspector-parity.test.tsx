@@ -639,10 +639,10 @@ describe("Firewall & upstream outcomes, verified related links, and DNSSEC separ
 
     // Related resources links: gateway, profile, disambiguated gateway client, bundle, deciding feed, verified alerts only.
     const related = screen.getByRole("heading", { name: "Related" }).closest("section")!;
-    expect(within(related).getByRole("link", { name: /^Home gateway/i })).toHaveAttribute("href", "/unifi/e-home");
+    expect(within(related).getByRole("link", { name: /^Home gateway/i })).toHaveAttribute("href", "/unifi-devices/e-home");
     expect(within(related).getByRole("link", { name: /Family/i })).toHaveAttribute("href", "/profiles/family");
     const clientLink = within(related).getByRole("link", { name: /Home Apple TV/i });
-    expect(clientLink).toHaveAttribute("href", "/clients/shared-client-id");
+    expect(clientLink).toHaveAttribute("href", "/client-devices/shared-client-id");
     expect(within(related).queryByText(/Office Screen/i)).not.toBeInTheDocument();
     expect(within(related).getByRole("link", { name: /Manual block/i })).toHaveAttribute("href", "/feeds/block-manual");
     expect(within(related).queryByRole("link", { name: /Manual allow/i })).not.toBeInTheDocument();

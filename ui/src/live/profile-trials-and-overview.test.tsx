@@ -542,7 +542,7 @@ describe("explicit bundle trial enrollment, overview trial range & counts, and o
     expect(within(inspector).getByText(/^Selection reason not recorded/)).toBeInTheDocument();
     const tabletLinks = within(inspector).getAllByRole("link", { name: /Kids Tablet/i });
     expect(tabletLinks).toHaveLength(2);
-    expect(tabletLinks[0]?.getAttribute("href")).toContain("/clients/");
+    expect(tabletLinks[0]?.getAttribute("href")).toContain("/client-devices/");
     expect(within(inspector).getByText("aa:bb:cc:dd:ee:20")).toBeInTheDocument();
     expect(within(inspector).getByText(/Matches 2 gateways \(unlinked\)/i)).toBeInTheDocument();
     expect(within(inspector).queryByRole("link", { name: /Phone Home/i })).not.toBeInTheDocument();

@@ -490,7 +490,7 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
     const { unmount } = renderLive("/feed-providers");
     fireEvent.click(await screen.findByRole("link", { name: "New provider" }));
     const dialog = await screen.findByRole("dialog", { name: "New feed provider" });
-    expect(window.location.pathname).toBe("/new/feed-providers");
+    expect(window.location.pathname).toBe("/feed-providers/new");
     await pickPreset(dialog, "Shared Conflict Preset (installed)");
     expect(within(dialog).queryByLabelText("Name")).not.toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole("button", { name: "Restore preset" }));
@@ -506,7 +506,7 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
 
     // 2) New feed, by its address: only presets that create a manual feed.
     unmount();
-    renderLive("/new/feeds");
+    renderLive("/feeds/new");
     const feedDialog = await screen.findByRole("dialog", { name: "New manual feed" });
     fireEvent.click(await within(feedDialog).findByRole("combobox", { name: "Preset" }));
     await screen.findByRole("option", { name: "Starter Allowlist" });
@@ -604,7 +604,7 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
       { path: "/feed-providers", method: "POST", body: (c: Call) => { created.push(c.body as FeedProviderDef); return c.body; } },
       { path: "/download-modules", body: [{ id: "gitlab", lists_files: true }, { id: "http", lists_files: false }] },
     ]);
-    const { unmount } = renderLive("/new/feed-providers");
+    const { unmount } = renderLive("/feed-providers/new");
     const dialog = await screen.findByRole("dialog", { name: "New feed provider" });
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Lists" } });
     await chooseComboboxOption("Module", "gitlab");

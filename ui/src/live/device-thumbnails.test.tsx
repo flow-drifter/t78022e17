@@ -22,7 +22,7 @@ describe("cached UniFi thumbnails", () => {
       }),
     );
 
-    const devices = renderLive("/unifi");
+    const devices = renderLive("/unifi-devices");
     const ap = await screen.findByRole("link", { name: "Hallway AP" });
     expect(thumbnailIn(ap)).toHaveAttribute("src", ICONS + DEVICE_HASH);
     const sw = screen.getByRole("link", { name: "Core Switch" });
@@ -30,7 +30,7 @@ describe("cached UniFi thumbnails", () => {
     expect(sw.querySelector("svg.device-art")).toBeInTheDocument();
     devices.unmount();
 
-    renderLive("/unifi/dev%3Ae1%3Aap-1");
+    renderLive("/unifi-devices/dev%3Ae1%3Aap-1");
     const heading = await screen.findByRole("heading", { name: "Hallway AP" });
     const identity = heading.closest<HTMLElement>(".identity")!;
     expect(thumbnailIn(identity)).toHaveAttribute("src", ICONS + DEVICE_HASH);
@@ -52,7 +52,7 @@ describe("cached UniFi thumbnails", () => {
       });
 
     mockApi(routes(GATEWAY_HASH));
-    const list = renderLive("/unifi");
+    const list = renderLive("/unifi-devices");
     const office = await screen.findByRole("link", { name: "Office gateway" });
     await waitFor(() => expect(thumbnailIn(office)).toHaveAttribute("src", ICONS + GATEWAY_HASH));
     const lab = screen.getByRole("link", { name: "Lab gateway" });
@@ -62,7 +62,7 @@ describe("cached UniFi thumbnails", () => {
     expect(screen.queryByRole("link", { name: "Office UDM" })).toBeNull();
     list.unmount();
 
-    const inspector = renderLive("/unifi/e1");
+    const inspector = renderLive("/unifi-devices/e1");
     const identity = (await screen.findByRole("heading", { name: "Office gateway" })).closest<HTMLElement>(".identity")!;
     await waitFor(() => expect(thumbnailIn(identity)).toHaveAttribute("src", ICONS + GATEWAY_HASH));
     expect(thumbnailIn(identity)).toHaveAttribute("width", "36");
@@ -72,7 +72,7 @@ describe("cached UniFi thumbnails", () => {
     inspector.unmount();
 
     mockApi(routes("https://controller.example/udm.png"));
-    renderLive("/unifi/e1");
+    renderLive("/unifi-devices/e1");
     const generic = (await screen.findByRole("heading", { name: "Office gateway" })).closest<HTMLElement>(".identity")!;
     // Only once the gateway's device has loaded does its icon decide the artwork.
     await screen.findByText("Edge-verified gateway-originated traffic only");
