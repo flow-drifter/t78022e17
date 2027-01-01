@@ -90,7 +90,7 @@ try {
   await panel.waitFor({ state: "hidden" });
   assert.equal(await field("Resolve service hostnames").innerText(), "Core example");
   await apply();
-  await open("new/upstreams");
+  await open("upstreams/new");
   const provider = field("DNS provider");
   await choose("Preset", "Quad9");
   assert.equal(await provider.count(), 0);
@@ -116,12 +116,12 @@ try {
   await typeProvider("Office-DNS");
   assert.equal(await provider.innerText(), "office-dns");
   await click("Create upstream");
-  await p.waitForURL(/#upstreams\//);
-  await open("new/groups");
+  await p.waitForURL(/#upstreams\/(?!new)/);
+  await open("upstream-groups/new");
   await field("Name").fill("Office DNS");
   await multi("Upstreams", "Office resolver");
   await click("Create upstream group");
-  await p.waitForURL(/#groups\//);
+  await p.waitForURL(/#upstream-groups\/(?!new)/);
   await open("settings/dnssec");
   await field("Upstream group").click();
   await p.getByRole("option", { name: "Core example" }).waitFor();
@@ -174,7 +174,7 @@ try {
   await checkRecord(true);
   await checkProfile("kids", /Blocked.*Manual block.*Kids: video and social/s);
   await checkProfile("default", /Allowed/);
-  await open("clients/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d915/settings");
+  await open("client-devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d915/settings");
   assert.equal(await field("Default profile").innerText(), "Kids");
   const defaults = panel.locator(".section").filter({ hasText: "Default profile" });
   const assignment = defaults.getByRole("status");
@@ -193,7 +193,7 @@ try {
   assert.match(await panel.innerText(), /Assignment pending.*Kids.*Effective protection.*Default/s);
   console.log("DNS exclusions and pending client changes passed");
 
-  await open("health");
+  await open("status");
   const core = p.locator(".system-status details").first();
   await core.locator("summary").click();
   const filter = core.getByRole("group", { name: "Filter resource usage" });
@@ -223,7 +223,7 @@ try {
   assert.match(await p.locator(".system-status").innerText(), /GiB free/);
   console.log("Core CPU, memory and disk breakdowns passed");
 
-  await open("unifi");
+  await open("unifi-devices");
   await field("Time range").click();
   await click("Custom");
   const end = Math.floor(Date.now() / 3600000) * 3600000 - 2 * 3600000 + 5 * 60000;
@@ -283,7 +283,7 @@ try {
   assert.equal(await field("Independent upstream group").innerText(), "Cloudflare");
   assert.deepEqual(errors, []);
   console.log(engine.name(), "provider swap passed");
-  await open("new/upstreams");
+  await open("upstreams/new");
   await field("Name").fill("Alternate server");
   await provider.click();
   await search.fill("office");
@@ -296,13 +296,13 @@ try {
   await field("IP address").fill("192.0.2.42");
   await field("TLS hostname").fill("dns.example.org");
   await click("Create upstream");
-  await p.waitForURL(/#upstreams\//);
+  await p.waitForURL(/#upstreams\/(?!new)/);
   const server = new URL(p.url()).hash.slice(1).split("/")[1];
-  await open("new/groups");
+  await open("upstream-groups/new");
   await field("Name").fill("Alternate DNS");
   await multi("Upstreams", "Alternate server");
   await click("Create upstream group");
-  await p.waitForURL(/#groups\//);
+  await p.waitForURL(/#upstream-groups\/(?!new)/);
   await open("settings/crosscheck");
   await field("Independent upstream group").click();
   assert.ok(await p.getByRole("option", { name: /Alternate DNS.*Shares a provider/ }).isDisabled());
@@ -319,18 +319,18 @@ try {
 
   // Keep a custom name until the final user is deleted or changes provider.
   await p.keyboard.press("Escape");
-  await open("new/upstreams");
+  await open("upstreams/new");
   await field("Name").fill("Second alternate");
   await choose("DNS provider", "separate-dns");
   await choose("Protocol", "UDP");
   await field("IP address").fill("192.168.1.43");
   await click("Create upstream");
-  await p.waitForURL(/#upstreams\//);
+  await p.waitForURL(/#upstreams\/(?!new)/);
   const second = new URL(p.url()).hash.slice(1).split("/")[1];
   await open("upstreams/" + server + "/settings");
   await typeProvider("Other-DNS");
   await apply();
-  await open("new/upstreams");
+  await open("upstreams/new");
   await provider.click();
   const suggested = (name) => p.getByRole("option", { name, exact: true });
   await suggested("separate-dns").waitFor();
@@ -339,7 +339,7 @@ try {
   await click("Delete");
   await click("Delete upstream");
   await panel.waitFor({ state: "hidden" });
-  await open("new/upstreams");
+  await open("upstreams/new");
   await provider.click();
   await suggested("other-dns").waitFor();
   assert.equal(await suggested("separate-dns").count(), 0);
@@ -353,7 +353,7 @@ try {
   await choose("Protocol", "UDP");
   await field("IP address").fill("192.168.1.44");
   await click("Create upstream");
-  await p.waitForURL(/#upstreams\//);
+  await p.waitForURL(/#upstreams\/(?!new)/);
   const third = new URL(p.url()).hash.slice(1).split("/")[1];
   await open("upstreams/" + third + "/settings");
   assert.equal(await provider.innerText(), "cloudflare");
@@ -380,7 +380,7 @@ try {
     const fromOffset = dstPage.getByRole("group", { name: "From offset", exact: true });
     const toOffset = dstPage.getByRole("group", { name: "To offset", exact: true });
     const applyButton = dstPage.getByRole("button", { name: "Apply", exact: true });
-    await dstPage.goto(new URL("../../target/console/Picket.html#unifi", import.meta.url).href);
+    await dstPage.goto(new URL("../../target/console/Picket.html#unifi-devices", import.meta.url).href);
     await dstPage.locator("#root > *").first().waitFor();
     await dstField("Time range").click();
     await dstClick("Custom");

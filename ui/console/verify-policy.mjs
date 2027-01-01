@@ -129,11 +129,11 @@ try {
   await p.goto(globalSettings.href);
   assert.equal(await grace.inputValue(), "456");
 
-  await show("groups/quad9/settings");
+  await show("upstream-groups/quad9/settings");
   await expand("Failover order");
   await button("Move Quad9 secondary up");
   await save();
-  await show("groups/cloudflare/settings");
+  await show("upstream-groups/cloudflare/settings");
   await select("Preset", "Quad9");
   assert.match(await panel.innerText(), /4 of 4 included/);
   const width = async (label) => (await field(label).boundingBox()).width;
@@ -141,7 +141,7 @@ try {
   assert.doesNotMatch(await panel.innerText(), /Preset changes|Connection changes/);
   await button("Cancel");
   assert.match(await panel.innerText(), /5 of 5 included/);
-  await show("groups/quad9");
+  await show("upstream-groups/quad9");
   assert.match(await panel.innerText(), /1\. Quad9 secondary/);
   await panel.locator(".linkrow:visible").first().click();
   assert.match(await panel.innerText(), /Median response/);
@@ -243,7 +243,7 @@ try {
   assert.match(await panel.innerText(), /Suricata .IDS.*Keep originals/s);
   assert.doesNotMatch(await panel.innerText(), /Rule handling|Update thresholds/);
 
-  const lookup = "lookups/3dd91e3a-52e5-4275-a015-4f73b0e7813d/settings";
+  const lookup = "lookup-providers/3dd91e3a-52e5-4275-a015-4f73b0e7813d/settings";
   await show(lookup);
   await expand("Verdict cache");
   assert.doesNotMatch(await panel.innerText(), /Requests per second|req\/s/);
@@ -265,10 +265,10 @@ try {
   await followLink("Open alert");
   assert.match(await panel.innerText(), /Partner threat list: every check is failing/);
   const providerAlert = p.url();
-  await panel.locator(`a[href="#providers/${PARTNER_THREATS}"]`).click();
+  await panel.locator(`a[href="#feed-providers/${PARTNER_THREATS}"]`).click();
   await followLink("Open alert");
   assert.equal(p.url(), providerAlert);
-  await panel.locator(`a[href="#providers/${PARTNER_THREATS}"]`).click();
+  await panel.locator(`a[href="#feed-providers/${PARTNER_THREATS}"]`).click();
   await button("Check now");
   await panel.getByText("Successful", { exact: true }).first().waitFor({ timeout: 6500 });
   await p.goto(providerAlert);
@@ -286,7 +286,7 @@ try {
   assert.equal(await field("Block lifetime").inputValue(), "1d");
   await button("Cancel");
   await p.setViewportSize({ width: 320, height: 650 });
-  for (const route of [home + "/settings", "groups/quad9/settings", "feeds/hagezi-adblock-pro/settings", `feeds/${COMMUNITY_IDS}/settings`, lookup]) {
+  for (const route of [home + "/settings", "upstream-groups/quad9/settings", "feeds/hagezi-adblock-pro/settings", `feeds/${COMMUNITY_IDS}/settings`, lookup]) {
     await show(route);
     if (route.startsWith("feeds/")) assert.deepEqual(await switchSpacing(), [12, 16, 16]);
     await panel.locator("details.settings-group").evaluateAll((els) => els.forEach((e) => { e.open = true; }));

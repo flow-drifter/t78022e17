@@ -38,7 +38,7 @@ try {
     await field(label).click();
     await page.getByRole("option", { name, exact: true }).click();
   };
-  await open("admin");
+  await open("administration");
   await field("Core hostnames").fill("core.dns.home.arpa");
   await click("Apply Changes");
   assert.match(await at(".access-fields [role=alert]").innerText(), /wildcard/);
@@ -47,7 +47,7 @@ try {
   await click("Apply Changes");
   await at(".access-fields .inline-footer").waitFor({ state: "hidden" });
   assert.equal(await field("Core hostnames").inputValue(), "console.home.arpa");
-  await open("browser");
+  await open("browser-integration");
   const downloadWarning = at(".browser-integration .note.amber");
   assert.equal(await downloadWarning.count(), 0);
   assert.deepEqual(await at(".extension-address code").allInnerTexts(), [
@@ -55,7 +55,7 @@ try {
     "https://resolver.home.arpa:9853/dns-query",
   ]);
   assert.match(await at(".subscription:not(.extension-address) code").innerText(), /^https:\/\/console.home.arpa:8444\//);
-  await open("new/unifi");
+  await open("unifi-devices/new");
   const connection = at(".inspector .subscription code");
   await connection.first().waitFor();
   const setup = await connection.allInnerTexts();
@@ -70,7 +70,7 @@ try {
   assert.match(await at(".inspector").innerText(), /Waiting for the first gateway report/);
   console.log("Core names, download links and first connection passed");
 
-  const gateway = "unifi/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d9";
+  const gateway = "unifi-devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d9";
   await open(gateway + "32");
   await page.getByText(/Picket edge .* last reported/).first().waitFor();
   assert.equal(await connection.count(), 0);
@@ -132,7 +132,7 @@ try {
   assert.match(await at(".inspector").innerText(), /Network default/);
   console.log("Rule hints, feed updates and recorded answers passed");
 
-  await open("groups/cloudflare-security");
+  await open("upstream-groups/cloudflare-security");
   const health = at(".inspector .section").filter({ hasText: "Endpoint health" });
   const statuses = health.locator(".linkrow small");
   await health.waitFor();
@@ -144,13 +144,13 @@ try {
   await health.locator(".linkrow").first().click();
   await choose("Health source", "Online Office");
   await health.getByText(/Skipped · No IPv4 route/).waitFor();
-  await open("groups/cloudflare-security");
+  await open("upstream-groups/cloudflare-security");
   await choose("Health source", "Picket Core");
   assert.deepEqual(await statuses.allInnerTexts(), new Array(5).fill("No data"));
   await choose("Health source", "Offline Cabin gateway");
   assert.deepEqual(await statuses.allInnerTexts(), new Array(5).fill("Offline"));
   await choose("Health source", "Online Home gateway");
-  await open("groups/cloudflare/settings");
+  await open("upstream-groups/cloudflare/settings");
   await at("summary").filter({ hasText: "Advanced" }).click();
   await choose("Proxy", "Outbound proxy");
   await click("Apply Changes");
@@ -164,14 +164,14 @@ try {
   await choose("Gateway access", "No gateways");
   await click("Apply Changes");
   await at(".inspector .inline-footer").waitFor({ state: "hidden" });
-  await open("groups/cloudflare");
+  await open("upstream-groups/cloudflare");
   await health.getByText("Proxy access is disabled.").waitFor();
   assert.deepEqual(await statuses.allInnerTexts(), new Array(5).fill("Skipped"));
   await choose("Health source", "Picket Core");
   assert.deepEqual(await statuses.allInnerTexts(), new Array(5).fill("No data"));
   console.log("Gateway, Core and proxied endpoint routes passed");
 
-  await open("groups/cloudflare-security/settings");
+  await open("upstream-groups/cloudflare-security/settings");
   assert.match(await field("Preset").innerText(), /Cloudflare Security/);
   assert.match(await at(".inspector").innerText(), /5 of 5 included/);
   await open("upstreams/quad9-dot/settings");
@@ -180,7 +180,7 @@ try {
   const inputs = await at(".inspector input").evaluateAll((nodes) => nodes.map((el) => el.value));
   assert.ok(inputs.includes("1.1.1.2") && inputs.includes("security.cloudflare-dns.com"), inputs.join(", "));
   await click("Cancel");
-  await open("lookups/3dd91e3a-52e5-4275-a015-4f73b0e7813d/settings");
+  await open("lookup-providers/3dd91e3a-52e5-4275-a015-4f73b0e7813d/settings");
   await choose("Preset", "Cloudflare Security");
   assert.match(await field("Preset").innerText(), /Cloudflare Security/);
   assert.deepEqual(errors, []);
@@ -214,7 +214,7 @@ try {
   });
   const expectedDownloads = packagedBuilds.map(({ file, href }) => ({ file, href }));
   for (const protocol of ["http", "https"]) {
-    await page.goto(protocol + "://console.example/packaged#browser");
+    await page.goto(protocol + "://console.example/packaged#browser-integration");
     await at(".extension-build").first().waitFor();
     const downloads = at(".extension-build a[download]");
     assert.equal(await downloads.count(), packagedBuilds.length);
@@ -234,7 +234,7 @@ try {
     }
   }
   for (const protocol of ["http", "https"]) {
-    await page.goto(protocol + "://console.example/unavailable#browser");
+    await page.goto(protocol + "://console.example/unavailable#browser-integration");
     await at(".extension-build").first().waitFor();
     assert.equal(await at(".extension-build").count(), unavailableBuilds.length);
     assert.equal(await at(".extension-build a[download]").count(), 0);

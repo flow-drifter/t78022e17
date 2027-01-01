@@ -15,7 +15,7 @@ try {
   const click = (name) => p.getByRole("button", { name, exact: true }).click();
   const choose = (name) => p.getByRole("option", { name, exact: true }).click();
   const panel = p.locator(".inspector");
-  await open(`diagnostics/${EDGE_OFFICE}`);
+  await open(`diagnostics?gateway=${EDGE_OFFICE}`);
   assert.match(await p.locator(".log-gap").innerText(), /Log retention.*Older entries have expired/s);
   assert.doesNotMatch(await p.locator(".log-gap").innerText(), /Helper/);
   await field("Search logs").fill("nonexistent-message");
@@ -27,10 +27,10 @@ try {
   await open("alerts");
   await p.getByRole("link", { name: /obsolete IPV4 DNS redirect/ }).first().click();
   assert.match(await panel.innerText(), /denied permission to remove the IPv4 redirect.*network Guest lab/s);
-  await panel.locator('a[href*="unifi/"]').first().waitFor();
+  await panel.locator('a[href*="unifi-devices/"]').first().waitFor();
   for (const [suffix, message] of [["15", /Assignment pending.*Kids.*Effective protection.*Default/s],
     ["16", /Temporary allow refused/], ["19", /Temporary allow pending/]]) {
-    await open("clients/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d9" + suffix);
+    await open("client-devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d9" + suffix);
     await panel.getByText(message.source.split(".")[0], { exact: true }).first().waitFor();
     assert.match(await panel.innerText(), message);
     assert.doesNotMatch(await panel.innerText(), /Revoke/);
@@ -38,15 +38,15 @@ try {
     if (suffix === "16") {
       await link.click();
       await panel.getByText("Temporary allow refused for 02:00:00:00:00:16 on Home gateway").waitFor();
-      await panel.locator('a[href*="clients/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d916"]').first().waitFor();
+      await panel.locator('a[href*="client-devices/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d916"]').first().waitFor();
     } else assert.equal(await link.count(), 0);
   }
-  await open("lookups/3dd91e3a-52e5-4275-a015-4f73b0e7813d");
+  await open("lookup-providers/3dd91e3a-52e5-4275-a015-4f73b0e7813d");
   await panel.getByText("Lookups paused").waitFor();
   assert.match(await panel.innerText(), /Cache hit rate\s+[\d.]+%.*Errors and timeouts\s+2/s);
   await panel.getByRole("link", { name: "Open alert" }).click();
   await panel.getByText("Lookup provider Quad9 is down").waitFor();
-  await panel.locator('a[href*="lookups/3dd91e3a-52e5-4275-a015-4f73b0e7813d"]').waitFor();
+  await panel.locator('a[href*="lookup-providers/3dd91e3a-52e5-4275-a015-4f73b0e7813d"]').waitFor();
   console.log("Log gaps, network cleanup, assignment states and provider health passed");
 
   await open("settings/crosscheck");
@@ -129,7 +129,7 @@ try {
   assert.equal(await p.getByRole("button", { name: "Allow permanently", exact: true }).isDisabled(), true);
   await p.reload();
   await p.setViewportSize({ width: 320, height: 740 });
-  await open("new/profiles");
+  await open("profiles/new");
   await field("Name").fill("Fourth profile");
   await p.locator('.multi-choice[data-label="Block bundles"] .multi-trigger').click();
   await choose("Common blocks");
@@ -138,7 +138,7 @@ try {
   await choose("Common allows");
   await p.keyboard.press("Escape");
   await click("Create profile");
-  await p.waitForURL(/#profiles\//);
+  await p.waitForURL(/#profiles\/(?!new)/);
   await open("profiles/guests/settings");
   await p.locator('.multi-choice[data-label="Allow bundles"] .multi-trigger').click();
   await choose("Common allows");

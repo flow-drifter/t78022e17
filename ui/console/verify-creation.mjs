@@ -29,7 +29,7 @@ try {
     await page.getByRole("option", { name: value, exact: true }).click();
   };
   const auth = () => panel.locator("summary").filter({ hasText: "Authentication and routing" }).click();
-  await open(`providers/${PARTNER_THREATS}/settings`);
+  await open(`feed-providers/${PARTNER_THREATS}/settings`);
   await field("Name").fill("Private feeds");
   await auth();
   const parentBody = page.locator(".inspector").first().locator(".tab-body");
@@ -83,7 +83,7 @@ try {
   assert.equal(await parentBody.evaluate((el) => el.scrollTop), scrollBefore);
   assert.equal(await field("Proxy").innerText(), "Office proxy");
   assert.equal(await field("Name").inputValue(), "Private feeds");
-  assert.equal(new URL(page.url()).hash, `#providers/${PARTNER_THREATS}/settings`);
+  assert.equal(new URL(page.url()).hash, `#feed-providers/${PARTNER_THREATS}/settings`);
   // Cancelling parent keeps the independently created proxy in the catalogue.
   await button("Cancel").click();
   assert.equal(await field("Proxy").innerText(), "Direct");
@@ -93,13 +93,13 @@ try {
   await button("Apply Changes").click();
   await page.locator(".toast").getByText("Changes saved").waitFor();
   // Verify trust store Updated timestamp is exposed as a keyboard/touch time trigger in the inspector.
-  await page.locator('.manage-nav a[href="#stores"]').click();
+  await page.locator('.manage-nav a[href="#trust-stores"]').click();
   await page.locator(".grid tbody a").filter({ hasText: "Office roots" }).click();
   const updatedTrigger = panel.locator(".facts div").filter({ hasText: "Updated" }).locator(".time-trigger");
   await updatedTrigger.click();
   await page.locator(".time-hint").filter({ hasText: /UTC/ }).waitFor();
   await page.keyboard.press("Escape");
-  await open("new/zones");
+  await open("forward-zones/new");
   await field("Name").fill("Office");
   await field("Domain").fill("office.example");
   await choose("Upstream group", "+ Create upstream group");
@@ -109,10 +109,10 @@ try {
   assert.equal(await field("Upstream group").innerText(), "Local group");
   assert.equal(await field("Domain").inputValue(), "office.example");
   await button("Create forward zone").click();
-  await page.waitForURL(/#zones\//);
+  await page.waitForURL(/#forward-zones\/(?!new)/);
   console.log("Nested creation, inline errors, cancellation and draft restoration passed");
 
-  await open("new/providers");
+  await open("feed-providers/new");
   await field("Name").fill("Group lists");
   await choose("Source", "GitLab");
   assert.equal(await field("GitLab server").inputValue(), "https://gitlab.com");
@@ -124,13 +124,13 @@ try {
   await field("Project path").fill("group/sub/lists");
   await field("Folder").fill("dns");
   await button("Create feed provider").click();
-  await page.waitForURL(/#providers\//);
+  await page.waitForURL(/#feed-providers\/(?!new)/);
   await panel.getByRole("tab", { name: "Settings", exact: true }).click();
   assert.equal(await field("Project path").inputValue(), "group/sub/lists");
   assert.equal(await field("Folder").inputValue(), "dns");
   console.log("GitLab source passed");
 
-  await open("providers/hagezi/files");
+  await open("feed-providers/hagezi/files");
   await field("Select examples/community.rules").check();
   await field("Select examples/domains.txt").check();
   await button("File actions (2 selected)").click();
@@ -140,9 +140,9 @@ try {
   await choose("Target bundle", "Common blocks");
   await button("Add to bundle").click();
   await panel.getByText("examples/domains.txt", { exact: true }).click();
-  await page.waitForURL(/#feeds\//);
+  await page.waitForURL(/#feeds\/(?!new)/);
   assert.match(await panel.innerText(), /plain/i);
-  await open("new/feeds");
+  await open("feeds/new");
   await field("Name").fill("Sample");
   await choose("Source", "HaGeZi");
   await field("Repository file").fill("hosts/light.txt");
@@ -153,7 +153,7 @@ try {
   assert.match(await panel.getByRole("alert").innerText(), /Choose the file format/);
   await choose("Format", "Plain");
   await button("Create feed").click();
-  await page.waitForURL(/#feeds\//);
+  await page.waitForURL(/#feeds\/(?!new)/);
   console.log("Mixed file detection and manual selection passed");
 
   await open("alerts/102");
@@ -331,7 +331,7 @@ try {
   await page.getByRole("menuitemradio", { name: "Auto" }).click();
 
   // Disabled provider Check now exposes its explanation to keyboard without starting a check.
-  await open("providers/hagezi/settings");
+  await open("feed-providers/hagezi/settings");
   await panel.getByRole("switch", { name: "Enabled" }).click();
   await button("Apply Changes").click();
   await panel.getByRole("tab", { name: "Overview", exact: true }).click();
@@ -417,7 +417,7 @@ try {
     await touchTip.waitFor({ state: "hidden" });
 
     // Touch access to disabled Check now without starting a check.
-    await touchPage.goto(new URL("../../target/console/Picket.html#providers/hagezi/settings", import.meta.url).href);
+    await touchPage.goto(new URL("../../target/console/Picket.html#feed-providers/hagezi/settings", import.meta.url).href);
     await touchPage.reload();
     await touchPage.getByRole("switch", { name: "Enabled" }).tap();
     await touchPage.getByRole("button", { name: "Apply Changes" }).tap();
@@ -478,7 +478,7 @@ try {
       .replaceAll("examples/community.rules", "examples/community\u202e\u200b.rules")
       .replaceAll("timed out waiting for the response", "Timeout\u202e\u0085")
       .replaceAll(packet.toString("base64"), "invalid-base64!"));
-    await open("stores/home-ca", file);
+    await open("trust-stores/home-ca", file);
     assert.equal(await panel.locator(".certificate-row bdi").first().innerText(), String.raw`Home\u{202e}\u{200b} CA`);
     await open("alerts/102/evidence", file);
     await panel.getByText("c2[.]malware-hub[.]example", { exact: true }).first().waitFor();
@@ -486,10 +486,10 @@ try {
     await button("Export evidence").click();
     const raw = JSON.parse(await readFile(await (await download).path(), "utf8"));
     assert.equal(raw.evidence.items[0].response, "invalid-base64!");
-    await open(`providers/${PARTNER_THREATS}`, file);
+    await open(`feed-providers/${PARTNER_THREATS}`, file);
     await panel.locator("summary").filter({ hasText: "Previous checks" }).click();
     assert.equal(await panel.getByText(String.raw`every file failed: Timeout\u{202e}\x85`, { exact: true }).count(), 6);
-    await open("providers/hagezi/files", file);
+    await open("feed-providers/hagezi/files", file);
     const path = String.raw`examples/community\u{202e}\u{200b}.rules`;
     await field("Select " + path).check();
     await button("File actions (1 selected)").click();
@@ -497,7 +497,7 @@ try {
     const feed = panel.getByRole("link", { name: path, exact: true });
     assert.equal(await feed.getAttribute("title"), "Open " + path);
     await feed.click();
-    await page.waitForURL(/#feeds\//);
+    await page.waitForURL(/#feeds\/(?!new)/);
     assert.equal(await panel.locator(".panel-head").innerText(), path);
     assert.doesNotMatch(await page.locator(".workspace").innerText(), /[\u202e\u200b]/);
   } finally {
@@ -506,7 +506,7 @@ try {
 
   await page.addInitScript(() => Object.defineProperty(navigator, "clipboard", { value: { writeText: async () => {} } }));
   await page.clock.install();
-  await page.goto(new URL("../../target/console/Picket.html#browser", import.meta.url).href);
+  await page.goto(new URL("../../target/console/Picket.html#browser-integration", import.meta.url).href);
   const copy = page.getByRole("button", { name: "Copy subscription URL" });
   const feedback = page.locator(".subscription:not(.extension-address)").getByRole("status");
   await copy.waitFor();

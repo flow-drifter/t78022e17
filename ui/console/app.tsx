@@ -41,17 +41,17 @@ import { filterKinds, limit } from "./table";
 import { Overview } from "./overview";
 import { pages, lowerLabel, session, recent, preset, type TimeSpan, type Data, type Page, type List, type Go, type SelectTab } from "./model";
 import {
-  DIAG_EDGE_PREFIX,
-  decodeSegment,
-  diagEdgeRouteId,
+  CREATE_ID,
   hasTable,
   link,
   navigationIndex,
+  ownKeys,
+  readPath,
   readView,
-  routeModes,
   shouldResetManageMode,
-  tabPaths,
   viewKeys,
+  writeChoice,
+  writePath,
   writeView,
   type ViewState,
   titles,
@@ -64,7 +64,6 @@ import { Administration, Diagnostics } from "./administration";
 import "./styles.css";
 
 const activityPages = new Set<Page>(["overview", "clients", "unifi", "profiles", "queries", "lookups", "health", "plugins"]);
-const modes = routeModes;
 type Route = {
   page: Page;
   id?: string;
@@ -95,28 +94,22 @@ function queryScope(search: string, filters: ListFilters = {}) {
   if (search.startsWith("served:")) return { search: "", filters: { ...filters, served: [search.slice(7)] } };
   return { search, filters };
 }
-function routeField(page: string, standalone: boolean, second?: string, third?: string, fourth?: string) {
-  if (standalone) return second;
-  if (page === "settings") return third;
-  return third === "settings" ? fourth : undefined;
-}
-
 /** Diagnostics separates the values of a filter by commas, as the live console does. */
 const joinsFilters = (page: string) => page === "diagnostics";
 
-function readRouteFilters(page: string, params: URLSearchParams, view: readonly string[]) {
+function readRouteFilters(page: string, params: URLSearchParams, own: ReadonlySet<string>) {
   const filters: ListFilters = {};
   for (const key of demoFilters) {
-    if (!params.has(key) || view.includes(key)) continue;
+    if (!params.has(key) || own.has(key)) continue;
     const values = params.getAll(key);
     filters[key] = joinsFilters(page) ? values.flatMap((value) => value.split(",")).filter(Boolean) : values;
   }
   return filters;
 }
 
-function writeRouteFilters(page: Page, params: URLSearchParams, filters: ListFilters | undefined, view: readonly string[]) {
+function writeRouteFilters(page: Page, params: URLSearchParams, filters: ListFilters | undefined, own: ReadonlySet<string>) {
   for (const [kind, selected] of Object.entries(filters ?? {})) {
-    if (view.includes(kind) || !selected.length) continue;
+    if (own.has(kind) || !selected.length) continue;
     for (const value of joinsFilters(page) ? [selected.join(",")] : selected) params.append(kind, value);
   }
 }
@@ -128,63 +121,52 @@ function readListPage(params: URLSearchParams) {
 
 function readRoute(): Route {
   const [path = "", query] = window.location.hash.slice(1).split("?");
-  const [first = "", second, third, fourth] = path.split("/");
-  const page = first === "new" ? second ?? "" : first;
-  const create = !!newKind(page) && (first === "new" || third === "duplicate");
-  const standalone = page === "admin" || page === "ca";
-  const field = routeField(page, standalone, second, third, fourth);
-  const diagEdgeId = page === "diagnostics" && second === "edges" && third ? decodeSegment(third) : undefined;
-  let routeId: string | undefined;
-  if (!create && !standalone) {
-    routeId = diagEdgeId ? diagEdgeRouteId(diagEdgeId) : second;
-  }
   const params = new URLSearchParams(query);
   const search = params.get("q") || "";
-  const tab = diagEdgeId || create ? undefined : modes.get(third ?? "");
-  if (!Object.hasOwn(pages, page)) return { page: "overview", search, notFound: path };
-  const view = viewKeys(page as Page, routeId, tab);
-  const filters = readRouteFilters(page, params, view);
+  const at = readPath(path, params);
+  const duplicate = at?.tab === "Duplicate";
+  if (!at || (duplicate && !canDuplicate(at.page))) return { page: "overview", search, notFound: path };
+  const { page, field, copy } = at;
+  const create = duplicate || at.id === CREATE_ID;
+  const id = create ? undefined : at.id;
+  const tab = create ? undefined : at.tab;
+  const view = viewKeys(page, id, tab);
   return {
-    page: page as Page,
-    id: routeId,
+    page,
+    id,
     tab,
     view: readView(params, view),
     field,
-    copy: page === "alerts" && third === "evidence" && fourth ? decodeSegment(fourth) : undefined,
+    copy,
     logs: page === "diagnostics" ? params.get("window") ?? undefined : undefined,
     overrides: params.has("overrides"),
     listPage: readListPage(params),
     search,
-    filters,
-    from: create && third === "duplicate" ? second : undefined,
+    filters: readRouteFilters(page, params, ownKeys(page, view)),
+    from: duplicate ? at.id : undefined,
     create,
   };
 }
-function routePathSegments(route: Route, mode?: string) {
-  if (route.create) return route.from ? [route.page, route.from, "duplicate"] : ["new", route.page];
-  if (route.page === "diagnostics" && route.id?.startsWith(DIAG_EDGE_PREFIX)) {
-    return [route.page, "edges", encodeURIComponent(route.id.slice(DIAG_EDGE_PREFIX.length))];
-  }
-  const copy = route.tab === "Recorded evidence" && route.copy ? encodeURIComponent(route.copy) : undefined;
-  return [route.page, route.id, mode, route.field ?? copy];
+function routePath({ page, id, tab, field, copy, from, create }: Route) {
+  if (!create) return writePath({ page, id, tab, field, copy });
+  return writePath(from ? { page, id: from, tab: "Duplicate" } : { page, id: CREATE_ID });
 }
 function pathOf(route: Route, period: TimeSpan, zoom?: TimeSpan) {
   if (route.notFound !== undefined) return "#" + route.notFound;
   const { filters, page, search, listPage, tab, overrides, create } = route;
   const params = new URLSearchParams();
+  writeChoice(params, page, route.id);
   if (overrides) params.set("overrides", "1");
   if (search) params.set("q", search);
   if (route.logs) params.set("window", route.logs);
   const view = viewKeys(page, route.id, tab);
-  writeRouteFilters(page, params, filters, view);
+  writeRouteFilters(page, params, filters, ownKeys(page, view));
   writeView(params, view, route.view);
   if (listPage && listPage > 1) params.set("page", String(listPage));
   if (page === "queries" || (!create && (zoom || period.hours !== 24) && activityPages.has(page))) {
     writeQueryWindow(params, period, zoom);
   }
-  const mode = tab && tabPaths.get(tab);
-  const path = routePathSegments(route, mode);
-  return "#" + path.filter(Boolean).join("/") + (params.size ? "?" + params.toString() : "");
+  return "#" + routePath(route).slice(1) + (params.size ? "?" + params.toString() : "");
 }
 type FinderResult = {
   page: Page;

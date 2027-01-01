@@ -36,7 +36,7 @@ const inside = (inner, outer) => inner.y >= outer.y && inner.y + inner.height <=
 
 try {
   // A nested create panel goes with its editor, and the page keeps its place in the shell.
-  let t = await open("providers?q=Partner+threat");
+  let t = await open("feed-providers?q=Partner+threat");
   await t.row();
   await t.tab("Settings");
   await t.at('summary:has-text("Authentication and routing")').click();
@@ -44,7 +44,7 @@ try {
   await t.page.getByRole("option", { name: "+ Create proxy" }).click();
   await t.at(".dependency input").first().fill("Unsaved proxy");
   await t.page.getByLabel("Account menu").click();
-  await t.at('.account-menu a[href="#admin"]').click();
+  await t.at('.account-menu a[href="#administration"]').click();
   await t.page.getByRole("button", { name: "Discard changes" }).click();
   await t.page.getByRole("heading", { name: "Administration" }).waitFor();
   assert.equal(await t.at(".dependency").count(), 0);
@@ -53,7 +53,7 @@ try {
   await t.close();
 
   // With no room for the names beside it, the panel takes the page.
-  t = await open("unifi", { width: 820, height: 820 });
+  t = await open("unifi-devices", { width: 820, height: 820 });
   await t.row();
   assert.equal((await t.box(".inspector")).width, 400);
   await t.page.getByLabel("Toggle navigation").click();
@@ -101,7 +101,7 @@ try {
   await t.close();
 
   // A choice made again changes nothing. A reset protocol takes its own port along, unless one was typed.
-  t = await open("groups/cloudflare/settings");
+  t = await open("upstream-groups/cloudflare/settings");
   const servers = t.at('.multi-choice[data-label="Preset servers"]');
   await servers.locator(".multi-trigger").click();
   await t.at("[role=option]:visible").nth(0).click();
@@ -109,7 +109,7 @@ try {
   await t.pick("Preset", /^Cloudflare$/);
   assert.match(await servers.innerText(), /4 of 5 included/);
   await t.close();
-  t = await open("new/upstreams");
+  t = await open("upstreams/new");
   const port = t.page.getByLabel("Port", { exact: true });
   await t.pick("Protocol", "DoH");
   assert.equal(await port.inputValue(), "443");
@@ -136,7 +136,7 @@ try {
   await t.close();
 
   // A schedule that no date matches is refused, as its preview says.
-  t = await open("providers?q=Partner+threat");
+  t = await open("feed-providers?q=Partner+threat");
   await t.row();
   await t.tab("Settings");
   await t.pick("Schedule", "Custom cron");
@@ -178,7 +178,7 @@ try {
   await t.close();
 
   // Behind the panel no heading takes the focus.
-  t = await open("clients");
+  t = await open("client-devices");
   await t.row();
   for (let i = 0; i < 3; i++) await t.page.keyboard.press("Shift+Tab");
   const panelEdge = (await t.box(".inspector")).x;
@@ -188,7 +188,7 @@ try {
 
   // A field clicked while the account menu is open keeps the focus. Escape returns it to the menu's button, a link moves it to the page.
   for (const full of [false, true]) {
-    t = await open("admin", { full });
+    t = await open("administration", { full });
     const menu = t.at(".account-menu");
     const openMenu = async () => {
       await t.page.getByLabel("Account menu").click();
@@ -212,7 +212,7 @@ try {
   }
 
   // Another data set drops a selection it doesn't have. Back closes the menu that covers the page.
-  t = await open("clients?q=Workstation+299", { full: true });
+  t = await open("client-devices?q=Workstation+299", { full: true });
   await t.row();
   await t.page.getByLabel("Account menu").click();
   await t.page.getByRole("menuitemradio", { name: "Basic demo data" }).click();
@@ -243,7 +243,7 @@ try {
   console.log("Search, focus and history passed");
 
   // Lone small readings fill their bars, and the middle label sits in the middle of the plot.
-  t = await open("health");
+  t = await open("status");
   await t.at('summary:has-text("Picket Core")').click();
   await t.at(".resource-key button").first().click();
   const fills = await t.at(".resource-bars").first().locator(".bar-stack").evaluateAll((stacks) =>
@@ -299,7 +299,7 @@ try {
   assert.match(await access.innerText(), /can also request this profile by name over DoH or DoT/);
   const permitted = /^\d+ clients?/m.exec(await access.innerText())[0];
   await t.page.getByLabel("Account menu").click();
-  await t.at('.account-menu a[href="#admin"]').click();
+  await t.at('.account-menu a[href="#administration"]').click();
   await t.page.getByLabel("Encrypted DNS hostname", { exact: true }).fill("");
   await t.page.getByRole("button", { name: "Apply Changes" }).click();
   await t.page.getByText("Changes saved").waitFor();
