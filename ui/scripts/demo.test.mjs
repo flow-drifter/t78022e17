@@ -252,7 +252,23 @@ test("short lists can be filtered, the search opens the exact name, and the disk
   await page.keyboard.press("Enter");
   await page.getByRole("button", { name: "Keep editing" }).click();
   await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Profile name");
-  await page.locator("aside.inspector").getByRole("button", { name: "Cancel" }).click();
+  // When it is discarded, the focus goes to the record that was searched for, or to its page.
+  const search = async (text, address) => {
+    await page.keyboard.press("Control+k");
+    await page.getByLabel("Search everywhere").fill(text);
+    // Enter opens the first result.
+    await page.waitForFunction((to) => document.querySelector(".finder .matches a")?.getAttribute("href") === to, address);
+    await page.keyboard.press("Enter");
+    await page.getByRole("button", { name: "Discard changes" }).click();
+  };
+  await search("kids", "/profiles/kids");
+  await page.waitForURL("**/profiles/kids");
+  await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Close details");
+  await page.locator("aside.inspector").getByRole("tab", { name: "Settings" }).click();
+  await name.fill("Unfinished");
+  await search("feeds", "/feeds");
+  await page.waitForURL("**/feeds");
+  await page.waitForFunction(() => document.activeElement?.matches(".workspace"));
 
   await go(page, "/status");
   await page.locator("summary", { hasText: "Storage" }).click();

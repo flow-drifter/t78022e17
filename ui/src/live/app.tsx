@@ -1967,7 +1967,17 @@ function LiveAuthenticatedShell({
   };
   const pendingRootRef = useRef(false);
   const [pendingRootAction, setPendingRootAction] = usePendingRootAction(active);
-  const { guard, clear: clearDiscard, dialog } = useDiscardPrompt();
+  /** What had the focus when the question about a draft came. */
+  const askedFrom = useRef<Element | null>(null);
+  const { guard, clear: clearDiscard, dialog } = useDiscardPrompt(undefined, {
+    finalFocus: () => {
+      const now = document.activeElement;
+      // The row or the panel that the focus went to already.
+      if (now && now !== document.body && !now.closest(".discard-dialog")) return false;
+      // The search is gone by now.
+      return hasDraft() || askedFrom.current?.isConnected || openedResult();
+    },
+  });
   const clearManageMode = useCallback(() => setManageMode(undefined), []);
   const onPendingRootChange = useCallback((pending: boolean) => {
     pendingRootRef.current = pending;
@@ -1980,6 +1990,7 @@ function LiveAuthenticatedShell({
   }, [clearDiscard, setPendingRootAction]);
   const guardNavigation = useCallback(
     (proceed: () => void, nextPage?: Page) => {
+      askedFrom.current = document.activeElement;
       if (pendingRootRef.current && nextPage !== "ca") {
         setPendingRootAction(() => () => guard(proceed));
         return;
