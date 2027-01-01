@@ -674,8 +674,10 @@ function buildResourceSettingHits(data: FinderData): LiveSettingHit[] {
 
 function capFinderGroup(page: Page, matches: FinderResult[], term: string): FinderResult[] {
   if (matches.length <= 5) return matches;
+  // The search covers resolved alerts too, and so must the list it leads to.
+  const filters = page === "alerts" ? { state: "all" } : undefined;
   const more: FinderResult = SEARCH_PAGES.has(page)
-    ? { page, name: "Show matches in " + pages[page], search: term, detail: "Filter" }
+    ? { page, name: "Show matches in " + pages[page], search: term, filters, detail: "Filter" }
     : { page, name: `Show all ${fmt(matches.length)} matches in ${pages[page]}`, all: true, detail: "More" };
   return [...matches.slice(0, 5), more];
 }
