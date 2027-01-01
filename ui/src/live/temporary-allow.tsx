@@ -839,7 +839,7 @@ export function LiveTemporaryAllow({
       icon={<Timer />}
       title="Temporary allow"
       hint="Request a bounded temporary exception for this device and blocked query on its gateway."
-      submit="Allow temporarily"
+      submit={`Allow for ${formatAllowDurationLabel(Number(effectiveDuration))}`}
       submitDisabled={grantMutation.isPending || Boolean(grantsQuery.error)}
       onOpen={() => {
         setDurationS(defaultDurationForMax(maxDurationS));

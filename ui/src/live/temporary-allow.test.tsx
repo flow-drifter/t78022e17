@@ -197,7 +197,7 @@ describe("live temporary allows from blocked queries (#1059)", () => {
     fireEvent.click(thirtyMin);
 
     fireEvent.click(within(dialog).getByRole("checkbox", { name: /Also allow subdomains/i }));
-    fireEvent.click(within(dialog).getByRole("button", { name: "Allow temporarily" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Allow for 30 minutes" }));
 
     expect(await screen.findByText(/Temporary allow requested; awaiting gateway confirmation/i)).toBeInTheDocument();
     expect(postCalls).toEqual([{ record: detail.id, duration_s: 1800, subdomains: true }]);
@@ -332,7 +332,7 @@ describe("live temporary allows from blocked queries (#1059)", () => {
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("Gateway offline")).toBeInTheDocument();
     await selectChoiceOption("Duration", "72 hours");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Allow temporarily" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /^Allow for / }));
 
     expect(await screen.findByText(/Temporary allow queued \(gateway offline\)/i)).toBeInTheDocument();
     expect(await screen.findByText(/Queued on Core while this gateway is offline/i)).toBeInTheDocument();
@@ -352,7 +352,7 @@ describe("live temporary allows from blocked queries (#1059)", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Allow temporarily" }));
     const retryDialog = await screen.findByRole("dialog");
-    fireEvent.click(within(retryDialog).getByRole("button", { name: "Allow temporarily" }));
+    fireEvent.click(within(retryDialog).getByRole("button", { name: /^Allow for / }));
     expect(await within(retryDialog).findByText(/past the query log's retention/i)).toBeInTheDocument();
   });
 
@@ -531,7 +531,7 @@ describe("live temporary allows from blocked queries (#1059)", () => {
     failGrants = true;
     await qc.invalidateQueries({ queryKey: ["allow-grants"] });
     expect(await within(dialog).findByText("Could not verify existing temporary allows")).toBeInTheDocument();
-    expect(within(dialog).getByRole("button", { name: "Allow temporarily" })).toBeDisabled();
+    expect(within(dialog).getByRole("button", { name: /^Allow for / })).toBeDisabled();
 
     // Retry inside the dialog discovers a newly active grant and transitions the action cleanly.
     failGrants = false;
@@ -577,7 +577,7 @@ describe("live temporary allows from blocked queries (#1059)", () => {
     const dialog = await screen.findByRole("dialog");
     await selectChoiceOption("Duration", "1 hour");
     fireEvent.click(within(dialog).getByRole("checkbox", { name: /Also allow subdomains/i }));
-    fireEvent.click(within(dialog).getByRole("button", { name: "Allow temporarily" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /^Allow for / }));
 
     expect(
       await screen.findByText(/Existing temporary allow kept; selected duration and subdomain choice were not applied/i),

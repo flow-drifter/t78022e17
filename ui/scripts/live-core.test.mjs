@@ -3894,7 +3894,7 @@ async function verifyQueriesOutOfOrderGrants(
   //    record: Query Inspector and `/temp-allows` agree on `revoke_pending`, then settle on end.
   await inspector.getByRole("button", { name: "Allow temporarily" }).click();
   const allowDialog = page.getByRole("dialog");
-  await allowDialog.getByRole("button", { name: "Allow temporarily" }).click();
+  await allowDialog.getByRole("button", { name: /^Allow for / }).click();
   await allowDialog.waitFor({ state: "hidden" });
   await inspector.getByText("Pending", { exact: true }).waitFor();
 
@@ -3977,7 +3977,7 @@ async function verifyQueriesOutOfOrderGrants(
   //    gateway's own config re-check then ends it.
   await inspector.getByRole("button", { name: "Allow temporarily" }).click();
   const flightDialog = page.getByRole("dialog");
-  await flightDialog.getByRole("button", { name: "Allow temporarily" }).click();
+  await flightDialog.getByRole("button", { name: /^Allow for / }).click();
   await flightDialog.waitFor({ state: "hidden" });
   await inspector.getByText("Pending", { exact: true }).waitFor();
   const flightGrant = (await apiJson(page, "GET", grantsUrl)).items.find((g) => g.state === "requested");
@@ -4060,7 +4060,7 @@ async function verifyQueriesRuleActions(page, { adminUrl, edgeUrl, cert, key, bo
   await page.locator(".inspector").getByRole("heading", { name: "page-001.blocked.example", exact: true }).waitFor();
 
   await page.locator(".inspector").getByRole("button", { name: "Allow temporarily" }).click();
-  await page.getByRole("dialog").getByRole("button", { name: "Allow temporarily" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: /^Allow for / }).click();
   await page.getByText(/Temporary allow queued|Temporary allow requested/i).waitFor();
   const grants = await apiJson(
     page,
