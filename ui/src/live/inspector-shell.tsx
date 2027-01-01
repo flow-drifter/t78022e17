@@ -12,18 +12,29 @@ import { mapWriteError } from "./write-feedback";
 export type Rename = Readonly<{
   id: string;
   name: string;
-  save: (name: string) => Promise<unknown>;
+  /** `from` is the name that the editor started from. */
+  save: (name: string, from: string) => Promise<unknown>;
   /** `save` only queues the new name and has said so. */
   queued?: boolean;
   /** Why it can't be renamed at the moment. */
   refusal?: string;
 }>;
 
+/** Refuses a rename if the object got another name since the editor started from `from`. */
+export function checkRename(current: Readonly<{ id?: string; name?: string }>, name: string, from: string) {
+  const now = current.name || current.id || "";
+  if (now !== from && now !== name) throw new Error(`It was renamed to “${escapeControl(now)}” in the meantime.`);
+}
+
 /** Renames one object. Only the name changes, on whatever Core has saved by then. */
 export function useRenameEntity(kind: EntityKind, id: string): Rename["save"] {
   const save = useSaveEntity(kind);
-  return (name) => {
-    const named = (current: EntityTypes[EntityKind]) => ({ ...current, name });
+  return (name, from) => {
+    // Runs on each read, so also on the one after a conflict.
+    const named = (current: EntityTypes[EntityKind]) => {
+      checkRename(current, name, from);
+      return { ...current, name };
+    };
     // `over` works out what is sent; the body only names the entity.
     return save.mutateAsync({ id, body: { id, name }, over: named });
   };
@@ -46,7 +57,7 @@ function RenameTitle({ title, rename }: Readonly<{ title: string; rename: Rename
       rename={async (name) => {
         if (name === rename.name) return;
         try {
-          await rename.save(name);
+          await rename.save(name, rename.name);
         } catch (e) {
           const { message } = mapWriteError(e);
           if (!open.current) notify(`Could not rename ${escapeControl(rename.name)}. ${message}`, true);

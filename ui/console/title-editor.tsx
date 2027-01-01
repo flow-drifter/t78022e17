@@ -79,7 +79,7 @@ export function TitleEditor({
       finish(false);
       return;
     }
-    if (saved !== opened) {
+    if (saved !== opened && saved !== next) {
       setError(`It was renamed to “${escapeControl(saved)}” in the meantime. Press Escape to see that name.`);
       return;
     }

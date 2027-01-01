@@ -329,6 +329,38 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     expect(screen.queryByText("Connect to Core")).not.toBeInTheDocument();
   });
 
+  it("doesn't rename a gateway that got another name elsewhere", async () => {
+    let stored: Record<string, unknown> = { id: "e1", name: "Home gateway", key: FP_A };
+    const puts: unknown[] = [];
+    mockApi([
+      ...gatewayReadRoutes(() => stored),
+      ...UNIFI_PAGE_ROUTES,
+      { method: "GET", path: "/unifi/controllers", pure: true, body: [] },
+      {
+        method: "GET",
+        path: "/edges/e1/resolved",
+        pure: true,
+        body: () => ({ stored, effective: stored, inherited: {}, revision: JSON.stringify(stored) }),
+      },
+      { method: "PUT", path: "/edges/e1", body: (c: Call) => puts.push((stored = c.body as Record<string, unknown>)) && { ok: true } },
+    ]);
+    renderLive("/unifi-devices/e1");
+    fireEvent.click(await screen.findByRole("button", { name: "Rename Home gateway" }));
+    const input = screen.getByRole("textbox", { name: "Rename" });
+    stored = { ...stored, name: "Elsewhere" };
+    fireEvent.change(input, { target: { value: "Mine" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(await screen.findByText("It was renamed to “Elsewhere” in the meantime.")).toBeInTheDocument();
+    expect(puts).toEqual([]);
+
+    fireEvent.keyDown(input, { key: "Escape" });
+    fireEvent.click(await screen.findByRole("button", { name: "Rename Elsewhere" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Rename" }), { target: { value: "Mine" } });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Rename" }), { key: "Enter" });
+    expect(await screen.findByText("Renamed to Mine")).toBeInTheDocument();
+    expect(puts).toHaveLength(1);
+  });
+
   it("confirms gateway key replacement on normal save and conflict overwrite while keeping ordinary edits inline (#1219)", async () => {
     let stored: Record<string, unknown> = { id: "e1", name: "Home gateway", key: FP_A, cache: { size_mib: 16 } };
     let revision = "rev-1";

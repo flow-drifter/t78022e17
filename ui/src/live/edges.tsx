@@ -132,7 +132,7 @@ import { relativeTime, timestamp } from "../../console/time";
 import type { TimeSpan } from "../../console/time-span";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
-import { InspectorShell } from "./inspector-shell";
+import { checkRename, InspectorShell } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
 import { sortedList, stateValue, timeValue, type ListRoute, type SortableColumn } from "./sorting";
 import { Loading, LoadingCards, loadingFacts, loadingPanels } from "./loading";
@@ -4271,18 +4271,22 @@ function LiveEdgeInspector({
     if (resolvedResult.error) throw resolvedResult.error;
   }
 
-  async function renameGateway(name: string) {
-    await saveEdgeComposed(edgeId, async () => {
-      const current = await unwrap(client.GET("/api/ui/v1/edges/{id}/resolved", { params: { path: { id: edgeId } } }));
-      if (!isPlainObject(current.stored)) {
-        throw new Error("Core could not read what this gateway sets here, so it was not changed.");
-      }
-      return {
-        body: buildEdgeStoredBody(current.stored, edgeId, name, null, {}, {}, {}),
-        revision: current.revision ?? undefined,
-      };
-    });
-    await Promise.all([edgesQuery.refetch(), resolvedQuery.refetch()]);
+  async function renameGateway(name: string, from: string) {
+    try {
+      await saveEdgeComposed(edgeId, async () => {
+        const current = await unwrap(client.GET("/api/ui/v1/edges/{id}/resolved", { params: { path: { id: edgeId } } }));
+        if (!isPlainObject(current.stored)) {
+          throw new Error("Core could not read what this gateway sets here, so it was not changed.");
+        }
+        checkRename(current.stored, name, from);
+        return {
+          body: buildEdgeStoredBody(current.stored, edgeId, name, null, {}, {}, {}),
+          revision: current.revision ?? undefined,
+        };
+      });
+    } finally {
+      await Promise.all([edgesQuery.refetch(), resolvedQuery.refetch()]);
+    }
   }
 
   async function reloadControllers() {
