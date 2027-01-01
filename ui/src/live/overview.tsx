@@ -18,6 +18,7 @@ import {
 } from "@/features/status/metrics";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { humanize } from "@/lib/format";
+import { label, SEVERITY } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
 import { ChangeChart, ChartBars, type ChangeSeriesPoint, type ChartPart, type ChartPoint } from "../../console/charts";
@@ -91,24 +92,45 @@ function visibleDnsTotal(summary: OverviewDnsSummary, selected: readonly string[
   );
 }
 
-function DnsActivityPlot({ points, range, filtered = false }: Readonly<{ points: ChartPoint[]; range: TimeSpan; filtered?: boolean }>) {
+function ActivityPlot({
+  unit,
+  summary,
+  points,
+  range,
+  empty,
+}: Readonly<{ unit: string; summary: string; points: ChartPoint[]; range: TimeSpan; empty?: string }>) {
   const firstReading = useFirstReading();
   const start = points[0]?.time ?? range.from;
   const end = points.at(-1)?.end ?? range.to;
   return (
     <div className="large">
       <ChartBars
-        unit="Queries"
-        summary={`DNS activity (${rangeLabel(range)})`}
+        unit={unit}
+        summary={summary}
         points={points}
         firstReading={firstReading}
-        empty={filtered ? "No matching queries" : undefined}
+        empty={empty}
       />
       <div className={range.hours ? "ticks" : "ticks zoomed"}>
         <span>{timestamp(start, formatChartTick(start, range), { inline: true })}</span>
         <span>{timestamp(end, formatChartTick(end, range), { inline: true })}</span>
       </div>
     </div>
+  );
+}
+
+/** A range that is no longer kept at all. */
+function ExpiredPlot({
+  onRangeChange,
+  ...plot
+}: Readonly<{ unit: string; summary: string; points: ChartPoint[]; range: TimeSpan; onRangeChange: (next: TimeSpan) => void }>) {
+  return (
+    <>
+      <ActivityPlot {...plot} />
+      <button type="button" className="text-link" onClick={() => onRangeChange(presetRange(DEFAULT_PRESET_HOURS))}>
+        Reset to last 24 hours
+      </button>
+    </>
   );
 }
 
@@ -140,14 +162,7 @@ function DnsActivityCard({
 
   let body: ReactNode;
   if (error && expired.at(-1)?.end === range.to) {
-    body = (
-      <>
-        <DnsActivityPlot points={expired} range={range} />
-        <button type="button" className="text-link" onClick={() => onRangeChange(presetRange(DEFAULT_PRESET_HOURS))}>
-          Reset to last 24 hours
-        </button>
-      </>
-    );
+    body = <ExpiredPlot unit="Queries" summary={`DNS activity (${rangeLabel(range)})`} points={expired} range={range} onRangeChange={onRangeChange} />;
   } else if (error) {
     body = (
       <RangeErrorNote
@@ -193,7 +208,15 @@ function DnsActivityCard({
         ) : (
           <p>No DNS telemetry in this time range.</p>
         )}
-        {(summary.hasSamples || expired.length > 0) && <DnsActivityPlot points={points} range={range} filtered={selected.length > 0} />}
+        {(summary.hasSamples || expired.length > 0) && (
+          <ActivityPlot
+            unit="Queries"
+            summary={`DNS activity (${rangeLabel(range)})`}
+            points={points}
+            range={range}
+            empty={selected.length > 0 ? "No matching queries" : undefined}
+          />
+        )}
       </>
     );
   }
@@ -392,7 +415,7 @@ function NeedsAttentionCard({ go }: Readonly<{ go: Go }>) {
             <span>
               {attentionGroupTitle(g, flagged)}
               <small>
-                {g.count > 1 && "First: "}
+                {label(SEVERITY, asSeverity(g.severity))} · {g.count > 1 && "First: "}
                 {relativeTime(g.since, undefined, { inline: true })}
               </small>
             </span>
@@ -464,7 +487,9 @@ function RecordChangesCard({
   const end = changes.at(-1)?.end ?? range.to;
 
   let body: ReactNode;
-  if (error) {
+  if (error && expired.at(-1)?.end === range.to) {
+    body = <ExpiredPlot unit="Changes" summary="Record changes across all feeds" points={expired} range={range} onRangeChange={onRangeChange} />;
+  } else if (error) {
     body = (
       <RangeErrorNote
         error={error}

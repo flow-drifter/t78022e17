@@ -305,7 +305,7 @@ describe("Exact open-alert totals in navigation, Overview, and Alerts (#1210)", 
     expect(await screen.findByRole("link", { name: /Alerts, 25,000 open/i })).toBeInTheDocument();
     expect(await screen.findByRole("link", { name: /View all 25,000 alerts/i })).toBeInTheDocument();
     // The group is titled after its newest alert, and its age is that of the first one.
-    expect(screen.getByRole("link", { name: /Critical gateway condition \(×25,000\)\s*First: \S/ })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Critical gateway condition \(×25,000\)\s*Critical · First: \S/ })).toBeInTheDocument();
     expect(screen.getByText("Partial alert grouping")).toBeInTheDocument();
 
     // No unbounded /alerts page loop was triggered.

@@ -93,7 +93,7 @@ import { LiveProfileInspector, LiveProfilesPage } from "./profiles";
 import { CreateRouteContext, type CreateRoutes } from "./create-route";
 import { PasswordPanel } from "./password-panel";
 import { LivePluginInspector, LivePluginsPage } from "./plugins";
-import { LiveProvider, useLiveSession } from "./provider";
+import { LiveProvider, useLiveSession, type Notify } from "./provider";
 import { LiveProviderInspector, LiveProvidersPage } from "./providers";
 import { LiveProxiesPage, LiveProxyInspector } from "./proxies";
 import {
@@ -1710,7 +1710,7 @@ function useRevealLiveSetting(
   inspecting: boolean,
   revealSeq: number,
   panel: RefObject<HTMLElement | null>,
-  notify: (message: string) => void,
+  notify: Notify,
 ) {
   const settledSeq = useRef(0);
 
@@ -1733,7 +1733,7 @@ function useRevealLiveSetting(
     const finish = (revealed: boolean) => {
       settledSeq.current = seq;
       cleanup();
-      if (!revealed) notify("This setting is unavailable for the current configuration.");
+      if (!revealed) notify("This setting is unavailable for the current configuration.", true);
     };
 
     const attempt = () => {
@@ -1910,6 +1910,7 @@ function LiveAuthenticatedShell({
     signOutPending,
     signOut,
     toast,
+    toastWarning,
     notify,
     clearToast,
   } = useLiveSession();
@@ -2088,6 +2089,7 @@ function LiveAuthenticatedShell({
       onSubmitCapture={clearToast}
       inspectorRef={panel}
       toast={toast}
+      toastWarning={toastWarning}
       banners={
         <LiveBanners
           page={page}

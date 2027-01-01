@@ -2413,7 +2413,7 @@ export function LiveQueriesPage({
     });
     if (!patch) return;
     if (Object.values(patch).some((value) => value && filterValues(value).length > MAX_FILTER_VALUES)) {
-      notify(`Choose at most ${MAX_FILTER_VALUES}`);
+      notify(`Choose at most ${MAX_FILTER_VALUES}`, true);
       return;
     }
     updateFilters(patch);

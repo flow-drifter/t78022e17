@@ -1268,7 +1268,7 @@ function PatternNotice({
       });
       notify("Pattern budget saved");
     } catch (error) {
-      notify(mapWriteError(error).message);
+      notify(mapWriteError(error).message, true);
     }
   }
   return (
