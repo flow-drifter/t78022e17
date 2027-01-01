@@ -141,7 +141,11 @@ async fn trust_store_crud_and_refusals() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::CONFLICT);
-    assert!(r.text().await.unwrap().contains("lan-dot"));
+    let why = r.text().await.unwrap();
+    assert!(
+        why.contains(r#"trust store \"LAN CA\" is used by upstream \"LAN DoT\""#),
+        "{why}"
+    );
     assert_eq!(
         get(&c, "/trust-stores/lan-ca").await.0,
         StatusCode::OK,

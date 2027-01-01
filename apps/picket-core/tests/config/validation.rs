@@ -1411,7 +1411,9 @@ fn trust_stores_must_hold_certificates() {
         "bad_trust_store",
     );
     match c.apply(EntityKind::TrustStore, Op::Delete("ca".into())) {
-        Err(CoreError::Conflict(m)) => assert!(m.contains("upstream \"q9\""), "{m}"),
+        Err(CoreError::Conflict(m)) => {
+            assert!(m.contains("trust store \"CA\" is used by upstream \"q\""), "{m}")
+        }
         other => panic!("{other:?}"),
     }
     // Core's resolver names a shared group (#11): it exists and its members are DoT or DoH;
@@ -3169,6 +3171,54 @@ fn a_secret_that_moves_along_is_a_warning() {
             moved(c.update(kind, "px", body.clone()), "address"),
             along,
             "{body}"
+        );
+    }
+}
+
+/// New records have IDs that say nothing, so what Core says of them has their names.
+#[test]
+fn overlaps_and_refused_deletions_name_records() {
+    let mut c = Cfg::new();
+    let up = json!({"id": "u-1", "name": "Spare", "protocol": "dot", "ip": "9.9.9.10", "port": 853, "tls_host": "dns10.quad9.net", "operator": "Cloudflare"});
+    c.ok(EntityKind::Upstream, up);
+    let group = json!({"id": "g-1", "name": "Second opinion", "upstreams": ["u-1"], "strategy": "failover"});
+    c.ok(EntityKind::UpstreamGroup, group);
+    let model = c.model();
+    let conflicts = picket_core::config::validate::crosscheck_conflicts(&model, "g-1");
+    assert!(!conflicts.is_empty());
+    for conflict in conflicts {
+        let forwards = &model.upstreams[&conflict.forwarding_upstream].name;
+        let via = &model.upstream_groups[&conflict.forwarding_groups[0]].name;
+        let want = format!(
+            "cross-check upstream \"Spare\" is run by \"cloudflare\", who also runs forwarding upstream {forwards:?} (group {via}); pick one run by another operator"
+        );
+        assert_eq!(conflict.message, want);
+    }
+
+    let relay = json!({"id": "p-1", "name": "Egress", "protocol": "http", "address": "192.0.2.1:3128"});
+    c.ok(EntityKind::Proxy, relay);
+    let queue = json!({"id": "q-1", "name": "List news", "queue_url": "https://sqs.us-east-1.amazonaws.com/123456789012/lists",
+        "access_key_id": "${secret:aws}", "secret_access_key": "${secret:aws}", "proxy": "p-1"});
+    c.ok(EntityKind::SqsQueue, queue);
+    let lists = json!({"id": "f-1", "name": "Lists", "module": "http", "config": {"url": "https://lists.example/a.txt"}, "proxy": "p-1",
+        "trigger": {"kind": "sqs", "queue": "q-1"}});
+    c.ok(EntityKind::FeedProvider, lists);
+    for (kind, id, want) in [
+        (
+            EntityKind::Proxy,
+            "p-1",
+            r#"proxy "Egress" is used by feed providers Lists; SQS queues List news"#,
+        ),
+        (
+            EntityKind::SqsQueue,
+            "q-1",
+            r#"SQS queue "List news" is used by feed providers Lists"#,
+        ),
+    ] {
+        let refused = c.apply(kind, Op::Delete(id.into()));
+        assert!(
+            matches!(&refused, Err(CoreError::Conflict(why)) if why == want),
+            "{refused:?}"
         );
     }
 }
