@@ -917,13 +917,14 @@ export function ProxyForm({
         <>
           <Field
             label="TLS server name"
-            help="Optional DNS name expected on the proxy certificate (SNI only, never looked up via DNS)."
+            help="DNS name expected on the proxy certificate (SNI only, never looked up via DNS). Without one, the certificate has to be for the proxy's IP address."
+            optional
             error={fieldErrors.tls_server_name}
           >
             <input
               aria-label="TLS server name"
               spellCheck={false}
-              placeholder="Verify IP address"
+              placeholder="proxy.example.net"
               value={draft.tlsServerName}
               onChange={(e) => patchDraft({ tlsServerName: e.target.value })}
             />

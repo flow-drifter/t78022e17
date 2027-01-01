@@ -509,6 +509,9 @@ function ImportFeedPanel({
   const [categoryTouched, setCategoryTouched] = useState(false);
   const [replace, setReplace] = useState(false);
   const [source, setSource] = useState<ImportSourceValue>(EMPTY_SOURCE);
+  const declared = source.info?.declared;
+  // A feed that an earlier release stored as `new` gets another id.
+  const declaredName = declared?.name || (declared?.id === "new" ? undefined : declared?.id);
   const [reading, setReading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [fileError, setFileError] = useState("");
@@ -703,11 +706,9 @@ function ImportFeedPanel({
       {!feed && (
         <>
           <Field
-            label={
-              source.info?.declared?.id
-                ? `Feed name (optional; export declares "${escapeControl(source.info.declared.name || source.info.declared.id)}")`
-                : "Feed name (optional for Picket exports)"
-            }
+            label="Feed name"
+            help={declaredName ? `Without one, the feed is called ${escapeControl(declaredName)}, as its export says.` : "Without one, the feed gets the name in its export, or its ID if the file has no name."}
+            optional
           >
             <input value={name} maxLength={100} onChange={(e) => setName(e.target.value)} placeholder="Imported list" />
           </Field>

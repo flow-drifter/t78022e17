@@ -57,11 +57,11 @@ try {
   assert.equal(await field("Trust store").innerText(), "Mozilla roots");
   await choose("Trust store", "+ Create trust store");
   await field("Name").fill("Office roots");
-  await field("Additional CA certificates (PEM)").fill("invalid");
+  await field("Additional CA certificates (PEM) (optional)").fill("invalid");
   await button("Create trust store").click();
   await panel.getByRole("alert").waitFor();
   assert.equal(await field("Name").inputValue(), "Office roots");
-  await field("Additional CA certificates (PEM)").fill(HOME_CA_PEM);
+  await field("Additional CA certificates (PEM) (optional)").fill(HOME_CA_PEM);
   await button("Create trust store").click();
   assert.equal(await field("Trust store").innerText(), "Office roots");
   await field("Reachable from Core").click();
@@ -122,12 +122,12 @@ try {
   // The refused field gets the focus a frame later: it would take over what is typed elsewhere.
   await page.locator('[aria-label="Project path"]:focus').waitFor();
   await field("Project path").fill("group/sub/lists");
-  await field("Folder").fill("dns");
+  await field("Folder (optional)").fill("dns");
   await button("Create feed provider").click();
   await page.waitForURL(/#feed-providers\/(?!new)/);
   await panel.getByRole("tab", { name: "Settings", exact: true }).click();
   assert.equal(await field("Project path").inputValue(), "group/sub/lists");
-  assert.equal(await field("Folder").inputValue(), "dns");
+  assert.equal(await field("Folder (optional)").inputValue(), "dns");
   console.log("GitLab source passed");
 
   await open("feed-providers/hagezi/files");

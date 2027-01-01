@@ -68,9 +68,15 @@ export function editMark(edited?: boolean) {
   return edited ? { "data-edited": true, "aria-description": "Unsaved change" } : {};
 }
 
+const OPTIONAL = "(optional)";
+
+/** The accessible name of a control whose caption has the mark of an optional field. */
+export const optionalName = (label: string, optional = true) => (optional ? `${label} ${OPTIONAL}` : label);
+
 // Keep the full name for assistive technology, setting search and deep links.
 // Only fixed numeric units move beside the value. Qualifiers like (UTC) stay put.
-export function settingCaption(label: string) {
+export function settingCaption(name: string) {
+  const label = name.endsWith(` ${OPTIONAL}`) ? name.slice(0, -OPTIONAL.length - 1) : name;
   const match = / \((days|minutes|seconds|ms|MiB|%)\)$/.exec(label);
   return match ? { text: label.slice(0, match.index), unit: match[1] } : { text: label };
 }
@@ -109,10 +115,29 @@ export function SettingHelp({ label, help }: Readonly<{ label: string; help: str
   );
 }
 
-export function SettingLabel({ label, help, htmlFor }: Readonly<{ label: string; help?: string; htmlFor?: string }>) {
+export function SettingLabel({
+  label,
+  help,
+  htmlFor,
+  optional,
+}: Readonly<{
+  label: string;
+  help?: string;
+  htmlFor?: string;
+  /** Marks a box that may stay empty. Not for a choice or setting that shows its default. */
+  optional?: boolean;
+}>) {
   const { text } = settingCaption(label);
-  const caption = htmlFor ? <label htmlFor={htmlFor}>{text}</label> : text;
-  if (!help) return caption;
+  const marked = optional ? (
+    <>
+      {text} <span className="optional-mark">{OPTIONAL}</span>
+    </>
+  ) : (
+    text
+  );
+  const caption = htmlFor ? <label htmlFor={htmlFor}>{marked}</label> : marked;
+  // One element, so that a grid or flex container doesn't part the mark from the name.
+  if (!help) return optional && !htmlFor ? <span>{marked}</span> : caption;
   return (
     <span className="setting-label">
       {caption}
@@ -138,6 +163,7 @@ export function InheritedField({
   help,
   description,
   source = "Picket default",
+  optional,
   baseline,
   reset,
   children,
@@ -147,6 +173,8 @@ export function InheritedField({
   headingIcon?: LucideIcon;
   resetLabel?: string;
   source?: string;
+  /** Marks a box that may stay empty and has no default to show. */
+  optional?: boolean;
   description?: string;
   help?: string;
   baseline?: string;
@@ -160,7 +188,7 @@ export function InheritedField({
   const id = useId();
   const items = Children.toArray(children);
   const toggle = items.some(isToggle);
-  const caption = <SettingLabel label={label} help={help} htmlFor={toggle ? id : undefined} />;
+  const caption = <SettingLabel label={label} help={help} htmlFor={toggle ? id : undefined} optional={optional} />;
   const { unit } = settingCaption(label);
   const resetTitle = formatResetTitle(source, baseline, unit);
   return (

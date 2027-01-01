@@ -1266,7 +1266,7 @@ function AccessHostAndDnsFields({
         <InheritedField
           inline
           label={ADMIN_ACCESS_FIELDS[2]}
-          help="Optional comma-separated IPv4 or IPv6 literals for forwarded hosts (e.g. container or WSL host IPs). Core accepts them in Host checks and edges answer Core's names with them; listener binds stay separate below."
+          help="Comma-separated IPv4 or IPv6 literals for forwarded hosts (e.g. container or WSL host IPs). Core accepts them in Host checks and edges answer Core's names with them; listener binds stay separate below."
           baseline="Core interface addresses"
           reset={resetHandler("addresses", "web.addresses", flags.addressesDirty)}
         >
@@ -1557,21 +1557,21 @@ const CORE_BIND_SPECS: ReadonlyArray<{
     service: "web",
     path: "web.bind",
     label: ADMIN_CORE_BIND_FIELDS[0],
-    help: "Optional unicast IPv4 or IPv6 address for the administration listener. Leave blank to bind all addresses.",
+    help: "Unicast IPv4 or IPv6 address for the administration listener. Leave blank to bind all addresses.",
   },
   {
     draftKey: "downloadsBind",
     service: "downloads",
     path: "downloads.bind",
     label: ADMIN_CORE_BIND_FIELDS[1],
-    help: "Optional unicast IPv4 or IPv6 address for the downloads listener. Leave blank to bind all addresses.",
+    help: "Unicast IPv4 or IPv6 address for the downloads listener. Leave blank to bind all addresses.",
   },
   {
     draftKey: "edgeBind",
     service: "edge_api",
     path: "edge_api.bind",
     label: ADMIN_CORE_BIND_FIELDS[3],
-    help: "Optional unicast IPv4 or IPv6 address for the gateway API listener. Leave blank to bind all addresses.",
+    help: "Unicast IPv4 or IPv6 address for the gateway API listener. Leave blank to bind all addresses.",
   },
 ];
 
@@ -1929,7 +1929,7 @@ function CoreServicePortRow({
           <InheritedField
             inline
             label={ADMIN_CORE_BIND_FIELDS[2]}
-            help="Optional unencrypted HTTP listener for list subscriptions and LAN CA root bootstrap. Leave blank to keep disabled."
+            help="Unencrypted HTTP listener for list subscriptions and LAN CA root bootstrap. Leave blank to keep disabled."
             baseline="Off"
             reset={
               draft.downloadsHttp !== null && (stored.has("downloads.http_port") || httpPortDirty)

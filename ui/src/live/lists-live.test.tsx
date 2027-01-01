@@ -1266,7 +1266,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     fireEvent.change(await screen.findByPlaceholderText("org-name"), { target: { value: "picket-org" } });
     fireEvent.change(screen.getByPlaceholderText("lists"), { target: { value: "feeds" } });
     fireEvent.change(screen.getByPlaceholderText("main"), { target: { value: "release" } });
-    fireEvent.click(screen.getByRole("combobox", { name: "Credential secret" }));
+    fireEvent.click(screen.getByRole("combobox", { name: "Credential secret (optional)" }));
     const secOpt = await screen.findByRole("option", { name: "gh-pat" });
     fireEvent.pointerDown(secOpt);
     fireEvent.mouseUp(secOpt);
@@ -1377,9 +1377,9 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     fireEvent.pointerDown(etOpt);
     fireEvent.mouseUp(etOpt);
     fireEvent.click(etOpt);
-    expect(screen.queryByRole("combobox", { name: "Credential secret" })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Credential secret (optional)" })).toBeNull();
     fireEvent.change(await screen.findByPlaceholderText("8.0.7"), { target: { value: "8.0.7" } });
-    fireEvent.change(screen.getByPlaceholderText("https://rules.emergingthreats.net"), {
+    fireEvent.change(screen.getByLabelText("Mirror base URL (optional)"), {
       target: { value: "https://mirror.example/et" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Create provider" }));
@@ -1922,7 +1922,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     // 1. An explicit tar offers the pattern before anything is listed. Once saved, new matching
     //    members show up beside the feed there was.
     const tarBefore = renderLive("/feed-providers/http-tar/settings");
-    const tarInput = await screen.findByLabelText("Files to add");
+    const tarInput = await screen.findByLabelText("Files to add (optional)");
     expect(tarInput).toHaveValue("");
     fireEvent.change(tarInput, { target: { value: "lists/*.txt" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
@@ -1935,7 +1935,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
 
     tarDiscovered = true;
     const tarReloaded = renderLive("/feed-providers/http-tar/settings");
-    expect(await screen.findByLabelText("Files to add")).toHaveValue("lists/*.txt");
+    expect(await screen.findByLabelText("Files to add (optional)")).toHaveValue("lists/*.txt");
     files();
     expect(await screen.findByText("lists/two.txt")).toBeInTheDocument();
     expect(screen.getByText("http-tar-lists-two")).toBeInTheDocument();
@@ -1948,7 +1948,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     expect(await screen.findByText("17")).toBeInTheDocument();
     settings();
     expect(await screen.findByText("Provider settings")).toBeInTheDocument();
-    expect(screen.queryByLabelText("Files to add")).toBeNull();
+    expect(screen.queryByLabelText("Files to add (optional)")).toBeNull();
     fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
     fireEvent.click(await screen.findByRole("button", { name: /Check now/i }));
     files();
@@ -1956,7 +1956,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     settings();
 
     // 3. A pattern saved there selects a new member after a reload and keeps the feed there was.
-    fireEvent.change(await screen.findByLabelText("Files to add"), { target: { value: "lists/*.txt" } });
+    fireEvent.change(await screen.findByLabelText("Files to add (optional)"), { target: { value: "lists/*.txt" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(savedFiles("http-auto")).toHaveLength(1));
     autoSession.unmount();
@@ -1972,12 +1972,12 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     autoPhase = "reverted";
     const autoReverted = renderLive("/feed-providers/http-auto/settings");
     expect(await screen.findByText(/now serves a single file/)).toBeInTheDocument();
-    const staleInput = screen.getByLabelText("Files to add");
+    const staleInput = screen.getByLabelText("Files to add (optional)");
     expect(staleInput).toHaveValue("lists/*.txt");
     fireEvent.change(staleInput, { target: { value: "" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(savedFiles("http-auto").at(-1)).toEqual([{ match: "lists/existing.txt", feed: { format: "hosts" } }]));
-    await waitFor(() => expect(screen.queryByLabelText("Files to add")).toBeNull());
+    await waitFor(() => expect(screen.queryByLabelText("Files to add (optional)")).toBeNull());
     autoReverted.unmount();
 
     // 5. An explicit single file (archive: none) never offers one.
@@ -1988,7 +1988,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     expect(await screen.findByText("response")).toBeInTheDocument();
     settings();
     expect(await screen.findByText("Provider settings")).toBeInTheDocument();
-    expect(screen.queryByLabelText("Files to add")).toBeNull();
+    expect(screen.queryByLabelText("Files to add (optional)")).toBeNull();
     single.unmount();
   });
 

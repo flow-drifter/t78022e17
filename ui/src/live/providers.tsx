@@ -3041,13 +3041,14 @@ function AutomaticFeedsSection({
         label="Files to add"
         help="One pattern on each line. Every file whose path matches one of them becomes a feed, now and when new files appear, up to the limit per provider. * matches within a folder and ** across folders: lists/*.txt takes the text files in lists, and **/*.txt those in every folder. New feeds are in no bundle, so they block nothing until you add them to one. Changing a pattern keeps the feeds you have."
         error={error}
+        optional
       >
         <textarea
           aria-label="Files to add"
           rows={Math.max(2, Math.min(8, value.split("\n").length + 1))}
           spellCheck={false}
           value={value}
-          placeholder={"None, for example:\nlists/*.txt"}
+          placeholder="lists/*.txt"
           onChange={(e) => onChange(e.target.value)}
         />
       </Field>

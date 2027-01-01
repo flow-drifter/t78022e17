@@ -82,7 +82,7 @@ it("updates a GitLab preset without pinning the inherited project or exposing th
   expect(screen.getByText(/scopes read_api and read_repository/)).toBeVisible();
   await change("Folder (optional)", "");
   await change("Branch (optional)", "next");
-  await choose("Credential secret", "new-key");
+  await choose("Credential secret (optional)", "new-key");
   expect(document.body.innerHTML).not.toContain("${secret:");
   save();
   await waitFor(() => expect(puts()).toEqual([
@@ -113,7 +113,7 @@ it("edits MISP authorization and custom headers without changing filters or allo
     headers: { authorization: "${secret:key}" },
   };
   const { stored, puts } = editProvider("misp", config, {}, { proxy: "gateway", trust_store: "roots" });
-  await choose("Credential secret", "new-key");
+  await choose("Credential secret (optional)", "new-key");
   await choose("Proxy", "Direct HTTPS");
   await choose("Trust store", "Mozilla roots (default)");
   fireEvent.click(screen.getByRole("button", { name: "Add header" }));
@@ -136,7 +136,7 @@ it.each([
 ])("edits the %s mirror without offering unsupported credentials", async (module, label, key) => {
   const { stored, puts } = editProvider(module, {});
   await change(label, "https://mirror.example/data");
-  expect(screen.queryByRole("combobox", { name: "Credential secret" })).toBeNull();
+  expect(screen.queryByRole("combobox", { name: "Credential secret (optional)" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Add header" })).toBeNull();
   save();
   await waitFor(() => expect(puts()).toEqual([{ ...stored, config: { [key]: "https://mirror.example/data" } }]));
@@ -148,12 +148,12 @@ it("removes an HTTP credential and a custom header only on explicit save", async
     headers: { Authorization: "Bearer ${secret:key}", "X-Key": "${secret:new-key}" },
   };
   const { stored, puts } = editProvider("http", config);
-  await choose("Credential secret", "None");
+  await choose("Credential secret (optional)", "None");
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   expect(puts()).toHaveLength(0);
-  expect(screen.getByRole("combobox", { name: "Credential secret" })).toHaveTextContent("key");
+  expect(screen.getByRole("combobox", { name: "Credential secret (optional)" })).toHaveTextContent("key");
   fireEvent.click(screen.getByRole("button", { name: "Remove header" }));
-  await choose("Credential secret", "None");
+  await choose("Credential secret (optional)", "None");
   save();
   await waitFor(() => expect(puts()).toEqual([{ ...stored, config: { url: config.url, headers: {} } }]));
 });
@@ -164,8 +164,8 @@ it("retains authentication schemes when clearing and reselecting secrets before 
     headers: { authorization: "Bearer ${secret:key}", "X-Auth": "Basic ${secret:key}" },
   };
   const { stored, puts } = editProvider("http", config);
-  await choose("Credential secret", "None");
-  await choose("Credential secret", "key");
+  await choose("Credential secret (optional)", "None");
+  await choose("Credential secret (optional)", "key");
   expect(screen.queryByRole("button", { name: "Apply Changes" })).toBeNull();
   await change("Header 2 name", "X-Other");
   await choose("Header 2 secret", "Choose a secret");

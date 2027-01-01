@@ -286,8 +286,11 @@ two. What is true but not needed each time (what core still gets of a query it d
 under **Details** (`Details`, a term's `details`), closed until asked for. The control is a
 function of the props the field hands it (`id`, `aria-describedby`, `aria-invalid`,
 `aria-required`), spread on the focusable element itself, so a screen reader announces label,
-help and error with the control and never with a wrapper. "(required)" stands beside the label,
-not in it. `SettingField` is a `Field` with provenance.
+help and error with the control and never with a wrapper. A box that may stay empty has "(optional)"
+after its name, in normal weight and the muted colour: the `optional` property of `Field` and
+`SettingLabel`, never a part of the label's text. A screen reader reads it with the name. A required
+field, a switch, a choice, a setting that shows its default and rows that are added and removed have no mark. Help and placeholders
+don't repeat it: a placeholder is an example. `SettingField` is a `Field` with provenance.
 
 In a form section a field is a row: its name with the value's source under it on the left, its help
 and control on the right, so a section's names and sources read down one column. Where the section

@@ -111,13 +111,13 @@ try {
   await button(page, "Create feed provider").click();
   await panelOf(page).getByRole("alert").filter({ hasText: "Enter a value for List URL." }).waitFor();
   await panelOf(page).getByLabel("List URL", { exact: true }).fill("https://lists.example/new");
-  await panelOf(page).getByLabel("Tags", { exact: true }).fill("malware\nphishing");
-  await choose(page, "Access key", "Partner key");
+  await panelOf(page).getByLabel("Tags (optional)", { exact: true }).fill("malware\nphishing");
+  await choose(page, "Access key (optional)", "Partner key");
   await choose(page, "Region", "europe");
   await button(page, "Create feed provider").click();
   await page.waitForURL(/#feed-providers\/(?!new)/);
   await panelOf(page).getByRole("tab", { name: "Settings" }).click();
-  assert.equal(await panelOf(page).getByLabel("Tags", { exact: true }).inputValue(), "malware\nphishing");
+  assert.equal(await panelOf(page).getByLabel("Tags (optional)", { exact: true }).inputValue(), "malware\nphishing");
   const region = panelOf(page).getByRole("group", { name: "Region · Overridden" });
   await region.getByRole("button", { name: "Reset Region to default" }).click();
   await button(page, "Apply Changes").click();

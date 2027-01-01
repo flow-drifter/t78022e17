@@ -79,7 +79,7 @@ describe("a lookup provider of a plugin", () => {
     await waitFor(() => expect(within(panel).getByLabelText("Server")).toHaveAccessibleDescription("Enter a value for Server."));
     expect(sent("POST")).toHaveLength(0);
     fireEvent.change(within(panel).getByLabelText("Server"), { target: { value: "https://b.example" } });
-    await chooseComboboxOption("Access key", "Reputation key");
+    await chooseComboboxOption("Access key (optional)", "Reputation key");
     fireEvent.click(create);
     await waitFor(() => expect(sent("POST")).toHaveLength(1));
     expect(sent("POST")[0]).toEqual({
@@ -180,10 +180,10 @@ describe("a lookup provider of a plugin", () => {
     await screen.findByLabelText("Server");
     type("Server", "https://b.example");
     type("Lowest score", "0");
-    type("Sample", '{"name": "dropped"}');
+    type("Sample (optional)", '{"name": "dropped"}');
     modules = [{ ...plugin(), config_schema: { ...SCHEMA, properties: { server: SCHEMA.properties.server } } as unknown as typeof SCHEMA }];
     await qc.invalidateQueries({ queryKey: ["modules", "lookup"] });
-    await waitFor(() => expect(screen.queryByLabelText("Sample")).toBeNull());
+    await waitFor(() => expect(screen.queryByLabelText("Sample (optional)")).toBeNull());
     save();
     await waitFor(() => expect(sent("PUT")[0]?.config).toEqual({ server: "https://b.example" }));
   });

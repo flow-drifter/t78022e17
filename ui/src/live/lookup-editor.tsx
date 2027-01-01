@@ -1220,10 +1220,10 @@ function DnsRuleCard({
           onChange={(v) => onPatch({ verdict: v as DnsRuleDraft["verdict"] })}
         />
       </Field>
-      <Field label="Match reason" help="Shown with the query and in alerts when this rule decides. Leave it empty for a text made from the conditions.">
+      <Field label="Match reason" help="Shown with the query and in alerts when this rule decides. Leave it empty for a text made from the conditions." optional>
         <input
           aria-label={`Rule ${num} reason`}
-          placeholder="Optional readable reason (e.g. Quad9 malware block)"
+          placeholder="Quad9 malware block"
           value={rule.reason}
           onChange={(e) => onPatch({ reason: e.target.value })}
         />
@@ -1251,15 +1251,15 @@ function DnsRuleCard({
           onChange={(ede) => onPatch({ ede: ede.at(-1) === NO_EDE ? [NO_EDE] : ede.filter((code) => code !== NO_EDE) })}
         />
       </Field>
-      <Field label="EDE text contains" help="The extra text that comes with an extended DNS error holds this phrase. Upper and lower case count the same.">
+      <Field label="EDE text contains" help="The extra text that comes with an extended DNS error holds this phrase. Upper and lower case count the same." optional>
         <input
           aria-label={`Rule ${num} EDE text`}
-          placeholder="Optional phrase in EDE extra text (case-insensitive)"
+          placeholder="malware"
           value={rule.ede_text}
           onChange={(e) => onPatch({ ede_text: e.target.value })}
         />
       </Field>
-      <Field label="All answers in (IP/CIDR)" help="The answer has addresses, and every one of them is in these addresses or ranges. Separate them with commas. Resolvers often block with 0.0.0.0 and ::.">
+      <Field label="All answers in (IP/CIDR)" help="The answer has addresses, and every one of them is in these addresses or ranges. Separate them with commas. Resolvers often block with 0.0.0.0 and ::." optional>
         <input
           aria-label={`Rule ${num} answers`}
           placeholder="0.0.0.0, ::/128"
@@ -1267,7 +1267,7 @@ function DnsRuleCard({
           onChange={(e) => onPatch({ answers_in: e.target.value })}
         />
       </Field>
-      <Field label="CNAME suffix" help="The answer leads by CNAME to a name at or below one of these domains, such as a block page. Separate them with commas.">
+      <Field label="CNAME suffix" help="The answer leads by CNAME to a name at or below one of these domains, such as a block page. Separate them with commas." optional>
         <input
           aria-label={`Rule ${num} CNAME suffix`}
           placeholder="blockpage.example, sinkhole.example"
@@ -1555,7 +1555,7 @@ function HttpConfigEditor({
           onChange={(e) => onSetStored(["config", "verdict", "path"], e.target.value)}
         />
       </Field>
-      <Field label="Block condition" error={verdictBlockError} help={'Compared with the value at the JSONPath, and checked first: >= 7.0 for a number, == "malicious" for a text. With several values, one that meets it is enough.'}>
+      <Field label="Block condition" optional error={verdictBlockError} help={'Set this, the clean condition or both. Compared with the value at the JSONPath, and checked first: >= 7.0 for a number, == "malicious" for a text. With several values, one that meets it is enough.'}>
         <input
           aria-label="Block condition"
           aria-invalid={verdictBlockError || verdictError ? true : undefined}
@@ -1566,7 +1566,7 @@ function HttpConfigEditor({
           }}
         />
       </Field>
-      <Field label="Clean condition" error={verdictCleanError} help="Checked when the block condition does not hold. A value that meets neither gives the verdict unknown.">
+      <Field label="Clean condition" optional error={verdictCleanError} help="Set this, the block condition or both. Checked when the block condition does not hold. A value that meets neither gives the verdict unknown.">
         <input
           aria-label="Clean condition"
           aria-invalid={verdictCleanError || verdictError ? true : undefined}
@@ -1919,11 +1919,11 @@ function LookupPresetParamsFields({
           );
         }
         return (
-          <Field key={spec.key} label={spec.label} help={spec.description} error={paramErr}>
+          <Field key={spec.key} label={spec.label} help={spec.description} error={paramErr} optional={!spec.required && spec.defaultValue === undefined}>
             <input
               aria-label={spec.label}
               required={spec.required}
-              placeholder={spec.key === "self_test" ? "Optional domain on your denylist (e.g. blocked.example)" : undefined}
+              placeholder={spec.key === "self_test" ? "blocked.example" : undefined}
               value={asString(preset.params[spec.key])}
               onChange={(e) => updateParam(spec.key, e.target.value, true)}
             />

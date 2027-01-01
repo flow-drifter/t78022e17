@@ -426,6 +426,7 @@ export function TrustStoreForm({
           label="Additional CA certificates (PEM)"
           help="Paste one or more PEM certificate blocks. Core validates each certificate and computes summaries on save."
           error={fieldErrors.pem}
+          optional={mozillaRoots}
           action={
             <PemFileImportButton
               onStart={() => setSaveError("")}

@@ -328,7 +328,7 @@ describe("profile routing dependencies, nested upstream group create, and warnin
 
     // Open Block response settings and set custom_ip + TTL > 890: BOTH inline warnings must appear.
     await chooseOption("Block response", /Custom address/i);
-    fireEvent.change(screen.getByLabelText("Custom block IPv4 address"), { target: { value: "192.0.2.5" } });
+    fireEvent.change(screen.getByLabelText("Custom block IPv4 address (optional)"), { target: { value: "192.0.2.5" } });
     fireEvent.change(screen.getByLabelText("Blocked reply lifetime (seconds)"), { target: { value: "1200" } });
 
     expect(screen.getByText(/open no firewall entry/i)).toBeInTheDocument();

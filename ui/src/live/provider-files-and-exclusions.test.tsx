@@ -475,7 +475,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     // 4. The one pattern is a setting of the provider, and keeps what it sets for new feeds.
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     expect(await screen.findByText(/New feeds start with format: Adblock, category: security/)).toBeVisible();
-    const patInput = screen.getByLabelText("Files to add");
+    const patInput = screen.getByLabelText("Files to add (optional)");
     const puts = () => api.calls.filter((c) => c.method === "PUT").map((c) => (c.body as FeedProviderDef).files);
     fireEvent.change(patInput, { target: { value: "lists/one.txt" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
@@ -484,8 +484,8 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     fireEvent.change(patInput, { target: { value: "rules/*.txt" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(puts()).toEqual([[{ match: "rules/*.txt", feed: { format: "adblock", category: "security" } }]]));
-    await waitFor(() => expect(screen.getByLabelText("Files to add")).toHaveValue("rules/*.txt"));
-    fireEvent.change(screen.getByLabelText("Files to add"), { target: { value: "" } });
+    await waitFor(() => expect(screen.getByLabelText("Files to add (optional)")).toHaveValue("rules/*.txt"));
+    fireEvent.change(screen.getByLabelText("Files to add (optional)"), { target: { value: "" } });
     expect(screen.getByText(/Removes what new feeds start with/)).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(puts().at(-1)).toEqual([]));
@@ -501,11 +501,11 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     };
     window.history.replaceState(null, "", "/feed-providers/ex/settings");
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
-    const several = await screen.findByLabelText("Files to add");
+    const several = await screen.findByLabelText("Files to add (optional)");
     expect(several).toHaveValue("lists/*.txt\nrules/*.rules");
     expect(screen.getByText(/start with format: Suricata/)).toBeVisible();
     const save = async (text: string, files: unknown[]) => {
-      fireEvent.change(screen.getByLabelText("Files to add"), { target: { value: text } });
+      fireEvent.change(screen.getByLabelText("Files to add (optional)"), { target: { value: text } });
       fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
       await waitFor(() => expect(puts().at(-1)).toEqual(files));
       await waitFor(() => expect(screen.queryByRole("button", { name: "Apply Changes" })).not.toBeInTheDocument());

@@ -231,7 +231,8 @@ export function SecretCreateForm({
         <Section title="Secret settings">
           <Field
             label="Display name"
-            help="Optional human-readable label (1–128 characters). References still use the secret key below."
+            help="Human-readable label (1–128 characters). References still use the secret key below."
+            optional
           >
             <input
               aria-label="Display name"
@@ -462,11 +463,12 @@ function SecretSettingsTab({
         )}
         <Field
           label="Display name"
-          help={`Optional label shown across the console. Updating only the display name keeps the stored value, revision and all \${secret:name} references unchanged.`}
+          help={`Label shown across the console. Without one, the console shows the secret key. Updating only the display name keeps the stored value, revision and all \${secret:name} references unchanged.`}
+          optional
         >
           <input
             aria-label="Display name"
-            placeholder={secret.name}
+            placeholder="e.g. Partner feed token"
             value={displayName}
             {...editMark(labelChanged)}
             onChange={(e) => handleDisplayNameChange(e.target.value)}

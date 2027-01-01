@@ -2497,7 +2497,7 @@ test("Import PEM is in the keyboard path for standalone and nested trust stores"
       await parent.getByRole("combobox", { name: "Trust store" }).click();
       await page.getByRole("option", { name: /Create trust store/ }).click();
     }
-    const pem = page.getByRole("textbox", { name: "Additional CA certificates (PEM)" });
+    const pem = page.getByRole("textbox", { name: "Additional CA certificates (PEM) (optional)" });
     await pem.click();
     await page.keyboard.press("Shift+Tab");
     const upload = page.getByLabel("Import PEM");
@@ -3438,7 +3438,7 @@ test("New provider guards dirty Escape and Close details, including after a fail
 
   const url = parent.getByLabel("Download URL");
   await url.fill("https://lists.example.invalid/feed.txt");
-  await parent.getByRole("combobox", { name: "Credential secret" }).click();
+  await parent.getByRole("combobox", { name: "Credential secret (optional)" }).click();
   await page.getByRole("option", { name: "+ Create secret" }).click();
   const child = page.getByRole("dialog", { name: "New secret" });
   await child.getByLabel("Secret key", { exact: true }).fill("failed-secret");
@@ -3450,7 +3450,7 @@ test("New provider guards dirty Escape and Close details, including after a fail
   await child.getByRole("button", { name: "Create secret" }).click();
   await child.getByText("Could not create secret").waitFor();
   await child.getByRole("button", { name: "Cancel" }).click();
-  await parent.getByRole("combobox", { name: "Credential secret" }).and(page.locator(":focus")).waitFor();
+  await parent.getByRole("combobox", { name: "Credential secret (optional)" }).and(page.locator(":focus")).waitFor();
   assert.equal(await name.inputValue(), "Keep this draft");
   assert.equal(await url.inputValue(), "https://lists.example.invalid/feed.txt");
 
@@ -4765,7 +4765,7 @@ test("touch sign-in restores the provider draft without restoring the nested sec
       const name = parent.getByLabel("Name", { exact: true });
       await name.fill("Keep this source");
       const startChild = async () => {
-        await parent.getByRole("combobox", { name: "Credential secret" }).tap();
+        await parent.getByRole("combobox", { name: "Credential secret (optional)" }).tap();
         await page.getByRole("option", { name: "+ Create secret" }).tap();
       };
       await startChild();

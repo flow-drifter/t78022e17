@@ -17,7 +17,7 @@ import { secretRefs } from "../src/lib/secret-refs";
 import { escapeControl } from "../src/lib/text";
 import { Field } from "../src/live/field";
 import { FieldError } from "../src/live/field-error";
-import { Choice, FactList, InheritedField, MultiChoice, Note, Toggle, editMark } from "./primitives";
+import { Choice, FactList, InheritedField, MultiChoice, Note, Toggle, editMark, optionalName } from "./primitives";
 
 /** What was changed of a plugin's settings, and which ones go back to what they inherit. */
 export interface PluginDraft {
@@ -102,16 +102,17 @@ type ControlProps = Readonly<{
   /** What the setting is without a value of its own. */
   inherited: unknown;
   edited: boolean;
+  optional: boolean;
   /** Names the message of what is wrong, for a text control. */
   errorId: string | undefined;
   renderSecret: SecretPicker;
   onChange: (raw: PluginRaw) => void;
 }>;
 
-function TextControl({ field, label, raw, edited, errorId, onChange }: ControlProps) {
+function TextControl({ field, label, raw, edited, optional, errorId, onChange }: ControlProps) {
   const text = raw as string;
   const props = {
-    "aria-label": label,
+    "aria-label": optionalName(label, optional),
     "aria-required": field.required || undefined,
     "aria-invalid": errorId ? true : undefined,
     "aria-describedby": errorId,
@@ -135,7 +136,7 @@ function TextControl({ field, label, raw, edited, errorId, onChange }: ControlPr
 }
 
 function PluginControl(props: ControlProps) {
-  const { field, label, raw, inherited, edited, renderSecret, onChange } = props;
+  const { field, label, raw, inherited, edited, optional, renderSecret, onChange } = props;
   switch (field.kind) {
     case "choice":
       return <Choice label={label} value={raw as string} inherited="Choose…" options={choiceOptions(field)} edited={edited} onChange={onChange} />;
@@ -153,7 +154,7 @@ function PluginControl(props: ControlProps) {
     case "map":
       return <MapControl label={label} value={raw as readonly MapRow[]} inherited={inherited} onChange={onChange} />;
     case "secret":
-      return <>{renderSecret({ label, value: raw as string, optional: !field.required, onChange })}</>;
+      return <>{renderSecret({ label: optionalName(label, optional), value: raw as string, optional: !field.required, onChange })}</>;
     default:
       return <TextControl {...props} />;
   }
@@ -196,14 +197,23 @@ function originOf(field: PluginField, { stored = {}, inherited = {}, fromPreset,
   };
 }
 
+/**
+ * Whether a setting is a box that may stay empty. A choice says "Not set", and one with a default shows that. Where
+ * Core keeps a credential hidden, a copy starts with it empty and needs one.
+ */
+function mayStayEmpty(field: PluginField, baseline: unknown, saved: unknown) {
+  return !field.required && saved !== "" && (baseline === undefined || baseline === null) && ["text", "number", "list", "json", "secret"].includes(field.kind);
+}
+
 /** The caption of a setting: with what it inherits and the way back to it, if it inherits something. */
 function SettingFrame({
   field,
   label,
+  optional,
   origin,
   reset,
   children,
-}: Readonly<{ field: PluginField; label: string; origin: ReturnType<typeof originOf>; reset: () => void; children: ReactNode }>) {
+}: Readonly<{ field: PluginField; label: string; optional: boolean; origin: ReturnType<typeof originOf>; reset: () => void; children: ReactNode }>) {
   const { baseline, preset, overridden } = origin;
   // The description of a JSON field stands below it.
   const help = field.kind === "json" || !field.help ? undefined : escapeControl(field.help);
@@ -225,7 +235,7 @@ function SettingFrame({
   // A switch has a caption of its own.
   if (field.kind === "switch") return <>{children}</>;
   return (
-    <Field label={field.required ? `${label} (required)` : label} help={help}>
+    <Field label={label} help={help} optional={optional}>
       {children}
     </Field>
   );
@@ -242,6 +252,7 @@ function PluginSetting({ described, form }: Readonly<{ described: PluginField; f
   const edit = draft.edits[key];
   const { field, raw } = shownOf(described, value, edit);
   const label = escapeControl(field.label);
+  const optional = mayStayEmpty(field, baseline, saved);
   const error = pluginFieldError(errors, key);
   const errorId = error ? `${id}-error` : undefined;
   // One with a default has a button of its own for that.
@@ -265,11 +276,11 @@ function PluginSetting({ described, form }: Readonly<{ described: PluginField; f
   const edited = stored !== undefined && edit !== undefined;
   const help = field.help && escapeControl(field.help);
   return (
-    <SettingFrame field={field} label={label} origin={origin} reset={reset}>
+    <SettingFrame field={field} label={label} optional={optional} origin={origin} reset={reset}>
       {field.kind === "switch" ? (
         <Toggle label={label} help={help} value={raw === true} edited={edited} onChange={change} />
       ) : (
-        <PluginControl field={field} label={label} raw={raw} inherited={baseline} edited={edited} errorId={errorId} renderSecret={renderSecret} onChange={change} />
+        <PluginControl field={field} label={label} raw={raw} inherited={baseline} edited={edited} optional={optional} errorId={errorId} renderSecret={renderSecret} onChange={change} />
       )}
       {removes && (
         <button type="button" className="text-link" onClick={reset}>

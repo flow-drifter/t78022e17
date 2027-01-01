@@ -1193,7 +1193,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
 
     // 2. Typing spaces, commas, clearing qtypes, and clearing self-test domain preserve interactive editing.
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
-    const reasonInput = await screen.findByLabelText("Rule 1 reason");
+    const reasonInput = await screen.findByLabelText("Rule 1 reason (optional)");
     fireEvent.change(reasonInput, { target: { value: "Quad9 " } });
     expect(reasonInput).toHaveValue("Quad9 ");
     fireEvent.change(reasonInput, { target: { value: "Quad9 malware" } });
@@ -1634,13 +1634,13 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     const firstRender = renderLive("/lookup-providers/dns-overlap/settings");
 
     // All saved conditions including EDE text and CNAME suffix are visibly exposed.
-    expect(await screen.findByLabelText("Rule 1 EDE text")).toHaveValue("blocked by policy");
-    expect(screen.getByLabelText("Rule 1 CNAME suffix")).toHaveValue("blockpage.example, sinkhole.example");
-    expect(screen.getByLabelText("Rule 2 EDE text")).toHaveValue("allowlist override");
-    expect(screen.getByLabelText("Rule 2 CNAME suffix")).toHaveValue("safe.example");
+    expect(await screen.findByLabelText("Rule 1 EDE text (optional)")).toHaveValue("blocked by policy");
+    expect(screen.getByLabelText("Rule 1 CNAME suffix (optional)")).toHaveValue("blockpage.example, sinkhole.example");
+    expect(screen.getByLabelText("Rule 2 EDE text (optional)")).toHaveValue("allowlist override");
+    expect(screen.getByLabelText("Rule 2 CNAME suffix (optional)")).toHaveValue("safe.example");
     expect(choice("Rule 3 extended DNS error")).toHaveTextContent("No code in the answer");
-    expect(screen.getByLabelText("Rule 3 EDE text")).toHaveValue("");
-    expect(screen.getByLabelText("Rule 3 CNAME suffix")).toHaveValue("");
+    expect(screen.getByLabelText("Rule 3 EDE text (optional)")).toHaveValue("");
+    expect(screen.getByLabelText("Rule 3 CNAME suffix (optional)")).toHaveValue("");
 
     // Boundary states for move buttons.
     expect(screen.getByRole("button", { name: "Move rule 1 up" })).toBeDisabled();
@@ -1653,39 +1653,39 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     // Cancel discards reordered rules, verdict changes, and condition edits without saving.
     fireEvent.click(screen.getByRole("button", { name: "Move rule 2 up" }));
     expect(screen.getByRole("button", { name: "Move rule 1 down" })).toHaveFocus();
-    expect(screen.getByLabelText("Rule 1 EDE text")).toHaveValue("allowlist override");
-    expect(screen.getByLabelText("Rule 2 EDE text")).toHaveValue("blocked by policy");
+    expect(screen.getByLabelText("Rule 1 EDE text (optional)")).toHaveValue("allowlist override");
+    expect(screen.getByLabelText("Rule 2 EDE text (optional)")).toHaveValue("blocked by policy");
     await selectChoiceOption("Rule 1 verdict", "Block");
     expect(screen.getByRole("combobox", { name: "Rule 1 verdict" })).toHaveTextContent("Block");
-    fireEvent.change(screen.getByLabelText("Rule 1 EDE text"), { target: { value: "temporary edit" } });
-    fireEvent.change(screen.getByLabelText("Rule 1 CNAME suffix"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("Rule 1 EDE text (optional)"), { target: { value: "temporary edit" } });
+    fireEvent.change(screen.getByLabelText("Rule 1 CNAME suffix (optional)"), { target: { value: "" } });
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
     expect(putBodies).toHaveLength(0);
-    expect(screen.getByLabelText("Rule 1 reason")).toHaveValue("Broad EDE 15 block");
+    expect(screen.getByLabelText("Rule 1 reason (optional)")).toHaveValue("Broad EDE 15 block");
     expect(screen.getByRole("combobox", { name: "Rule 1 verdict" })).toHaveTextContent("Block");
-    expect(screen.getByLabelText("Rule 1 EDE text")).toHaveValue("blocked by policy");
-    expect(screen.getByLabelText("Rule 1 CNAME suffix")).toHaveValue("blockpage.example, sinkhole.example");
-    expect(screen.getByLabelText("Rule 2 reason")).toHaveValue("Policy exception");
+    expect(screen.getByLabelText("Rule 1 EDE text (optional)")).toHaveValue("blocked by policy");
+    expect(screen.getByLabelText("Rule 1 CNAME suffix (optional)")).toHaveValue("blockpage.example, sinkhole.example");
+    expect(screen.getByLabelText("Rule 2 reason (optional)")).toHaveValue("Policy exception");
     expect(screen.getByRole("combobox", { name: "Rule 2 verdict" })).toHaveTextContent("Clean");
-    expect(screen.getByLabelText("Rule 2 EDE text")).toHaveValue("allowlist override");
-    expect(screen.getByLabelText("Rule 2 CNAME suffix")).toHaveValue("safe.example");
+    expect(screen.getByLabelText("Rule 2 EDE text (optional)")).toHaveValue("allowlist override");
+    expect(screen.getByLabelText("Rule 2 CNAME suffix (optional)")).toHaveValue("safe.example");
 
     // Reorder overlapping rules so the specific clean rule precedes the broad block rule,
     // change Rule 2's verdict, edit Rule 1's EDE/EDE text (with surrounding space)/CNAME suffix,
     // and clear Rule 2's EDE text/CNAME suffix.
     fireEvent.click(screen.getByRole("button", { name: "Move rule 2 up" }));
-    expect(screen.getByLabelText("Rule 1 reason")).toHaveValue("Policy exception");
-    expect(screen.getByLabelText("Rule 2 reason")).toHaveValue("Broad EDE 15 block");
+    expect(screen.getByLabelText("Rule 1 reason (optional)")).toHaveValue("Policy exception");
+    expect(screen.getByLabelText("Rule 2 reason (optional)")).toHaveValue("Broad EDE 15 block");
 
     await selectChoiceOption("Rule 2 verdict", "Unknown");
 
     await toggleChoices("Rule 1 extended DNS error", "16 Censored", "0 Other error");
     await typeChoice("Rule 1 extended DNS error", "65535");
-    fireEvent.change(screen.getByLabelText("Rule 1 EDE text"), { target: { value: " custom exception " } });
-    fireEvent.change(screen.getByLabelText("Rule 1 CNAME suffix"), { target: { value: "exempt.example, partner.example" } });
-    fireEvent.change(screen.getByLabelText("Rule 2 EDE text"), { target: { value: "" } });
-    fireEvent.change(screen.getByLabelText("Rule 2 CNAME suffix"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("Rule 1 EDE text (optional)"), { target: { value: " custom exception " } });
+    fireEvent.change(screen.getByLabelText("Rule 1 CNAME suffix (optional)"), { target: { value: "exempt.example, partner.example" } });
+    fireEvent.change(screen.getByLabelText("Rule 2 EDE text (optional)"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("Rule 2 CNAME suffix (optional)"), { target: { value: "" } });
 
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(putBodies).toHaveLength(1));
@@ -1739,19 +1739,19 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     firstRender.unmount();
     renderLive("/lookup-providers/dns-overlap/settings");
 
-    expect(await screen.findByLabelText("Rule 1 reason")).toHaveValue("Policy exception");
+    expect(await screen.findByLabelText("Rule 1 reason (optional)")).toHaveValue("Policy exception");
     expect(choice("Rule 1 extended DNS error")).toHaveTextContent("15 Blocked0 Other error+1");
-    expect(screen.getByLabelText("Rule 1 EDE text")).toHaveValue(" custom exception ");
-    expect(screen.getByLabelText("Rule 1 CNAME suffix")).toHaveValue("exempt.example, partner.example");
+    expect(screen.getByLabelText("Rule 1 EDE text (optional)")).toHaveValue(" custom exception ");
+    expect(screen.getByLabelText("Rule 1 CNAME suffix (optional)")).toHaveValue("exempt.example, partner.example");
     expect(screen.getByRole("combobox", { name: "Rule 1 verdict" })).toHaveTextContent("Clean");
 
-    expect(screen.getByLabelText("Rule 2 reason")).toHaveValue("Broad EDE 15 block");
+    expect(screen.getByLabelText("Rule 2 reason (optional)")).toHaveValue("Broad EDE 15 block");
     expect(choice("Rule 2 extended DNS error")).toHaveTextContent("15 Blocked");
-    expect(screen.getByLabelText("Rule 2 EDE text")).toHaveValue("");
-    expect(screen.getByLabelText("Rule 2 CNAME suffix")).toHaveValue("");
+    expect(screen.getByLabelText("Rule 2 EDE text (optional)")).toHaveValue("");
+    expect(screen.getByLabelText("Rule 2 CNAME suffix (optional)")).toHaveValue("");
     expect(screen.getByRole("combobox", { name: "Rule 2 verdict" })).toHaveTextContent("Unknown");
 
-    expect(screen.getByLabelText("Rule 3 reason")).toHaveValue("No EDE NXDOMAIN");
+    expect(screen.getByLabelText("Rule 3 reason (optional)")).toHaveValue("No EDE NXDOMAIN");
     expect(choice("Rule 3 extended DNS error")).toHaveTextContent("No code in the answer");
     expect(screen.getByRole("combobox", { name: "Rule 3 verdict" })).toHaveTextContent("Unknown");
     expect(api.calls.filter((c) => c.method === "GET" && c.path === "/lookup-providers/dns-overlap/resolved").length).toBeGreaterThanOrEqual(2);
@@ -1830,7 +1830,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     rejectNextPut = true;
     await toggleChoices("Rule 1 extended DNS error", "16 Censored", "No code in the answer");
     expect(choice("Rule 1 extended DNS error")).toHaveTextContent(/^No code in the answer$/);
-    fireEvent.change(screen.getByLabelText("Rule 1 CNAME suffix"), { target: { value: "a..b" } });
+    fireEvent.change(screen.getByLabelText("Rule 1 CNAME suffix (optional)"), { target: { value: "a..b" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(
       await screen.findByText('rules[0]: when.cname_suffix[0]: not a name: "a..b"', { selector: ".field-error" }),
@@ -1838,7 +1838,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
 
     // Fixing cname_suffix saves with normalized explicit "none" EDE.
     rejectNextPut = false;
-    fireEvent.change(screen.getByLabelText("Rule 1 CNAME suffix"), { target: { value: "block.example" } });
+    fireEvent.change(screen.getByLabelText("Rule 1 CNAME suffix (optional)"), { target: { value: "block.example" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(putBodies).toHaveLength(1));
     expect(putBodies[0]).toMatchObject({
@@ -1866,8 +1866,8 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     fireEvent.click(newEde);
     for (const name of ["15 Blocked", "16 Censored"]) fireEvent.click(await screen.findByRole("option", { name }));
     fireEvent.click(screen.getByRole("button", { name: "Done" }));
-    fireEvent.change(within(dialog).getByLabelText("Rule 1 EDE text"), { target: { value: "blocked" } });
-    fireEvent.change(within(dialog).getByLabelText("Rule 1 CNAME suffix"), { target: { value: "sink.example" } });
+    fireEvent.change(within(dialog).getByLabelText("Rule 1 EDE text (optional)"), { target: { value: "blocked" } });
+    fireEvent.change(within(dialog).getByLabelText("Rule 1 CNAME suffix (optional)"), { target: { value: "sink.example" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Create provider" }));
 
     await waitFor(() => expect(postBodies).toHaveLength(1));
@@ -2129,7 +2129,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     expect(within(dialog).getByRole("combobox", { name: "Upstream group" })).toHaveTextContent("NextDNS Group");
     expect(within(dialog).queryByLabelText("NextDNS profile ID")).not.toBeInTheDocument();
 
-    const stParam = await within(dialog).findByLabelText("Self-test domain");
+    const stParam = await within(dialog).findByLabelText("Self-test domain (optional)");
     fireEvent.change(stParam, { target: { value: "bad..name" } });
     expect(await within(dialog).findByText(/Preset configuration problem/i)).toBeInTheDocument();
     expect(within(dialog).getByText(/a name of letters, digits, hyphens and underscores/i)).toBeInTheDocument();
@@ -3433,7 +3433,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Quad9 Primary" } });
     fireEvent.change(within(dialog).getByLabelText("URL template"), { target: { value: "https://api.example/v1/{domain}" } });
     fireEvent.change(within(dialog).getByLabelText("Verdict JSONPath"), { target: { value: "$.score" } });
-    fireEvent.change(within(dialog).getByLabelText("Block condition"), { target: { value: ">= 7" } });
+    fireEvent.change(within(dialog).getByLabelText("Block condition (optional)"), { target: { value: ">= 7" } });
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Create provider" }));
     expect(await within(dialog).findByText(/temporary validation failure/i)).toBeInTheDocument();
@@ -3521,7 +3521,7 @@ describe("the folded settings of a lookup provider", () => {
     open({ module: "dns", config: { servers: { group: "g-dns" }, rules: [rule("a")] } }, [
       { method: "PUT", path: "/lookup-providers/fold", refuses: true, body: () => reply(422, { error: { code: "invalid", message: "invalid", issues: [issue] } }) },
     ]);
-    fireEvent.change(await screen.findByLabelText("Rule 1 CNAME suffix"), { target: { value: "a..b" } });
+    fireEvent.change(await screen.findByLabelText("Rule 1 CNAME suffix (optional)"), { target: { value: "a..b" } });
     apply();
     expect(await screen.findByText(message, { selector: ".field-error" })).toBeVisible();
   });

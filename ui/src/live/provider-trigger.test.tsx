@@ -256,7 +256,7 @@ describe("provider trigger live editor (#1278)", () => {
     const first = render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
     expect(await screen.findByLabelText("Backstop interval")).toHaveValue("6h");
     expect(screen.getByLabelText("Condition 1 path")).toHaveValue("$.list");
-    expect(screen.getByLabelText("Condition 1 comparison")).toHaveValue('== "malware"');
+    expect(screen.getByLabelText("Condition 1 comparison (optional)")).toHaveValue('== "malware"');
 
     // Preview explicit reset notice when temporarily switching kind to Automatic, then switch back without losing conditions.
     await choose("Check schedule", "Automatic");
