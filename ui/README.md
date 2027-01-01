@@ -1,14 +1,23 @@
 # Picket web console
 
-The live embedded build (`ui/dist`, built from `src/main.tsx`) talks directly to `picket-core`
-using the generated UI API contract (`src/api/`). `npm run demo` serves the same console in front of a
-[simulated Core](simulator/README.md) that runs in the browser. Build-time isolation checks keep the simulator and its
-sample data out of `ui/dist`.
+There is one set of pages, in `src/live`. It talks to `picket-core` by the generated UI API contract (`src/api/`), and
+three builds show it:
 
-The demo's former pages in `console/` are about to be deleted. Until then `npm run demo:old` serves them, and
-`npm run build:console` makes a single offline file of them, with the simulator in `demo/`.
+- `npm run build` makes `ui/dist`, which Core embeds.
+- `npm run demo` serves it in front of a [simulated Core](simulator/README.md) that runs in the browser.
+- `npm run build:console` makes one HTML file of the demo that works from disk.
 
-See the [live parity audit](console/LIVE-PARITY.md) for the status of each former screen and its tests.
+Checks at build time keep the simulator and its sample data out of `ui/dist`.
+
+| Folder | What it has |
+| --- | --- |
+| `src/live` | The pages |
+| `console` | The parts that the pages share: shell, tables, charts, fields, addresses (`routes.ts`) and the style sheet |
+| `src/features`, `src/lib` | Rules and texts without markup |
+| `simulator` | The demo's Core and its sample data |
+| `src/test` | Mock Core, contract checks and fixtures of the unit tests |
+
+[DESIGN.md](DESIGN.md) has the design. Section 13 lists what was left out on purpose.
 
 ## Commands
 
@@ -17,9 +26,9 @@ Use the Node version pinned in the repository's `.node-version`. Run these comma
 ```sh
 npm ci
 npm run dev           # Live dev server proxying /api to PICKET_CORE_DEV_URL (default https://127.0.0.1:8443)
-npm run demo          # The live console with sample data (never asks a Core)
+npm run demo          # The console with sample data (never asks a Core)
 npm run build         # Type-check and build live ui/dist for Core
-npm run build:console # Self-contained offline target/console/Picket.html in the repository root
+npm run build:console # The demo as one file, target/console/Picket.html in the repository root
 npm run lint
 npm run unused        # Files, exports and types nothing uses (knip.jsonc)
 npm test -- --maxWorkers=8
@@ -27,15 +36,8 @@ npm test -- --maxWorkers=8
 npm test -- --coverage --maxWorkers=8 && node scripts/check-coverage.mjs
 ./node_modules/.bin/playwright-core install --only-shell chromium
 npm run test:layout   # Check the built live ui/dist under Core's content security policy
-npm run test:demo     # Every page of the demo, in every sample
-node console/verify-consistency.mjs
-node console/verify-links.mjs
-node console/verify-volume.mjs
+npm run test:demo     # Every page of the demo, in every sample, and the offline file
 ```
-
-The embedded build uses external scripts, styles and fonts. Keep the standalone HTML for offline review.
-The API client, event handling, simulator and shared models retain independent tests.
-See [the console guide](console/README.md) for the remaining browser checks.
 
 ## The API types
 
