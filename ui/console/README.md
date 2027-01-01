@@ -1,6 +1,6 @@
 # Picket console design review
 
-This standalone design-review build uses sample data (`npm run build:console`, `npm run demo`, `npm run demo:preview`). Changes never reach Core; use sample credentials only. Core itself embeds the separate live console built from `ui/src/main.tsx` into `ui/dist`.
+This standalone design-review build uses sample data (`npm run build:console`, `npm run demo:old`). Changes never reach Core; use sample credentials only. Core itself embeds the separate live console built from `ui/src/main.tsx` into `ui/dist`.
 
 The console uses React, Base UI, Lucide and a bundled copy of Inter. The CI layout job checks the redesigned console in Chromium, including navigation, settings and large inventories.
 

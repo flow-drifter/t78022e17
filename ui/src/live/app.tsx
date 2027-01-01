@@ -1880,9 +1880,11 @@ function opensInspector({ page, id, notFound }: LiveRoute): boolean {
 function LiveAuthenticatedShell({
   active,
   skippedInitialPassword,
+  accountMenu,
 }: Readonly<{
   active: boolean;
   skippedInitialPassword: boolean;
+  accountMenu?: ReactNode;
 }>) {
   const {
     signedIn,
@@ -2088,10 +2090,13 @@ function LiveAuthenticatedShell({
       }
       sessionBanners={<LiveSessionBanners />}
       accountMenuExtras={
-        <Menu.Item className="option" onClick={() => changePassword(document.querySelector<HTMLButtonElement>(".avatar"))}>
-          <KeyRound size={16} />
-          Change password
-        </Menu.Item>
+        <>
+          <Menu.Item className="option" onClick={() => changePassword(document.querySelector<HTMLButtonElement>(".avatar"))}>
+            <KeyRound size={16} />
+            Change password
+          </Menu.Item>
+          {accountMenu}
+        </>
       }
       topExtras={<ConnectionStatusBadge connection={connection} />}
       inspector={inspector}
@@ -2289,7 +2294,7 @@ function nextMountedAccountKey(
   return mountedAccountKey;
 }
 
-function LiveWorkspace() {
+function LiveWorkspace({ accountMenu }: Readonly<{ accountMenu?: ReactNode }>) {
   const qc = useQueryClient();
   const ctx = useLiveSession();
   const { sessionState, signedIn, sessionView, sessionQuery, account, identity } = ctx;
@@ -2339,6 +2344,7 @@ function LiveWorkspace() {
               key={mountedAccountKey}
               active={!hidden}
               skippedInitialPassword={skippedInitialPassword}
+              accountMenu={accountMenu}
             />
           </ShellOverlayContext.Provider>
         </div>
@@ -2358,16 +2364,24 @@ function LiveWorkspace() {
           key={currentAccountKey ?? "live"}
           active
           skippedInitialPassword={skippedInitialPassword}
+          accountMenu={accountMenu}
         />
       </ShellOverlayContext.Provider>
     </div>
   );
 }
 
-export function LiveApp({ queryClient }: Readonly<{ queryClient?: QueryClient }>) {
+export function LiveApp({
+  queryClient,
+  accountMenu,
+}: Readonly<{
+  queryClient?: QueryClient;
+  /** More entries of the account menu: the demo's choice of sample data. */
+  accountMenu?: ReactNode;
+}>) {
   return (
     <LiveProvider queryClient={queryClient}>
-      <LiveWorkspace />
+      <LiveWorkspace accountMenu={accountMenu} />
       <SubdomainsReviewDialog />
     </LiveProvider>
   );

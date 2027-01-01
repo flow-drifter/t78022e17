@@ -1,10 +1,12 @@
 # Picket web console
 
 The live embedded build (`ui/dist`, built from `src/main.tsx`) talks directly to `picket-core`
-using the generated UI API contract (`src/api/`). The standalone demo (`npm run demo` and
-`npm run build:console`, built from `console/app.tsx`) runs offline against the in-memory
-simulator in `demo/` and shares the same shell and UI primitives. Build-time isolation checks keep
-demo fixtures, simulated accounts, and demo controls out of `ui/dist`.
+using the generated UI API contract (`src/api/`). `npm run demo` serves the same console in front of a
+[simulated Core](simulator/README.md) that runs in the browser. Build-time isolation checks keep the simulator and its
+sample data out of `ui/dist`.
+
+The demo's former pages in `console/` are about to be deleted. Until then `npm run demo:old` serves them, and
+`npm run build:console` makes a single offline file of them, with the simulator in `demo/`.
 
 See the [live parity audit](console/LIVE-PARITY.md) for the status of each former screen and its tests.
 
@@ -15,7 +17,7 @@ Use the Node version pinned in the repository's `.node-version`. Run these comma
 ```sh
 npm ci
 npm run dev           # Live dev server proxying /api to PICKET_CORE_DEV_URL (default https://127.0.0.1:8443)
-npm run demo          # Local offline demo (never proxies to Core)
+npm run demo          # The live console with sample data (never asks a Core)
 npm run build         # Type-check and build live ui/dist for Core
 npm run build:console # Self-contained offline target/console/Picket.html in the repository root
 npm run lint
@@ -25,6 +27,7 @@ npm test -- --maxWorkers=8
 npm test -- --coverage --maxWorkers=8 && node scripts/check-coverage.mjs
 ./node_modules/.bin/playwright-core install --only-shell chromium
 npm run test:layout   # Check the built live ui/dist under Core's content security policy
+npm run test:demo     # Every page of the demo, in every sample
 node console/verify-consistency.mjs
 node console/verify-links.mjs
 node console/verify-volume.mjs

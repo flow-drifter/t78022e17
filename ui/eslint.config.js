@@ -67,7 +67,7 @@ const sharedParts = [
 ];
 
 export default tseslint.config(
-  { ignores: ["dist", "dist-demo", "node_modules", "src/api/schema.d.ts", "coverage"] },
+  { ignores: ["dist", "dist-demo", "dist-old-demo", "node_modules", "src/api/schema.d.ts", "coverage"] },
   {
     files: ["src/**/*.{ts,tsx}"],
     extends: [
@@ -127,12 +127,12 @@ export default tseslint.config(
   },
   {
     // Browser globals for the callbacks these Playwright tests pass to page.evaluate.
-    files: ["scripts/layout.test.mjs", "scripts/live-core.test.mjs"],
+    files: ["scripts/demo.test.mjs", "scripts/layout.test.mjs", "scripts/live-core.test.mjs"],
     languageOptions: { globals: { ...globals.nodeBuiltin, ...globals.browser } },
   },
   {
-    files: ["console/**/*.{ts,tsx}"],
-    extends: [...tseslint.configs.strictTypeChecked],
+    files: ["console/**/*.{ts,tsx}", "simulator/**/*.{ts,tsx}"],
+    extends: [js.configs.recommended, ...tseslint.configs.strictTypeChecked],
     languageOptions: {
       globals: globals.browser,
       parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname },

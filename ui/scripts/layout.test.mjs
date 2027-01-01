@@ -1,6 +1,6 @@
 // Browser layout, CSP, demo isolation, route coverage, stubbed Core HTTP/WS integration, navigation,
 // theme, responsive, keyboard, touch, and overlay checks against both the embedded live build
-// (ui/dist) and the standalone demo build (ui/dist-demo) served with Core's Content-Security-Policy.
+// (ui/dist) and the standalone demo build (ui/dist-old-demo) served with Core's Content-Security-Policy.
 import assert from "node:assert/strict";
 import { readdir, readFile, rm, stat } from "node:fs/promises";
 import path from "node:path";
@@ -76,7 +76,7 @@ let demoServer;
 let liveURL;
 let demoURL;
 let browser;
-const distDemo = path.resolve("dist-demo");
+const distDemo = path.resolve("dist-old-demo");
 
 before(async () => {
   const source = await readFile("../apps/picket-core/src/web/protect.rs", "utf8");
@@ -88,9 +88,9 @@ before(async () => {
   });
   liveURL = liveServer.resolvedUrls.local[0].replace(/\/$/, "");
 
-  await build({ mode: "demo", logLevel: "silent" });
+  await build({ mode: "old-demo", logLevel: "silent" });
   demoServer = await preview({
-    mode: "demo",
+    mode: "old-demo",
     preview: { host: "127.0.0.1", port: 0, headers: { "Content-Security-Policy": policy } },
   });
   demoURL = demoServer.resolvedUrls.local[0];
@@ -3684,7 +3684,7 @@ test("live ui/dist handles stubbed Core writes, 422 inline errors, theme saves, 
 });
 
 // ============================================================================
-// Part B: Standalone Demo build (ui/dist-demo, mode: "demo") under Core CSP
+// Part B: Standalone Demo build (ui/dist-old-demo, mode: "old-demo") under Core CSP
 // ============================================================================
 
 test("the demo preview build selects the demo entry, serves external hashed assets under Core CSP, and makes no API or WebSocket requests", async (t) => {

@@ -7,18 +7,20 @@
   "scripts": {
     "dev": "vite",
     "demo": "vite --mode demo",
+    "demo:old": "vite --mode old-demo",
     "demo:preview": "vite build --mode demo && vite preview --mode demo",
     "build": "npm run typecheck && vite build",
     "build:console": "node node_modules/typescript-native/bin/tsc -p console --noEmit && vite build --config console/vite.config.ts",
     "lint": "eslint --max-warnings 0 .",
     "unused": "../scripts/check-unused-js.sh",
     "test": "vitest run",
+    "test:demo": "node --test scripts/demo.test.mjs",
     "test:layout": "node --test scripts/layout.test.mjs",
     "test:live-core": "node --test --test-timeout=180000 scripts/live-core.test.mjs",
     "test:watch": "vitest",
     "gen:api": "node scripts/generate-api.mjs",
     "preview": "vite preview",
-    "typecheck": "node node_modules/typescript-native/bin/tsc -b && node node_modules/typescript-native/bin/tsc -p console --noEmit"
+    "typecheck": "node node_modules/typescript-native/bin/tsc -b && node node_modules/typescript-native/bin/tsc -p console --noEmit && node node_modules/typescript-native/bin/tsc -p simulator --noEmit"
   },
   "dependencies": {
     "@base-ui/react": "1.10.0",
