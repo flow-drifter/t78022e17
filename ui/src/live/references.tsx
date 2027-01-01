@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { errorMessage } from "@/api/errors";
 import { reloadAfterConflict, useReferences } from "@/api/queries/core";
+import { useEntities } from "@/api/queries/entities";
 import type { Alert, ProxyDef, RefEntityKind, RefItem, References, SecretView, TrustStoreDef } from "@/api/types";
 import { alertKindLabel } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -70,6 +71,8 @@ function RefRow({ item, relation, go }: Readonly<{ item: RefItem; relation: Rela
   const page = KIND_PAGE[item.kind];
   const Icon = icons[page];
   const label = escapeControl(item.name || item.id);
+  const isProvider = item.kind === "feed_provider";
+  const provider = useEntities("feed-providers", { enabled: isProvider }).data?.find((p) => p.id === item.id);
   if (!item.exists) {
     return (
       <div className="linkrow static">
@@ -88,6 +91,7 @@ function RefRow({ item, relation, go }: Readonly<{ item: RefItem; relation: Rela
       id={item.kind === "settings" ? undefined : item.id}
       label={label}
       meta={`${relation} ${refKindLabel(item.kind).replace(/^[A-Z](?=[a-z])/, (c) => c.toLowerCase())}`}
+      disabled={isProvider && provider?.enabled === false}
       icon={<Icon size={16} />}
     />
   );

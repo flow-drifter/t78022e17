@@ -2424,6 +2424,36 @@ test("live long profiles and populated network and secret names fit in both them
   assert.deepEqual(failures, []);
 });
 
+test("the mark of a disabled network stays in sight beside a name that is cut off", async (t) => {
+  const fixtures = buildDefaultLiveFixtures(true);
+  const name = "Workshop network with a long descriptive name for the upstairs annex";
+  const unifiNetworks = [...fixtures.unifiNetworks, { ...fixtures.unifiNetworks[0], id: "net-annex", name, enabled: false }];
+  for (const width of [1440, 1100, 390]) {
+    const page = await browser.newPage({ viewport: { width, height: 844 } });
+    t.after(() => page.close());
+    page.setDefaultTimeout(10_000);
+    await installLiveCoreStub(page, { startSignedIn: true, fixtures: { unifiNetworks } });
+    await page.addInitScript(() => localStorage.setItem("picket.demo.data-set", "full"));
+    for (const url of [liveURL + "/networks", demoURL + "#networks?q=VLAN"]) {
+      await page.goto(url);
+      const mark = page.locator("main.workspace tbody td:first-child .state").filter({ hasText: /^Disabled$/ }).first();
+      await mark.waitFor();
+      // The demo's disabled networks have short names.
+      if (url.startsWith(demoURL)) await mark.locator("xpath=ancestor::td").locator(".name > span").last().evaluate((el, text) => { el.textContent = text; }, name);
+      const cut = await mark.evaluate((el) => {
+        const own = el.getBoundingClientRect();
+        for (let box = el.parentElement; box; box = box.parentElement) {
+          const { left, right } = box.getBoundingClientRect();
+          if (getComputedStyle(box).overflowX !== "visible" && (own.left < left - 0.5 || own.right > right + 0.5)) return box.outerHTML.slice(0, 120);
+        }
+        return null;
+      });
+      assert.equal(cut, null, `${url} at ${width}px`);
+      assert.deepEqual(await layoutBoundsViolations(page), [], `${url} at ${width}px`);
+    }
+  }
+});
+
 test("long names are whole in link rows and on phones, and desktop rows keep one line with a title", async (t) => {
   const names = [
     "ET Open web client attacks (alerts)",

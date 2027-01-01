@@ -847,6 +847,7 @@ function AlertNetworkLinkRow({
 }>) {
   const networksQuery = useUnifiNetworks();
   const label = resolveNetworkLabel(networksQuery.data, edgeId, networkId);
+  const network = networksQuery.data?.find((n) => n.edge === edgeId && n.id === networkId);
   return (
     <LinkRow
       go={go}
@@ -854,6 +855,7 @@ function AlertNetworkLinkRow({
       id={encodeNetworkKey(edgeId, networkId)}
       label={label}
       meta="Network"
+      disabled={network?.enabled === false}
       icon={<Network size={16} />}
     />
   );

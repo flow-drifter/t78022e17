@@ -628,6 +628,8 @@ describe("SQS list parity, subscriber check separation, and WS alert refresh (#1
     const disabledRow = within(subsList).getByText("Disabled Subscriber").closest("li");
     expect(disabledRow).toHaveTextContent("Disabled");
     expect(disabledRow).toHaveTextContent("Not checked yet");
+    // Only what is disabled is marked.
+    expect(subsList).not.toHaveTextContent("Enabled");
   });
 
   it("refreshes both list and open inspector on WebSocket alert events through failure and automatic recovery", async () => {

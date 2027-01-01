@@ -335,7 +335,7 @@ export function ProfileDetails({ p, ctx }: Readonly<{ p: Profile; ctx: DetailPro
             <Section title="Network defaults">
               <RelatedList noun="networks">
                 {networks.map((n) => (
-                  <LinkRow key={n.id} id={n.id} page="networks" go={go} icon={<icons.networks />} label={n.name} />
+                  <LinkRow key={n.id} id={n.id} page="networks" go={go} icon={<icons.networks />} label={n.name} disabled={n.enabled === false} />
                 ))}
               </RelatedList>
               {!networks.length && <p>No network uses this default.</p>}
@@ -364,7 +364,7 @@ export function ProfileDetails({ p, ctx }: Readonly<{ p: Profile; ctx: DetailPro
               {additional.length > 0 && <p>Networks with it as an additional profile:</p>}
               <RelatedList noun="networks">
                 {additional.map((n) => (
-                  <LinkRow key={n.id} id={n.id} page="networks" go={go} icon={<icons.networks />} label={n.name} />
+                  <LinkRow key={n.id} id={n.id} page="networks" go={go} icon={<icons.networks />} label={n.name} disabled={n.enabled === false} />
                 ))}
               </RelatedList>
             </Section>
@@ -481,7 +481,6 @@ export function FeedDetails({ f, ctx }: Readonly<{ f: Feed; ctx: DetailProps }>)
             label: "Overview",
             content: <>
               <FeedIdentity feed={f} total={feedCount(f)} go={go} />
-              {f.enabled === false && <Note>Feed disabled</Note>}
               {f.enabled && (rejected || f.failedCheck) && (
                 <Note
                   severity="critical"

@@ -59,7 +59,7 @@ import {
 } from "./routes";
 import { ConsoleShell, overlayBlocksShortcut, SignedOutFrame, useApplyTheme, useBrowserDark, type Theme } from "./shell";
 import { readQueryWindow, TimePicker, writeQueryWindow } from "./period";
-import { DeviceLabel, ProfileLabel, FeedIcon, AlertIcon, Toggle } from "./shared";
+import { DeviceLabel, DisabledMark, ProfileLabel, FeedIcon, AlertIcon, Toggle } from "./shared";
 import { Administration, Diagnostics } from "./administration";
 import "./styles.css";
 
@@ -341,6 +341,13 @@ function finderResultLabel(page: Page, id: string | undefined, name: string, dat
   return <span>{page === "queries" ? data.display(name) : name}</span>;
 }
 
+function finderDisabledMark(data: Data, { page, id }: FinderResult) {
+  const disabled = page === "feeds" || page === "networks"
+    ? data[page].some((item) => item.id === id && item.enabled === false)
+    : page === "providers" && data.providers.some((item) => item.id === id && item.values.enabled === "No");
+  return disabled && <> ·<DisabledMark /></>;
+}
+
 function FinderResultRow({
   item,
   data,
@@ -393,7 +400,7 @@ function FinderResultRow({
           {finderResultLabel(page, id, name, data)}
         </>
       )}
-      <small>{finderResultDetail(item, range)}</small>
+      <small>{finderResultDetail(item, range)}{finderDisabledMark(data, item)}</small>
     </a>
   );
 }

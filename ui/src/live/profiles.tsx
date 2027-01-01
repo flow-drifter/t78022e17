@@ -7,7 +7,7 @@ import { useEdges } from "@/api/queries/edges";
 import { useDeleteEntity, useEntities, useProfileResolved, useSaveEntity } from "@/api/queries/entities";
 import { useProfileLookupScopes } from "@/api/queries/lookups";
 import { useLogTotals, useProfileReach } from "@/api/queries/telemetry";
-import { useControllerStatus, useKnownDevices, useUnifiProfileUsage } from "@/api/queries/unifi";
+import { useControllerStatus, useKnownDevices, useUnifiNetworks, useUnifiProfileUsage } from "@/api/queries/unifi";
 import type {
   BundleDef,
   FeedDef,
@@ -608,6 +608,7 @@ function ProfileAssignmentsPanel({
   go: Go;
 }>) {
   const edges = useEdges().data;
+  const networks = useUnifiNetworks().data;
   const networksPage = useListPage(usage?.bindings ?? [], "networks");
   const devicesPage = useListPage(usage?.members ?? [], "devices");
   if (isPending && !hasData) {
@@ -678,6 +679,7 @@ function ProfileAssignmentsPanel({
               id={encodeNetworkKey(b.edge, b.object)}
               label={escapeControl(b.name || b.name_at_bind || b.object)}
               meta={`${escapeControl(nameIn(edges, b.edge))} · ${b.additional ? "Additional (named)" : "Default"}`}
+              disabled={networks?.some((n) => n.edge === b.edge && n.id === b.object && n.enabled === false)}
               icon={<Network size={16} />}
             />
           ))}

@@ -1362,6 +1362,7 @@ function ClientRelatedSection({
             id={encodeNetworkKey(row.edge, row.networkId)}
             label={escapeControl(network?.name || row.networkId)}
             meta="Network"
+            disabled={network?.enabled === false}
             icon={<Network size={16} />}
           />
         ) : (

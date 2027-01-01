@@ -53,6 +53,7 @@ import {
   feedCount,
 } from "./model";
 import {
+  DisabledMark,
   AlertIcon,
   FeedIcon,
   FeedCategory,
@@ -385,7 +386,9 @@ function networksTable(data: Data, byProfile: FilterGroup): Table {
         tags: [id ? "Assigned" : "Unassigned"],
         search: [n.name, n.id, id === NO_DEFAULT ? "None" : id, n.vlan, data.edge(n.edge), gatewayName(data, n.edge), n.subnets?.join()].join(" "),
         cells: [
-          nameCell(n.name, <icons.networks />),
+          n.enabled === false
+            ? cell(n.name, <span className="marked-name">{nameCell(n.name, <icons.networks />).text}<DisabledMark /></span>)
+            : nameCell(n.name, <icons.networks />),
           cell(n.vlan ?? "—"),
           cell(n.subnets?.[0] ?? "—"),
           networkDefaultCell(id, paused, data),
@@ -437,7 +440,6 @@ function profilesTable(data: Data, logs: Log[], range: TimeSpan): Table {
 
 function feedStatusCell(state: ReturnType<typeof feedState>) {
   if (!state) return cell("—", <State>—</State>);
-  if (state === "off") return cell("Disabled", <State>Disabled</State>);
   if (state === "held") return cell("Held", <State attention tone="amber">Held</State>);
   const { label } = FEED_STATE[state];
   if (state === "failing" || state === "rejected") {
@@ -449,7 +451,7 @@ function feedStatusCell(state: ReturnType<typeof feedState>) {
   if (state === "busy") {
     return cell(label, <State tone="blue">{label}</State>);
   }
-  if (state === "empty") {
+  if (state === "off" || state === "empty") {
     return cell(label, <State tone="gray">{label}</State>);
   }
   return cell(label, <State tone="green">{label}</State>);
@@ -544,7 +546,7 @@ function bundlesTable(data: Data): Table {
         values: { feed: (b.feeds ?? []).map((f) => f.feed) },
         tags: [edge || b.purpose === "ids" || !built ? purpose(b.purpose) : "Other"],
         cells: [
-          b.trial_profile ? cell(b.name, <span className="trial-name">
+          b.trial_profile ? cell(b.name, <span className="marked-name">
             {nameCell(b.name, <icons.bundles />).text}<small>Trial</small>
           </span>) : nameCell(b.name, <icons.bundles />),
           cell(purpose(b.purpose)),

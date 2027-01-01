@@ -5,7 +5,7 @@ import { isIpAddress } from "../src/lib/ip";
 import { pemProblem } from "../src/lib/pem";
 import type { Area, Entry, Values } from "./catalog";
 import type { DetailProps } from "./inventory";
-import { FactList, type FactRow, GatewayLabel, LinkRow, Section, TestResult } from "./shared";
+import { FactList, type FactRow, GatewayLabel, LinkRow, Section, State, TestResult } from "./shared";
 import { type Data } from "./model";
 import { icons } from "./icons";
 
@@ -180,7 +180,7 @@ export function QueueHealth({ item, ctx }: Readonly<Props>) {
 }
 
 function subscriberStatus(enabled: boolean, checking: boolean, last?: { ok: boolean }) {
-  if (!enabled) return "Disabled";
+  if (!enabled) return <State>Disabled</State>;
   if (checking) return "Checking";
   if (!last) return "Not checked";
   return last.ok ? <span className="green">Check passed</span> : <span className="red">Check failed</span>;

@@ -19,7 +19,7 @@ try {
   };
   const panel = at(".action-panel");
   const summary = at(".section:has(.trial-stats)");
-  const badge = at(".trial-name");
+  const badge = at(".marked-name");
   const go = async (hash) => {
     await page.goto(new URL("../../target/console/Picket.html#" + hash, import.meta.url).href);
     await page.waitForURL((url) => url.hash.startsWith("#" + hash));

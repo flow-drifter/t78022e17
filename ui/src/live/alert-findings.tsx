@@ -116,7 +116,7 @@ export function VerifiedEntityRow({
 
   const name = found?.name || fallbackName;
   const label = !name && query.isPending ? <Loading layout="text">Loading name…</Loading> : escapeControl(name || id);
-  return <LinkRow go={go} page={page} id={id} tab={tab} label={label} meta={meta} icon={icon} />;
+  return <LinkRow go={go} page={page} id={id} tab={tab} label={label} meta={meta} disabled={found?.enabled === false} icon={icon} />;
 }
 
 /** The range that the logs need to reach back to the alert's first time. */
@@ -446,6 +446,7 @@ export function FeedHeldAlertSection({
             id={feedId}
             label={escapeControl(feedLabel || feedId)}
             meta="Feed"
+            disabled={statusQuery.data?.enabled === false}
             icon={<List size={16} />}
           />
         </Section>
@@ -996,7 +997,7 @@ function ProviderFilesLinkRow({
   const filesMeta = hasSkipped ? "Provider · Files" : "Provider Files";
   return (
     <>
-      <LinkRow go={go} page="providers" id={providerId} label={label} meta="Feed provider" icon={<FolderGit2 size={16} />} />
+      <LinkRow go={go} page="providers" id={providerId} label={label} meta="Feed provider" disabled={found?.enabled === false} icon={<FolderGit2 size={16} />} />
       {showFilesLink && (
         <LinkRow
           go={go}
