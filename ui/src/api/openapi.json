@@ -12405,6 +12405,15 @@
       "LogTotals": {
         "description": "`GET logs/totals`: how many records the filters match, by decision and over time.",
         "properties": {
+          "blocked_by_lookup": {
+            "description": "The records that the lookup provider blocked, also where it didn't answer and\n`fail_mode: closed` blocked the name. A record it checked that something else blocked isn't\none. Null unless `lookup_provider` names exactly one.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "by_decision": {
             "additionalProperties": {
               "format": "uint64",

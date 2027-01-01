@@ -671,11 +671,7 @@ impl Filters {
             return;
         }
         let ids = places(&self.lookup_providers, args);
-        clause.push_str(&format!(
-            " AND ((e.reason_json IS NOT NULL AND json_valid(e.reason_json) AND json_extract(e.reason_json, '$.provider') IN ({ids})) \
-             OR (e.lookups_json IS NOT NULL AND json_valid(e.lookups_json) AND json_type(e.lookups_json) = 'array' \
-                 AND EXISTS (SELECT 1 FROM json_each(e.lookups_json) j WHERE json_extract(j.value, '$.provider') IN ({ids})))"
-        ));
+        clause.push_str(&format!(" AND (({}) OR {}", decided_by(&ids), checked_by(&ids)));
         if let Some(keys) = bg.and_then(|idx| idx.keys_for(hour))
             && let Ok(keys) = serde_json::to_string(keys)
         {
@@ -721,6 +717,10 @@ pub struct LogTotals {
     pub step_s: i64,
     /// Null unless asked for (`most`).
     pub most: Option<MostOf>,
+    /// The records that the lookup provider blocked, also where it didn't answer and
+    /// `fail_mode: closed` blocked the name. A record it checked that something else blocked isn't
+    /// one. Null unless `lookup_provider` names exactly one.
+    pub blocked_by_lookup: Option<u64>,
 }
 
 /// `GET logs/totals`: the filters of `GET logs`, without paging.
@@ -782,6 +782,11 @@ pub fn totals_with_bg(
     let secs = f.to.as_second() - from.as_second();
     let step_s = crate::web::range::step_for(secs.saturating_mul(3), 60);
     let mut steps: BTreeMap<(String, i64), u64> = BTreeMap::new();
+    let provider = match f.lookup_providers.as_slice() {
+        [one] => Some(one),
+        _ => None,
+    };
+    let mut blocked_by_lookup = provider.map(|_| 0u64);
     let tmp = if most {
         Some([agg_table()?, agg_table()?, agg_table()?, agg_table()?])
     } else {
@@ -795,16 +800,28 @@ pub fn totals_with_bg(
             continue;
         };
         let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
+        let mut counted = refs.clone();
+        let by_lookup = match &provider {
+            Some(id) => {
+                counted.push(id);
+                let decided = decided_by(&format!("?{}", counted.len()));
+                format!("count(CASE WHEN e.decision = 'block' AND {decided} THEN 1 END)")
+            }
+            None => "0".into(),
+        };
         // Not `AS step`: GROUP BY would take the column of that name, the rule step.
         let mut st = p.conn.prepare(&format!(
-            "SELECT e.decision, count(*), CAST(strftime('%s', substr(e.ts, 1, 19)) AS INTEGER) / {step_s} AS time_step
+            "SELECT e.decision, count(*), CAST(strftime('%s', substr(e.ts, 1, 19)) AS INTEGER) / {step_s} AS time_step, {by_lookup}
              FROM events e {clause} GROUP BY e.decision, time_step"
         ))?;
-        let mut rows = st.query(refs.as_slice())?;
+        let mut rows = st.query(counted.as_slice())?;
         while let Some(r) = rows.next()? {
             let d: Option<String> = r.get(0)?;
             let n = crate::util::nonneg(r.get(1)?);
             total += n;
+            if let Some(blocked) = &mut blocked_by_lookup {
+                *blocked += crate::util::nonneg(r.get(3)?);
+            }
             if let Some(d) = d {
                 *by.entry(d.clone()).or_default() += n;
                 *steps.entry((d, r.get(2)?)).or_default() += n;
@@ -863,6 +880,7 @@ pub fn totals_with_bg(
         over_time,
         step_s,
         most,
+        blocked_by_lookup,
     })
 }
 
@@ -937,6 +955,45 @@ fn places(values: &[String], args: &mut Vec<Box<dyn rusqlite::ToSql>>) -> String
         places.push(format!("?{}", args.len()));
     }
     places.join(", ")
+}
+
+/// The condition that one of the lookup providers `ids` (placeholders) decided the record.
+fn decided_by(ids: &str) -> String {
+    let named = may_name("e.reason_json", ids);
+    format!(
+        "({named}) AND json_valid(e.reason_json) AND json_extract(e.reason_json, '$.provider') IN ({ids})"
+    )
+}
+
+/// The condition that one of the lookup providers `ids` (placeholders) checked the record inline.
+/// Reading each record's JSON would take most of the time of a totals request. So the text comes
+/// first: whether it can have the ID at all, and whether the first check is the provider's, whose ID
+/// is the first thing that Core writes of a check. An ID that JSON writes otherwise goes the long way.
+fn checked_by(ids: &str) -> String {
+    let first = each_id(ids, |id| {
+        format!(
+            "(instr(e.lookups_json, '[{{\"provider\":\"' || {id} || '\"') = 1 \
+             AND instr({id}, '\\') = 0)"
+        )
+    });
+    let named = may_name("e.lookups_json", ids);
+    format!(
+        "(({first}) AND json_valid(e.lookups_json)) \
+         OR (({named}) AND json_valid(e.lookups_json) AND json_type(e.lookups_json) = 'array' \
+             AND EXISTS (SELECT 1 FROM json_each(e.lookups_json) j WHERE json_extract(j.value, '$.provider') IN ({ids})))"
+    )
+}
+
+/// The condition that the JSON text in `column` can name one of `ids` (placeholders): it has the ID as it is, or an
+/// escape, which any character can be written with.
+fn may_name(column: &str, ids: &str) -> String {
+    let named = each_id(ids, |id| format!("instr({column}, {id}) > 0"));
+    format!("{named} OR instr({column}, '\\') > 0")
+}
+
+/// `condition` of any of `ids` (placeholders).
+fn each_id(ids: &str, condition: impl Fn(&str) -> String) -> String {
+    ids.split(", ").map(condition).collect::<Vec<_>>().join(" OR ")
 }
 
 /// Adds the condition that `column` is one of `values`; none when there are none.
@@ -4497,6 +4554,108 @@ mod totals_tests {
                 "totals should refuse decision={bad:?}"
             );
         }
+    }
+
+    /// The quick look at a record's text finds what its JSON says, also where that isn't as Core writes it.
+    #[test]
+    fn a_lookup_providers_records_are_those_whose_json_names_it() {
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let now: Timestamp = "2026-11-13T10:00:00Z".parse().unwrap();
+        let p = store.open(&now, true).unwrap().unwrap();
+        let rows = [
+            (None, Some(r#"[{"provider":"lp-a","verdict":"clean"}]"#)),
+            // Cut off.
+            (None, Some(r#"[{"provider":"lp-a","verdict":"cle"#)),
+            (Some(r#"{"kind":"lookup","provider":"lp-a"#), None),
+            // Written with an escape.
+            (None, Some(r#"[{"provider":"lp-\u0061"}]"#)),
+            (Some(r#"{"kind":"lookup","provider":"lp-\u0061"}"#), None),
+            (None, Some(r#"[{"provider":"x\"y"}]"#)),
+        ];
+        for (i, (reason, lookups)) in rows.iter().enumerate() {
+            let ts = crate::util::ts(&(now + SignedDuration::from_secs(i as i64 + 1)));
+            p.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, qname, decision, reason_json, lookups_json, trace_json)
+                     VALUES ('e', 'b', ?1, ?2, 'a.example', 'block', ?3, ?4, '{}')",
+                    params![i, ts, reason, lookups],
+                )
+                .unwrap();
+        }
+        let of = |provider: &str| {
+            let q = LogFilters {
+                lookup_provider: Some(provider.into()),
+                ..LogFilters::default()
+            };
+            let day = std::time::Duration::from_secs(24 * 3600);
+            let t =
+                totals_with_bg(&store, &q, false, day, now + SignedDuration::from_hours(1), None).unwrap();
+            (t.total, t.blocked_by_lookup)
+        };
+        assert_eq!(of("lp-a"), (3, Some(1)));
+        assert_eq!(of(r#"x"y"#), (1, Some(0)));
+        // An ID that only the text has.
+        assert_eq!(of(r"lp-\u0061"), (0, Some(0)));
+    }
+
+    /// A record counts for a lookup provider only where that provider blocked it: not where it was
+    /// checked and something else blocked it, nor where its verdict came after the answer.
+    #[test]
+    fn totals_count_what_one_lookup_provider_blocked() {
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let now: Timestamp = "2026-11-13T10:00:00Z".parse().unwrap();
+        let retention = std::time::Duration::from_secs(24 * 3600);
+        let by = |p: &str| Some(format!(r#"{{"step":4,"kind":"lookup","provider":"{p}"}}"#));
+        let asked = |a: &str, b: &str| {
+            Some(format!(
+                r#"[{{"provider":"lp-a","verdict":"{a}"}},{{"provider":"lp-b","verdict":"{b}"}}]"#
+            ))
+        };
+        let list = Some(r#"{"step":3,"kind":"exact","bundle":"ads"}"#.to_string());
+        let rows = [
+            ("block", by("lp-a"), asked("block", "clean")),
+            // `fail_mode: closed`: no answer, so the name was blocked.
+            ("block", by("lp-a"), asked("timeout", "clean")),
+            ("block", by("lp-b"), asked("clean", "block")),
+            ("block", list, asked("clean", "clean")),
+            ("allow", None, asked("clean", "clean")),
+            // A provider whose ID starts as the other's does.
+            ("block", by("lp-a2"), None),
+            // lp-a was asked after the answer, and its verdict blocks only later queries.
+            ("allow", None, None),
+        ];
+        let p = store.open(&now, true).unwrap().unwrap();
+        for (i, (decision, reason, lookups)) in rows.iter().enumerate() {
+            let ts = crate::util::ts(&(now + SignedDuration::from_secs(10 * (i as i64 + 1))));
+            p.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, qname, decision, reason_json, lookups_json, trace_json)
+                     VALUES ('e', 'b', ?1, ?2, 'a.example', ?3, ?4, ?5, '{}')",
+                    params![i, ts, decision, reason, lookups],
+                )
+                .unwrap();
+        }
+        let after = BgTraceIndex {
+            by_hour: HashMap::from([(now, vec!["e\u{1f}b\u{1f}6".to_string()])]),
+        };
+        let end = now + SignedDuration::from_hours(1);
+        let counted = |providers: Option<&str>, decision: Option<&str>, bg: Option<&BgTraceIndex>| {
+            let q = LogFilters {
+                lookup_provider: providers.map(Into::into),
+                decision: decision.map(Into::into),
+                ..LogFilters::default()
+            };
+            let t = totals_with_bg(&store, &q, false, retention, end, bg).unwrap();
+            (t.total, t.by_decision["block"], t.blocked_by_lookup)
+        };
+        assert_eq!(counted(Some("lp-a"), None, Some(&after)), (6, 4, Some(2)));
+        assert_eq!(counted(Some("lp-b"), None, None), (5, 4, Some(1)));
+        assert_eq!(counted(Some("lp-a"), Some("allow"), None), (1, 0, Some(0)));
+        assert_eq!(counted(Some("unused"), None, None), (0, 0, Some(0)));
+        assert_eq!(counted(Some("lp-a,lp-b"), None, None), (5, 4, None));
+        assert_eq!(counted(None, None, None), (7, 5, None));
     }
 
     /// `profile`, `device`, `network` and `lookup_provider` take several values: any of them matches,
