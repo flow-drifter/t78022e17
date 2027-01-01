@@ -338,6 +338,37 @@ async fn a_branch_that_is_one_commit() {
     assert!(none.is_empty(), "nothing is known of what was before: {none:?}");
 }
 
+/// A branch that goes back to an old build has that build's date, not the check's. The schedule learns only that it changed
+/// since the last check.
+#[tokio::test]
+async fn a_branch_that_goes_back() {
+    let c = Case::new(&[(A, "new\n")], &["2026-12-31T08:00:00Z"]).await;
+    let last = kept(&c.check(&Value::Null, &[(A, None)]).await, 0, None);
+    let old = at("2026-12-20T08:00:00Z");
+    // One commit, or the newest of several.
+    for first in [true, false] {
+        {
+            let mut f = c.start();
+            f.git = Git::default();
+            f.head = f
+                .git
+                .branch(&plain(&[(A, "old\n")]), &[old.as_second()], first, "");
+        }
+        let pc = c.check(&Value::Null, &[(A, Some(&last))]).await;
+        let since = ChangeTime::Interval {
+            lo: at("2026-12-31T09:00:00Z"),
+            hi: at(NOW),
+        };
+        assert_eq!(times(&pc, 0), (old, vec![since]), "one commit: {first}");
+        assert_eq!(c.asked(), ["refs", "1", "file"]);
+    }
+    // Also if a push that leaves the list alone came after that.
+    c.push(&[(A, "old\n"), ("x", "x")], "2026-12-31T09:30:00Z");
+    let pc = c.check(&Value::Null, &[(A, Some(&last))]).await;
+    assert_eq!(times(&pc, 0).0, old);
+    assert_eq!(c.asked(), ["refs", "1", "file", "50"]);
+}
+
 /// A file that a whole listing doesn't have is missing, and isn't asked for again until the head moves.
 #[tokio::test]
 async fn a_missing_file() {

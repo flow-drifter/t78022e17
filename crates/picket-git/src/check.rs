@@ -285,8 +285,10 @@ impl<'a> Reader<'a> {
         {
             change_times.push(ChangeTime::Interval { lo, hi: self.ctx.now });
         }
-        // Without a change among the commits read, it was before the oldest of them.
-        let updated_at = changes.times.iter().max().copied().or(changes.cut);
+        // Without a change among the commits read, it was no later than the oldest of them. So it is for a branch that went
+        // back to an old commit.
+        let newest = changes.times.iter().max().copied();
+        let updated_at = newest.or(changes.cut).or(changes.before);
         CheckOutcome::Changed {
             updated_at: updated_at.unwrap_or(self.ctx.now),
             version: blob.to_owned(),
@@ -674,8 +676,8 @@ pub async fn history(ctx: &Ctx, host: &dyn Host, file: &str) -> anyhow::Result<V
         },
     };
     let mut changes = Changes {
-        times: vec![],
         cut: Some(ctx.now),
+        ..Changes::default()
     };
     let read = async {
         let head = reader.head().await?;

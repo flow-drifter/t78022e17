@@ -197,6 +197,16 @@ fn paths_that_arent_taken() {
     let s = snapshot(&git, &head, 1);
     let found = s.files(None, |_| true).unwrap().unwrap();
     assert_eq!(found.keys().collect::<Vec<_>>(), ["a.txt", "d/b.txt", "run.sh"]);
+
+    // The longest path there may be, with its folder, and one byte more.
+    let names = ["n".repeat(1018), "m".repeat(1019)];
+    let all: Vec<String> = names.iter().map(|n| format!("lists/{n}")).collect();
+    let head = git.commit(&files(&[(&all[0], "a"), (&all[1], "b")]), &[], 1, "");
+    let found = snapshot(&git, &head, 1)
+        .files(Some("lists"), |_| true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.keys().map(String::len).collect::<Vec<_>>(), [1018]);
 }
 
 /// The times count that changes came to the branch: along the first parent, whatever a merged branch did meanwhile, and a

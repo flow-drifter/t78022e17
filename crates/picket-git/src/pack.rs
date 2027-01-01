@@ -540,6 +540,9 @@ pub struct Changes {
     pub times: Vec<Timestamp>,
     /// The commits end before all was found that was asked for: the time of the oldest one.
     pub cut: Option<Timestamp>,
+    /// Without any change since [`Asked::since`]: the time of the first commit from before that, which has the file as it
+    /// is now.
+    pub before: Option<Timestamp>,
 }
 
 /// The newest commits of a branch with their trees.
@@ -661,6 +664,8 @@ impl Snapshot {
         };
         let mut files = BTreeMap::new();
         let mut folders = vec![(String::new(), root)];
+        // The limit is for the whole path, as the modules check it.
+        let most = crate::MAX_PATH.saturating_sub(folder.map_or(0, |f| f.len() + 1));
         // One folder can be in many places, so a small answer can have any number of paths.
         let (mut seen, mut bytes) = (0, 0);
         while let Some((prefix, id)) = folders.pop() {
@@ -677,7 +682,7 @@ impl Snapshot {
                     continue;
                 };
                 let path = format!("{prefix}{name}");
-                if crate::check_path(&path).is_err() || name.contains('/') {
+                if path.len() > most || crate::check_path(&path).is_err() || name.contains('/') {
                     continue;
                 }
                 match e.what {
@@ -737,10 +742,11 @@ impl Snapshot {
         loop {
             commits += 1;
             let at = Self::commit(&self.objects, id)?;
-            if out.times.len() >= asked.most
-                || asked.since.is_some_and(|s| at.time < s)
-                || (blob.is_some() && blob == asked.last)
-            {
+            if out.times.len() >= asked.most || (blob.is_some() && blob == asked.last) {
+                return Ok(out);
+            }
+            if asked.since.is_some_and(|s| at.time < s) {
+                out.before = out.times.is_empty().then_some(at.time);
                 return Ok(out);
             }
             // Before the next question: a server names the last commit it gives as shallow, also one that is the first.
