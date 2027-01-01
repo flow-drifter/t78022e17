@@ -213,13 +213,21 @@ describe("console routes, links, and icon registry", () => {
     expect(readLiveRoute({ pathname: "/ids-integration", search: "?bundle=b1" })).toEqual({ page: "ids", id: "b1", search: "" });
     expect(decodeSegment("%E0")).toBe("%E0");
 
-    // Only a list that adds records has the address for it, and only a profile can be copied.
-    for (const bad of ["/new/profiles/extra", "/new/profiles//extra", "/new/alerts", "/new", "/diagnostics/other", "/bundles/b1/duplicate"]) {
+    // Only a list that adds records has the address for it, and only some records can be duplicated.
+    for (const bad of ["/new/profiles/extra", "/new/profiles//extra", "/new/alerts", "/new", "/diagnostics/other", "/feeds/f1/duplicate"]) {
       const parsed = readLiveRoute({ pathname: bad, search: "" });
       expect(parsed.notFound, bad).toBe(bad);
       expect(parsed.page, bad).toBe("overview");
     }
-    expect(readLiveRoute({ pathname: "/profiles/kids/duplicate", search: "" })).toMatchObject({ page: "profiles", id: "kids", tab: "Duplicate" });
+    for (const [path, page] of [
+      ["profiles", "profiles"],
+      ["upstream-groups", "groups"],
+    ] as const) {
+      const address = `/${path}/kids/duplicate`;
+      const copy = readLiveRoute({ pathname: address, search: "" });
+      expect(copy).toMatchObject({ page, id: "kids", tab: "Duplicate" });
+      expect(livePathOf(copy)).toBe(address);
+    }
 
     // Live Queries zoom bounds, multi-decision, lookup_provider, and exclude_device round-trip in URL params.
     const queryRoute = {
