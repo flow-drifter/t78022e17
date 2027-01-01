@@ -50,6 +50,16 @@ const MAX_SERVERS: usize = 16;
 /// afterwards, and wouldn't recognise a secret that was cut in half here.
 const MAX_ERROR: usize = 8 << 10;
 
+/// The upstream group a provider's host names resolve through when it names none (`dns_group`): one of
+/// the system's while the edge has it, as the first group can be a forward zone's.
+pub(crate) fn default_group(cfg: &EdgeConfig) -> Option<&str> {
+    let groups = &cfg.upstream_groups;
+    ["cloudflare", "cloudflare-security"]
+        .into_iter()
+        .find(|id| groups.contains_key(*id))
+        .or_else(|| groups.keys().next().map(String::as_str))
+}
+
 /// An error of a provider's connection as text for its caller, on one line.
 pub(super) fn error_text(e: impl std::fmt::Display) -> String {
     crate::diag::cap_to(e, MAX_ERROR)
@@ -416,15 +426,11 @@ impl Lookups {
         picket_lookup::user_agent::set_chrome_major(cfg.chrome_major);
         let secrets = self.secrets.load_full();
         let mut specs = HashMap::new();
-        let group = cfg
-            .upstream_groups
-            .contains_key("cloudflare")
-            .then(|| "cloudflare".to_owned())
-            .or_else(|| cfg.upstream_groups.keys().next().cloned());
+        let group = default_group(cfg);
         self.connections
             .names
             .group
-            .store(Arc::new(group.map(|g| g.as_str().into())));
+            .store(Arc::new(group.map(Into::into)));
         let old = self.clients.load_full();
         let mut next = HashMap::new();
         // Only providers a profile attaches sync, even if the config lists more (#44).
@@ -882,6 +888,29 @@ mod tests {
             "lookup_providers": providers,
         }))
         .unwrap()
+    }
+
+    /// A forward zone's group, whose id can come first, never takes the place of a system group.
+    #[test]
+    fn provider_names_resolve_through_a_system_group_while_there_is_one() {
+        let of = |ids: &[&str]| {
+            let mut c = EdgeConfig::default();
+            for id in ids {
+                c.upstream_groups.insert((*id).into(), Default::default());
+            }
+            default_group(&c).map(str::to_owned)
+        };
+        let first = "0b9e-lan";
+        assert_eq!(
+            of(&[first, "cloudflare", "cloudflare-security"]).as_deref(),
+            Some("cloudflare")
+        );
+        assert_eq!(
+            of(&[first, "cloudflare-security"]).as_deref(),
+            Some("cloudflare-security")
+        );
+        assert_eq!(of(&[first, "quad9"]).as_deref(), Some(first));
+        assert_eq!(of(&[]), None);
     }
 
     fn provider(module: &str, config: serde_json::Value) -> serde_json::Value {

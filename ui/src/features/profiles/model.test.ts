@@ -6,6 +6,7 @@ import { mergeIntents, overlapsOf } from "@/features/lists/inherit";
 import {
   COLOURS,
   PROFILE_LAYERS,
+  newProfileGroup,
   nextColour,
   bodyOf,
   copyOf,
@@ -32,11 +33,18 @@ const ctx = { creating: false, existingIds: [] };
 const base = (over: Partial<ProfileDef> = {}, overrides: string[] = []): ProfileValues => valuesOf({ id: "kids", name: "Kids", ...over }, overrides);
 
 describe("a profile's values", () => {
+  it("starts a new profile with core's default upstream group, else the first there is", () => {
+    const own = { id: "0b9e-own" };
+    expect(newProfileGroup([own, { id: "cloudflare" }, { id: "cloudflare-security" }])).toBe("cloudflare-security");
+    expect(newProfileGroup([own, { id: "quad9" }])).toBe("0b9e-own");
+    expect(newProfileGroup([])).toBe("");
+  });
+
   it("fills in core's defaults, and sends back the saved profile's own keys", () => {
     const v = valuesOf({ id: "kids", name: "Kids" });
-    expect(v).toMatchObject({ upstream_group: "cloudflare", query_log: "all", before_answer_budget_ms: 150, block_response: { type: "null_ip", ttl: 10, ipv4: null, ipv6: null }, ttl: { min: 0, max: 300 }, traffic_alerts: { lookup_providers: null } });
+    expect(v).toMatchObject({ upstream_group: "cloudflare-security", query_log: "all", before_answer_budget_ms: 150, block_response: { type: "null_ip", ttl: 10, ipv4: null, ipv6: null }, ttl: { min: 0, max: 300 }, traffic_alerts: { lookup_providers: null } });
     // A save sends the profile's intent (#71): its identity and relationships, nothing it inherits.
-    expect(bodyOf({ ...v, name: " Kids " }, { id: "kids", system: true })).toEqual({ id: "kids", name: "Kids", dns_name: "kids", colour: "teal", allow: [], block: [], upstream_group: "cloudflare", forward_zones: [], lookup_providers: [], trial_bundles: [] });
+    expect(bodyOf({ ...v, name: " Kids " }, { id: "kids", system: true })).toEqual({ id: "kids", name: "Kids", dns_name: "kids", colour: "teal", allow: [], block: [], upstream_group: "cloudflare-security", forward_zones: [], lookup_providers: [], trial_bundles: [] });
     // A list set to empty stays empty: it is a choice, not a missing value.
     expect(valuesOf({ traffic_alerts: { lookup_providers: [] } })).toMatchObject({ traffic_alerts: { lookup_providers: [] } });
   });

@@ -819,6 +819,24 @@ fn a_profile_or_edge_intent_that_isn_t_an_object_keeps_the_last_definition() {
     assert_eq!(m.edges[&e1].stored, Some(json!({"cache": {"size_mib": 32}})));
 }
 
+/// A new profile that names no upstream group gets the default one. An update that names none keeps the
+/// stored group, whatever the default is.
+#[test]
+fn a_profile_keeps_its_upstream_group_when_an_update_leaves_it_out() {
+    let (_d, mut c) = db();
+    let save =
+        |c: &mut Connection, op| ok(c, EntityKind::Profile, op).entity.unwrap()["upstream_group"].clone();
+    let new = save(&mut c, Op::Create(json!({"id": "kids", "name": "Kids"})));
+    assert_eq!(new, "cloudflare-security");
+    let new = json!({"id": "teens", "name": "Teens", "upstream_group": "cloudflare"});
+    assert_eq!(save(&mut c, Op::Create(new)), "cloudflare");
+    let update = json!({"id": "teens", "name": "Teenagers"});
+    assert_eq!(save(&mut c, Op::Update("teens".into(), update)), "cloudflare");
+    let m = crate::config::store::load_model(&c).unwrap();
+    assert_eq!(m.profiles["teens"].edge.upstream_group, "cloudflare");
+    assert_eq!(m.settings.dnssec.group, "cloudflare");
+}
+
 #[test]
 fn profile_dns_name_defaults_updates_and_rejects_bad_or_duplicate() {
     let (_d, mut c) = db();

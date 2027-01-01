@@ -219,11 +219,7 @@ pub fn find(cfg: &EdgeConfig, ctx: &Context) -> Vec<Reason> {
         .filter_map(|l| Some((l.proto, l.bind.parse().ok()?)))
         .collect();
     let zone_groups: HashSet<&str> = cfg.forward_zones.values().map(|z| z.group.as_str()).collect();
-    let default_lookup_group = cfg
-        .upstream_groups
-        .contains_key("cloudflare")
-        .then_some("cloudflare")
-        .or_else(|| cfg.upstream_groups.keys().next().map(String::as_str));
+    let default_lookup_group = crate::dns::lookups::default_group(cfg);
     let mut general_groups: HashSet<&str> = cfg
         .profiles
         .values()

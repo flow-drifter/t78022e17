@@ -373,7 +373,8 @@ pub struct Profile {
     /// Maximum time in milliseconds (1–10000) the edge waits for `before_answer` lookup providers before
     /// answering; each provider also has its own `before_answer_timeout_ms`.
     pub before_answer_budget_ms: u32,
-    /// Upstream group id.
+    /// Upstream group id. Defaults to `cloudflare-security` when omitted on creation, and keeps the
+    /// stored value when omitted on update.
     pub upstream_group: String,
     pub ttl: TtlClamp,
     pub block_response: BlockResponse,
@@ -410,7 +411,7 @@ impl Default for Profile {
             private_reverse: PrivateReverse::default(),
             lookup_providers: vec![],
             before_answer_budget_ms: 150,
-            upstream_group: "cloudflare".into(),
+            upstream_group: "cloudflare-security".into(),
             ttl: TtlClamp::default(),
             block_response: BlockResponse::default(),
             response_checks: ResponseChecks::default(),
@@ -1111,8 +1112,8 @@ pub struct LookupProviderConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
     /// HTTP modules: the upstream group its host names resolve through when it connects
-    /// directly (#66); `None`: the edge's default (`cloudflare`, else the first group
-    /// it has).
+    /// directly (#66); `None`: the edge's default (`cloudflare`, else
+    /// `cloudflare-security`, else the first group it has).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dns_group: Option<String>,
     #[serde(flatten)]

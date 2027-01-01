@@ -31,7 +31,7 @@ import type { BundleFeed, Category, FeedFormat, BundlePurpose } from "../src/api
 import { useContext, useEffect, useId, useState, type ComponentProps, type ReactNode } from "react";
 import { Combobox } from "@base-ui/react/combobox";
 import { Dialog } from "@base-ui/react/dialog";
-import { COLOURS, nextColour, trialChoices, valuesOf, type ProfileColour } from "../src/features/profiles/model";
+import { COLOURS, newProfileGroup, nextColour, trialChoices, valuesOf, type ProfileColour } from "../src/features/profiles/model";
 import { PROFILE_COLOUR, QUERY_LOG } from "../src/lib/terms";
 import {
   isDnsLabel,
@@ -235,7 +235,7 @@ export function Duplicate({ page, dirty, link }: Readonly<{ page: Duplicable; di
 
 export function NewProfile({ ctx, cancel }: Readonly<{ ctx: DetailProps; cancel: () => void }>) {
   const [draft] = useState<Profile>(() => ({
-    upstream_group: ctx.data.upstreamGroups[0]?.id,
+    upstream_group: newProfileGroup(ctx.data.upstreamGroups),
     ...(ctx.copyFrom && !("purpose" in ctx.copyFrom || "values" in ctx.copyFrom) ? ctx.copyFrom : undefined),
     id: "",
     name: ctx.nameDraft[0],

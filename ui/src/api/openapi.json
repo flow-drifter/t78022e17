@@ -12913,7 +12913,7 @@
           },
           "dns_group": {
             "default": null,
-            "description": "HTTP modules: the upstream group its host names resolve through when it connects\ndirectly (#66), and so that group's route; `null` inherits (core's resolver on core; on\nan edge the group `cloudflare`, else the first one it has).",
+            "description": "HTTP modules: the upstream group its host names resolve through when it connects\ndirectly (#66), and so that group's route; `null` inherits (core's resolver on core; on\nan edge the group `cloudflare`, else `cloudflare-security`, else the first one it has).",
             "type": [
               "string",
               "null"
@@ -18742,8 +18742,8 @@
             }
           },
           "upstream_group": {
-            "default": "cloudflare",
-            "description": "Upstream group id.",
+            "default": "cloudflare-security",
+            "description": "Upstream group id. Defaults to `cloudflare-security` when omitted on creation, and keeps the\nstored value when omitted on update.",
             "type": "string"
           }
         },

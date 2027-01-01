@@ -29,6 +29,7 @@ import {
   copyOf,
   inheritIn,
   inheritedValues,
+  newProfileGroup,
   nextColour,
   overridesOf,
   profileWarnings,
@@ -880,7 +881,7 @@ function buildInitialValues(params: {
         id: freshId,
         dns_name: freshId,
         colour: nextColour(existingProfiles),
-        upstream_group: copied.upstream_group || groups[0]?.id || "",
+        upstream_group: copied.upstream_group || newProfileGroup(groups),
       },
       overrides,
     );
@@ -888,7 +889,7 @@ function buildInitialValues(params: {
   if (isNew) {
     return valuesOf({
       colour: nextColour(existingProfiles),
-      upstream_group: groups[0]?.id ?? "",
+      upstream_group: newProfileGroup(groups),
     });
   }
   return valuesOf(effectiveSource, overridesOf(loadedStored));
@@ -1197,8 +1198,8 @@ function ProfileEditorForm({
   const activeValues = useMemo(() => {
     const base = draft?.values ?? initialValues;
     let effectiveUpstream = base.upstream_group;
-    if (!effectiveUpstream && isNew && !upstreamTouched && groups[0]?.id) {
-      effectiveUpstream = groups[0].id;
+    if (!effectiveUpstream && isNew && !upstreamTouched) {
+      effectiveUpstream = newProfileGroup(groups);
     }
     return effectiveUpstream === base.upstream_group
       ? base

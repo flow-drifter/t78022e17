@@ -14,10 +14,12 @@ fuzz_target!(|data: &[u8]| {
     for u in picket_core::config::system::cloudflare_upstreams() {
         m.upstreams.insert(u.id.clone(), u);
     }
-    m.upstream_groups.insert(
-        "cloudflare".into(),
-        picket_core::config::system::cloudflare_group(),
-    );
+    // The second is a profile's default.
+    for id in ["cloudflare", "cloudflare-security"] {
+        let mut group = picket_core::config::system::cloudflare_group();
+        group.id = id.into();
+        m.upstream_groups.insert(id.into(), group);
+    }
     if let Ok(x) = serde_json::from_value::<ProfileDef>(v.clone()) {
         m.profiles.insert(x.id.clone(), x);
     }
