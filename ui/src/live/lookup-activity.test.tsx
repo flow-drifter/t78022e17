@@ -165,7 +165,9 @@ describe("the Overview of a lookup provider", () => {
     await waitFor(() => expect(new URLSearchParams(window.location.search).get("decision")).toBe("block"));
     cleanup();
     renderLive(window.location.pathname + window.location.search);
-    expect(await within(await card("Checked queries")).findByRole("button", { name: /Blocked/ })).toHaveAttribute("aria-pressed", "true");
+    const checked = within(await card("Checked queries"));
+    expect(await checked.findByRole("button", { name: /Blocked/ })).toHaveAttribute("aria-pressed", "true");
+    expect(checked.getByRole("button", { name: /Allowed/ })).toHaveAttribute("aria-pressed", "false");
   });
 
   it("names the profiles whose allowed queries aren't logged", async () => {
