@@ -17,6 +17,7 @@ import type {
   Resolution,
   RunRow,
   TypeChange,
+  UpdateGates,
 } from "@/api/types";
 import { sum } from "@/features/feeds/state";
 import { allRulesOf, type AllOptions } from "@/lib/feed-formats";
@@ -26,7 +27,9 @@ import { escapeControl } from "@/lib/text";
 import { Action, Choice, FactList, HeaderLink, Note, Section, State, type FactRow } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { CursorPagination, useListPage } from "../../console/table";
+import { fieldPath } from "../../console/setting-focus";
 import { relativeTime, timestamp } from "../../console/time";
+import { describeConflictField } from "./intent-conflict";
 import { Loading } from "./loading";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote, useAlreadyShown } from "./read-note";
@@ -544,12 +547,31 @@ export function TypeChangeSummaryList({ changes }: Readonly<{ changes: readonly 
   );
 }
 
+/** The threshold that held back or rejected a feed's newest update, if one did. */
+export function stoppingThreshold(pending: FeedStatus["pending_update"]): keyof UpdateGates | undefined {
+  switch (pending?.gate) {
+    case "change_ratio":
+      return "max_change_ratio";
+    case "parse_errors":
+      return "max_parse_error_ratio";
+    case "drop":
+      return "reject_drop_ratio";
+    case "entries":
+      // Core's reason names the limit.
+      return pending.reason?.includes("max_entries") ? "max_entries" : "min_entries";
+    default:
+      return undefined;
+  }
+}
+
 export function FeedPendingUpdateBanner({
+  feedId,
   pending,
   relatedAlertId,
   go,
   onInspectRun,
 }: Readonly<{
+  feedId: string;
   pending: NonNullable<FeedStatus["pending_update"]>;
   relatedAlertId: number | undefined;
   go: Go;
@@ -557,6 +579,7 @@ export function FeedPendingUpdateBanner({
 }>) {
   const gateInfo = pending.gate ? UPDATE_GATE[pending.gate] : undefined;
   const when = pending.since ?? pending.downloaded_at;
+  const threshold = stoppingThreshold(pending);
   const errorSamples = pending.parse?.error_samples ?? [];
   const warningSamples = pending.parse?.warning_samples ?? [];
   const noticeSamples = pending.parse?.notice_samples ?? [];
@@ -578,6 +601,12 @@ export function FeedPendingUpdateBanner({
           )}
           {relatedAlertId !== undefined && (
             <HeaderLink link={go.link("alerts", String(relatedAlertId))} label="View alert" />
+          )}
+          {threshold && (
+            <HeaderLink
+              link={go.link("feeds", feedId, undefined, "Settings", fieldPath(describeConflictField("feed", `update_gates.${threshold}`)))}
+              label="Change threshold"
+            />
           )}
         </span>
       }

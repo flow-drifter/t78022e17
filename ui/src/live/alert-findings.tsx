@@ -387,7 +387,7 @@ export function FeedHeldAlertSection({
 
       {matchesLive && feedId && (
         <>
-          <FeedPendingUpdateBanner pending={livePending} relatedAlertId={undefined} go={go} />
+          <FeedPendingUpdateBanner feedId={feedId} pending={livePending} relatedAlertId={undefined} go={go} />
           <QuickActions>
             <FeedPendingReviewActions
               feedId={feedId}

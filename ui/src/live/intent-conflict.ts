@@ -453,7 +453,7 @@ const BUNDLE_FIELD_LABELS: Record<string, string> = {
   pattern_budget_mib: "Pattern budget",
 };
 
-function describeConflictField(kind: "feed" | "provider" | "bundle", path: string): string {
+export function describeConflictField(kind: "feed" | "provider" | "bundle", path: string): string {
   let table = PROVIDER_FIELD_LABELS;
   if (kind === "feed") table = FEED_FIELD_LABELS;
   else if (kind === "bundle") table = BUNDLE_FIELD_LABELS;
