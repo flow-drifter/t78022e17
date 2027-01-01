@@ -406,6 +406,17 @@ describe("rewrite precedence in query Block action", () => {
     );
   });
 
+  it.each([
+    ["arpa", 0],
+    ["||arpa^", 1],
+    ["||ipv4only.arpa^$dnsrewrite=NOERROR;CNAME;safe.example.com", 1],
+    ["||ipv4only.arpa^\n@@||ipv4only.arpa^", 0],
+  ])("warns of a list with %j as Core does", (text, warnings) => {
+    const demo = session();
+    demo.importRules("manual-block", parseList(text, "adblock"), true, text);
+    expect(demo.addRule("manual-block", "||other.example^")).toHaveLength(warnings);
+  });
+
   it("explains when the existing rewrite needs editing if no manual destination precedes it", () => {
     const demo = withOwnList();
     // Disable both manual feeds in Common blocks so only Video sites and Social networks (inside the Kids bundle) cover Kids.
