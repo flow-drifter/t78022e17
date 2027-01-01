@@ -13,7 +13,7 @@ import type { EntityKind } from "@/api/entities";
 import { useEntities } from "@/api/queries/entities";
 import { useBundleSafetyFindings, useFeedStatus } from "@/api/queries/lists";
 import type { Alert, AlertKindView, BundleDef, EdgeView, FeedStatus, ProfileDef } from "@/api/types";
-import { ruleFor } from "@/features/bundles/rule";
+import { ruleFor, ruleSafe } from "@/features/bundles/rule";
 import { underZone } from "@/features/check/preview";
 import { WINDOW_SECONDS } from "@/features/diagnostics/search";
 import { stageText } from "@/features/queries/reason";
@@ -1816,6 +1816,59 @@ export function TrafficAlertPolicyActions({
       buttonLabel={isAnswered ? "Block domain" : "Allow permanently"}
       contextNote={contextNote}
       log={log}
+      flagged={flagged}
+    />
+  );
+}
+
+/**
+ * What an allow rule has to name for the recorded queries to pass: the names asked for, as an allow of one ends the
+ * checks of its answer. A profile that checks every answer needs the blocked values allowed instead. An address takes
+ * no rule here. The first queries come first, so that a later hit doesn't change the name that is offered.
+ */
+function overblockAllowTargets(d: Record<string, unknown>, checksEveryAnswer: boolean): string[] {
+  const examples = objArray(d, "examples");
+  const names = checksEveryAnswer
+    ? [...examples.map((e) => strVal(e, "value")), strVal(asRecord(d.hop), "value")]
+    : examples.map((e) => strVal(e, "name"));
+  return [...new Set(names)].filter((name): name is string => name !== undefined && ruleSafe(name.replace(/\.$/, "")) && !isIpAddress(name));
+}
+
+/** Offered only where an allow rule can let the recorded queries through. */
+export function OverblockPolicyActions({ alert, flagged }: Readonly<{ alert: Alert; flagged: ReadonlySet<string> }>) {
+  const d = asRecord(alert.details);
+  const profileId = strVal(d, "profile");
+  const profile = useEntities("profiles").data?.find((p) => p.id === profileId);
+  if (!profileId || !profile) return null;
+  const checksEveryAnswer = profile.response_checks === "all";
+  const names = overblockAllowTargets(d, checksEveryAnswer);
+  const [name] = names;
+  if (!name) return null;
+  const hop = asRecord(d.hop);
+  return (
+    <LivePermanentRule
+      action="allow"
+      name={name}
+      targetChoices={
+        names.length > 1
+          ? names.map((target) => ({ name: target, label: `Exact name · ${displayText(target, flagged)}` }))
+          : undefined
+      }
+      showUnavailable
+      buttonLabel="Allow permanently"
+      contextNote={
+        checksEveryAnswer ? "This profile checks every answer. The rest of the answer can still be blocked." : undefined
+      }
+      log={{
+        profile: profileId,
+        decision: "block",
+        reason: {
+          bundle: alert.bundle ?? strVal(d, "bundle"),
+          // A rule for the blocked value is one for a name of its own, whatever asked for it.
+          ...(checksEveryAnswer ? { value: name, stage: "query" } : { value: strVal(hop, "value"), stage: strVal(hop, "stage") }),
+        },
+        qname: name,
+      }}
       flagged={flagged}
     />
   );
