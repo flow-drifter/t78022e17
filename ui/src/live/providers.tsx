@@ -2386,10 +2386,9 @@ function ProviderFilesTab({
 
   const items = useMemo(() => listingQuery.data?.items ?? [], [listingQuery.data?.items]);
   const where = cursorStack.length > 0 ? "on this page " : "";
-  const emptyText =
-    statusFilter === "all"
-      ? "No files discovered yet. Run Check now to fetch the listing."
-      : `No files ${where}match the selected status filter.`;
+  let emptyText = "No files discovered yet. Run Check now to fetch the listing.";
+  if (trimmed) emptyText = "No matching files.";
+  else if (statusFilter !== "all") emptyText = `No files ${where}match the selected status filter.`;
   const tickedCount = items.filter((f) => selectedMap.has(f.file)).length;
   const liveByPath = useMemo(() => new Map(items.map((f) => [f.file, f])), [items]);
   const chosen = useMemo(
