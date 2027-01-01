@@ -4,11 +4,12 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { describe, expect, it } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
 import { createdId } from "@/test/generated-id";
-import { mockApi, type Call } from "@/test/mock-api";
+import { mockApi, reply, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
+import { chooseComboboxOption } from "./provider-test-helpers";
 
 /** Opens `address` over a Core that answers a new record of `kind` only when told to. */
-function open(address: string, kind: string, records: { id: string }[] = []) {
+function open(address: string, kind: string, records: { id: string }[] = [], refusal?: unknown) {
   const saves: (() => void)[] = [];
   const { calls } = mockApi([
     { path: `/${kind}`, method: "GET", pure: true, body: () => ({ items: records, next_cursor: null }) },
@@ -18,12 +19,19 @@ function open(address: string, kind: string, records: { id: string }[] = []) {
       status: 201,
       body: async ({ body }: Call) => {
         await new Promise<void>((done) => saves.push(done));
+        if (refusal) return refusal;
         records.push(body as { id: string });
         return { id: (body as { id: string }).id, entity: body };
       },
     },
-    { path: "/upstream-groups", pure: true, body: { items: [{ id: "dns", name: "DNS", upstreams: [] }], next_cursor: null } },
+    { path: "/upstream-groups", pure: true, body: { items: [{ id: "dns", name: "DNS", upstreams: ["a"] }], next_cursor: null } },
     { path: "/bundle-status", body: [] },
+    { path: "/upstreams", body: { items: [{ id: "a", name: "A", protocol: "dot", ip: "192.0.2.1", port: 853, tls_host: "dns.example", operator: "lab" }], next_cursor: null } },
+    {
+      path: "/lookup-modules",
+      body: [{ id: "dns", name: "DNS", config_schema: { type: "object", properties: {} }, presets: [] }],
+    },
+    { path: "/lookup-modules/dns/resolve", method: "POST", body: ({ body }: Call) => ({ stored: body, effective: { ...(body as object), config: { servers: { group: "dns" } } }, inherited: {}, provenance: {}, chain: [], revision: "r1" }) },
     { path: "/feeds", body: { items: [], next_cursor: null } },
   ]);
   window.history.replaceState(null, "", address);
@@ -98,6 +106,34 @@ describe("a save that ends late", () => {
     expect(await screen.findByText("Bundle Ads created")).toBeInTheDocument();
     expect(window.location.pathname).toBe("/bundles/new");
     expect((await panel()).getByLabelText("Name")).toHaveValue("Trackers");
+  });
+
+  it.each([
+    ["upstreams", "New upstream", "Create upstream"],
+    ["lookup-providers", "New lookup provider", "Create provider"],
+  ])("says nothing of its refusal in a form that was opened again: %s", async (kind, title, submit) => {
+    const core = open(`/${kind}`, kind, [], reply(422, { error: { code: "invalid", message: "the first one was refused" } }));
+    const panel = async () => within(await screen.findByRole("dialog", { name: title }));
+    fireEvent.click(await screen.findByRole("link", { name: title }));
+    fireEvent.change((await panel()).getByLabelText("Name"), { target: { value: "First" } });
+    if (kind === "upstreams") {
+      fireEvent.change(screen.getByLabelText("IP address"), { target: { value: "192.0.2.1" } });
+      fireEvent.click(screen.getByRole("combobox", { name: "DNS provider" }));
+      fireEvent.change(screen.getByRole("combobox", { name: "Search DNS providers" }), { target: { value: "lab" } });
+      fireEvent.click(await screen.findByRole("option", { name: "+ Add “lab”" }));
+    } else {
+      await chooseComboboxOption("Upstream group", "DNS");
+    }
+    fireEvent.click((await panel()).getByRole("button", { name: submit }));
+    await core.saving();
+
+    await back(`/${kind}`);
+    fireEvent.click(screen.getByRole("link", { name: title }));
+    fireEvent.change((await panel()).getByLabelText("Name"), { target: { value: "Second" } });
+    await core.answer();
+    expect((await panel()).getByLabelText("Name")).toHaveValue("Second");
+    expect((await panel()).getByRole("button", { name: submit })).toBeEnabled();
+    expect(screen.queryByText(/the first one was refused/)).toBeNull();
   });
 
   it("leaves the original when the form for its copy was closed", async () => {
