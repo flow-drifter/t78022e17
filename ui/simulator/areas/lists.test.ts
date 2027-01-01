@@ -237,6 +237,24 @@ describe("a feed provider", () => {
     expect(found).toMatchObject({ file, feed: "hagezi-hosts-light", selected: true, detected_format: "hosts" });
   });
 
+  test("lists the files of one status, as many as its counts say", async () => {
+    const t = testCore();
+    const path = `/feed-providers/${PROVIDER.hagezi}`;
+    const status = (await t.get<Schemas["ProviderStatus"]>(`${path}/status`)).body;
+    const total = async (of: string) => (await t.get<Schemas["ListingPage"]>(`${path}/listing?status=${of}&limit=1`)).body.total;
+    expect(await total("feed")).toBe(status.feeds.length);
+    expect(await total("pending_review")).toBe(status.pending_review);
+    expect(await total("skipped")).toBe(status.skipped.provider_cap + status.skipped.install_limit + status.skipped.pending);
+    expect((await t.get(`${path}/listing?status=new&q=nothing`)).status).toBe(400);
+
+    // The last file of a page can leave the status before the next page is asked for.
+    const pending = async (cursor = "") => (await t.get<Schemas["ListingPage"]>(`${path}/listing?status=pending_review&limit=1${cursor}`)).body;
+    const first = await pending();
+    await t.ask("POST", `${path}/discoveries/review`, { feeds: [first.items[0]?.feed], action: "keep" });
+    const next = await pending(`&cursor=${first.next_cursor}`);
+    expect(next.items.map((f) => f.feed)).toEqual(["hagezi-adblock-popupads"]);
+  });
+
   test("has its new feeds reviewed, each on its own", async () => {
     const t = testCore();
     const waiting = async () => (await t.get<Schemas["Discoveries"]>(`/feed-providers/${PROVIDER.hagezi}/discoveries`)).body.pending.map((p) => p.feed);

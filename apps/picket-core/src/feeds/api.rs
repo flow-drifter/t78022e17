@@ -2655,7 +2655,23 @@ pub const MAX_LISTING_Q: usize = 256;
 /// The longest `prefix` (bytes): longer is refused (`400`).
 pub const MAX_LISTING_PREFIX: usize = 4096;
 
-/// `?prefix=&delimiter=&q=&cursor=&limit=` on a provider's listing.
+/// What the files of a listing can be narrowed to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FileStatus {
+    /// A feed reads it.
+    Feed,
+    /// It could be added as a feed: it has none, and is neither excluded nor skipped.
+    Available,
+    /// An `exclude` entry matches it.
+    Excluded,
+    /// Its feed waits for a review (`discoveries`).
+    PendingReview,
+    /// Selected, but without a feed (`no_feed`).
+    Skipped,
+}
+
+/// `?prefix=&delimiter=&q=&status=&cursor=&limit=` on a provider's listing.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct ListingQuery {
     /// The files whose path starts with it (a folder: ending in /); at most 4096 bytes, else 400.
@@ -2669,6 +2685,8 @@ pub struct ListingQuery {
     /// Unicode), under prefix, no grouping; at most 256 characters, else 400.
     #[schemars(length(max = MAX_LISTING_Q))]
     pub q: Option<String>,
+    /// Only the files of this status, under prefix and with q, no grouping.
+    pub status: Option<FileStatus>,
     /// The `next_cursor` of the previous page.
     #[schemars(length(min = 1))]
     pub cursor: Option<String>,
@@ -2713,13 +2731,35 @@ fn file_row(
     }))
 }
 
+/// Whether the file is of `status`, as [`file_row`] shows it. `pending`: the feeds that wait for a review.
+fn has_status(
+    view: &super::select::FilesView<'_>,
+    skips: &super::discovery::SkipState,
+    pending: &std::collections::BTreeSet<String>,
+    status: FileStatus,
+    path: &str,
+) -> bool {
+    let (selected, feed) = view.row(path);
+    let feed = feed.as_deref();
+    let excluded = || !view.excluded_by(path).is_empty();
+    let skipped = || skips.no_feed(selected, feed, path).is_some();
+    match status {
+        FileStatus::Feed => feed.is_some(),
+        FileStatus::Available => feed.is_none() && !skipped() && !excluded(),
+        FileStatus::Excluded => excluded(),
+        FileStatus::PendingReview => feed.is_some_and(|f| pending.contains(f)),
+        FileStatus::Skipped => skipped(),
+    }
+}
+
 /// A provider's listing (core.md §12 Feed providers page: every file it lists, or declares, with
 /// that file's feed) with S3 ListObjectsV2 semantics over its flat paths, a page at a time ([`key_page`], api.md §7), from its stored listing and the
 /// configuration only (no module call, so no GitHub request):
 /// - `prefix` (default none: every file) and `delimiter=/`: the files directly under the prefix
 ///   and the common prefixes (folders) of the rest, with their file and feed counts, merged in
 ///   key order and returned as two lists; without `delimiter`, every file under the prefix;
-/// - `q` (our addition): the files under `prefix` whose path holds it, no grouping.
+/// - `q` (our addition): the files under `prefix` whose path holds it, no grouping;
+/// - `status` (ours too): only the files of that status, no grouping.
 ///
 /// The cursor names the last key returned, so an entry present throughout a walk shows exactly
 /// once however later checks change the listing; a prefix nothing is under lists empty (`200`).
@@ -2759,15 +2799,21 @@ async fn provider_listing(
     // source's files with the new source's `source_version`.
     let i = id.clone();
     let modules = s.config.modules.clone();
-    let (model, listing, skips, file_formats, source_gen) =
+    let status = q.status;
+    let (model, listing, skips, file_formats, source_gen, pending) =
         s.db.read(move |c| {
             let tx = c.unchecked_transaction()?;
+            let pending = match status {
+                Some(FileStatus::PendingReview) => super::discovery::pending_feeds(&tx, &i)?,
+                _ => Default::default(),
+            };
             Ok::<_, anyhow::Error>((
                 crate::config::store::load_selected(&tx, Some(crate::config::EntityKind::Feed), &modules)?,
                 super::select::stored_listing(&tx, &i)?,
                 super::discovery::skip_state(&tx, &i)?,
                 store::load_provider_file_formats(&tx, &i)?,
                 store::provider_source_gen(&tx, &i)?,
+                pending,
             ))
         })
         .await?;
@@ -2780,14 +2826,17 @@ async fn provider_listing(
         whole: l.whole,
     });
     let view = super::select::FilesView::new(&model, p, listing);
-    let entries = match needle {
+    let mut entries: Vec<_> = match needle {
         Some(n) => view
             .search(&prefix, n)
             .into_iter()
             .map(super::select::Entry::File)
             .collect(),
-        None => view.list(&prefix, delimiter),
+        None => view.list(&prefix, delimiter && status.is_none()),
     };
+    if let Some(status) = status {
+        entries.retain(|e| has_status(&view, &skips, &pending, status, e.key()));
+    }
     let total = entries.len();
     // Keys and entries go in as two zipped lists: a closure pairing them would make the
     // handler's future not `Send` for every lifetime, which axum needs.

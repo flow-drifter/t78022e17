@@ -411,6 +411,13 @@ async fn discovery_review_cap_exclude_and_a_head_move() {
     assert_eq!(row("adblock/pro.txt")["feed"], "hz-adblock-pro");
     assert_eq!(row("adblock/tif.txt")["selected"], false, "excluded");
     assert_eq!(row("hosts/tif.txt")["feed"], Value::Null);
+    for (status, want) in [
+        ("feed", vec!["adblock/light.txt", "adblock/pro.txt"]),
+        ("excluded", vec!["adblock/pro-onlydomains.txt", "adblock/tif.txt"]),
+        ("available", vec!["hosts/tif.txt"]),
+    ] {
+        assert_eq!(files_of(&c, "hz", status).await, want, "{status}");
+    }
     // Add as feed: hosts/tif.txt joins files and becomes a feed at once (the listing has it).
     let (st, v) = post(
         &c,
@@ -2148,6 +2155,7 @@ async fn a_providers_listing_lists_like_s3_and_pages_through_listing_changes() {
             "prefix: at most 4096 bytes",
         ),
         (format!("q={}", "x".repeat(257)), "q: at most 256 characters"),
+        ("status=new".into(), ""),
     ] {
         let (st, v) = get(format!("?{bad}")).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {v}");
@@ -3413,6 +3421,13 @@ async fn a_repositorys_files_are_downloaded_once_when_their_format_is_detected()
     }
 }
 
+/// The paths of the first page of a provider's listing, narrowed to `status`.
+async fn files_of(c: &Core, provider: &str, status: &str) -> Vec<String> {
+    let page = get_json(c, &format!("/feed-providers/{provider}/listing?status={status}")).await;
+    let items = page["items"].as_array().unwrap().iter();
+    items.map(|f| f["file"].as_str().unwrap().to_owned()).collect()
+}
+
 /// A-8, A-41: a provider's discoveries are its feeds that are on, in no bundle and not kept,
 /// stored per feed; a review keeps, adds to a bundle, disables or deletes each feed on its own
 /// with a result per feed; the selected files without a feed are listed with why, in the
@@ -3481,6 +3496,17 @@ async fn discoveries_are_reviewed_and_skipped_files_say_why() {
         .unwrap()
         .clone();
     assert_eq!(a["no_feed"], Value::Null);
+    // The listing narrowed to one of these, over all its pages.
+    let feeds = ["a.txt", "b.txt", "c.txt", "d.txt"];
+    assert_eq!(files_of(&c, "hz", "feed&limit=2").await, feeds[..2]);
+    assert_eq!(files_of(&c, "hz", "pending_review").await, feeds);
+    assert_eq!(files_of(&c, "hz", "skipped").await, ["e.txt"]);
+    assert!(files_of(&c, "hz", "available").await.is_empty());
+    let page = get_json(&c, "/feed-providers/hz/listing?status=feed&q=b&delimiter=/").await;
+    assert_eq!(
+        (page["total"].clone(), &page["items"][0]["file"]),
+        (json!(1), &json!("b.txt"))
+    );
 
     // One review, a result per feed; an unknown feed fails alone.
     let (st, v) = post(
@@ -3498,6 +3524,7 @@ async fn discoveries_are_reviewed_and_skipped_files_say_why() {
         (v["results"][1]["ok"].as_bool(), v["results"][1]["code"].as_str()),
         (Some(false), Some("not_found"))
     );
+    assert_eq!(files_of(&c, "hz", "pending_review").await, feeds[1..]);
     let (st, v) = post(
         &c,
         "/feed-providers/hz/discoveries/review",

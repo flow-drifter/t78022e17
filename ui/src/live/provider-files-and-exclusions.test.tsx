@@ -779,6 +779,45 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     });
   });
 
+  it("starts a status filter on the first page, also from the Overview, and has Core read all pages for it", async () => {
+    const provider = makeHttpTarProvider("paged", "Paged Provider", "https://lists.example/paged.tar");
+    const page = (file: string, next_cursor: string | null) =>
+      ({ items: [makeFile({ file, feed: "f1" })], total: 2, prefixes: [], next_cursor, listing: { files: 2, whole: true }, source_version: "1" });
+    const api = mockApi([
+      ...baseHttpTarRoutes(provider),
+      { path: "/feed-providers/paged/status", body: makeProviderStatus({ provider: "paged", name: "Paged Provider", module: "http", pending_review: 1, source_version: "1" }) },
+      {
+        path: "/feed-providers/paged/discoveries",
+        body: { pending: [{ feed: "f1", file: "a.txt", name: "A", discovered_at: null, reopened: false, alert: null }], reviewed: 0, skipped: { provider_cap: 0, install_limit: 0, pending: 0, cap: 50, limit: 100 } },
+      },
+      { path: "/feed-providers/paged/listing", body: (c: Call) => (c.query.has("cursor") ? page("b.txt", null) : page("a.txt", "a2V5")) },
+    ]);
+    window.history.replaceState(null, "", "/feed-providers/paged/files");
+    render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
+    const asked = () => Object.fromEntries(api.calls.filter((c) => c.path.endsWith("/listing")).at(-1)?.query ?? []);
+    const secondPage = async () => {
+      const next = await screen.findByRole("button", { name: "Next files page" });
+      await waitFor(() => expect(next).toBeEnabled());
+      fireEvent.click(next);
+      await screen.findByRole("checkbox", { name: "Select b.txt" });
+    };
+    await secondPage();
+    await choose("Filter file status", "Feeds");
+    await screen.findByRole("checkbox", { name: "Select a.txt" });
+    expect(asked()).toEqual({ status: "feed", limit: "50" });
+    await secondPage();
+    expect(asked()).toEqual({ status: "feed", limit: "50", cursor: "a2V5" });
+    // The address can lose the filter without a click on it, as on the way back from another tab.
+    act(() => {
+      window.history.replaceState(null, "", "/feed-providers/paged/files");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await screen.findByRole("checkbox", { name: "Select a.txt" });
+    fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Review in Files" }));
+    await waitFor(() => expect(asked()).toEqual({ status: "pending_review", limit: "50" }));
+  });
+
   it("flags an off-page vanished file on 422 unknown_file and recovers without discarding surviving page selections or manual formats (#1427)", async () => {
     const page2Cursor = Buffer.from("kp1/keep.txt", "utf8").toString("base64url");
     let page2Removed = false;
@@ -798,6 +837,9 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       {
         path: "/feed-providers/paged/listing",
         body: (c: Call) => {
+          if (c.query.get("status") === "excluded") {
+            return { items: [], total: 0, prefixes: [], next_cursor: null, listing: { files: 2, whole: true }, source_version: "1" };
+          }
           if (c.query.get("cursor") === page2Cursor) {
             return {
               items: page2Removed ? [] : [makeFile({ file: "p2/vanish.txt" })],
@@ -835,9 +877,13 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     fireEvent.click(screen.getByRole("button", { name: "Next files page" }));
     fireEvent.click(await screen.findByRole("checkbox", { name: "Select p2/vanish.txt" }));
     await choose("Filter file status", "Excluded");
-    expect(screen.getByText("Page 2 · 0 shown")).toBeVisible();
+    expect(await screen.findByText("No files match the selected status filter.")).toBeVisible();
+    // They are left out by the filter, not gone from the source.
+    fireEvent.click(screen.getByRole("button", { name: "Add as feeds" }));
+    expect(screen.queryByText("Not in listing")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await choose("Filter file status", "All");
-    fireEvent.click(screen.getByRole("button", { name: "Previous files page" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Previous files page" }));
     await screen.findByRole("checkbox", { name: "Select p1/keep.txt" });
 
     // Open Add and choose manual formats; p2/vanish.txt is off-page so must NOT be falsely flagged yet.

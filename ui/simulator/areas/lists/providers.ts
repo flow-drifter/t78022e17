@@ -146,22 +146,36 @@ function folder(files: readonly ListedFile[], prefix: string | undefined, hasFee
   return { folders, own };
 }
 
-/** A folder's folders and files, or the files of a search. Folders come first, and a page holds both. */
-function listing(s: ListsState, id: string, q: { q?: string; prefix?: string; delimiter?: string; cursor?: string; limit?: string }): Schemas["ListingPage"] {
+/** Whether a file is of a status that the listing can be narrowed to. */
+const STATUSES = new Map<string, (row: Schemas["ProviderFile"], waiting: ReadonlySet<string>) => boolean>([
+  ["feed", (row) => Boolean(row.feed)],
+  ["available", (row) => !row.feed && !row.excluded && !row.no_feed],
+  ["excluded", (row) => row.excluded],
+  ["pending_review", (row, waiting) => waiting.has(row.feed ?? "")],
+  ["skipped", (row) => Boolean(row.no_feed)],
+]);
+
+/** A folder's folders and files, or the files of a search or a status. Folders come first, and a page holds both. */
+function listing(s: ListsState, id: string, q: { status?: string; q?: string; prefix?: string; delimiter?: string; cursor?: string; limit?: string }): Schemas["ListingPage"] {
   const p = providerOf(s, id);
   const state = providerState(s, id);
   if (q.delimiter !== undefined && q.delimiter !== "/") throw new Refusal(400, "bad_request", "delimiter: only /");
+  const hasStatus = STATUSES.get(q.status ?? "");
+  if (q.status !== undefined && !hasStatus) throw new Refusal(400, "bad_request", `status: no ${q.status}`);
   const files = [...state.files].sort((a, b) => (a.file < b.file ? -1 : 1));
   const of = { feeds: new Map(feedsOf(s, id).map((f) => [f.file ?? "", f])), skipped: new Map(skippedOf(s, p).map((f) => [f.file, f.reason])) };
   const needle = q.q?.trim().toLowerCase() ?? "";
   const prefix = needle ? "" : (q.prefix ?? "");
+  const waiting = new Set(waitingFeeds(s, id).map((f) => f.id ?? ""));
   const within = files.filter((f) => f.file.startsWith(prefix) && f.file.toLowerCase().includes(needle));
-  const { folders, own } = folder(within, needle || q.delimiter === undefined ? undefined : prefix, (file) => of.feeds.has(file));
-  const page = pageOf([...folders.keys(), ...own.map((f) => f.file)], q, (key) => key, 100, 1000);
+  const { folders, own } = folder(within, needle || hasStatus || q.delimiter === undefined ? undefined : prefix, (file) => of.feeds.has(file));
+  const shown = hasStatus ? own.filter((f) => hasStatus(fileRow(s, p, f, of), waiting)) : own;
+  const keys = new Set([...folders.keys(), ...shown.map((f) => f.file)]);
+  const page = pageOf([...folders.keys(), ...own.map((f) => f.file)], q, (key) => key, 100, 1000, (key) => keys.has(key));
   return {
     prefixes: page.items.flatMap((key) => folders.get(key) ?? []),
     items: own.filter((f) => page.items.includes(f.file)).map((f) => fileRow(s, p, f, of)),
-    next_cursor: page.next_cursor, total: folders.size + own.length, source_version: sourceVersion(id, state.source),
+    next_cursor: page.next_cursor, total: keys.size, source_version: sourceVersion(id, state.source),
     listing: state.files.length > 0 ? { files: state.files.length, whole: state.whole } : null,
   };
 }

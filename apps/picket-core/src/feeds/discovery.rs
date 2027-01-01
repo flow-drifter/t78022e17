@@ -304,6 +304,11 @@ fn pending_rows(c: &rusqlite::Connection, provider: &str) -> rusqlite::Result<(V
     Ok((pending, reviewed))
 }
 
+/// The feeds of `provider` that wait for a review.
+pub fn pending_feeds(c: &rusqlite::Connection, provider: &str) -> rusqlite::Result<BTreeSet<String>> {
+    Ok(pending_rows(c, provider)?.0.into_iter().map(|p| p.feed).collect())
+}
+
 async fn discoveries(
     State(s): State<SharedState>,
     ApiPath(id): ApiPath<String>,
