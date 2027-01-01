@@ -17,6 +17,7 @@ import { captureQueries, deviceIdOf, mac } from "./unifi";
 import { FILE_DOWN } from "./lists";
 import { ANSWERED_BY, BOOTS, capturedStatus, recordManualRun, TABLET, KIDS, LISTED, areaOfKind, compareKeyDesc, feedRuns, hex, includesDns, iso, logCursorKey, observeDemoLogs, pageByKey, RUNNING, startBuild, type DemoBundle, type DemoState, VIDEO_ALLOW } from "./seed";
 import { getEvidencePerAlert, onEvidenceCapChange } from "./system";
+import { splitRule } from "../src/features/bundles/rule-comment";
 import { nameOfRule } from "../src/features/feeds/rule-name";
 import { PICKET_RULES } from "./picket";
 import { lookupsOf } from "./trace";
@@ -935,17 +936,18 @@ function appendLines(s: DemoState, inv: Investigate, feed: string, body: unknown
   for (const line of lines) {
     // A line is a string without a line break, as core takes it.
     const text = typeof line === "string" && !/[\r\n]/.test(line) ? line.trim() : "";
-    const m = /^(@@)?\|\|([a-z0-9_.-]+)\^$/i.exec(text);
+    const m = /^(@@)?\|\|([a-z0-9_.-]+)\^$/i.exec(splitRule(text).rule);
     if (!m) return refuse(422, "invalid", `the demo adds only rules of the form ||name^ or @@||name^, not ${JSON.stringify(line)}`);
     parsed.push({ text, m });
   }
   const mine = inv.rules.filter((r) => r.feed === feed);
-  const texts = new Set(mine.map((r) => r.text));
+  const rules = new Set(mine.map((r) => splitRule(r.text).rule));
   let last = mine.reduce((n, r) => Math.max(n, r.line), 0);
   let added = 0;
   for (const { text, m } of parsed) {
-    if (texts.has(text)) continue;
-    texts.add(text);
+    const { rule } = splitRule(text);
+    if (rules.has(rule)) continue;
+    rules.add(rule);
     inv.rules.push({ feed, text, line: ++last, name: required(m[2], "domain").toLowerCase(), does: m[1] ? "allow" : "block" });
     added++;
   }

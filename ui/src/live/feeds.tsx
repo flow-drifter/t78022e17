@@ -40,6 +40,7 @@ import type {
   ProfileDef,
 } from "@/api/types";
 import { ruleReach, type RuleReach } from "@/features/bundles/rule";
+import { splitRecord } from "@/features/bundles/rule-comment";
 import { feedSource, feedState, FEED_STATE, hasHeldOrRejected, importMismatch, isOwnList, sum } from "@/features/feeds/state";
 import { FEED_FORMATS, formatOptionKeys } from "@/lib/feed-formats";
 import { formatBytes } from "@/lib/format";
@@ -1476,10 +1477,16 @@ function feedEffectTone(entry: EntryView) {
   return ["allow", "block", "rewrite"].includes(entry.effect) ? decisionTone(entry.effect) : "muted";
 }
 
-function FeedEntryDetails({ entry, reach, edit }: Readonly<{ entry: EntryView; reach: RuleReach; edit?: EditRule }>) {
+function FeedEntryDetails({
+  entry,
+  comment,
+  reach,
+  edit,
+}: Readonly<{ entry: EntryView; comment: string; reach: RuleReach; edit?: EditRule }>) {
   const allowName = entry.permanent_allow_eligible ? entry.permanent_allow_name : undefined;
   const effect = entry.disabled ? "disabled by its publisher" : escapeControl(entry.effect);
   const rows: FactRow[] = [
+    ...(comment ? [{ label: "Comment", value: escapeControl(comment) }] : []),
     {
       label: "Type · Effect",
       value: <>{escapeControl(entry.rule_type)} · <span className={feedEffectTone(entry)}>{effect}</span></>,
@@ -1515,11 +1522,12 @@ function FeedEntryDetails({ entry, reach, edit }: Readonly<{ entry: EntryView; r
 }
 
 function FeedEntryTable({
+  format,
   items,
   dnsReach,
   ipReach,
   edit,
-}: Readonly<{ items: readonly EntryView[]; dnsReach: RuleReach; ipReach: RuleReach; edit?: EditRule }>) {
+}: Readonly<{ format: FeedDef["format"]; items: readonly EntryView[]; dnsReach: RuleReach; ipReach: RuleReach; edit?: EditRule }>) {
   const [expanded, setExpanded] = useState<string | null>(null);
   return (
     <RecordTable label="Feed records" heading="Rule · Effect">
@@ -1527,16 +1535,17 @@ function FeedEntryTable({
         const key = `${entry.rule_type}:${entry.id}:${entry.key}`;
         const open = expanded === key;
         const effect = entry.disabled ? "disabled" : escapeControl(entry.effect);
+        const { rule, comment } = splitRecord(entry.raw, format);
         return (
           <RecordEntry
             key={key}
-            text={escapeControl(entry.raw)}
+            text={escapeControl(rule)}
             status={effect}
             tone={feedEffectTone(entry)}
             open={open}
             onToggle={() => setExpanded(open ? null : key)}
           >
-            <FeedEntryDetails entry={entry} reach={entry.rule_type === "ip" ? ipReach : dnsReach} edit={edit} />
+            <FeedEntryDetails entry={entry} comment={comment} reach={entry.rule_type === "ip" ? ipReach : dnsReach} edit={edit} />
           </RecordEntry>
         );
       })}
@@ -1805,7 +1814,9 @@ function DisabledRules({
     const disabled = new Set(disabled_lines);
     const needle = search.toLowerCase();
     return fileRows(content, feed.format ?? "adblock", comment_lines).rows.flatMap(({ text, lineNo = 0 }) =>
-      disabled.has(lineNo) && text.toLowerCase().includes(needle) ? [{ text, line: lineNo }] : [],
+      disabled.has(lineNo) && text.toLowerCase().includes(needle)
+        ? [{ text, line: lineNo, ...splitRecord(text, feed.format) }]
+        : [],
     );
   }, [file.data, feed.format, search]);
   const [page, setPage] = useState(0);
@@ -1818,16 +1829,21 @@ function DisabledRules({
       )}
       <div className="grid-scroll">
         <RecordTable label="Disabled rules" heading="Rule">
-          {rules.slice(start, start + ENTRIES_PAGE_LIMIT).map(({ text, line }) => (
+          {rules.slice(start, start + ENTRIES_PAGE_LIMIT).map(({ text, line, rule, comment }) => (
             <RecordEntry
               key={line}
-              text={escapeControl(text)}
+              text={escapeControl(rule)}
               status="disabled"
               tone="muted"
               open={expanded === line}
               onToggle={() => setExpanded(expanded === line ? null : line)}
             >
-              <FactList rows={[{ label: "Line in the file", value: fmt(line) }]} />
+              <FactList
+                rows={[
+                  ...(comment ? [{ label: "Comment", value: escapeControl(comment) }] : []),
+                  { label: "Line in the file", value: fmt(line) },
+                ]}
+              />
               <div className="line-tools">
                 <RuleAction change="enable" feed={feed} status={status} raw={text} line={line} onSaved={onSaved} />
                 <RuleAction change="remove" feed={feed} status={status} raw={text} line={line} onSaved={onSaved} />
@@ -2010,6 +2026,7 @@ function FeedRecordsTab({
 
           <div className="grid-scroll" ref={grid}>
             <FeedEntryTable
+              format={feed.format}
               items={items}
               dnsReach={dnsReach}
               ipReach={ipReach}

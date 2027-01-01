@@ -1,4 +1,5 @@
 import { isIpAddress } from "../src/lib/ip";
+import { splitRule } from "../src/features/bundles/rule-comment";
 import { importMismatch } from "../src/features/feeds/state";
 import type { FeedFormat } from "../src/api/schema";
 import { slugFromName } from "../src/lib/ids";
@@ -58,7 +59,8 @@ function parseMispRule(base: ImportedRule, text: string, mispType?: string): Imp
   return domain.test(text) ? { ...base, name: text.toLowerCase(), mispType } : undefined;
 }
 
-function parseAdblockRule(base: ImportedRule, text: string): ImportedRule | undefined {
+function parseAdblockRule(base: ImportedRule): ImportedRule | undefined {
+  const text = splitRule(base.text).rule;
   if (/^\/.+\/$/.test(text)) return { ...base, recordKind: "regex" };
   if (/##.+/.test(text)) return { ...base, recordKind: "browser" };
   const adblock = /^(@@)?\|\|([a-z0-9_.-]+)\^(?:\$dnsrewrite=NOERROR;CNAME;([a-z0-9_.-]+))?$/i.exec(text);
@@ -67,7 +69,7 @@ function parseAdblockRule(base: ImportedRule, text: string): ImportedRule | unde
   let does: ImportedRule["does"] = "block";
   if (cname) does = "rewrite";
   else if (adblock[1]) does = "allow";
-  return { text, name: adblock[2].toLowerCase(), does, cname };
+  return { ...base, name: adblock[2].toLowerCase(), does, cname };
 }
 
 function parseRule(text: string, format: FeedFormat, mispType?: string): ImportedRule | undefined {
@@ -75,11 +77,12 @@ function parseRule(text: string, format: FeedFormat, mispType?: string): Importe
   if (format === "suricata") return signature(text);
   if (format === "misp-warninglist") return parseMispRule(base, text, mispType);
   if (format === "adblock") {
-    const adblock = parseAdblockRule(base, text);
+    const adblock = parseAdblockRule(base);
     if (adblock) return adblock;
   }
-  if (format !== "hosts" && address(text)) return { ...base, recordKind: "ip" };
-  const name = format === "hosts" ? /^(?:0\.0\.0\.0|127\.0\.0\.1|::)\s+(\S+)$/.exec(text)?.[1] : text;
+  const value = format === "adblock" ? splitRule(text).rule : text;
+  if (format !== "hosts" && address(value)) return { ...base, recordKind: "ip" };
+  const name = format === "hosts" ? /^(?:0\.0\.0\.0|127\.0\.0\.1|::)\s+(\S+)$/.exec(value)?.[1] : value;
   if (name && domain.test(name)) return { ...base, name: name.toLowerCase() };
 }
 

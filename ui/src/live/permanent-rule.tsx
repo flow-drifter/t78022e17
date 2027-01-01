@@ -10,6 +10,7 @@ import { useAppendFeedLines, useFeedFile, useFeedStatuses } from "@/api/queries/
 import type { BundlePurpose } from "@/api/schema";
 import type { BundleDef, BundleFeed, Explanation, FeedDef, LogRecord, ProfileDef } from "@/api/types";
 import { ruleFor, ruleReach, ruleSafe, type Action, type RuleReach } from "@/features/bundles/rule";
+import { splitRule, withComment } from "@/features/bundles/rule-comment";
 import {
   CHECKS_EVERY_ANSWER,
   hostMappingRewrites,
@@ -22,6 +23,8 @@ import { displayText } from "@/lib/defang";
 import { isOwnList } from "@/features/feeds/state";
 import { escapeControl } from "@/lib/text";
 import { Choice, FactList, Note, PanelAction, UnavailableAction } from "../../console/primitives";
+import { countLabel } from "../../console/routes";
+import { RuleComment } from "../../console/rule-comment";
 import { timestamp } from "../../console/time";
 import { sameStringList } from "./helpers";
 import { Loading } from "./loading";
@@ -641,7 +644,11 @@ function CancellingRules({
   );
 }
 
+/** More names than these don't fit beside their label. */
+const NAMED_PROFILES = 3;
+
 function profileListText(profiles: readonly ProfileDef[]): string {
+  if (profiles.length > NAMED_PROFILES) return countLabel(profiles.length, "profile");
   return profiles.map((p) => escapeControl(p.name || p.id || "")).join(", ");
 }
 
@@ -768,9 +775,9 @@ function unavailableRuleReason(opts: {
 
 function feedFileContainsRule(content: string | undefined, line: string): boolean {
   if (!content) return false;
-  const needle = line.trim().toLowerCase();
+  const needle = splitRule(line).rule.toLowerCase();
   if (!needle) return false;
-  return content.split(/\r?\n/).some((row) => row.trim().toLowerCase() === needle);
+  return content.split(/\r?\n/).some((row) => splitRule(row).rule.toLowerCase() === needle);
 }
 
 function ExistingRuleNotice({
@@ -1087,6 +1094,8 @@ function PermanentRuleDialogBody({
   activeChoice,
   choices,
   choosing,
+  comment,
+  onComment,
   onStartChoosing,
   onPin,
 }: Readonly<{
@@ -1110,6 +1119,8 @@ function PermanentRuleDialogBody({
   activeChoice: ManualRuleDestination | undefined;
   choices: readonly ManualRuleDestination[];
   choosing: boolean;
+  comment: string;
+  onComment: (comment: string) => void;
   onStartChoosing: () => void;
   onPin: (choice: ManualRuleDestination) => void;
 }>) {
@@ -1183,6 +1194,7 @@ function PermanentRuleDialogBody({
           )}
           <RuleReachSummary action={action} reach={activeChoice.reach} uncovered={activeChoice.uncovered} />
           {rewriteState.active && rewriteState.overriddenCount > 0 && <p>{rewriteHintText(rewriteState.active)}</p>}
+          <RuleComment value={comment} onChange={onComment} />
         </>
       )}
     </>
@@ -1267,6 +1279,7 @@ export function LivePermanentRule({
   const [choosing, setChoosing] = useState(false);
   const [reviewed, setReviewed] = useState<ReviewedSnapshot | null>(null);
   const [selectedTarget, setSelectedTarget] = useState<string | null>(null);
+  const [comment, setComment] = useState("");
 
   const { effectiveRawName, cleanName, safe, ruleType, line } = resolveRuleTarget(
     name,
@@ -1379,8 +1392,10 @@ export function LivePermanentRule({
       title={actionCopy.title}
       submit={actionCopy.submit}
       submitDisabled={submitDisabled}
+      unsaved={comment !== ""}
       onOpen={() => {
         setOpened(true);
+        setComment("");
         setChoosing(false);
         setSelectedTarget(null);
         pinChoice(choices[0]);
@@ -1410,7 +1425,7 @@ export function LivePermanentRule({
           log,
           feeds,
           bundles,
-          line,
+          line: withComment(line, comment),
           appendLines,
           notify,
         })
@@ -1444,6 +1459,8 @@ export function LivePermanentRule({
         activeChoice={activeChoice}
         choices={choices}
         choosing={choosing}
+        comment={comment}
+        onComment={setComment}
         onStartChoosing={() => setChoosing(true)}
         onPin={pinChoice}
       />
