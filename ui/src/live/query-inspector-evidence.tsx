@@ -813,7 +813,7 @@ function RelatedAlertStatus({
   if (search.data?.truncated || dnssec.latestTruncated || dnssec.exactTruncatedAt !== null) {
     return (
       <Note severity="warning" title="Related alert search incomplete">
-        {search.data?.truncated && <p>Only the newest {fmt(search.data.items.length)} alerts were checked.</p>}
+        {search.data?.truncated && <p>Only {fmt(search.data.items.length)} alerts were checked, the open and most severe ones first.</p>}
         {dnssec.latestTruncated && (
           <p>Only the newest {fmt(dnssec.latestResults.length)} validations for this name and type were checked.</p>
         )}

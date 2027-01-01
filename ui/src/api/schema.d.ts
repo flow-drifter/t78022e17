@@ -920,7 +920,7 @@ export type Attention = {
     counts: AlertCounts;
     /**
      * `ok`, or `partial` when more than 20,000 alerts are open (the groups then come
-     * from the newest of them; `counts` stays exact).
+     * from the most severe of them; `counts` stays exact).
      */
     state: string;
     waiting: Waiting;

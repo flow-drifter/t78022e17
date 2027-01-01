@@ -374,7 +374,7 @@ function NeedsAttentionCard({ go }: Readonly<{ go: Go }>) {
         )}
         {attention.state === "partial" && (
           <Note severity="warning" title="Partial alert grouping">
-            <p>Grouped causes reflect the newest 20,000 open alerts. Open alert totals remain exact.</p>
+            <p>Grouped causes reflect the 20,000 most severe open alerts. Open alert totals remain exact.</p>
           </Note>
         )}
         {waitingRows.map((item) => (
