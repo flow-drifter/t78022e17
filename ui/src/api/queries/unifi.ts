@@ -8,6 +8,8 @@ import type {
   EdgeView,
   GrantBody,
   NetworkPolicyBody,
+  BindingView,
+  ControllerView,
   PolicyRow,
   TempAllowView,
   UnifiEdgeStatus,
@@ -419,6 +421,9 @@ export function useSaveController() {
           body,
         }),
       ),
+    // The next edit starts from what was just saved, not from what was read before it.
+    onSuccess: (saved) =>
+      qc.setQueryData<ControllerView[]>(["unifi", "controllers"], (all) => all && [...all.filter((c) => c.edge !== saved.edge), saved]),
     onSettled: () => {
       void qc.cancelQueries({ queryKey: ["unifi"] }, { silent: true });
       void qc.invalidateQueries({ queryKey: ["unifi"] });
@@ -437,6 +442,12 @@ export function useSaveBindings() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (body: BindingChanges) => unwrap(client.POST("/api/ui/v1/unifi/bindings", { body })),
+    // As for a controller. Core answers with what it added or changed.
+    onSuccess: (saved, { delete: removed = [] }) => {
+      const replaced = new Set([...removed, ...saved.map((b) => b.id)]);
+      const filter = { queryKey: ["unifi", "bindings"], predicate: ({ queryKey }: Query) => queryKey[2] === "all" || saved.every((b) => b.edge === queryKey[2]) };
+      qc.setQueriesData<BindingView[]>(filter, (all) => all && [...all.filter((b) => !replaced.has(b.id)), ...saved]);
+    },
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: ["unifi"] });
       void qc.invalidateQueries({ queryKey: ["devices"] });

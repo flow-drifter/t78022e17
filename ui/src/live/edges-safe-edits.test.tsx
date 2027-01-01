@@ -929,7 +929,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
    * one that `refusal` forbids, with every accepted body.
    */
   function controllerSettings(controller: ControllerView | null = makeController()) {
-    const state = { controller, puts: [] as unknown[], refusal: "", held: undefined as Promise<void> | undefined };
+    const state = { controller, puts: [] as unknown[], refusal: "", held: undefined as Promise<void> | undefined, read: undefined as Promise<void> | undefined };
     const stored = { id: "e1", name: "Home gateway", key: FP_A };
     mockApi([
       ...gatewayReadRoutes(() => stored),
@@ -944,7 +944,15 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
           revision: "rev-1",
         },
       },
-      { method: "GET", path: "/unifi/controllers", pure: true, body: () => (state.controller ? [state.controller] : []) },
+      {
+        method: "GET",
+        path: "/unifi/controllers",
+        pure: true,
+        body: async () => {
+          await state.read;
+          return state.controller ? [state.controller] : [];
+        },
+      },
       {
         method: "PUT",
         path: "/unifi/controllers/e1",
@@ -1028,6 +1036,30 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     fireEvent.click((await saveOver("Replace controller")).replace);
     await waitFor(() => expect(core.puts).toHaveLength(2));
     expect(core.puts[1]).toMatchObject({ url: "https://198.51.100.9", trust_store: null, pin_sha256: pinA });
+  });
+
+  it.each([["the first controller", null], ["a change of it", makeController()]])("edits from what was just saved while it is still read again: %s", async (_name, controller) => {
+    const core = controllerSettings(controller);
+    const field = await certificateField();
+    fireEvent.change(field.urlInput, { target: { value: "https://198.51.100.3" } });
+    if (!controller) {
+      await pick(field.section.getByRole("combobox", { name: "API key secret name" }), "unifi-key");
+      field.paste(PIN);
+    }
+    // From here on Core's list of controllers doesn't come.
+    core.read = new Promise(() => {});
+    field.save();
+    if (controller) await field.confirm("Change address");
+    await waitFor(() => expect(core.puts).toHaveLength(1));
+    await saveEnded();
+    expect(field.urlInput).toHaveValue("https://198.51.100.3");
+
+    fireEvent.change(field.urlInput, { target: { value: "https://198.51.100.4" } });
+    field.save();
+    await field.confirm("Change address");
+    await waitFor(() => expect(core.puts).toHaveLength(2));
+    expect(core.puts[1]).toMatchObject({ url: "https://198.51.100.4" });
+    expect(field.section.queryByText("Controller changed elsewhere")).toBeNull();
   });
 
   it("forgets a controller edit typed back to what is saved", async () => {
