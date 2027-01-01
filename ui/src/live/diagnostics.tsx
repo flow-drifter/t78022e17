@@ -617,6 +617,7 @@ function DiagnosticsLogTable({
   error,
   isFetchNextPageError,
   isFetching,
+  isPaused,
   loadingMore,
   hasNextPage,
   scrollRef,
@@ -633,6 +634,7 @@ function DiagnosticsLogTable({
   error: unknown;
   isFetchNextPageError: boolean;
   isFetching: boolean;
+  isPaused: boolean;
   loadingMore: boolean;
   hasNextPage: boolean;
   scrollRef: RefObject<HTMLDivElement | null>;
@@ -659,6 +661,14 @@ function DiagnosticsLogTable({
               <p>{g.body}</p>
             </Note>
           ))}
+        </div>
+      )}
+
+      {follow && isPaused && (
+        <div className="log-gap" role="status">
+          <Note severity="warning" title="Follow cannot refresh offline">
+            <p>Follow resumes when the browser is back online.</p>
+          </Note>
         </div>
       )}
 
@@ -904,6 +914,7 @@ function LiveDiagnosticsStream({
       isFetchNextPageError={list.isFetchNextPageError}
       loadingMore={list.isFetchingNextPage}
       isFetching={list.isFetching}
+      isPaused={list.isPaused}
       hasNextPage={list.hasNextPage}
       scrollRef={scrollRef}
       onRetry={() => {
