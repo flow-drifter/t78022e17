@@ -169,9 +169,19 @@ async fn compare(c: &Core, r: &Release, skip: &[&str]) {
     }
 }
 
+/// Whether the release had no defaults of Picket's own apart from the admin's, which came with schema 122.
+// until-floor: 1.0.6
+fn before_picket_defaults(r: &Release) -> bool {
+    r.about["schema"]["core"].as_i64().unwrap() < 122
+}
+
 /// What the upgrade to schema 122 leaves as it was (`db::upgrades::core_121`): no profile follows a default
-/// upstream group, and no rule of Picket's own lists takes effect, without an alert about it.
+/// upstream group, and no rule of Picket's own lists takes effect, without an alert about it. An instance that
+/// had these defaults already keeps them in effect.
 async fn defaults_stay_as_they_were(c: &Core, r: &Release) {
+    if !before_picket_defaults(r) {
+        return defaults_stay_in_effect(c, r).await;
+    }
     for p in r.answers["/profiles"]["items"].as_array().unwrap() {
         let id = p["id"].as_str().unwrap();
         let (_, now) = get(c, &format!("/profiles/{id}/resolved")).await;
@@ -193,13 +203,36 @@ async fn defaults_stay_as_they_were(c: &Core, r: &Release) {
     assert_eq!(alerts["items"], serde_json::json!([]));
 }
 
-/// An update ignores nothing: the list is there, used by each block bundle, and empty.
-async fn nothing_is_ignored(c: &Core, r: &Release) {
-    let (_, bundle) = get(c, "/bundles/ignore-common").await;
-    assert_eq!(bundle["purpose"], "ignore", "{}: {bundle}", r.version);
-    assert_eq!(bundle["feeds"], serde_json::json!([{"feed": "manual-ignore"}]));
-    let (_, entries) = get(c, "/feeds/manual-ignore/entries").await;
-    assert_eq!(entries["items"], serde_json::json!([]), "{entries}");
+/// The default profile of the recordings still follows Picket's default upstream group, and the rules of
+/// Picket's own lists, all on there, still are.
+async fn defaults_stay_in_effect(c: &Core, r: &Release) {
+    let (_, profile) = get(c, "/profiles/default/resolved").await;
+    let stored = profile["stored"].as_object().unwrap();
+    let group = stored.get("upstream_group").unwrap_or(&Value::Null);
+    assert!(group.is_null(), "{}: {profile}", r.version);
+    for list in ["picket--allow", "picket--block", "picket--lookup-exclude"] {
+        let (_, rules) = get(c, &format!("/feeds/{list}/picket-rules")).await;
+        let rules = rules.as_array().unwrap();
+        assert!(
+            !rules.is_empty() && rules.iter().all(|r| r["on"] == true),
+            "{}: {rules:?}",
+            r.version
+        );
+    }
+    let (_, alerts) = get(c, "/alerts?kind=picket_rules_off").await;
+    assert_eq!(alerts["items"], serde_json::json!([]), "{}", r.version);
+}
+
+/// An update ignores nothing by itself: each block bundle uses the common list, which is new and empty. One
+/// that the release had already is in its answers, with what the admin ignored.
+async fn nothing_more_is_ignored(c: &Core, r: &Release) {
+    if before_picket_defaults(r) {
+        let (_, bundle) = get(c, "/bundles/ignore-common").await;
+        assert_eq!(bundle["purpose"], "ignore", "{}: {bundle}", r.version);
+        assert_eq!(bundle["feeds"], serde_json::json!([{"feed": "manual-ignore"}]));
+        let (_, entries) = get(c, "/feeds/manual-ignore/entries").await;
+        assert_eq!(entries["items"], serde_json::json!([]), "{entries}");
+    }
     let (_, uses) = get(c, "/feeds/manual-ignore/uses").await;
     let model = c.state.config.model().await.unwrap();
     let blocks = model.bundles.values().filter(|b| b.purpose.as_str() == "block");
@@ -266,7 +299,7 @@ async fn data_of_every_supported_release_is_upgraded() {
         );
         compare(&c, &r, &[]).await;
         defaults_stay_as_they_were(&c, &r).await;
-        nothing_is_ignored(&c, &r).await;
+        nothing_more_is_ignored(&c, &r).await;
         {
             // Core runs without foreign keys, so nothing else says that a step left a row without its parent.
             let db = rusqlite::Connection::open(c.dir.path().join("core.db")).unwrap();
