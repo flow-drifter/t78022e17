@@ -286,9 +286,10 @@ async fn an_upload_while_off_brings_its_defaults() {
     assert_eq!(part(&c).await, "new");
 }
 
-/// Nothing checks the providers of a plugin that is off, so an alert about their checks would stay for good.
+/// Nothing checks the providers of a plugin that is off, so an alert about their checks would stay for good, or
+/// open again if somebody resolved it.
 #[tokio::test(flavor = "multi_thread")]
-async fn switching_off_ends_the_alerts_about_failing_checks() {
+async fn switching_off_ends_the_alerts_about_failing_checks_and_quiet_feeds() {
     let srv = server().await;
     let c = start(options(&srv)).await;
     c.upload("example_list", "1.0.0").await;
@@ -296,22 +297,44 @@ async fn switching_off_ends_the_alerts_about_failing_checks() {
     let (status, body) = c.send(Method::POST, "/feed-providers", body).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert!(c.checked_after(&Value::Null).await);
+    let feed = c.state.feeds.provider_feeds("list").pop().unwrap().id;
+    let keys = [
+        "feed_provider_down:list".to_owned(),
+        format!("feed_stale:{feed}"),
+        format!("feed_down:{feed}"),
+    ];
     let c = changed_offline(c, options(&srv), |dir| {
-        sql(
-            dir,
-            "INSERT INTO alerts(type, severity, kind, dedupe_key, title, details_json, first_seen, last_seen, count, state)
-             VALUES ('operational', 'warning', 'feed_provider_down', 'feed_provider_down:list', 'down', '{}',
-                '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1, 'open')",
-        );
+        for (key, state, by_hand) in [
+            (&keys[0], "'open', NULL", 0),
+            (&keys[1], "'open', NULL", 0),
+            (&keys[2], "'resolved', '2026-01-01T00:00:00Z'", 1),
+        ] {
+            let kind = key.split_once(':').unwrap().0;
+            sql(
+                dir,
+                &format!(
+                    "INSERT INTO alerts(type, severity, kind, dedupe_key, title, details_json, first_seen, last_seen,
+                        count, state, resolved_at, resolved_by_hand)
+                     VALUES ('operational', 'warning', '{kind}', '{key}', 'raised', '{{}}',
+                        '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1, {state}, {by_hand})"
+                ),
+            );
+        }
     })
     .await;
     let named = json!({"providers": ["list"]});
     assert_eq!(switch(&c, "example_list", "off", named).await, DONE);
-    until("the alert to end", async || {
-        let alert = c.state.alerts.get_by_key("feed_provider_down:list").await;
-        alert.unwrap().unwrap().resolved_at.is_some()
-    })
-    .await;
+    for key in &keys {
+        until("the alert to end", async || {
+            let alert = c.state.alerts.get_by_key(key).await.unwrap().unwrap();
+            let (_, history, _) = c.state.alerts.get(alert.id).await.unwrap();
+            let why = json!("the plugin is switched off");
+            history
+                .iter()
+                .any(|h| h.detail.as_ref().is_some_and(|d| d["by"] == why))
+        })
+        .await;
+    }
 }
 
 /// Nobody gets another build than the one that they were told of.

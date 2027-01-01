@@ -151,14 +151,15 @@ async fn try_update(state: &SharedState) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The open alerts about failing checks, by key, and their providers.
+/// The unsettled alerts about failing checks and quiet feeds, by key, and their providers.
 fn failing(c: &Connection) -> rusqlite::Result<Vec<(String, String, String)>> {
     c.prepare(
         "SELECT a.dedupe_key, iif(a.kind LIKE 'lookup%', 'lookup', 'download'),
             COALESCE(f.provider_id, replace(substr(a.dedupe_key, length(a.kind) + 2), ':backup', '')) FROM alerts a
-         LEFT JOIN feeds f ON a.kind = 'feed_down' AND a.dedupe_key = 'feed_down:' || f.id
-         WHERE a.state = 'open' AND a.kind IN ('feed_provider_down', 'feed_files_failing',
-            'feed_provider_listing_incomplete', 'feed_provider_other_account', 'feed_provider_on_backup', 'feed_down', 'lookup_provider_down',
+         LEFT JOIN feeds f ON a.kind IN ('feed_down', 'feed_stale') AND a.dedupe_key = a.kind || ':' || f.id
+         WHERE (a.state = 'open' OR a.resolved_by_hand = 1) AND a.kind IN ('feed_provider_down', 'feed_files_failing',
+            'feed_provider_listing_incomplete', 'feed_provider_other_account', 'feed_provider_on_backup', 'feed_down', 'feed_stale',
+            'lookup_provider_down',
             'lookup_provider_auth_failed', 'lookup_self_test_failed')",
     )?
     .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
