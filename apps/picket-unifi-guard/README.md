@@ -450,7 +450,10 @@ ten minutes; the update goes on if you end the command.
   connects to `check.probe_targets` as Picket's user.
 - **The next restart of the gateway is part of the trial.** The guard never restarts it. In that boot the rules
   of the guard from before are loaded first, then the new guard starts. If it doesn't work, or if the gateway
-  is restarted again within about ten minutes, the guard from before is back.
+  is restarted again within about ten minutes, the guard from before is back. If the traffic can't be tested in that
+  boot, as without an Internet connection, the trial goes on until the first `check` that passes with a result of
+  its self-test, or finds a leak, or until the restart after it. (A guard before 1.0.6 that judges the new one
+  accepts it untested after five minutes.) Meanwhile the new guard works as usual, and a further update can come.
 - **The gateway's own traffic stays blocked throughout.** The rules are only ever replaced, never removed. If
   the new guard's rules are themselves wrong, the ones from before are back within seconds.
 - **To see how it went:** `picket-unifi-guard status`, `guard-update.json` next to `egress.json`, or
