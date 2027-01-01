@@ -32,7 +32,7 @@ bookmarks are not guaranteed to work.
 | `/feeds`, `/new/feed`, `/feeds/$feedId` | Feeds with manual files, import and export, update gates, held runs and rejection details. | #1336, feeds-import-and-editor.test.tsx |
 | `/bundles`, `/new/bundle`, `/bundles/$bundleId` | Bundles with checks, builds, findings, guardrail detail and version paging. Per-gateway delivery lists and revision comparisons are retired. | #1336, bundles-parity.test.tsx |
 | `/dnssec`, `/safety-checks`, `/history` | Three standalone destinations retired. Use Alerts, Queries, bundle findings and Settings. Configuration change history has no replacement page. | DEMO-GAPS §1, alert-findings.test.tsx |
-| `/lookup-providers`, `/new/lookup-provider`, `/lookup-providers/$providerId` | Lookup providers, draft resolution, tests, cache flush and effective profile scopes. | #1333, network-lookups.test.tsx |
+| `/lookup-providers`, `/new/lookup-provider`, `/lookup-providers/$providerId` | Lookup providers, draft resolution, tests, cache flush, effective profile scopes, and charts of the checked queries and of how the calls ended. | #1333, network-lookups.test.tsx, lookup-activity.test.tsx |
 | `/upstreams`, `/upstreams/$upstreamId`, `/new/upstream`, `/upstream-groups/$groupId`, `/new/upstream-group` | Upstreams and Groups with presets, draft resolution, health and route checks. | #1333, dns-groups.test.tsx |
 | `/forward-zones/$zoneId`, `/new/forward-zone` | Forward zones with creation, editing, deletion and profile assignment. | #1057, zones.test.tsx |
 | `/settings`, `/lan-ca` | Settings, Administration, LAN CA and Backup and recovery. Theme is in the header. | #1326, #1327, administration.test.tsx |

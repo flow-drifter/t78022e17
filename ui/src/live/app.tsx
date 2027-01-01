@@ -763,7 +763,18 @@ function LiveInspectorContent({
         />
       );
     default:
-      return <LiveLookupInspector key={id} providerId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
+      return (
+        <LiveLookupInspector
+          key={id}
+          providerId={id}
+          tab={tab}
+          setTab={setTab}
+          go={go}
+          dismiss={dismiss}
+          range={range}
+          onRangeChange={onRangeChange}
+        />
+      );
   }
 }
 

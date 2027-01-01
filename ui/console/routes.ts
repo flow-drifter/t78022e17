@@ -292,7 +292,7 @@ export function link(href: string, activate: MouseEventHandler<HTMLAnchorElement
   };
 }
 
-export const TIME_SCOPED_PAGES = new Set<Page>(["overview", "health", "unifi", "clients", "profiles", "plugins"]);
+export const TIME_SCOPED_PAGES = new Set<Page>(["overview", "health", "unifi", "clients", "profiles", "lookups", "plugins"]);
 
 /** Pages with a search of their own, kept in the address. The global search finds the records of the others. */
 export const SEARCH_PAGES: ReadonlySet<Page> = new Set<Page>(["queries", "alerts", "clients", "diagnostics"]);

@@ -58,7 +58,6 @@ import {
   Action,
   Choice,
   FactList,
-  HeaderLink,
   Identity,
   InlineEdit,
   LinkRow,
@@ -83,8 +82,7 @@ import { FieldError } from "./field-error";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
 import { Loading, LoadingCards, loadingPanels } from "./loading";
-import { ChartLoading } from "./chart-loading";
-import { LiveDecisionSummary, LiveTopDomainsSection, scopedQueriesFilters } from "./edge-telemetry";
+import { DecisionSection, LiveTopDomainsSection } from "./edge-telemetry";
 import { NestedCreateDialog } from "./nested-create";
 import { encodeNetworkKey } from "./networks";
 import { ProfileCheckName } from "./profile-check";
@@ -1747,10 +1745,6 @@ function ProfileActivitySection({
 }>) {
   const [selectedDecisions, setSelectedDecisions] = useDecisions();
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
-  const queriesFilters = useMemo(
-    () => scopedQueriesFilters(range, selectedDecisions, { profile: profileId }),
-    [range, selectedDecisions, profileId],
-  );
   const keepPrevious = Boolean(range.hours);
   const reachQuery = useProfileReach(profileId, rangeParams, undefined, { keepPrevious });
   const totalsQuery = useLogTotals({ ...rangeParams, profile: profileId, most: true }, { keepPrevious });
@@ -1759,54 +1753,22 @@ function ProfileActivitySection({
   const { data: reach, error: reachError } = useLastRead(reachQuery, range, profileId);
   const { data: totals, error: totalsError } = useLastRead(totalsQuery, range, profileId);
 
-  let activityContent: ReactNode;
-  if (totalsError && !totals) {
-    activityContent = (
-      <RangeErrorNote
-        error={totalsError}
-        title="Could not load profile activity"
-        inCard
-        onRetry={() => void totalsQuery.refetch()}
-        onResetRange={onRangeChange}
-      />
-    );
-  } else if (totalsQuery.isPending && !totals) {
-    activityContent = <ChartLoading message="Loading profile DNS activity…" />;
-  } else if (totals) {
-    activityContent = (
-      <>
-        {Boolean(totalsError) && (
-          <RangeErrorNote
-            error={totalsError}
-            title="Could not refresh profile activity"
-            onRetry={() => void totalsQuery.refetch()}
-            onResetRange={onRangeChange}
-          />
-        )}
-        <LiveDecisionSummary
-          totals={totals}
-          range={range}
-          summaryLabel="Profile DNS activity"
-          selectedDecisions={selectedDecisions}
-          onSelectedChange={setSelectedDecisions}
-        />
-      </>
-    );
-  }
-
   return (
     <>
-      <Section
+      <DecisionSection
         title="DNS activity"
-        action={
-          <span className="row">
-            <small>{rangeLabel(range)}</small>
-            <HeaderLink label="View in Queries" link={go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)} />
-          </span>
-        }
-      >
-        {activityContent}
-      </Section>
+        subject="profile activity"
+        summaryLabel="Profile DNS activity"
+        scope={{ profile: profileId }}
+        totals={totals}
+        error={totalsError}
+        onRetry={() => void totalsQuery.refetch()}
+        range={range}
+        onRangeChange={onRangeChange}
+        selected={selectedDecisions}
+        onSelectedChange={setSelectedDecisions}
+        go={go}
+      />
       <ProfileObservedDevicesSection
         reach={reach}
         error={

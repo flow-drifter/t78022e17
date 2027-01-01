@@ -2343,16 +2343,18 @@ describe("inline and background lookup history and query investigation (#1190)",
     const inspector = await screen.findByRole("complementary", { name: "Details" });
     expect(await within(inspector).findByRole("heading", { name: "Inline lookup providers" })).toBeInTheDocument();
     expect(within(inspector).getByRole("heading", { name: "Background lookups (after answer)" })).toBeInTheDocument();
-    expect(within(inspector).getByRole("link", { name: /Inline DNS/i })).toHaveAttribute("href", "/lookup-providers/prov-inline");
-    expect(within(inspector).getByRole("link", { name: /Async Intel/i })).toHaveAttribute("href", "/lookup-providers/prov-bg");
+    // A provider's page shows the same time range.
+    const carried = "?from=2026-11-23T01:30:00.000Z&to=2026-11-24T01:30:00.000Z";
+    expect(within(inspector).getByRole("link", { name: /Inline DNS/i })).toHaveAttribute("href", "/lookup-providers/prov-inline" + carried);
+    expect(within(inspector).getByRole("link", { name: /Async Intel/i })).toHaveAttribute("href", "/lookup-providers/prov-bg" + carried);
     expect(within(inspector).getByText(/prov-gone/i)).toBeInTheDocument();
     expect(within(inspector).getByText(/\(deleted provider\)/i)).toBeInTheDocument();
     expect(within(inspector).queryByRole("link", { name: /prov-gone/i })).not.toBeInTheDocument();
 
     fireEvent.click(within(inspector).getByRole("tab", { name: "Timeline" }));
     const timelinePanel = await within(inspector).findByRole("tabpanel", { name: "Timeline" });
-    expect(await within(timelinePanel).findByRole("link", { name: "Inline DNS" })).toHaveAttribute("href", "/lookup-providers/prov-inline");
-    expect(within(timelinePanel).getByRole("link", { name: "Async Intel" })).toHaveAttribute("href", "/lookup-providers/prov-bg");
+    expect(await within(timelinePanel).findByRole("link", { name: "Inline DNS" })).toHaveAttribute("href", "/lookup-providers/prov-inline" + carried);
+    expect(within(timelinePanel).getByRole("link", { name: "Async Intel" })).toHaveAttribute("href", "/lookup-providers/prov-bg" + carried);
     expect(within(timelinePanel).getByText(/\(deleted provider\)/i)).toBeInTheDocument();
     expect(within(timelinePanel).queryByRole("link", { name: /prov-gone/i })).not.toBeInTheDocument();
     view1.unmount();

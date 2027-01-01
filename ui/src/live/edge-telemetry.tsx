@@ -137,12 +137,18 @@ export function LiveDecisionSummary({
   summaryLabel,
   selectedDecisions,
   onSelectedChange,
+  aside,
+  empty,
 }: Readonly<{
   totals: Pick<LogTotalsView, "total" | "by_decision" | "over_time" | "step_s" | "complete" | "from" | "to">;
   range: TimeSpan;
   summaryLabel: string;
   selectedDecisions?: readonly string[];
   onSelectedChange?: (next: string[]) => void;
+  /** In place of the block rate. */
+  aside?: ReactNode;
+  /** What an empty chart says. */
+  empty?: string;
 }>) {
   const [internalSelected, setInternalSelected] = useState<string[]>([]);
   const selected = useMemo(
@@ -199,7 +205,7 @@ export function LiveDecisionSummary({
       )}
       <div className="chart-context">
         <ChartTotal total={totals.total} visible={visibleTotal} />
-        <small>Block rate {blockRate}</small>
+        {aside ?? <small>Block rate {blockRate}</small>}
       </div>
       <ChartFilters
         className="decision-figures figures panel-figures"
@@ -218,6 +224,7 @@ export function LiveDecisionSummary({
       <ChartBars
         unit="Queries"
         summary={`${summaryLabel} (${rangeLabel(range)})`}
+        empty={empty}
         points={points}
       />
       {first && last && (
@@ -227,6 +234,68 @@ export function LiveDecisionSummary({
         </div>
       )}
     </>
+  );
+}
+
+/** A scope's logged queries by what became of them, and the way to them in Queries. */
+export function DecisionSection({
+  title,
+  subject,
+  scope,
+  totals,
+  error,
+  onRetry,
+  range,
+  onRangeChange,
+  selected,
+  onSelectedChange,
+  go,
+  children,
+  ...summary
+}: Readonly<{
+  title: string;
+  /** What is read, for the messages: "profile activity". */
+  subject: string;
+  summaryLabel: string;
+  scope: LiveFilters;
+  totals: LogTotalsView | undefined;
+  error: unknown;
+  onRetry: () => void;
+  range: TimeSpan;
+  onRangeChange: (next: TimeSpan) => void;
+  selected: readonly string[];
+  onSelectedChange: (next: string[]) => void;
+  go: Go;
+  aside?: ReactNode;
+  empty?: string;
+  children?: ReactNode;
+}>) {
+  const filters = scopedQueriesFilters(range, selected, scope);
+  return (
+    <Section
+      title={title}
+      action={
+        <span className="row">
+          <small>{rangeLabel(range)}</small>
+          <HeaderLink label="View in Queries" link={go.link("queries", undefined, undefined, undefined, undefined, filters)} />
+        </span>
+      }
+    >
+      {Boolean(error) && (
+        <RangeErrorNote
+          error={error}
+          title={`Could not ${totals ? "refresh" : "load"} ${subject}`}
+          inCard={!totals}
+          onRetry={onRetry}
+          onResetRange={onRangeChange}
+        />
+      )}
+      {!error && !totals && <ChartLoading message={`Loading ${subject}…`} />}
+      {totals && (
+        <LiveDecisionSummary {...summary} totals={totals} range={range} selectedDecisions={selected} onSelectedChange={onSelectedChange} />
+      )}
+      {children}
+    </Section>
   );
 }
 
