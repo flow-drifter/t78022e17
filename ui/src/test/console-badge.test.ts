@@ -231,6 +231,66 @@ test("after signing out no access point is named, not even before the next answe
   expect(login?.textContent).not.toContain("Lobby");
 });
 
+test.each([
+  ["just in time", 1800, true, "Healthy", "Picket: Healthy"],
+  ["too old", 1801, true, "Needs attention", "Picket needs attention — Picket Guard check is stale."],
+  [
+    "too old, and Edge is stopped",
+    1801,
+    false,
+    "Needs attention",
+    "Picket needs attention — Picket Edge and Picket Guard need attention.",
+  ],
+])("a good report that is %s", async (_, age, active, head, title) => {
+  const page = await open({ ...STATUS, checked_at_unix: NOW - age, edge: { installed: true, active } });
+  expect(page.head).toBe(head);
+  expect(page.title).toBe(title);
+  expect(page.guard).toContain(head === "Healthy" ? "Enforcing" : "Stale");
+});
+
+test.each([
+  ["answers with an error", async () => new Response(null, { status: 502 })],
+  ["can't be reached", () => Promise.reject(new TypeError("no connection"))],
+])("once the console %s, the last report doesn't stay", async (_, answer) => {
+  const page = await open(STATUS);
+  expect(page.head).toBe("Healthy");
+  vi.stubGlobal("fetch", answer);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(page.root.querySelector(".pop-head .status-dot-wrap")?.textContent).toBe("Needs attention");
+  expect(page.root.querySelector(".popover")?.textContent).toContain("Pending");
+});
+
+test("what is wrong with the gateway's Guard is listed as text", async () => {
+  const page = await open({
+    ...STATUS,
+    status: "failed",
+    healthy: false,
+    guard_ok: false,
+    guard_state: "Failed",
+    reason: "Picket Guard check failed.",
+    failures: ["rules are missing", " ", "<b>a leak</b>"],
+  });
+  expect(page.title).toBe("Picket needs attention — Picket Guard check failed.");
+  expect(page.guard).toContain("Failed");
+  const lines = [...page.root.querySelectorAll(".pop-note")].flatMap((note) =>
+    [...note.childNodes].filter((node) => node.nodeType === Node.TEXT_NODE).map((node) => node.textContent),
+  );
+  expect(lines).toEqual(["rules are missing", "<b>a leak</b>"]);
+});
+
+test.each([
+  ["https://picket.lan:8443/ui", "https://picket.lan:8443/ui"],
+  [" http://192.0.2.10 ", "http://192.0.2.10"],
+  ["javascript:alert(1)", null],
+  ["javascript:alert(1)//https://picket.lan", null],
+  ["//picket.lan", null],
+  ["https://picket.lan two", null],
+  [5, null],
+])("Open Picket leads only to a web address: %s", async (picket_ui_url, href) => {
+  const page = await open({ ...STATUS, picket_ui_url });
+  expect(page.root.querySelector(".pop-link")?.getAttribute("href") ?? null).toBe(href);
+});
+
 test("signed out, nothing of the access points shows", async () => {
   const page = await open(null);
   expect(page.head).toBe("Healthy");
