@@ -1325,7 +1325,7 @@ pub struct FileSaveQuery {
     pub base_version: Option<String>,
     /// Refuse the save with `409 broad_blocks_review` when the file would make blocks of a whole
     /// top-level domain, a public suffix or most names effective in a block bundle that lists the
-    /// feed, `details` naming them. Send it again without this once they are reviewed.
+    /// feed or ignores what it lists, `details` naming them. Send it again without this once they are reviewed.
     #[serde(default)]
     pub review_broad: bool,
 }

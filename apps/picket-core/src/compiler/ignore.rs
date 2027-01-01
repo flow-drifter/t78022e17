@@ -52,6 +52,12 @@ impl Target {
         }
     }
 
+    /// What `rule` ignores as an entry. One with conditions ignores nothing: the rules it would take block for
+    /// others too.
+    pub fn of_entry(rule: &Rule) -> Option<Target> {
+        Target::of(rule).filter(|_| !rule.spec.has_restriction())
+    }
+
     /// [`Self::of`] a browser rule's text.
     pub fn of_browser(text: &str) -> Option<Target> {
         let BrowserRule::Network(rule) = parse_browser(text) else {
@@ -114,10 +120,12 @@ impl Ignored {
         self.0.contains(target)
     }
 
-    /// An entry with conditions ignores nothing: the rules it would take block for others too.
+    pub fn iter(&self) -> impl Iterator<Item = &Target> {
+        self.0.iter()
+    }
+
     fn add(&mut self, e: &Entry) {
-        let rule = e.rule().filter(|r| !r.spec.has_restriction());
-        self.0.extend(rule.as_ref().and_then(Target::of));
+        self.0.extend(e.rule().as_ref().and_then(Target::of_entry));
     }
 
     fn bytes(&self) -> usize {
@@ -151,8 +159,7 @@ pub fn at(entries: &Entries, feeds: &[String], runs: &Runs) -> entries::Result<A
     read(entries, &feeds.collect::<Vec<_>>())
 }
 
-/// What `feeds` hold. With more than [`MAX_IGNORED`] entries it
-/// fails: a build then keeps the bundle's last version, and its alert says so.
+/// What `feeds` hold, at most [`MAX_IGNORED`] entries.
 fn read(entries: &Entries, feeds: &[FeedRun<'_>]) -> entries::Result<Arc<Ignored>> {
     if feeds.is_empty() {
         return Ok(Arc::default());
@@ -176,9 +183,7 @@ fn read(entries: &Entries, feeds: &[FeedRun<'_>]) -> entries::Result<Arc<Ignored
             };
             page.iter().for_each(|e| out.add(e));
             if out.0.len() > MAX_IGNORED {
-                return Err(entries::Error::Store(anyhow::anyhow!(
-                    "its ignore bundle has more than {MAX_IGNORED} entries; take some out of the bundle's feeds, or choose another ignore bundle"
-                )));
+                return Err(entries::Error::TooManyIgnored { max: MAX_IGNORED });
             }
             if done {
                 break;

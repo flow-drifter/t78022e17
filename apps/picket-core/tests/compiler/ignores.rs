@@ -539,6 +539,127 @@ async fn broad_blocks_that_come_back_are_reviewed() {
     }
 }
 
+/// So does saving an ignore list without an entry, of each bundle that no longer ignores the block for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn broad_blocks_that_an_entry_kept_out_are_reviewed() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let ads = [
+        "||com^",
+        "||site.example^",
+        "||org^",
+        "||org^$badfilter",
+        "||net^",
+        "@@||net^",
+        "||co.uk^$important",
+        "11.0.0.0/8",
+    ];
+    lists.set(&c, "ads", &format!("{}\n", ads.join("\n"))).await;
+    lists
+        .set_as(&c, "hosts", "0.0.0.0 com\n", json!({"format": "hosts"}))
+        .await;
+    manual_feed(&c, "own", json!({})).await;
+    save(&c, "own", "||com^\n").await;
+    manual_feed(&c, "more", json!({})).await;
+    save(&c, "more", "co.uk\n").await;
+    let ignores = |id: &str, feeds: &[&str]| {
+        let feeds: Vec<Value> = feeds.iter().map(|f| json!({"feed": f})).collect();
+        json!({"id": id, "name": id, "purpose": "ignore", "feeds": feeds})
+    };
+    put_entity(&c, "bundles", "both", ignores("both", &["manual-ignore", "more"])).await;
+    let feeds = json!([{"feed": "ads"}, {"feed": "hosts"}, {"feed": "own"}]);
+    block_bundle(&c, "b1", feeds.clone(), json!({"ignore": {"bundle": "both"}})).await;
+    block_bundle(&c, "b2", feeds.clone(), json!({"ignore": {"bundle": "both"}})).await;
+    block_bundle(&c, "none", feeds.clone(), json!({"ignore": {"bundle": null}})).await;
+    let put = async |text: &str| {
+        let before = runs(&c, "manual-ignore").await;
+        let (_, file) = get(&c, "/feeds/manual-ignore/file").await;
+        let base = file["version"].as_str().map(|v| format!("&base_version={v}"));
+        let path = format!(
+            "/feeds/manual-ignore/file?review_broad=true{}",
+            base.unwrap_or_default()
+        );
+        let r = ui(&c, Method::PUT, &path)
+            .header("content-type", "text/plain")
+            .body(text.to_string())
+            .send()
+            .await
+            .unwrap();
+        let status = r.status();
+        let v: Value = r.json().await.unwrap();
+        if v["changed"] == true {
+            save_ran(&c, "manual-ignore", before).await;
+        }
+        let mut rules: Vec<String> = v["error"]["details"]["rules"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| {
+                format!(
+                    "{} {} {}",
+                    r["feed"].as_str().unwrap(),
+                    r["rule"].as_str().unwrap(),
+                    r["line"]
+                )
+            })
+            .collect();
+        rules.sort();
+        assert_eq!(
+            v["error"]["details"]["total"].as_u64().unwrap_or(0),
+            rules.len() as u64
+        );
+        (status, rules)
+    };
+    let all = "com\nsite.example\norg\nnet\nco.uk\n11.0.0.0/8\n";
+    // Each text that replaces `all`, and what comes back: not what a `$badfilter` or an exception of the list
+    // cancels, nor what another feed of the ignore bundle has too.
+    for (text, back) in [
+        (all, &[][..]),
+        ("||com^\nco.uk\n11.0.0.0/8\n", &[]),
+        ("co.uk\n11.0.0.0/8\n", &["ads ||com^ 1"]),
+        ("com\n", &["ads 11.0.0.0/8 8"]),
+        // With a condition it ignores nothing.
+        ("||com^$dnstype=A\n11.0.0.0/8\n", &["ads ||com^ 1"]),
+        ("", &["ads 11.0.0.0/8 8", "ads ||com^ 1"]),
+    ] {
+        save(&c, "manual-ignore", all).await;
+        let status = if back.is_empty() {
+            StatusCode::OK
+        } else {
+            StatusCode::CONFLICT
+        };
+        let (got, rules) = put(text).await;
+        assert_eq!(
+            (got, rules),
+            (status, back.iter().map(|r| r.to_string()).collect()),
+            "{text:?}"
+        );
+    }
+    // A bundle that lacks the other feed gets its block back too, which both lists then name once.
+    save(&c, "manual-ignore", all).await;
+    block_bundle(&c, "b3", feeds, json!({})).await;
+    let (_, rules) = put("com\n").await;
+    assert_eq!(rules, ["ads 11.0.0.0/8 8", "ads ||co.uk^$important 7"]);
+    // Nor does an ignore bundle lose a list unasked.
+    let mut fewer = ignores("both", &["more"]);
+    fewer["revision"] = get(&c, "/bundles/both").await.1["revision"].clone();
+    let path = "/bundles/both?review_broad=true";
+    let r = ui(&c, Method::PUT, path).json(&fewer).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error"]["details"]["total"], 2, "{v}");
+    for back in ["||com^", "11.0.0.0/8"] {
+        assert!(v.to_string().contains(back), "{v}");
+    }
+    // What a list that gathers its entries no longer has in its file stays ignored.
+    let (_, mut def) = get(&c, "/feeds/manual-ignore").await;
+    let gather = json!({"mode": "aggregate"});
+    def["modes"] = json!({"dns": gather, "ip": gather});
+    put_entity(&c, "feeds", "manual-ignore", def).await;
+    save(&c, "manual-ignore", all).await;
+    assert_eq!(put("com\n").await, (StatusCode::OK, Vec::new()));
+}
+
 /// The browser lists lack the rule too, and have what DNS no longer covers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_browser_lists_lack_an_ignored_rule() {
@@ -640,9 +761,33 @@ async fn too_many_entries_keep_the_last_version() {
         serde_json::to_string(&alerts).unwrap().contains("take some out"),
         "{alerts:?}"
     );
-    save(&c, "more", "\n").await;
+    // No review stands in the way of what the alert asks for.
+    let other = json!({"id": "bb", "name": "bb", "feeds": [{"feed": "ads"}], "ignore": {"bundle": null}});
+    let r = ui(&c, Method::PUT, "/bundles/bb?review_broad=true")
+        .json(&other)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    block_bundle(&c, "bb", json!([{"feed": "ads"}]), json!({})).await;
+    let shrink = async || {
+        let before = runs(&c, "more").await;
+        let (_, file) = get(&c, "/feeds/more/file").await;
+        let base = file["version"].as_str().unwrap();
+        let path = format!("/feeds/more/file?review_broad=true&base_version={base}");
+        let put = ui(&c, Method::PUT, &path).header("content-type", "text/plain");
+        let status = put.body("\n").send().await.unwrap().status();
+        if status == StatusCode::OK {
+            save_ran(&c, "more", before).await;
+        }
+        status
+    };
+    assert_eq!(shrink().await, StatusCode::OK);
     let head = build(&c, "bb").await.unwrap();
     assert_eq!(decides(&c, "bb", &head, &Q::name("site.example")).await, "none");
+    // Nor where one list alone has too many.
+    save(&c, "more", &format!("com\n{}{}", names("a"), names("b"))).await;
+    assert_eq!(shrink().await, StatusCode::OK);
 }
 
 /// What the console shows before an entry is saved.

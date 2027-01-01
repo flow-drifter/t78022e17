@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { ApiError } from "@/api/errors";
 import { useSettings } from "@/api/queries/core";
+import { useEntities } from "@/api/queries/entities";
 import { useSaveFeedFile } from "@/api/queries/lists";
 import type { FeedFormat } from "@/api/schema";
 import type { FeedDef, FeedStatus, SaveResult } from "@/api/types";
@@ -209,6 +210,7 @@ function useManualFileSave(
   const { notify } = useLiveSession();
   const saveFile = useSaveFeedFile();
   const broad = useBroadReview();
+  const feeds = useEntities("feeds").data;
   const settingsQuery = useSettings();
   const maxMib = settingsQuery.data?.settings.feeds?.max_download_mib ?? DEFAULT_DOWNLOAD_MIB;
 
@@ -242,7 +244,9 @@ function useManualFileSave(
     }
   }
 
-  return { save, saving: saveFile.isPending, broad, maxMib };
+  /** A review of an ignore list names rules of other feeds. */
+  const feedName = (id: string) => (id === feed.id ? feed.name : feeds?.find((f) => f.id === id)?.name) || id;
+  return { save, saving: saveFile.isPending, broad, feedName, maxMib };
 }
 
 const RULE_CHANGES = {
@@ -270,7 +274,7 @@ export function RuleAction({
 }>) {
   const [opened, setOpened] = useState(false);
   const session = useManualFileSession(feed.id, opened, status);
-  const { save, saving, broad } = useManualFileSave(feed, session, onSaved);
+  const { save, saving, broad, feedName } = useManualFileSave(feed, session, onSaved);
   const target = useMemo(
     () => findRuleLine(session.snapshot, { raw, line, format: feed.format ?? "adblock" }),
     [session.snapshot, raw, line, feed.format],
@@ -301,7 +305,7 @@ export function RuleAction({
       {change === "disable" && <p>It stays in the file as a comment. Find it again under the record type Disabled.</p>}
       <ManualFileReadNotes session={session} />
       {session.loaded && !target && <NoSingleLineNote />}
-      <BroadReviewNote review={review} feedName={() => feed.name || feed.id} />
+      <BroadReviewNote review={review} feedName={feedName} />
     </Action>
   );
 }
@@ -363,7 +367,7 @@ export function ManualFileEditorPanel({
   const session = useManualFileSession(feed.id, opened && !feed.provider, status);
 
   const isMisp = feed.format === "misp-warninglist";
-  const { save, saving, broad, maxMib } = useManualFileSave(feed, session, onSaved);
+  const { save, saving, broad, feedName, maxMib } = useManualFileSave(feed, session, onSaved);
   const rule = edit.kind === "rule" ? edit : null;
   const adding = edit.kind === "add";
   const labels = editorLabels(escapeControl(feed.name || feed.id), edit, isMisp);
@@ -456,7 +460,7 @@ export function ManualFileEditorPanel({
           {invalidRule && <span role="alert">Enter one nonempty rule on a single line.</span>}
         </label>
       )}
-      <BroadReviewNote review={review} feedName={() => feed.name || feed.id} />
+      <BroadReviewNote review={review} feedName={feedName} />
     </PanelAction>
   );
 }

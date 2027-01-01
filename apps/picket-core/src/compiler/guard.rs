@@ -463,7 +463,7 @@ pub enum Breadth {
 
 /// True when a rule of this kind, key and flags may be broad or block a public suffix (`blocks`:
 /// it isn't an allow), told without building it.
-fn may_be_broad(kind: Kind, key: &str, f: Flags, blocks: bool) -> bool {
+pub(super) fn may_be_broad(kind: Kind, key: &str, f: Flags, blocks: bool) -> bool {
     match kind {
         Kind::Name => {
             let tld = !key.contains('.') && f.intersects(Flags::ALL_SUBS);

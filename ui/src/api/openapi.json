@@ -30155,7 +30155,7 @@
             }
           },
           {
-            "description": "Refuse the save with `409 broad_blocks_review` when members or rule types it adds to a\nblock bundle would make blocks of a whole top-level domain, a public suffix or most names\neffective, `details` naming them. Send it again without this once they are reviewed.",
+            "description": "Refuse the save with `409 broad_blocks_review` when members or rule types it adds to a\nblock bundle, or entries that are no longer ignored, would make blocks of a whole top-level domain, a public suffix or most names\neffective, `details` naming them. Send it again without this once they are reviewed.",
             "in": "query",
             "name": "review_broad",
             "required": false,
@@ -36127,7 +36127,7 @@
             }
           },
           {
-            "description": "Refuse the save with `409 broad_blocks_review` when the file would make blocks of a whole\ntop-level domain, a public suffix or most names effective in a block bundle that lists the\nfeed, `details` naming them. Send it again without this once they are reviewed.",
+            "description": "Refuse the save with `409 broad_blocks_review` when the file would make blocks of a whole\ntop-level domain, a public suffix or most names effective in a block bundle that lists the\nfeed or ignores what it lists, `details` naming them. Send it again without this once they are reviewed.",
             "in": "query",
             "name": "review_broad",
             "required": false,

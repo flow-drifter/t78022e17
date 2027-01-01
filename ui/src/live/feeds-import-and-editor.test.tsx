@@ -627,6 +627,50 @@ describe("live manual file editor for new feeds, load errors, and version confli
     ]);
   });
 
+  it("names the list whose broad block comes back when an ignored entry goes", async () => {
+    const before = "xyz\n";
+    const routes = manualFeedRoutes("manual-ignore", "Manual ignore");
+    mockApi([
+      {
+        method: "GET",
+        path: "/feeds",
+        body: {
+          items: [
+            { id: "manual-ignore", name: "Manual ignore", format: "adblock", category: "mixed", enabled: true },
+            { id: "ads", name: "Example ads", format: "adblock", category: "mixed", enabled: true },
+          ],
+          next_cursor: null,
+        },
+      },
+      ...routes.filter((r) => r.path !== "/feeds"),
+      {
+        method: "GET",
+        path: "/feeds/manual-ignore/file",
+        body: { content: before, version: "ver-1", saved_at: "2026-12-19T12:00:00Z", size: before.length },
+      },
+      {
+        method: "PUT",
+        path: "/feeds/manual-ignore/file",
+        body: reply(409, {
+          error: {
+            code: "broad_blocks_review",
+            message: "review",
+            details: { total: 1, rules: [{ feed: "ads", rule: "||xyz^", line: 7, breadth: "broad" }] },
+          },
+        }),
+      },
+    ]);
+    renderLive("/feeds/manual-ignore/records");
+    await openFeedText();
+    const text = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
+    await waitFor(() => expect(text.value).toBe(before));
+    fireEvent.change(text, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save file" }));
+    await waitFor(() =>
+      expect(screen.getByText("||xyz^", { selector: "li code" }).closest("li")).toHaveTextContent("||xyz^ in Example ads, line 7"),
+    );
+  });
+
   it("keeps real load errors visible, blocks saving stale cached content on reopen failure, recovers on background refetch, and rejects unexpected 404s", async () => {
     let mode: "500" | "ok" | "reopen-500" | "deleted-404" | "proxy-404" = "500";
 

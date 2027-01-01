@@ -14092,7 +14092,7 @@ export type PutBundlesData = {
         base_revision?: string;
         /**
          * Refuse the save with `409 broad_blocks_review` when members or rule types it adds to a
-         * block bundle would make blocks of a whole top-level domain, a public suffix or most names
+         * block bundle, or entries that are no longer ignored, would make blocks of a whole top-level domain, a public suffix or most names
          * effective, `details` naming them. Send it again without this once they are reviewed.
          */
         review_broad?: boolean;
@@ -17723,7 +17723,7 @@ export type PutFeedFileData = {
         /**
          * Refuse the save with `409 broad_blocks_review` when the file would make blocks of a whole
          * top-level domain, a public suffix or most names effective in a block bundle that lists the
-         * feed, `details` naming them. Send it again without this once they are reviewed.
+         * feed or ignores what it lists, `details` naming them. Send it again without this once they are reviewed.
          */
         review_broad?: boolean;
     };
