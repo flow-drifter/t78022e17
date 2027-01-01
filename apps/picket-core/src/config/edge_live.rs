@@ -99,10 +99,9 @@ pub fn stored_of(e: &EdgeDef) -> Value {
 /// `e`'s intent, as a body carries it, with `networks` as its UniFi network policies.
 pub fn with_networks(e: &EdgeDef, networks: &[picket_api::unifi_nat::NetworkPolicy]) -> CoreResult<Value> {
     super::unreadable::check(e.stored.as_ref(), "edge")?;
-    let mut body = e.stored.clone().unwrap_or_else(|| json!({}));
-    if let (Some(b), Value::Object(managed)) = (body.as_object_mut(), managed_of(e)) {
-        b.extend(managed);
-    }
+    let stored = e.stored.clone().unwrap_or_else(|| json!({}));
+    // Not key by key at the top: `logging` holds both a managed field and the edge's own.
+    let mut body = with_managed(&stored, &managed_of(e));
     layers::put(&mut body, "unifi.networks", Some(json!(networks)));
     Ok(body)
 }
@@ -231,6 +230,17 @@ mod tests {
         assert!(resolve(&managed, &json!({"cache": {"bogus": 1}})).is_err());
         assert!(resolve(&managed, &json!({"cache": {"size_mib": "x"}})).is_err());
         assert!(resolve(&managed, &json!({"logging": {"query_waterfall": true}})).is_ok());
+    }
+
+    #[test]
+    fn other_networks_leave_what_an_edge_sets() {
+        let logging = json!({"query_waterfall": true, "ssd_spool_max_mib": 2048});
+        let (managed, stored) = split(&body(json!({"cache": {"size_mib": 32}, "logging": logging})));
+        let (e, _) = resolve(&managed, &stored).unwrap();
+        let (managed_after, stored_after) = split(&with_networks(&e, &[]).unwrap());
+        assert_eq!(stored_after, stored);
+        assert_eq!(managed_after["unifi"]["networks"], json!([]));
+        assert_eq!(managed_after["logging"], managed_of(&e)["logging"]);
     }
 
     #[test]

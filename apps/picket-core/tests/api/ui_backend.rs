@@ -3453,6 +3453,28 @@ async fn temporary_allow_grant_allow_state_edge_refusal_profile_delete_and_unifi
     )
     .await;
     assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+    // What the edge sets itself stays as it is through both writes of its network policies.
+    let stored = async || {
+        let (st, v) = get(c, &format!("/edges/{edge}/resolved")).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        v["stored"].clone()
+    };
+    let own = [
+        ("query_waterfall", json!(true)),
+        ("ssd_spool_max_mib", json!(2048)),
+    ];
+    let mut sets = stored().await;
+    for (key, value) in &own {
+        sets["logging"][key] = value.clone();
+    }
+    let (st, v) = common::unifi::send_ui(c, Method::PUT, &format!("/edges/{edge}"), Some(sets)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let keeps_its_own = async |after: &str| {
+        let now = stored().await;
+        for (key, value) in &own {
+            assert_eq!(&now["logging"][key], value, "{after}: {now}");
+        }
+    };
     let gen_id = common::unifi::generation(c, fake_edge).await;
     let (st, v) = common::unifi::send_ui(
         c,
@@ -3471,6 +3493,7 @@ async fn temporary_allow_grant_allow_state_edge_refusal_profile_delete_and_unifi
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{v}");
+    keeps_its_own("a policy was saved").await;
     let g_retire_pol = post_grant(&id_of("retire-pol.example"), 600).await;
     let (st, v) = post_site("r-u4", "s1", json!([net_guest]), client_on("guest", "10.9.0.30")).await;
     assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
@@ -3487,6 +3510,7 @@ async fn temporary_allow_grant_allow_state_edge_refusal_profile_delete_and_unifi
         !np.as_array().unwrap().iter().any(|p| p["network"] == "lan2"),
         "retired lan2 network policy must be pruned: {np}"
     );
+    keeps_its_own("its network was retired").await;
 
     // 2c. put_controller changing the controller starts a new generation and refuses pending grants.
     let (st, v) = post_site(
