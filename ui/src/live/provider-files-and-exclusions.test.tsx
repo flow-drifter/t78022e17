@@ -322,7 +322,11 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       module: "github",
       enabled: true,
       config: { owner: "o", repo: "r" },
-      files: [{ match: "lists/*.txt", feed: { format: "adblock", category: "security" } }],
+      files: [
+        { match: "lists/first.txt" },
+        { match: "lists/*.txt", feed: { format: "adblock", category: "security" } },
+        { match: "lists/later.txt", feed: { format: "hosts" } },
+      ],
       exclude: ["lists/ignored.txt", "lists/*.bak"],
     };
     const feeds: FeedDef[] = [
@@ -525,49 +529,24 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     const puts = () => api.calls.filter((c) => c.method === "PUT").slice(savedBefore).map((c) => (c.body as FeedProviderDef).files);
     fireEvent.change(patInput, { target: { value: "lists/one.txt" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-    expect((await screen.findAllByText(/Use \* in every pattern/)).length).toBeGreaterThan(0);
+    expect((await screen.findAllByText(/Use \* in the pattern/)).length).toBeGreaterThan(0);
     expect(puts()).toEqual([]);
     fireEvent.change(patInput, { target: { value: "rules/*.txt" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-    await waitFor(() => expect(puts()).toEqual([[{ match: "rules/*.txt", feed: { format: "adblock", category: "security" } }]]));
+    await waitFor(() => expect(puts()).toHaveLength(1));
+    // In its place: the first entry that fits a file decides how its feed starts.
+    expect(puts()[0]).toEqual([
+      { match: "lists/first.txt" },
+      { match: "rules/*.txt", feed: { format: "adblock", category: "security" } },
+      { match: "lists/later.txt", feed: { format: "hosts" } },
+    ]);
     await waitFor(() => expect(screen.getByLabelText("Files to add (optional)")).toHaveValue("rules/*.txt"));
     fireEvent.change(screen.getByLabelText("Files to add (optional)"), { target: { value: "" } });
     expect(screen.getByText(/Removes what new feeds start with/)).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-    await waitFor(() => expect(puts().at(-1)).toEqual([]));
+    await waitFor(() => expect(puts().at(-1)).toEqual([{ match: "lists/first.txt" }, { match: "lists/later.txt", feed: { format: "hosts" } }]));
     first.unmount();
 
-    // 5. Several patterns are edited together. Each keeps what it sets, also when it is changed on its line.
-    provider = {
-      ...provider,
-      files: [
-        { match: "lists/*.txt", feed: { format: "plain", category: "security" } },
-        { match: "rules/*.rules", feed: { format: "suricata" } },
-      ],
-    };
-    window.history.replaceState(null, "", "/feed-providers/ex/settings");
-    render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
-    const several = await screen.findByLabelText("Files to add (optional)");
-    expect(several).toHaveValue("lists/*.txt\nrules/*.rules");
-    expect(screen.getByText(/start with format: Suricata/)).toBeVisible();
-    const save = async (text: string, files: unknown[]) => {
-      fireEvent.change(screen.getByLabelText("Files to add (optional)"), { target: { value: text } });
-      fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-      await waitFor(() => expect(puts().at(-1)).toEqual(files));
-      await waitFor(() => expect(screen.queryByRole("button", { name: "Apply Changes" })).not.toBeInTheDocument());
-    };
-    const plain = { format: "plain", category: "security" };
-    await save("lists/*.txt\nrules/**/*.rules\n", [
-      { match: "lists/*.txt", feed: plain },
-      { match: "rules/**/*.rules", feed: { format: "suricata" } },
-    ]);
-    await save("lists/*.txt\nrules/**/*.rules\nextra/*.txt\n", [
-      { match: "lists/*.txt", feed: plain },
-      { match: "rules/**/*.rules", feed: { format: "suricata" } },
-      { match: "extra/*.txt" },
-    ]);
-    // With a line gone as well, nothing says which pattern a new one was: it takes no other's settings.
-    await save("lists/*.txt\nmore/*.txt", [{ match: "lists/*.txt", feed: plain }, { match: "more/*.txt" }]);
   });
 
   it("resets stale file selections on source change and recovers from concurrent 409 source_changed including identical paths (#1427)", async () => {

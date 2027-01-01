@@ -463,7 +463,7 @@ const PROVIDER_SETTINGS = settingsOf<FeedProviderDef>(
   ["Trust store", "feed provider tls ca"],
   ["Check schedule", "feed provider trigger dynamic cron how often jitter sqs queue backstop interval"],
   ["Minimum interval", "feed provider check schedule limit"],
-  ["Files to add", "feed provider add feeds automatically patterns", addsFiles],
+  ["Files to add", "feed provider add feeds automatically pattern", addsFiles],
   ["Files to leave out", "feed provider exclude ignore files patterns", addsFiles],
 );
 

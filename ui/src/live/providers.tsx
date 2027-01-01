@@ -1285,7 +1285,7 @@ function PartialListingNotice({ status }: Readonly<{ status: ProviderStatus | un
   }
   const message = status.listing_incomplete
     ? "The last file listing was truncated or incomplete. Some remote files may not appear until a complete check succeeds."
-    : `Showing ${fmt(status.listing?.files ?? 0)} matching files; this provider limited the listing to selected patterns.`;
+    : `Showing ${fmt(status.listing?.files ?? 0)} matching files; this provider limited the listing to its pattern.`;
   return (
     <Note severity="warning" title="Partial file listing">
       <p>{message}</p>
@@ -2844,9 +2844,9 @@ interface ProviderSettingsDraft {
   enabled?: boolean;
   trigger?: TriggerDraft;
   detached?: boolean;
-  /** The patterns of the files that become feeds on their own, one on each line. */
-  patterns?: string;
-  /** The patterns of the files that never do, likewise. */
+  /** The pattern of the files that become feeds on their own. Core takes one. */
+  pattern?: string;
+  /** The patterns of the files that never do, one on each line. */
   leftOut?: string;
 }
 
@@ -2878,9 +2878,9 @@ function asProviderDef(value: unknown, fallback: FeedProviderDef): FeedProviderD
   return fallback;
 }
 
-/** The entries of `files` that match by pattern. The others each name one file. */
-function filePatterns(provider: FeedProviderDef) {
-  return (provider.files ?? []).filter((f) => hasUnescapedStar(f.match));
+/** The entry of `files` that matches by pattern. The others each name one file. */
+function filePattern(provider: FeedProviderDef) {
+  return (provider.files ?? []).find((f) => hasUnescapedStar(f.match));
 }
 
 /** The patterns in the text field, one on each line. */
@@ -2888,7 +2888,7 @@ function patternLines(text: string): string[] {
   return [...new Set(text.split("\n").map((line) => line.trim()).filter(Boolean))];
 }
 
-const patternText = (provider: FeedProviderDef) => filePatterns(provider).map((f) => f.match).join("\n");
+const patternText = (provider: FeedProviderDef) => filePattern(provider)?.match ?? "";
 
 /** The entries of `exclude` that leave files out by pattern, and those that each name one file. */
 function exclusions(provider: FeedProviderDef) {
@@ -2899,28 +2899,23 @@ function exclusions(provider: FeedProviderDef) {
 const leftOutText = (provider: FeedProviderDef) => exclusions(provider).patterns.join("\n");
 
 /** A pattern needs a wildcard: a single file is chosen by its name in the Files tab. */
-function patternProblems({ patterns = "", leftOut = "" }: ProviderSettingsDraft): Record<string, string> {
-  const problem = (example: string, todo: string) =>
-    `Use * in every pattern for the part that varies, for example ${example}. To ${todo} one file, select it under Files.`;
+function patternProblems({ pattern = "", leftOut = "" }: ProviderSettingsDraft): Record<string, string> {
+  const problem = (where: string, example: string, todo: string) =>
+    `Use * in ${where} for the part that varies, for example ${example}. To ${todo} one file, select it under Files.`;
   return {
-    ...(patternLines(patterns).every(hasUnescapedStar) ? {} : { files: problem("lists/*.txt", "add") }),
-    ...(patternLines(leftOut).every(hasUnescapedStar) ? {} : { exclude: problem("lists/old-*.txt", "leave out") }),
+    ...(pattern.trim() === "" || hasUnescapedStar(pattern) ? {} : { files: problem("the pattern", "lists/*.txt", "add") }),
+    ...(patternLines(leftOut).every(hasUnescapedStar) ? {} : { exclude: problem("every pattern", "lists/old-*.txt", "leave out") }),
   };
 }
 
-/**
- * The provider's `files` with these patterns, and with the single files of `current`. A pattern keeps what it sets for new feeds, also when it was edited:
- * then it stands on the same line as before, with no line added or removed.
- */
-function withFilePatterns(provider: FeedProviderDef, patterns: readonly string[], current = provider): NonNullable<FeedProviderDef["files"]> {
-  const saved = filePatterns(provider);
-  const next = patterns.map((match, i) => {
-    const same = saved.find((f) => f.match === match);
-    if (same) return same;
-    const edited = patterns.length === saved.length ? saved[i] : undefined;
-    return edited && !patterns.includes(edited.match) ? { ...edited, match } : { match };
-  });
-  return [...(current.files ?? []).filter((f) => !hasUnescapedStar(f.match)), ...next];
+/** `current`'s `files` with this pattern in place of the one there. An edited pattern keeps what it sets for new feeds. */
+function withFilePattern(provider: FeedProviderDef, pattern: string, current: FeedProviderDef): NonNullable<FeedProviderDef["files"]> {
+  const files = current.files ?? [];
+  const match = pattern.trim();
+  if (!match) return files.filter((f) => !hasUnescapedStar(f.match));
+  const entry = { ...filePattern(provider), match };
+  const place = files.findIndex((f) => hasUnescapedStar(f.match));
+  return place < 0 ? [...files, entry] : files.with(place, entry);
 }
 
 function isProviderDraftDirty(
@@ -2932,7 +2927,7 @@ function isProviderDraftDirty(
     Boolean(draft.detached) ||
     (draft.name !== undefined && draft.name.trim() !== (provider.name ?? "").trim()) ||
     (draft.enabled !== undefined && draft.enabled !== (provider.enabled !== false)) ||
-    (draft.patterns !== undefined && patternLines(draft.patterns).join("\n") !== patternText(provider)) ||
+    (draft.pattern !== undefined && draft.pattern.trim() !== patternText(provider)) ||
     (draft.leftOut !== undefined && patternLines(draft.leftOut).join("\n") !== leftOutText(provider)) ||
     isTriggerDraftDirty(provider.trigger, draft.trigger, triggerInherited) ||
     isSourceDraftDirty(draft.source)
@@ -2943,7 +2938,7 @@ function isProviderDraftDirty(
 function typedText(provider: FeedProviderDef, prev: ProviderSettingsDraft, next: ProviderSettingsDraft): boolean {
   return (
     (next.name !== prev.name && next.name !== (provider.name ?? "")) ||
-    (next.patterns !== prev.patterns && next.patterns !== patternText(provider)) ||
+    (next.pattern !== prev.pattern && next.pattern !== patternText(provider)) ||
     (next.leftOut !== prev.leftOut && next.leftOut !== leftOutText(provider))
   );
 }
@@ -3045,7 +3040,7 @@ function buildProviderSaveBody(opts: {
   const mine = applySource(saveTarget, sourceForApply);
   if (draft.name !== undefined) mine.name = draft.name.trim();
   if (draft.enabled !== undefined) mine.enabled = draft.enabled;
-  if (draft.patterns !== undefined) mine.files = withFilePatterns(activeProvider, patternLines(draft.patterns), current);
+  if (draft.pattern !== undefined) mine.files = withFilePattern(activeProvider, draft.pattern, current);
   if (draft.leftOut !== undefined) mine.exclude = [...exclusions(current).paths, ...patternLines(draft.leftOut)];
   if (draft.trigger?.resetToDefault && !draft.detached) {
     delete mine.trigger;
@@ -3066,56 +3061,47 @@ function AutomaticFeedsSection({
   provider: FeedProviderDef;
   /** Undefined until the provider’s status is known. */
   listsFiles: boolean | undefined;
-  draft: Pick<ProviderSettingsDraft, "patterns" | "leftOut">;
+  draft: Pick<ProviderSettingsDraft, "pattern" | "leftOut">;
   errors: Record<string, string>;
-  onChange: (next: Pick<ProviderSettingsDraft, "patterns" | "leftOut">) => void;
+  onChange: (next: Pick<ProviderSettingsDraft, "pattern" | "leftOut">) => void;
   onLeave: () => void;
 }>) {
-  const value = draft.patterns ?? patternText(provider);
+  const value = draft.pattern ?? patternText(provider);
   const leftOut = draft.leftOut ?? leftOutText(provider);
   const errorOf = (name: string) => Object.entries(errors).find(([field]) => field.startsWith(name))?.[1];
-  const next = withFilePatterns(provider, patternLines(value)).filter((f) => hasUnescapedStar(f.match));
-  const templates = next.flatMap((entry) => {
-    const sets = describeFileTemplate(entry);
-    return sets ? [{ match: entry.match, sets }] : [];
-  });
-  const lost = filePatterns(provider).filter((f) => describeFileTemplate(f)).length - templates.length;
+  const saved = filePattern(provider);
+  const template = saved && describeFileTemplate(saved);
   return (
     <Section title="Add feeds automatically">
       {listsFiles === false && (
         <Note severity="warning">
-          <p>This provider now serves a single file, so nothing is added. Clear the patterns to remove them.</p>
+          <p>This provider now serves a single file, so nothing is added. Clear the pattern to remove it.</p>
         </Note>
       )}
       <Field
         label="Files to add"
-        help="One pattern on each line. Every file whose path matches one of them becomes a feed, now and when new files appear, up to the limit per provider. * matches within a folder and ** across folders: lists/*.txt takes the text files in lists, and **/*.txt those in every folder. New feeds are in no bundle, so they block nothing until you add them to one. Changing a pattern keeps the feeds you have."
+        help="Every file whose path matches this pattern becomes a feed, now and when new files appear, up to the limit per provider. * matches within a folder and ** across folders: lists/*.txt takes the text files in lists, and **/*.txt those in every folder. New feeds are in no bundle, so they block nothing until you add them to one. Changing a pattern keeps the feeds you have."
         error={errorOf("files")}
         optional
       >
-        <textarea
+        <input
           aria-label="Files to add"
-          rows={Math.max(2, Math.min(8, value.split("\n").length + 1))}
           spellCheck={false}
           value={value}
           placeholder="lists/*.txt"
-          onChange={(e) => onChange({ patterns: e.target.value })}
+          onChange={(e) => onChange({ pattern: e.target.value })}
           onBlur={onLeave}
         />
       </Field>
-      {templates.map(({ match, sets }) => (
-        <p className="under" key={match}>
-          New feeds{next.length > 1 && <> of <code>{escapeControl(match)}</code></>} start with {sets}.
-        </p>
-      ))}
-      {lost > 0 && (
+      {template && value.trim() && <p className="under">New feeds start with {template}.</p>}
+      {template && !value.trim() && (
         <Note severity="warning" title="Removes what new feeds start with">
-          <p>A pattern you removed also said how its new feeds start. Your current feeds stay as they are.</p>
+          <p>The pattern you removed also said how its new feeds start. Your current feeds stay as they are.</p>
         </Note>
       )}
       <Field
         label="Files to leave out"
-        help="One pattern on each line, written like those above. A file that matches one of them never becomes a feed on its own, also when a pattern above matches it. Feeds you have already are kept."
+        help="One pattern on each line, written like the one above. A file that matches one of them never becomes a feed on its own, also when the pattern above matches it. Feeds you have already are kept."
         error={errorOf("exclude")}
         optional
       >
@@ -3393,7 +3379,7 @@ function ProviderSettingsForm({
         compose: () => composeProviderSettingsSave(provider.id, base, mine, reviewed),
       });
       if (sourceEdited) onSourceEdited(sourceConfigChanged);
-      if (draft.patterns !== undefined || draft.leftOut !== undefined) invalidateProviders(qc);
+      if (draft.pattern !== undefined || draft.leftOut !== undefined) invalidateProviders(qc);
       resetForm();
       notify("Provider saved");
     } catch (e) {
@@ -3476,7 +3462,7 @@ function ProviderSettingsForm({
             canResetToPreset={canResetTriggerToPreset}
           />
         </Section>
-        {(listsFiles || filePatterns(activeProvider).length > 0 || exclusions(activeProvider).patterns.length > 0) && (
+        {(listsFiles || filePattern(activeProvider) || exclusions(activeProvider).patterns.length > 0) && (
           <AutomaticFeedsSection
             provider={activeProvider}
             listsFiles={listsFiles}
@@ -3607,7 +3593,7 @@ function DuplicateProviderPanel({
   const [settingsState, setSettingsState] = useState(initialProviderSettingsState);
   const count = feeds.filter((f) => f.provider === source.id).length;
   const excluded = copy.provider.exclude?.length ?? 0;
-  const patterns = filePatterns(source).map((f) => f.match);
+  const pattern = filePattern(source)?.match;
   const note = (
     <>
       <MissingSecretsNote missing={copy.missing} />
@@ -3615,7 +3601,7 @@ function DuplicateProviderPanel({
         <p>
           {count > 0 && <>{escapeControl(source.name || source.id || "")} keeps its {countLabel(count, "feed")}. </>}
           After you create the copy, choose its files under Files.
-          {patterns.length > 0 && <> The original adds feeds automatically for <code>{patterns.map(escapeControl).join(", ")}</code>. The copy doesn’t, unless you enter a pattern below.</>}
+          {pattern && <> The original adds feeds automatically for <code>{escapeControl(pattern)}</code>. The copy doesn’t, unless you enter a pattern below.</>}
           {excluded > 0 && <> The copy ignores the same files as the original.</>}
         </p>
       </Note>
