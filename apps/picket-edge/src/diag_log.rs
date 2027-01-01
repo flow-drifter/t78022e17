@@ -6,7 +6,8 @@
 //!
 //! - The thread that logs never touches the SSD: lines go through a bounded queue to one writer
 //!   thread, so a stalled drive never blocks the data path. A line the queue can't take goes to
-//!   stderr, never dropped.
+//!   stderr, never dropped. The writer gives up a write on a drive that hangs, as other work there is
+//!   ([`Target::run_step`]): the lines go to stderr from then on, and that one may be in the file as well.
 //! - Each write opens `edge.log` (`O_APPEND | O_NOFOLLOW`), appends and closes: no file stays open
 //!   on the SSD, so UniFi can unmount it. A write that fails goes to stderr, says once why, and asks
 //!   for an SSD re-check; the file is tried again with the next line. While lines that should
@@ -47,6 +48,7 @@ use std::time::{Duration, Instant};
 
 use picket_api::files::MissingFile as _;
 use picket_api::time::{SignedDuration, Timestamp};
+use tokio::runtime::Handle;
 
 use crate::fsutil;
 
@@ -74,6 +76,12 @@ pub trait Target: Send + Sync {
     /// The log files in [`Target::log_dir`] grew (appends) or shrank (deletions) by `delta`
     /// allocated bytes: the SSD's running total between recounts ([`own_bytes`]).
     fn disk_delta(&self, _delta: i64) {}
+    /// Runs `step`, which appends a line of `len` bytes in `dir`. An error if the drive hangs and the step was
+    /// given up: it may still end later, before anything else is written there.
+    fn run_step(self: Arc<Self>, _dir: &Path, _len: usize, step: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+        step();
+        Ok(())
+    }
 }
 
 /// Why a line didn't reach the log directory, `diag_off_ssd`'s detail: `floor` (the SSD is down
@@ -186,7 +194,7 @@ pub fn take_overflowed() -> bool {
 }
 
 /// Sends the service's lines to `target`'s directory from now on (module docs). Holds `target`
-/// weakly: once it's gone, lines go to stderr again.
+/// weakly: once it's gone, lines go to stderr again. Called in the runtime that gives up what hangs.
 pub fn route_to(target: Weak<dyn Target>) {
     if io::stderr().is_terminal() {
         return;
@@ -316,9 +324,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Where lines go, and the runtime that was set in.
+#[derive(Clone)]
+struct Routed {
+    target: Weak<dyn Target>,
+    runtime: Option<Handle>,
+}
+
 /// Picks each line's destination and writes it there.
 pub struct Router {
-    target: Mutex<Option<Weak<dyn Target>>>,
+    target: Mutex<Option<Routed>>,
     file: Mutex<FileLog>,
 }
 
@@ -331,7 +346,10 @@ impl Router {
     }
 
     pub fn set_target(&self, target: Weak<dyn Target>) {
-        *lock(&self.target) = Some(target);
+        *lock(&self.target) = Some(Routed {
+            target,
+            runtime: Handle::try_current().ok(),
+        });
     }
 
     fn run(&self, rx: &Receiver<Msg>) {
@@ -354,10 +372,14 @@ impl Router {
     /// Writes `line` to the target's directory if it has one now, else (or if that fails) to
     /// `fallback`.
     pub fn write_line(&self, line: &[u8], fallback: &mut dyn Write) {
-        let target = lock(&self.target).as_ref().and_then(Weak::upgrade);
-        let Some(t) = target else {
+        let routed = lock(&self.target).clone();
+        let Some(t) = routed.as_ref().and_then(|r| r.target.upgrade()) else {
             return to(fallback, line);
         };
+        let _entered = routed
+            .as_ref()
+            .and_then(|r| r.runtime.as_ref())
+            .map(Handle::enter);
         let Some(dir) = t.log_dir() else {
             // No directory to reach (the SSD is down, which says so itself): nothing held.
             if lock(&self.file).failing.take().is_some() {
@@ -366,8 +388,8 @@ impl Router {
             return to(fallback, line);
         };
         {
+            let written = self.append(&t, &dir, line);
             let mut file = lock(&self.file);
-            let written = file.write(&dir, line, Timestamp::now(), t.clock_synced());
             let delta = std::mem::take(&mut file.delta);
             if delta != 0 {
                 t.disk_delta(delta);
@@ -401,6 +423,29 @@ impl Router {
             }
         }
         to(fallback, line);
+    }
+
+    /// Appends `line` to the file in `dir`.
+    fn append(&self, t: &Arc<dyn Target>, dir: &Path, line: &[u8]) -> io::Result<()> {
+        // A write that is given up keeps its own, and the next one begins as after a start.
+        let mut file = {
+            let mut file = lock(&self.file);
+            let next = FileLog {
+                failing: file.failing,
+                ..FileLog::with_space(file.limits, file.space)
+            };
+            std::mem::replace(&mut *file, next)
+        };
+        let (done, result) = mpsc::channel();
+        let (at, text, synced) = (dir.to_owned(), line.to_owned(), t.clock_synced());
+        let step = move || {
+            let written = file.write(&at, &text, Timestamp::now(), synced);
+            drop(done.send((file, written)));
+        };
+        Arc::clone(t).run_step(dir, line.len(), Box::new(step))?;
+        let (file, written) = result.recv().map_err(io::Error::other)?;
+        *lock(&self.file) = file;
+        written
     }
 }
 
@@ -1327,6 +1372,78 @@ mod tests {
         let own = i64::try_from(own_bytes(&d.path().join("logs"))).unwrap();
         assert!(own > 0);
         assert_eq!(*lock(&ok.delta), own);
+    }
+
+    /// The SSD hangs in the middle of a write: once it counts as failing, that line and the next ones go to
+    /// stderr. When the drive answers again, lines go to the file, and room is counted as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_on_a_drive_that_hangs_is_given_up() {
+        use crate::storage::{SsdFailure, SsdState};
+
+        static HUNG: Mutex<()> = Mutex::new(());
+        static ASKED: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+        fn hangs(_: &Path) -> Option<(u64, u64)> {
+            ASKED.add_permits(1);
+            drop(lock(&HUNG));
+            Some((u64::MAX, 0))
+        }
+
+        const LONG: Duration = Duration::from_secs(30);
+        let d = tempfile::tempdir().unwrap();
+        let storage = crate::ssd_jobs::tests::storage(d.path());
+        fs::create_dir(d.path().join("ssd")).unwrap();
+        let file = d.path().join("ssd/logs").join(FILE);
+        let router = Arc::new(Router::new(FileLog::with_space(Limits::default(), hangs)));
+        router.set_target(Arc::downgrade(&storage) as Weak<dyn Target>);
+        let (release, held) = mpsc::channel::<()>();
+        let (holds, ready) = mpsc::channel();
+        let drive = std::thread::spawn(move || {
+            let _hung = lock(&HUNG);
+            holds.send(()).unwrap();
+            held.recv().unwrap_err();
+        });
+        ready.recv().unwrap();
+        let (out, lines) = mpsc::channel();
+        let (writer, r) = (Arc::clone(&router), Arc::clone(&router));
+        // As in the service, a thread of its own.
+        std::thread::spawn(move || {
+            for line in ["one\n", "two\n"] {
+                let mut text = Vec::new();
+                writer.write_line(line.as_bytes(), &mut text);
+                out.send(String::from_utf8(text).unwrap()).unwrap();
+            }
+        });
+        tokio::time::timeout(LONG, ASKED.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        storage.publish_check(SsdState::Failing(SsdFailure::Stalled));
+        let first = tokio::task::block_in_place(|| lines.recv_timeout(LONG)).expect("given up");
+        assert!(
+            first.contains("the SSD stopped answering") && first.ends_with("one\n"),
+            "{first}"
+        );
+        assert_eq!(
+            tokio::task::block_in_place(|| lines.recv_timeout(LONG)).unwrap(),
+            "two\n"
+        );
+
+        drop(release);
+        drive.join().unwrap();
+        let ended = async {
+            while storage.given_up().jobs > 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(LONG, ended).await.unwrap();
+        storage.check_now();
+        let mut out = Vec::new();
+        tokio::task::block_in_place(|| r.write_line(b"three\n", &mut out));
+        assert!(out.is_empty());
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.ends_with(" three\n") && !text.contains("two"), "{text}");
+        assert_eq!(storage.diag_log().reason.as_deref(), Some("not_routed"));
     }
 
     #[test]

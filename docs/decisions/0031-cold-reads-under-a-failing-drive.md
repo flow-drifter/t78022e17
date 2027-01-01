@@ -188,6 +188,9 @@ power cut leaves of it hides no other record. A segment that a late delete takes
 dropped. Records wait in memory meanwhile, 10,000 at most. A Semgrep rule keeps the shipper's file work in such
 steps.
 
+*The edge's own log lines* are appended by such a thread too. A line whose write is given up goes to stderr, as do
+all later ones until the drive passes again. It may be in the file as well.
+
 *A log segment that can't be read* 5 times over at least 3 minutes is stepped over, so that the later ones go on.
 Its records count as dropped (`unreadable`), which is an estimate: one if their number isn't known, and they may
 still arrive. It stays until its time is over or its room is needed, is tried again after 10 minutes once nothing
