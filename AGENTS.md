@@ -134,13 +134,12 @@ finding yourself; don't wait for a human. Verify it against the code first, then
 - On `main`, CI opens an issue for each failing test, or comments on the open one. Close it with the
   pull request that fixes the cause.
 
-## Before a pull request leaves draft
+## Before you open a pull request
 
-- Run the checks for every area you touched:
-  - Rust: `cargo fmt --all --check`,
-    `cargo clippy --workspace --all-targets --locked -- -D warnings`, and
-    `cargo nextest run --locked -p <package>` for each affected package. CI runs the whole
-    workspace (`scripts/ci-rust-tests.sh`); you don't need to locally.
+- GitHub runs the full checks. Open the pull request as ready, not as a draft, so that they run once.
+  Before that, run locally, for every area you touched:
+  - Rust: `cargo fmt --all --check`, `cargo clippy --locked -p <package> --all-targets -- -D warnings`, and the
+    tests of what you changed (`cargo nextest run --locked -p <package> <test name>`).
   - New Rust integration tests: run each one 30 times under CPU load, to catch flaky tests before
     they reach `main`; an idle machine hides timing problems. `taskset` keeps the load to four
     CPUs, about a CI runner's worth. Skip tests that take over 10 s.
@@ -159,37 +158,9 @@ finding yourself; don't wait for a human. Verify it against the code first, then
     ```
 
     Then run `cargo check --manifest-path fuzz/<ws>/Cargo.toml --bins` for each workspace it lists.
-  - UI (in `ui/`): `npm run build`, `npm run lint`, `npm run unused`, `npm test`.
+  - UI (in `ui/`): `npm run build`, `npm run lint`, `npm run unused`, and the tests of what you changed
+    (`npm test -- <file>`).
   - API changes: run `ui/scripts/update-openapi.sh` and commit `openapi.json` and `schema.d.ts`.
-- Marking the pull request ready runs the full checks for its changes. Don't also start `ci` by hand for the
-  same commit; for a check while in draft, pick one group (`gh workflow run ci.yml --ref <branch> -f jobs=rust`).
-- State in the pull request which commit the checks ran on. Do not mark a pull request ready
-  when its head has not been built and tested.
-
-## Builds on a shared machine
-
-Several agents often work at once on one machine, each in its own worktree, sharing CPU,
-memory and disk. Leave room for the others.
-
-- **Limit parallelism.** Set `CARGO_BUILD_JOBS=8`, run `cargo nextest run --test-threads 8`, and
-  run Vitest with `--maxWorkers=8`.
-- **Build only what you need.** While iterating, use `cargo check` or `clippy` and run tests for
-  one package with a filter (`-p <package> <test name>`). Save the full affected-package runs
-  for before leaving draft. Don't build release profiles, packages or the arm64 cross-build
-  (`scripts/check-edge-aarch64.sh`), and don't run the fuzzers
-  (`scripts/fuzz.sh build`/`check`), unless the change needs it.
-- **One target directory per worktree.** Use the worktree's own `target/`. Don't point several
-  worktrees at one `CARGO_TARGET_DIR`: cargo's lock makes them wait on each other, and
-  branches evict each other's build output.
-- **Keep temporary files in the worktree.** Set `TMPDIR` to `<worktree>/target/tmp`, so builds
-  and test temp dirs don't fill a shared `/tmp`, and cleaning `target/` removes them too.
-- **Check disk space first.** A workspace build uses about 10 GB or more. Run `df -h .` before a
-  full build. If space is short, stop and say so. Never delete another worktree, its
-  `target/` or another session's temporary files.
-- **Clean up.**
-  - Delete any extra target directory you made for a fuzz check (`CARGO_TARGET_DIR=…`) as soon
-    as the check passes.
-  - When you hand the work back or stop for a review, run `cargo clean` in the worktree. Also
-    delete `ui/node_modules` and `ui/dist` if you created them.
-  - Once the pull request merges or closes, remove the worktree (`git worktree remove`) and
-    delete its local branch.
+- Don't also start `ci` by hand for the same commit. To check one area before the pull request, pick its group
+  (`gh workflow run ci.yml --ref <branch> -f jobs=rust`).
+- State in the pull request which commit the checks ran on.
