@@ -85,6 +85,7 @@ import {
 import { PluginInPlace } from "../../console/plugins";
 import { capitalise, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
+import { IgnoreRecordedRule } from "./ignore-rule";
 import { InspectorShell } from "./inspector-shell";
 import { Loading, loadingPanels } from "./loading";
 import { formatSafeLookupDetail, LiveAlertEvidence } from "./alert-evidence";
@@ -112,6 +113,7 @@ import {
   FeedRulesDroppedSection,
   PicketRulesOffSection,
   formatZoneDisplay,
+  objArray,
   OverblockPolicyActions,
   PossibleOverblockSection,
   ResolutionHint,
@@ -2524,11 +2526,30 @@ function AlertKindActions({
   alert,
   flagged,
   onError,
-}: Readonly<{ alert: Alert; flagged: ReadonlySet<string>; onError: (message: string) => void }>) {
+  go,
+}: Readonly<{ alert: Alert; flagged: ReadonlySet<string>; onError: (message: string) => void; go: Go }>) {
   if (alert.kind === "feed_held") return <FeedHeldAlertActions alert={alert} onError={onError} />;
-  if (alert.kind === "possible_overblock") return <OverblockPolicyActions alert={alert} flagged={flagged} />;
-  const { rawQueryName, rawDomain } = trafficNames(asRecord(alert.details));
-  return <TrafficAlertPolicyActions alert={alert} exactName={rawQueryName} groupedDomain={rawDomain} flagged={flagged} />;
+  const d = asRecord(alert.details);
+  const record = strField(d, "record");
+  if (alert.kind === "possible_overblock") {
+    // An alert of an earlier release names only the records of its first queries. The last hit can be one of them.
+    const last = objArray(d, "examples").find((e) => e.at === d.last_hit_at && e.value === asRecord(d.hop).value);
+    const recorded = record ?? strField(last ?? {}, "record");
+    return (
+      <>
+        <OverblockPolicyActions alert={alert} flagged={flagged} />
+        <IgnoreRecordedRule record={recorded} go={go} />
+      </>
+    );
+  }
+  const { rawQueryName, rawDomain } = trafficNames(d);
+  return (
+    <>
+      <TrafficAlertPolicyActions alert={alert} exactName={rawQueryName} groupedDomain={rawDomain} flagged={flagged} />
+      {/* A block by a lookup provider has no rule. */}
+      {alert.kind === "category_blocked" && d.feeds !== undefined && <IgnoreRecordedRule record={record} go={go} />}
+    </>
+  );
 }
 
 function AlertKindBody({
@@ -2777,7 +2798,7 @@ function AlertInspectorBody({
       )}
 
       <QuickActions>
-        <AlertKindActions key={a.id} alert={a} flagged={flagged} onError={onActionError} />
+        <AlertKindActions key={a.id} alert={a} flagged={flagged} onError={onActionError} go={go} />
         <AlertStateAction alert={a} busy={busy} onAction={(kind, id) => void onAction(kind, id)} />
       </QuickActions>
 
