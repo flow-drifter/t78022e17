@@ -1164,6 +1164,7 @@ function LanCaEditor({
     origin: window.location.origin,
   }));
 
+  const page = useRef<HTMLDivElement>(null);
   const ownRotationRef = useRef<{ from: string; to: string | null; inFlight: boolean } | null>(null);
   const needsDownloadRef = useRef(needsDownload);
   const currentFpRef = useRef(currentFp);
@@ -1286,6 +1287,8 @@ function LanCaEditor({
     setPostRotationImpact(impactAfter.willChange ? impactAfter : null);
     setNeedsDownload(changed);
     resetDraft();
+    // The download to confirm is in the first section, and the button that replaced the root in the last.
+    if (changed) page.current?.scrollIntoView({ block: "start" });
     return changed;
   }
 
@@ -1365,7 +1368,7 @@ function LanCaEditor({
   });
 
   return (
-    <div className="browser-integration admin-page">
+    <div className="browser-integration admin-page" ref={page}>
       <LanCaRootSection
         view={view}
         webTls={webTls}
