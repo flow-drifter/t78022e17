@@ -632,17 +632,29 @@ function RunBuiltIn({ plugin, lookBack, off }: Readonly<{ plugin: PluginView; lo
 function PowerSwitch({ plugin, name, lookBack, power }: Readonly<{ plugin: PluginView; name: string; lookBack: () => Promise<PluginGoBack>; power: PluginSwitch }>) {
   const back = useAskedOnOpen(lookBack);
   const on = useAskedOnOpen(power.lookOn);
-  if (plugin.off) {
+  // What the dialog was opened for. Somebody else can switch the plugin meanwhile, and the dialog's own switch is
+  // known before it has closed: it must not ask the opposite then.
+  const [asksOn, setAsksOn] = useState(plugin.off);
+  const inPlace = plugin.built_in !== null;
+  const button = {
+    icon: <Power />,
+    label: plugin.off ? "Switch on" : "Switch off",
+    hint: plugin.off ? "Run this plugin again for its providers." : "Stop this plugin until it is switched on again. Its file stays.",
+    onOpenChange: (open: boolean) => {
+      const turnsOn = open ? plugin.off : asksOn;
+      setAsksOn(turnsOn);
+      if (turnsOn) on.onOpenChange(open);
+      else if (inPlace) back.onOpenChange(open);
+    },
+  };
+  if (asksOn) {
     const refused = on.look?.refused[0];
     return (
       <Action
-        icon={<Power />}
-        label="Switch on"
-        hint="Run this plugin again for its providers."
+        {...button}
         title={`Switch ${name} on?`}
         submit="Switch on"
         submitDisabled={!on.look || refused !== undefined}
-        onOpenChange={on.onOpenChange}
         apply={() => on.orAskAgain(power.on(on.look?.build ?? "", movesTold(on.look)))}
       >
         <p>The plugin{on.look && <>, version {escapeControl(on.look.version)},</>} runs again for its providers.</p>
@@ -658,19 +670,15 @@ function PowerSwitch({ plugin, name, lookBack, power }: Readonly<{ plugin: Plugi
       </Action>
     );
   }
-  const inPlace = plugin.built_in !== null;
   // Those who wait: none, if the built-in version runs instead.
   const waits = !inPlace || back.look?.refused.length ? (back.look ?? plugin).providers : [];
   const off = () => power.off(ids(waits), waits.length > 0 ? {} : movesTold(back.look));
   return (
     <Action
-      icon={<Power />}
-      label="Switch off"
-      hint="Stop this plugin until it is switched on again. Its file stays."
+      {...button}
       title={`Switch ${name} off?`}
       submit="Switch off"
       submitDisabled={inPlace && !back.look}
-      onOpenChange={inPlace ? back.onOpenChange : undefined}
       apply={() => (inPlace ? back.orAskAgain(off()) : off())}
     >
       <p>The plugin doesn&rsquo;t run until somebody switches it on again. Its file stays.</p>

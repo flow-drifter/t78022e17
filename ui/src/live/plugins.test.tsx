@@ -229,6 +229,32 @@ describe("switching a plugin off and on", () => {
     expect(screen.getByRole("button", { name: "Switch on" })).toBeEnabled();
   });
 
+  it.each(["off", "on"])("keeps the question to switch it %s while somebody else does that", async (to) => {
+    const items = [plugin({ off: to === "on" })];
+    const look = { build: "b1", version: "1.4.0", providers: [], changed: [], moved: [], refused: [] };
+    const { made } = setUp({
+      items,
+      routes: [
+        { path: "/plugins/example_list/on/look", method: "POST", body: look },
+        { path: "/plugins/example_list/on", method: "POST", body: refusal(409, "conflict", "The plugin is on already.") },
+        { path: "/plugins/example_list/off", method: "POST", body: refusal(409, "conflict", "The plugin is off already.") },
+      ],
+    });
+    const { qc } = renderLive("/plugins/example_list");
+    const dialog = await open(`Switch ${to}`, `Switch example_list ${to}?`);
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: `Switch ${to}` })).toBeEnabled());
+    items[0] = plugin({ off: to === "off" });
+    const row = screen.getByRole("row", { name: /example_list/, hidden: true });
+    await act(() => qc.invalidateQueries());
+    await waitFor(() => expect(row).toHaveTextContent(to === "off" ? "Switched off" : "Running"));
+    expect(dialog).toHaveAccessibleName(`Switch example_list ${to}?`);
+    confirm(dialog, `Switch ${to}`);
+    expect(await within(dialog).findByText(`The plugin is ${to} already.`)).toBeInTheDocument();
+    expect(made("POST", `/plugins/example_list/${to}`)).toHaveLength(1);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close dialog" }));
+    expect(await screen.findByRole("button", { name: to === "off" ? "Switch on" : "Switch off" })).toBeEnabled();
+  });
+
   it("says that the built-in version runs instead, and to which host secrets go then", async () => {
     const moved = [{ id: "threats", name: "Example threats", from: "cdn.example", to: "lists.example", secrets: ["key"] }];
     const { made } = setUp({
