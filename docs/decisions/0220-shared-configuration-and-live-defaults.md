@@ -428,7 +428,7 @@ override nobody made, and an admin who explicitly set the default value was show
   `system`, `admitted_sources`, `allow`, `block`, `forward_zones`, `lookup_providers`,
   `trial_bundles`.
 - **Inherited:** `upstream_group` (since #3049), `ttl`, `block_response`, `response_checks`, `firewall`, `query_log`,
-  `temporary_allows`, `before_answer_budget_ms`, `private_reverse`, `traffic_alerts`,
+  `temporary_allows`, `before_answer_budget_ms` (whose default limits nothing, decision record 0290), `private_reverse`, `traffic_alerts`,
   `browser_list`. Objects merge key by key (`firewall.grace_s` set, `firewall.add_entries`
   inherited).
 - **Leaves:** `block_response` (its `type` decides whether `ipv4` and `ipv6` apply) and `ttl` (`min`

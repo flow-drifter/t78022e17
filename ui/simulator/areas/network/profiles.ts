@@ -8,7 +8,7 @@ import { allReferences } from "../../references";
 import { found, invalid, notFound, Refusal, type Routes, type Schemas } from "../../routes";
 import { DAY, HOUR } from "../../time";
 import { BUNDLE, GROUP, LOOKUP, MANY_PROFILES, PROFILE, ZONE } from "../../world";
-import { checkName, effectiveScope } from "./check-name";
+import { checkName } from "./check-name";
 import { NO_DEFAULT } from "./unifi";
 
 type Profile = EntityTypes["profiles"];
@@ -72,7 +72,7 @@ function seedProfiles(core: Core) {
     return;
   }
   const asks = (provider: string, timing: "before_answer" | "after_answer") =>
-    (config["lookup-providers"].has(provider) ? [{ provider, timing, include_bundles: [], exclude_bundles: bundles(BUNDLE.lookupExclude) }] : []);
+    (config["lookup-providers"].has(provider) ? [{ provider, timing, include_bundles: [], exclude_bundles: [] }] : []);
   const zones = Object.values(ZONE).filter((id) => config["forward-zones"].has(id));
   const quad9 = config["upstream-groups"].has(GROUP.quad9) ? { upstream_group: GROUP.quad9 } : {};
   save({
@@ -81,7 +81,9 @@ function seedProfiles(core: Core) {
   });
   save({
     id: PROFILE.kids, name: "Kids", colour: "orange", allow: common.allow, block: bundles(BUNDLE.block, BUNDLE.kids), forward_zones: zones,
-    lookup_providers: asks(LOOKUP.quad9, "before_answer"), temporary_allows: { self_service: true, ips: false, max_duration: "1h" }, response_checks: "all",
+    // Limits of its own, as an earlier version of the console or the API could set them.
+    lookup_providers: asks(LOOKUP.quad9, "before_answer").map((a) => ({ ...a, exclude_bundles: bundles(BUNDLE.lookupExclude) })), before_answer_budget_ms: 100,
+    temporary_allows: { self_service: true, ips: false, max_duration: "1h" }, response_checks: "all",
   });
   save({ id: PROFILE.guests, name: "Guests", colour: "indigo", block: common.block, allow: [], query_log: "blocked_and_problems" });
   save({ id: PROFILE.work, name: "Work", colour: "cyan", ...common, ...quad9, forward_zones: zones, private_reverse: "upstream", block_response: { type: "nxdomain", ttl: 10 } });
@@ -229,27 +231,10 @@ function keep(core: Core, call: Ended): Schemas["TrialOutcome"] {
   return saveTrial(core, { ...next, block: [...(next.block ?? []), bundle] }, { bundle });
 }
 
-function lookupScopes(core: Core, id: string): Schemas["ProfileLookupScopes"] {
-  const p = found(core.config.profiles.get(id), "profile");
-  return {
-    profile: id,
-    items: (p.lookup_providers ?? []).map((a) => {
-      const provider = core.config["lookup-providers"].get(a.provider);
-      const others = core.config.profiles.list().filter((x) => x.id !== id && x.lookup_providers?.some((l) => l.provider === a.provider));
-      return {
-        provider: a.provider ?? "", exists: provider !== undefined, timing: a.timing ?? "before_answer", effective_scope: effectiveScope(core, a),
-        attachment_include_bundles: a.include_bundles ?? [], attachment_exclude_bundles: a.exclude_bundles ?? [],
-        provider_exclude_bundles: provider?.scope?.exclude_bundles ?? [], shared_profiles: others.map((x) => x.id ?? ""),
-      };
-    }),
-  };
-}
-
 export const profileRoutes = {
   ...entity,
   "GET /profiles/{id}/resolved": (core, { path }) => found(core.config.profiles.view(path.id), "profile"),
   "POST /profile-drafts/resolve": (core, { body }) => core.config.profiles.draft(body),
-  "GET /profiles/{id}/lookup-scopes": (core, { path }) => lookupScopes(core, path.id),
   "POST /profiles/{id}/check-name": (core, { path, body }) => checkName(core, path.id, body),
   "POST /profiles/{id}/trials": (core, { path, query, body }) => startTrial(core, path.id, body.feed, query.base_revision),
   "DELETE /profiles/{id}/trials/{bundle}": (core, call) => saveTrial(core, withoutTrial(core, call), { bundle: call.path.bundle }),

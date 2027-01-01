@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use picket_api::edge_config::BEFORE_ANSWER_MAX_MS;
 use picket_core::clock::ManualTime;
 use picket_core::instance::InitOutcome;
 use picket_core::run::StartOptions;
@@ -66,6 +67,18 @@ fn manual_lists_store_browser_rules(mut feeds: Value) -> Value {
         }
     }
     feeds
+}
+
+/// With the default budget for lookups before the answer, which leaves each provider its own limit since 1.0.7.
+/// No recorded profile sets one, so each follows the new default.
+// until-floor: 1.0.7
+fn lookups_take_their_own_time(mut profiles: Value) -> Value {
+    for p in profiles["items"].as_array_mut().unwrap() {
+        if p["before_answer_budget_ms"] == 150 {
+            p["before_answer_budget_ms"] = BEFORE_ANSWER_MAX_MS.into();
+        }
+    }
+    profiles
 }
 
 struct Release {
@@ -149,6 +162,9 @@ async fn compare(c: &Core, r: &Release, skip: &[&str]) {
             differences(&was, &now, path, &mut found);
         } else if path == "/feeds" {
             let was = manual_lists_store_browser_rules(was.clone());
+            differences(&was, &now, path, &mut found);
+        } else if path == "/profiles" {
+            let was = lookups_take_their_own_time(was.clone());
             differences(&was, &now, path, &mut found);
         } else if path.ends_with("/resolved") {
             differences(was, &now, path, &mut found);
@@ -262,6 +278,41 @@ async fn nothing_more_is_ignored(c: &Core, r: &Release) {
     assert_eq!(uses["ignored_in"], serde_json::json!(blocks), "{}", r.version);
 }
 
+/// No recorded profile sets a budget for lookups, and the upgrade doesn't make the new default a choice of theirs.
+/// The config that the gateways of the recording are served has the budget in the form they read: a number of
+/// milliseconds, and no more than the minute that `dns::runtime` of each supported release takes as it is.
+async fn lookups_follow_the_new_budget(c: &Core, r: &Release) {
+    for p in r.answers["/profiles"]["items"].as_array().unwrap() {
+        let id = p["id"].as_str().unwrap();
+        let (_, now) = get(c, &format!("/profiles/{id}/resolved")).await;
+        let stored = now["stored"].as_object().unwrap();
+        assert!(
+            !stored.contains_key("before_answer_budget_ms"),
+            "{}: {id}: {now}",
+            r.version
+        );
+    }
+    let edges = r.answers["/edges"]["items"].as_array().unwrap();
+    assert!(!edges.is_empty());
+    for edge in edges {
+        let id = edge["id"].as_str().unwrap();
+        let (status, served) = get(c, &format!("/edges/{id}/config")).await;
+        assert!(status.is_success(), "{}: {served}", r.version);
+        let profiles = served["config"]["profiles"].as_object().unwrap();
+        assert!(!profiles.is_empty());
+        for (profile, p) in profiles {
+            let budget = p["before_answer_budget_ms"].as_u64();
+            assert_eq!(
+                budget,
+                Some(BEFORE_ANSWER_MAX_MS.into()),
+                "{}: {profile}",
+                r.version
+            );
+            assert!(budget <= Some(60_000));
+        }
+    }
+}
+
 /// The tests' requests go without TLS, which needs a setting. Written as the release would have it: nothing
 /// of this one may open the file yet.
 fn plain_http(dir: &Path) {
@@ -322,6 +373,7 @@ async fn data_of_every_supported_release_is_upgraded() {
         compare(&c, &r, &[]).await;
         defaults_stay_as_they_were(&c, &r).await;
         nothing_more_is_ignored(&c, &r).await;
+        lookups_follow_the_new_budget(&c, &r).await;
         {
             // Core runs without foreign keys, so nothing else says that a step left a row without its parent.
             let db = rusqlite::Connection::open(c.dir.path().join("core.db")).unwrap();

@@ -323,7 +323,6 @@ const PROFILE_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "profiles", field: "Answer checks", aliases: "profile response checks" },
   { page: "profiles", field: "Private reverse lookups", aliases: "profile ptr reverse dns" },
   { page: "profiles", field: "Temporary allows", aliases: "profile temporary access permits" },
-  { page: "profiles", field: "Lookup time budget (ms)", aliases: "profile lookup timeout" },
   { page: "profiles", field: "Feed categories that alert", aliases: "profile traffic alerts" },
   { page: "profiles", field: "Lookup alert scope", aliases: "profile traffic alerts" },
 ];
@@ -386,7 +385,7 @@ const LOOKUP_COMMON_SETTINGS: readonly ResourceSettingSpec[] = [
 /** A plugin is asked after the answer only, and its self-test comes from its own settings. */
 const LOOKUP_BUILT_IN_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "lookups", field: "Enable self-test", aliases: "lookup provider self test health check" },
-  { page: "lookups", field: "Before-answer timeout (ms)", aliases: "lookup timeout inline sync before answer" },
+  { page: "lookups", field: "Before-answer timeout (ms)", aliases: "lookup time budget lookup timeout inline sync before answer" },
   { page: "lookups", field: "Failure mode", aliases: "lookup fail mode open closed before answer timeout error" },
   { page: "lookups", field: "Retry failed before-answer checks", aliases: "lookup retries async background" },
 ];
@@ -697,11 +696,9 @@ function addProfileSettingHits(map: Map<string, LiveSettingHit>, profiles: reado
   for (const profile of profiles) {
     if (!profile.id) continue;
     const customIp = profile.block_response?.type === "custom_ip";
-    const beforeAnswer = profile.lookup_providers?.some((a) => a.timing === "before_answer") ?? false;
-    const specs = PROFILE_SETTINGS.filter(({ field }) => {
-      if (field === "Custom block IPv4 address" || field === "Custom block IPv6 address") return customIp;
-      return field !== "Lookup time budget (ms)" || beforeAnswer;
-    });
+    const specs = PROFILE_SETTINGS.filter(
+      ({ field }) => customIp || (field !== "Custom block IPv4 address" && field !== "Custom block IPv6 address"),
+    );
     addResourceSpecs(map, specs, { id: profile.id, name: escapeControl(profile.name || profile.id) });
   }
 }

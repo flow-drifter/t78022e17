@@ -228,7 +228,7 @@ mod tests {
     fn a_profile_inherits_what_it_leaves_out_and_keeps_what_it_sets() {
         let (p, r) = resolve(
             &managed("kids"),
-            &json!({"query_log": "blocked_and_problems", "temporary_allows": {"self_service": true}, "before_answer_budget_ms": 150}),
+            &json!({"query_log": "blocked_and_problems", "temporary_allows": {"self_service": true}, "before_answer_budget_ms": 10_000}),
         )
         .unwrap();
         assert_eq!(p.edge.block, ["b"]);
@@ -244,11 +244,11 @@ mod tests {
         );
         assert_eq!(r.provenance["temporary_allows.ips"].source, Source::Default);
         // An override equal to the default is still an override.
-        assert_eq!(p.edge.before_answer_budget_ms, 150);
+        assert_eq!(p.edge.before_answer_budget_ms, 10_000);
         assert_eq!(r.provenance["before_answer_budget_ms"].source, Source::Override);
         assert_eq!(
             r.provenance["before_answer_budget_ms"].inherited,
-            Some(json!(150))
+            Some(json!(10_000))
         );
         // Managed fields have no provenance.
         assert!(!r.provenance.contains_key("block"));

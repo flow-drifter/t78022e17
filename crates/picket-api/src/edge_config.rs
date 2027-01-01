@@ -370,8 +370,10 @@ pub struct Profile {
     /// Lookup providers attached to this profile: `before_answer` waits up to `before_answer_budget_ms` on
     /// the edge before answering, `after_answer` checks on core after answering.
     pub lookup_providers: Vec<LookupAttachment>,
-    /// Maximum time in milliseconds (1–10000) the edge waits for `before_answer` lookup providers before
-    /// answering; each provider also has its own `before_answer_timeout_ms`.
+    /// Maximum time in milliseconds (1–10000) the edge waits for any of the profile's `before_answer`
+    /// lookup providers before answering. Each provider has its own `before_answer_timeout_ms`, and the
+    /// shorter of the two counts: the default is the longest that a provider can have, so that
+    /// a profile that sets nothing leaves each provider its own time.
     pub before_answer_budget_ms: u32,
     /// Upstream group id. In a profile saved on core it is inherited when left out.
     pub upstream_group: String,
@@ -400,6 +402,10 @@ impl Profile {
     }
 }
 
+/// The longest that an admin can have a query wait for a `before_answer` lookup: both
+/// `LookupSettings::before_answer_timeout_ms` and `Profile::before_answer_budget_ms`.
+pub const BEFORE_ANSWER_MAX_MS: u32 = 10_000;
+
 impl Default for Profile {
     fn default() -> Self {
         Self {
@@ -409,7 +415,7 @@ impl Default for Profile {
             forward_zones: vec![],
             private_reverse: PrivateReverse::default(),
             lookup_providers: vec![],
-            before_answer_budget_ms: 150,
+            before_answer_budget_ms: BEFORE_ANSWER_MAX_MS,
             upstream_group: "cloudflare-security".into(),
             ttl: TtlClamp::default(),
             block_response: BlockResponse::default(),
@@ -1395,7 +1401,7 @@ mod tests {
         let p = &c.profiles["adults"];
         assert_eq!(p.lookup_providers.len(), 1);
         assert_eq!(p.lookup_providers[0].provider, "am-rt");
-        assert_eq!(p.before_answer_budget_ms, 150);
+        assert_eq!(p.before_answer_budget_ms, BEFORE_ANSWER_MAX_MS);
         assert_eq!(p.block_response.ttl, 10);
         assert!(p.temporary_allows.self_service);
         assert_eq!(p.temporary_allows.max_duration, DurationStr::hours(24));

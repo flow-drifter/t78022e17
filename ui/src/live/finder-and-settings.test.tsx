@@ -1229,12 +1229,9 @@ it("shows every matching setting, which the whole search has ten of", async () =
   expect(dialog.querySelectorAll(".matches :is(a, button)").length).toBeGreaterThan(10);
 });
 
-it("offers the lookup time budget only for a profile with a lookup before answering", () => {
-  const profile = (id: string, timing: string) => ({ id, name: id, upstream_group: "g", lookup_providers: [{ provider: "p", timing }] });
-  const targets = (...profiles: object[]) =>
-    buildFinderResults("lookup time budget", { profiles }).find((r) => r.setting)?.setting?.targets?.map((t) => t.id);
-  expect(targets(profile("late", "after_answer"))).toBeUndefined();
-  expect(targets(profile("late", "after_answer"), profile("sync", "before_answer"))).toEqual(["sync"]);
+it("leads from the lookup time budget to the providers, which have it", () => {
+  const found = buildFinderResults("lookup time budget", { profiles: [{ id: "kids", name: "Kids" }], lookups: [{ id: "p", name: "P", module: "dns" }] });
+  expect(found.filter((r) => r.setting).map((r) => [r.page, r.name])).toEqual([["lookups", "Before-answer timeout (ms)"]]);
 });
 
 it("shows every match of one page in the search, and goes back", async () => {

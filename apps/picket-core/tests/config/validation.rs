@@ -2795,6 +2795,39 @@ fn an_existing_edge_object_error_allows_incremental_changes() {
     refused(c.create(EntityKind::Profile, body), "config_too_large");
 }
 
+/// A profile that sets no budget leaves each provider its own time, however long, and nothing warns.
+#[test]
+fn a_profile_without_a_budget_limits_no_provider() {
+    let mut c = Cfg::new();
+    let mut lp = provider("lp1");
+    lp["before_answer_timeout_ms"] = json!(10_000);
+    c.ok(EntityKind::LookupProvider, lp.clone());
+    let out = c
+        .create(
+            EntityKind::Profile,
+            json!({"id": "p1", "name": "P1", "lookup_providers": [{"provider": "lp1", "timing": "before_answer"}]}),
+        )
+        .unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    lp["name"] = json!("Renamed");
+    let out = c.update(EntityKind::LookupProvider, "lp1", lp).unwrap();
+    assert!(
+        !out.warnings.iter().any(|w| w.code == "timeout_exceeds_budget"),
+        "{:?}",
+        out.warnings
+    );
+    let stored = store::load_model(&c.conn).unwrap();
+    let p1 = &stored.profiles["p1"];
+    assert_eq!(p1.edge.before_answer_budget_ms, 10_000);
+    assert!(
+        p1.stored
+            .as_ref()
+            .unwrap()
+            .get("before_answer_budget_ms")
+            .is_none()
+    );
+}
+
 /// Validation warnings for before-answer budget clamping and shared lookup provider scope edits.
 #[test]
 fn lookup_budget_and_shared_scope_warnings() {

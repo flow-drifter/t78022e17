@@ -1689,7 +1689,7 @@ async fn check_intents(c: &Core, edge_id: &str) {
         "override",
         "set here, equal to the default: {p}"
     );
-    assert_eq!(p["provenance"]["before_answer_budget_ms"]["inherited"], 150);
+    assert_eq!(p["provenance"]["before_answer_budget_ms"]["inherited"], 10_000);
     assert_eq!(src("temporary_allows.max_duration"), "override");
     assert_eq!(src("temporary_allows.self_service"), "default");
     assert_eq!(src("ttl"), "default");
@@ -1724,10 +1724,10 @@ async fn check_intents(c: &Core, edge_id: &str) {
 async fn profile_and_edge_intents_survive_a_recovery() {
     let srv = server().await;
     let a = core_with(&srv).await;
-    // Equal to the defaults: `before_answer_budget_ms` (150) and `cache.size_mib` (8).
+    // Equal to the defaults: `before_answer_budget_ms` (10000) and `cache.size_mib` (8).
     let r = ui(&a, Method::POST, "/profiles")
         .json(
-            &json!({"id": "kids", "name": "Kids", "query_log": "blocked_and_problems", "before_answer_budget_ms": 150,
+            &json!({"id": "kids", "name": "Kids", "query_log": "blocked_and_problems", "before_answer_budget_ms": 10_000,
                       "temporary_allows": {"max_duration": "2h"}}),
         )
         .send()

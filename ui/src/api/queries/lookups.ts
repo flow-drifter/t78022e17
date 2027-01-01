@@ -8,7 +8,6 @@ import type {
   LookupModuleInfo,
   LookupProviderStatus,
   LookupProviderStatusSummary,
-  ProfileLookupScopes,
   RequestMade,
   ResolvedView,
   SelfTestView,
@@ -53,20 +52,6 @@ export function useLookupProviderStatus(id: string | undefined, refetchInterval?
       ),
     enabled: Boolean(id && enabled),
     refetchInterval,
-  });
-}
-
-export function useProfileLookupScopes(profileId: string | undefined, enabled = true) {
-  return useQuery({
-    queryKey: qk.profileLookupScopes(profileId ?? ""),
-    queryFn: ({ signal }): Promise<ProfileLookupScopes> =>
-      unwrap(
-        client.GET("/api/ui/v1/profiles/{id}/lookup-scopes", {
-          params: { path: { id: profileId ?? "" } },
-          signal,
-        }),
-      ),
-    enabled: Boolean(profileId) && enabled,
   });
 }
 

@@ -970,12 +970,11 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   await pickChoice(page, "Forward zones", /lab\.example.*Lab Resolver/i);
   await page.keyboard.press("Escape");
 
-  // Attach lookup providers, and set their phases and the budget.
+  // Attach lookup providers, and set their phases.
   await pickChoice(page, "Lookup providers", "Beta Lookup");
   await page.getByRole("option", { name: "Alpha Lookup" }).click();
   await page.keyboard.press("Escape");
   await pickChoice(page, "Phase for Alpha Lookup", "After answering");
-  await page.getByLabel("Lookup time budget (ms)", { exact: true }).fill("250");
 
   // Attach block and allow bundles.
   await pickChoice(page, "Block bundles", "Prof block");
@@ -1065,7 +1064,8 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
     { provider: "lp-beta", timing: "before_answer", include_bundles: [], exclude_bundles: [] },
     { provider: "lp-alpha", timing: "after_answer", include_bundles: [], exclude_bundles: [] },
   ]);
-  assert.equal(resolvedWork.stored.before_answer_budget_ms, 250);
+  assert.equal(resolvedWork.stored.before_answer_budget_ms, undefined);
+  assert.equal(resolvedWork.effective.before_answer_budget_ms, 10_000);
   assert.equal(resolvedWork.stored.query_log, "blocked_and_problems");
   assert.deepEqual(resolvedWork.stored.block_response, {
     type: "custom_ip",

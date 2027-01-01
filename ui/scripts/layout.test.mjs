@@ -1556,10 +1556,6 @@ async function installLiveCoreStub(
         next_cursor: null,
       });
     }
-    if (apiPath.startsWith("/profiles/") && apiPath.endsWith("/lookup-scopes") && req.method() === "GET") {
-      const id = decodeURIComponent(apiPath.slice("/profiles/".length, -"/lookup-scopes".length));
-      return json(200, { profile: id, items: [] });
-    }
     if (apiPath === "/profiles" && req.method() === "GET") {
       return json(200, { items: data.profiles, next_cursor: null });
     }

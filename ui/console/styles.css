@@ -5853,6 +5853,22 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   padding-top: 10px;
   margin-top: 10px;
 }
+.own-limits {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.own-limits li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+.own-limits li > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .live-subcard > strong + * {
   margin-top: 8px;
 }

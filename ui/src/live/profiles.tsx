@@ -5,7 +5,6 @@ import { client, unwrap } from "@/api/http";
 import { useSettings } from "@/api/queries/core";
 import { useEdges } from "@/api/queries/edges";
 import { useDeleteEntity, useEntities, useProfileResolved, useSaveEntity } from "@/api/queries/entities";
-import { useProfileLookupScopes } from "@/api/queries/lookups";
 import { useLogTotals, useProfileReach } from "@/api/queries/telemetry";
 import { useControllerStatus, useKnownDevices, useUnifiNetworks, useUnifiProfileUsage } from "@/api/queries/unifi";
 import type {
@@ -99,7 +98,6 @@ import {
   ProfileTrialBundlesField,
   ResourceReadNote,
   isResourceConfirmed,
-  type ProfileLookupScopesContext,
   type ResourceReadState,
 } from "./profile-policy";
 import { ProfileLabel, resolveProfileColour } from "./profile-label";
@@ -1129,7 +1127,6 @@ function ProfileEditorForm({
   zonesStatus,
   providers,
   providersStatus,
-  lookupScopesCtx,
   encryptedDnsCtx,
   duplicateProblem,
   onDuplicate,
@@ -1150,7 +1147,6 @@ function ProfileEditorForm({
   zonesStatus: ResourceReadState;
   providers: readonly LookupProviderDef[];
   providersStatus: ResourceReadState;
-  lookupScopesCtx?: ProfileLookupScopesContext;
   encryptedDnsCtx?: ProfileEncryptedDnsContext;
   duplicateProblem?: string;
   onDuplicate?: () => void;
@@ -1585,17 +1581,13 @@ function ProfileEditorForm({
           <ProfileLookupProvidersField
             values={activeValues}
             savedAttachments={isNew ? undefined : initialValues.lookup_providers}
-            defaults={defaults}
             providers={providers}
             providersStatus={providersStatus}
-            lookupScopesCtx={isNew ? undefined : lookupScopesCtx}
-            profiles={existingProfiles}
             groups={groups}
             upstreams={routeUpstreamsQuery.data}
             proxies={routeProxiesQuery.data}
             edges={routeEdgesQuery.data}
             bundles={bundles}
-            bundlesStatus={bundlesStatus}
             fieldErrors={fieldErrors}
             onChangeAttachments={(next: Attachment[]) => {
               if (next.some((a) => a.timing === "before_answer")) setCheckLookupRoutes(true);
@@ -1606,7 +1598,6 @@ function ProfileEditorForm({
                 "trial_bundles",
               ]);
             }}
-            onEditBudget={(next) => editPolicy("before_answer_budget_ms", next)}
             onResetBudget={() => resetPolicy("before_answer_budget_ms")}
             go={go}
           />
@@ -1835,7 +1826,6 @@ function ProfileSettingsTabContent({
   zonesStatus,
   providers,
   providersStatus,
-  lookupScopesCtx,
   encryptedDnsCtx,
   duplicateProblem,
   onDuplicate,
@@ -1854,7 +1844,6 @@ function ProfileSettingsTabContent({
   zonesStatus: ResourceReadState;
   providers: LookupProviderDef[];
   providersStatus: ResourceReadState;
-  lookupScopesCtx: ProfileLookupScopesContext;
   encryptedDnsCtx: ProfileEncryptedDnsContext;
   duplicateProblem?: string;
   onDuplicate: () => void;
@@ -1916,7 +1905,6 @@ function ProfileSettingsTabContent({
         zonesStatus={zonesStatus}
         providers={providers}
         providersStatus={providersStatus}
-        lookupScopesCtx={lookupScopesCtx}
         encryptedDnsCtx={encryptedDnsCtx}
         duplicateProblem={duplicateProblem}
         onDuplicate={onDuplicate}
@@ -2259,14 +2247,6 @@ export function LiveProfileInspector({
 
   const profiles = useMemo(() => profilesQuery.data ?? [], [profilesQuery.data]);
   const profile = isNew ? undefined : profiles.find((p) => p.id === profileId);
-  const hasLookupAttachments = (profile?.lookup_providers?.length ?? 0) > 0;
-  const lookupScopesQuery = useProfileLookupScopes(isNew ? undefined : profileId, !isNew && hasLookupAttachments);
-  const lookupScopesCtx: ProfileLookupScopesContext = {
-    data: lookupScopesQuery.data,
-    isPending: hasLookupAttachments && lookupScopesQuery.isPending,
-    error: hasLookupAttachments ? lookupScopesQuery.error : null,
-    onRetry: () => void lookupScopesQuery.refetch(),
-  };
   const { view: copyView, problem: duplicateProblem } = copySource(resolvedQuery);
   const duplicateFrom = useCopySeed(tab === "Duplicate", duplicateSource(profile, copyView));
   const usage = usageQuery.data?.find((u) => u.profile === profileId);
@@ -2410,7 +2390,6 @@ export function LiveProfileInspector({
       zonesStatus={zonesStatus}
       providers={providers}
       providersStatus={providersStatus}
-      lookupScopesCtx={lookupScopesCtx}
       encryptedDnsCtx={encryptedDnsCtx}
       duplicateProblem={duplicateProblem}
       onDuplicate={() => setTab("Duplicate")}
