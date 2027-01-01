@@ -498,15 +498,14 @@ async fn adblock_round_trips_through_both_exports() {
     // The JSON export: settings, then entries as stored.
     let r = get(&c, "/feeds/src/export").await;
     assert_eq!(r.status(), StatusCode::OK);
-    assert!(
-        r.headers()["content-disposition"]
-            .to_str()
-            .unwrap()
-            .contains("src.json")
+    assert_eq!(
+        r.headers()["content-disposition"],
+        "attachment; filename=\"Source list.json\"; filename*=UTF-8''Source%20list.json"
     );
     let export = r.bytes().await.unwrap().to_vec();
     let doc: Value = serde_json::from_slice(&export).unwrap();
     assert_eq!(doc["picket_feed_export"], 1);
+    assert_eq!(doc["feed"]["id"], "src");
     assert_eq!(doc["feed"]["category"], "security");
     assert_eq!(doc["entries"].as_array().unwrap().len(), 5);
     let first_key = std::str::from_utf8(&export)
@@ -533,14 +532,13 @@ async fn adblock_round_trips_through_both_exports() {
     assert_eq!(st, StatusCode::CONFLICT);
     // The file export: a header, a directive per run of equal dates, `none` at the end.
     let r = get(&c, "/feeds/src/export?as=file").await;
-    assert!(
-        r.headers()["content-disposition"]
-            .to_str()
-            .unwrap()
-            .contains("src.txt")
+    assert_eq!(
+        r.headers()["content-disposition"],
+        "attachment; filename=\"Source list.txt\"; filename*=UTF-8''Source%20list.txt"
     );
     let text = r.text().await.unwrap();
     assert!(text.starts_with("! picket-feed-export: 1\n"), "{text}");
+    assert!(text.contains("! feed: src\n"), "{text}");
     assert!(text.contains("! category: security\n"), "{text}");
     assert!(text.trim_end().ends_with("! picket-first-seen: none"), "{text}");
     let (st, v) = import(&c, "/feeds/import?id=copy2", text.as_bytes().to_vec()).await;

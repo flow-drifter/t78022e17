@@ -242,6 +242,13 @@ export function isDownloadCancelled(error: unknown, signal?: AbortSignal): boole
   );
 }
 
+/** The file name of a Content-Disposition. `filename*` has the whole one, and `filename` only its ASCII characters. */
+function dispositionName(header: string): string | undefined {
+  const whole = /filename\*=UTF-8''([^";]+)/i.exec(header)?.[1];
+  if (whole) return decodeURIComponent(whole);
+  return /filename="?([^";]+)"?/i.exec(header)?.[1];
+}
+
 /** Downloads a response as a file, named from Content-Disposition when core gives one. */
 export async function download(
   path: string,
@@ -265,9 +272,7 @@ export async function download(
   if (opts.signal?.aborted) {
     throw new ApiError(0, "aborted", "The download was cancelled.");
   }
-  const cd = r.headers.get("content-disposition") ?? "";
-  const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
-  const name = m?.[1] ? decodeURIComponent(m[1]) : fallbackName;
+  const name = dispositionName(r.headers.get("content-disposition") ?? "") ?? fallbackName;
   saveBlob(blob, name);
   opts.onSaved?.({ name, bytes: blob.size });
 }
