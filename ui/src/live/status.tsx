@@ -8,7 +8,7 @@ import {
 } from "lucide-react";
 import { useAlertKinds, useOpenAlerts } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
-import { useMetricsRange, useQueues } from "@/api/queries/metrics";
+import { useFirstReading, useMetricsRange, useQueues } from "@/api/queries/metrics";
 import type { RangeUsed } from "@/api/schema";
 import type { Alert, Chart, EdgeView } from "@/api/types";
 import {
@@ -81,6 +81,7 @@ function LiveDeliveryRow({
   edges,
   range,
   used,
+  firstReading,
   loading,
   metricsError,
   edgesError,
@@ -90,6 +91,7 @@ function LiveDeliveryRow({
   edges: readonly EdgeView[];
   range: TimeSpan;
   used?: RangeUsed;
+  firstReading?: number;
   loading: boolean;
   metricsError: unknown;
   edgesError: unknown;
@@ -160,6 +162,7 @@ function LiveDeliveryRow({
                 ...p,
                 parts: p.total === null ? [] : [["gold", p.total, "Lost"]],
               }))}
+              firstReading={firstReading}
             />
             <div className="ticks">
               <span>{timestamp(firstPoint.time, tick(firstPoint.time), { inline: true })}</span>
@@ -198,6 +201,7 @@ function LiveBackgroundJobsRow({
   chart,
   intervals,
   range,
+  firstReading,
   historical,
   go,
   queuesLoading,
@@ -210,6 +214,7 @@ function LiveBackgroundJobsRow({
   chart: Chart | undefined;
   intervals: StepInterval[];
   range: TimeSpan;
+  firstReading?: number;
   historical: boolean;
   go: Go;
   queuesLoading: boolean;
@@ -287,7 +292,13 @@ function LiveBackgroundJobsRow({
       )}
       {!metricsError && !chart && <QueueDepthLoading range={range} />}
       {!metricsError && chart && (
-        <QueueDepthHistory chart={chart} intervals={intervals} range={range} headingPrefix="Highest sampled" />
+        <QueueDepthHistory
+          chart={chart}
+          intervals={intervals}
+          range={range}
+          firstReading={firstReading}
+          headingPrefix="Highest sampled"
+        />
       )}
       {!queuesError && <QueueRowsList rows={queueSummary.rows} />}
     </StatusRow>
@@ -393,6 +404,7 @@ export function LiveSystemStatus({
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
   const keepPrevious = Boolean(range.hours);
   const historical = isHistoricalRange(range, nowMs);
+  const firstReading = useFirstReading();
 
   const metricsQuery = useMetricsRange(CORE_STATUS_SERIES, rangeParams, "each", { keepPrevious });
   const { data: chart, error: metricsError } = useLastRead(metricsQuery, range);
@@ -462,7 +474,7 @@ export function LiveSystemStatus({
   } else if (!coreResources) {
     coreResourceBody = <ResourceChartsLoading host="Host" />;
   } else {
-    coreResourceBody = <CorePerformance summary={coreResources} diskAlert={alertKindsQuery.isPending ? undefined : diskAlert} range={range} />;
+    coreResourceBody = <CorePerformance summary={coreResources} diskAlert={alertKindsQuery.isPending ? undefined : diskAlert} range={range} firstReading={firstReading} />;
   }
 
   return (
@@ -504,6 +516,7 @@ export function LiveSystemStatus({
           edges={edges}
           range={range}
           used={chart?.range}
+          firstReading={firstReading}
           loading={metricsQuery.isPending || edgesQuery.isPending}
           metricsError={metricsError}
           edgesError={edgesError}
@@ -514,6 +527,7 @@ export function LiveSystemStatus({
           chart={chart}
           intervals={intervals}
           range={range}
+          firstReading={firstReading}
           historical={historical}
           go={go}
           queuesLoading={queuesQuery.isPending}

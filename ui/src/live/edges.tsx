@@ -4199,6 +4199,7 @@ function LiveEdgeInspector({
               <LiveEdgePerformance
                 edgeId={edgeId}
                 online={online}
+                enrolledAt={edge?.created_at}
                 lastSeen={lastSeen}
                 statusLoading={statusLoading}
                 hasReported={hasReported}

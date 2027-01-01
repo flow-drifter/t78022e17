@@ -1,6 +1,6 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { useOpenAlerts } from "@/api/queries/alerts";
-import { useMetricsRange } from "@/api/queries/metrics";
+import { useFirstReading, useMetricsRange } from "@/api/queries/metrics";
 import { useLogsPage, useLogTotals, type LogsScope, type LogTotalsView } from "@/api/queries/telemetry";
 import type { ChartLine, EdgeView, LogRecord, TopItem } from "@/api/types";
 import {
@@ -569,6 +569,7 @@ export function LiveEdgeActivity({
 export function LiveEdgePerformance({
   edgeId,
   online,
+  enrolledAt,
   lastSeen,
   statusLoading = false,
   hasReported,
@@ -577,6 +578,7 @@ export function LiveEdgePerformance({
 }: Readonly<{
   edgeId: string;
   online: boolean;
+  enrolledAt?: string | null;
   lastSeen?: string | null;
   /** Until the gateway's status is read, it isn't known whether it has reported. */
   statusLoading?: boolean;
@@ -591,6 +593,10 @@ export function LiveEdgePerformance({
     keepPrevious: Boolean(range.hours),
   });
   const { data: chart, error } = useLastRead(metricsQuery, range, edgeId);
+  const coreFirstReading = useFirstReading();
+  const enrolled = enrolledAt ? Date.parse(enrolledAt) : 0;
+  // A gateway has no readings from before it was added.
+  const firstReading = coreFirstReading === undefined ? undefined : Math.max(coreFirstReading, enrolled);
 
   const intervals = useMemo(
     () => (chart ? chartIntervals(chart, range, { completedOnly: true, now: range.to }) : []),
@@ -653,6 +659,7 @@ export function LiveEdgePerformance({
         used={chart.range}
         online={online}
         hasReported={hasReported}
+        firstReading={firstReading}
         tail={tail}
         onTailChange={setTail}
       />
