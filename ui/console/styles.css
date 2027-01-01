@@ -1298,6 +1298,10 @@ a:hover .profile,
   align-items: center;
   gap: 4px;
 }
+/* The sign stays beside the names when these take several lines. */
+.profile-names.with-sign {
+  flex-wrap: nowrap;
+}
 small .profile {
   font-size: 11px;
   padding-block: 0;

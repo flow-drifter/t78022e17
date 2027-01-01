@@ -540,6 +540,7 @@ export function clientSearchFields(
     netLabel,
     ...row.ips,
     ...(eff ? [eff.tableText, eff.defaultLabel, ...eff.profileLabels] : []),
+    ...(eff?.hasGroupConflict ? ["conflicting default profiles", ...eff.conflictProfileLabels] : []),
     ...(conn
       ? [
           conn.presenceLabel,
