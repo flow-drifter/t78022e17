@@ -33,6 +33,7 @@ use super::model::{BundleDef, BundleFeed, EntityKind, FeedDef, Mode, Model};
 use super::validate::{Issue, Severity};
 use super::{journal, store, system};
 use crate::alerts::{Alerts, Changes, RaiseSpec, Severity as AlertSeverity};
+use crate::compiler::spec::Spec;
 use crate::error::{CoreError, CoreResult};
 use crate::feeds::exceptions::{MAX_CHECKED_RULES, block_uses};
 use crate::feeds::types::{IngestParams, RunStatus};
@@ -407,10 +408,17 @@ pub fn allowed_anyway<R: BufRead>(
     else {
         return Ok(Vec::new());
     };
+    let takes_dns = |bundles: &[String], feed: &str| {
+        bundles.iter().filter_map(|b| m.bundles.get(b)).any(|b| {
+            let s = Spec::of(b, m);
+            let mut members = s.members.iter().filter(|x| x.feed == feed);
+            members.any(|x| s.compiled_types(x).contains(&RuleType::Dns))
+        })
+    };
     let in_use = m
-        .bundles
+        .profiles
         .values()
-        .any(|b| b.feeds.iter().any(|f| f.feed == l.feed));
+        .any(|p| takes_dns(&p.edge.allow, l.feed) && takes_dns(&p.edge.block, feed));
     let off = off_rules(c, l.feed)?;
     let on: Vec<&ListRule> = l
         .rules
@@ -1074,10 +1082,16 @@ mod tests {
     #[test]
     fn a_save_warns_of_a_block_that_picket_allows_anyway() {
         let mut i = install();
-        let warned = |i: &Install, feed: &str, text: &'static str| {
-            let found = allowed_anyway(&i.c, &i.model(), feed, || Ok(text.as_bytes())).unwrap();
+        let model = |i: &Install| {
+            let mut m = i.model();
+            m.profiles.insert("default".into(), system::default_profile());
+            m
+        };
+        let warned_in = |i: &Install, m: &Model, feed: &str, text: &'static str| {
+            let found = allowed_anyway(&i.c, m, feed, || Ok(text.as_bytes())).unwrap();
             found.len()
         };
+        let warned = |i: &Install, feed: &str, text| warned_in(i, &model(i), feed, text);
         assert_eq!(warned(&i, "manual-block", "||ipv4only.arpa^\n"), 1);
         assert_eq!(warned(&i, "manual-block", "||x.example^\n"), 0);
         assert_eq!(
@@ -1085,6 +1099,19 @@ mod tests {
             0,
             "no block bundle has it"
         );
+        // Only an allow bundle that takes the list's DNS rules allows, and only where a profile has both.
+        let mut m = model(&i);
+        let allows = m.bundles.get_mut("allow-common").unwrap();
+        for f in &mut allows.feeds {
+            f.rule_types = Some(vec![crate::config::model::RuleType::Ip]);
+        }
+        assert_eq!(warned_in(&i, &m, "manual-block", "||ipv4only.arpa^\n"), 0);
+        let mut m = model(&i);
+        let mut other = m.profiles["default"].clone();
+        other.edge.allow.clear();
+        m.profiles.insert("other".into(), other);
+        m.profiles.get_mut("default").unwrap().edge.block.clear();
+        assert_eq!(warned_in(&i, &m, "manual-block", "||ipv4only.arpa^\n"), 0);
         i.switch("nat64-discovery", false);
         assert_eq!(warned(&i, "manual-block", "||ipv4only.arpa^\n"), 0);
     }

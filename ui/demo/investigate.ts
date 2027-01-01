@@ -903,9 +903,10 @@ function explain(s: DemoState, inv: Investigate, b: DemoBundle, q: URLSearchPara
 
 /** Core's warnings of a save of a list: names it blocks and Picket allows (`allowed_anyway`, config/picket.rs). */
 function allowedAnyway(s: DemoState, inv: Investigate, feed: string): components["schemas"]["Issue"][] {
-  const listing = (id: string) => s.bundles.filter((b) => (b.def.feeds ?? []).some((x) => x.feed === id));
   const allowed = s.feeds.find((f) => f.id === "picket--allow");
-  if (!allowed || listing(allowed.id ?? "").length === 0 || !listing(feed).some((b) => b.def.purpose === "block")) return [];
+  const takesDns = (bundles: readonly string[] | undefined, id: string) =>
+    s.bundles.some(({ def }) => bundles?.includes(def.id ?? "") && def.feeds?.some((x) => x.feed === id && (x.rule_types ?? ["dns"]).includes("dns")));
+  if (!allowed || !s.profiles.some((p) => takesDns(p.allow, "picket--allow") && takesDns(p.block, feed))) return [];
   const own = inv.rules.filter((r) => r.feed === feed);
   const has = (allow: boolean, name: string) => own.some((r) => (r.does === "allow") === allow && covers(s, r, name));
   return inv.rules
