@@ -128,6 +128,11 @@ export function alertExamples(now: number): Record<string, AlertExample> {
     feed_rules_dropped: { ...ofFeed(`Feed ${downloaded.name}: rules its rule_policy drops`, {
       run: 11, new_by_option: { client_rules: 4 }, samples: ["||router.example.org^$client=192.0.2.9"],
     }), key: downloaded.id, feed: downloaded.id },
+    picket_rules_off: {
+      ...ofFeed("New Picket rule for connectivity.example.org is off", {
+        release: "1.0.6", rules: [{ id: "connectivity-check", name: "connectivity.example.org", why: "blocked", feed: "manual-block" }],
+      }), key: "", feed: "picket--allow",
+    },
     feed_redirect_added: { ...ofFeed(`Feed ${downloaded.name} added redirects`, { run: 5, added: 2, samples: ["||www.example.org^$dnsrewrite=203.0.113.10"] }), key: downloaded.id, feed: downloaded.id },
     feed_stale: { ...ofFeed(`Feed ${quiet.name}: quieter than its history explains`, {
       last_change: ago(21 * DAY), pattern: "daily at 04:10 UTC; about 1 changes a day", pattern_now: "daily at 04:10 UTC; no change in the last week",

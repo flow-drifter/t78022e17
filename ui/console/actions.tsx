@@ -31,7 +31,8 @@ import type { BundleFeed, Category, FeedFormat, BundlePurpose } from "../src/api
 import { useContext, useEffect, useId, useState, type ComponentProps, type ReactNode } from "react";
 import { Combobox } from "@base-ui/react/combobox";
 import { Dialog } from "@base-ui/react/dialog";
-import { COLOURS, newProfileGroup, nextColour, trialChoices, valuesOf, type ProfileColour } from "../src/features/profiles/model";
+import { picketOff } from "../src/features/bundles/picket";
+import { COLOURS, NEW_PROFILE_BUNDLES, nextColour, trialChoices, valuesOf, type ProfileColour } from "../src/features/profiles/model";
 import { PROFILE_COLOUR, QUERY_LOG } from "../src/lib/terms";
 import {
   isDnsLabel,
@@ -235,7 +236,7 @@ export function Duplicate({ page, dirty, link }: Readonly<{ page: Duplicable; di
 
 export function NewProfile({ ctx, cancel }: Readonly<{ ctx: DetailProps; cancel: () => void }>) {
   const [draft] = useState<Profile>(() => ({
-    upstream_group: newProfileGroup(ctx.data.upstreamGroups),
+    ...NEW_PROFILE_BUNDLES,
     ...(ctx.copyFrom && !("purpose" in ctx.copyFrom || "values" in ctx.copyFrom) ? ctx.copyFrom : undefined),
     id: "",
     name: ctx.nameDraft[0],
@@ -1102,8 +1103,14 @@ function ProfileIdentityFields({
   );
 }
 
+function sourceMeta(feed: Feed, picket: readonly string[]) {
+  if (picket.includes(feed.id)) return "Picket default";
+  return feed.enabled === false ? "Disabled" : feedSource(feed);
+}
+
 function BundleMembersSection({
   ctx,
+  picket,
   purpose,
   edgeBundle,
   bundlesChanged,
@@ -1121,6 +1128,8 @@ function BundleMembersSection({
   updateSource,
 }: Readonly<{
   ctx: DetailProps;
+  /** Picket's defaults, on or off. */
+  picket: readonly string[];
   purpose: BundlePurpose;
   edgeBundle: boolean;
   bundlesChanged: boolean;
@@ -1152,7 +1161,7 @@ function BundleMembersSection({
               id: o.id,
               name: o.name,
               icon: <FeedIcon feed={o} />,
-              meta: o.enabled === false ? "Disabled" : feedSource(o),
+              meta: sourceMeta(o, picket),
             }))}
           selected={selected}
           select={select}
@@ -1242,11 +1251,11 @@ function BundleMembersSection({
 
 function ProfileDnsSection({
   ctx,
-  profile,
   view,
   filtered,
   cancelNew,
   upstream,
+  originalUpstream,
   setUpstream,
   log,
   originalLog,
@@ -1254,33 +1263,39 @@ function ProfileDnsSection({
   setLog,
 }: Readonly<{
   ctx: DetailProps;
-  profile: Profile;
   view: ReturnType<DetailProps["demo"]["profileView"]>;
   filtered: boolean;
   cancelNew?: () => void;
   upstream: string;
+  originalUpstream: string;
   setUpstream: (v: string) => void;
   log: string;
   originalLog: string;
   inheritedLog: string;
   setLog: (v: string) => void;
 }>) {
-  if (filtered && !log && log === originalLog) return null;
+  if (filtered && !log && log === originalLog && !upstream && !originalUpstream) return null;
+  const inherited = view.inherited.upstream_group;
+  const inheritedUpstream = ctx.data.groups.find((g) => g.id === inherited)?.name ?? inherited ?? "Not set";
   return (
     <Section title="DNS settings" icon={Server}>
-      {!filtered && (
-        <div className="field">
-          Upstream group
+      {(!filtered || upstream || originalUpstream) && (
+        <InheritedField
+          label="Upstream group"
+          help="The DNS servers that answer the names this profile lets through."
+          baseline={inheritedUpstream}
+          reset={upstream ? () => setUpstream("") : undefined}
+        >
           <Choice
             label="Upstream group"
-            inherited="Select a group"
+            inherited={inheritedUpstream}
             create={{ page: "groups", open: ctx.createDependency }}
             value={upstream}
             options={ctx.data.groups.map((g) => ({ value: g.id, label: g.name }))}
             onChange={setUpstream}
-            edited={!cancelNew && upstream !== profile.upstream_group}
+            edited={!cancelNew && upstream !== originalUpstream}
           />
-        </div>
+        </InheritedField>
       )}
       <InheritedField
         label="Query log"
@@ -1457,7 +1472,7 @@ function ProfileBundlesSection({
   );
 }
 
-type MembershipBundle = Pick<Bundle, "id" | "name" | "purpose" | "feeds" | "hot_max_mib">;
+type MembershipBundle = Pick<Bundle, "id" | "name" | "purpose" | "feeds" | "hot_max_mib" | "picket" | "picket_off">;
 
 function computeMembershipState(params: {
   profile?: Profile;
@@ -1469,6 +1484,7 @@ function computeMembershipState(params: {
   initialCap: string;
   options: Record<string, BundleFeed>;
   upstream: string;
+  originalUpstream: string;
   zones: string[];
   before: string[];
   after: string[];
@@ -1491,7 +1507,7 @@ function computeMembershipState(params: {
   overridesOnly: boolean;
 }) {
   const {
-    profile, bundle, name, original, purpose, cap, initialCap, options, upstream, zones,
+    profile, bundle, name, original, purpose, cap, initialCap, options, upstream, originalUpstream, zones,
     before, after, savedBefore, savedAfter, colour, originalColour, log, originalLog,
     typedDns, savedDns, initial, selected, allowed, trials, rulesDirty, overridesCount,
     cancelNew, hasCopyFrom, overridesOnly,
@@ -1505,7 +1521,7 @@ function computeMembershipState(params: {
     changedList(profile?.allow ?? [], allowed) ||
     changedList(profile?.trial_bundles ?? [], trials);
   const routingChanged =
-    upstream !== (profile?.upstream_group ?? "") ||
+    upstream !== originalUpstream ||
     changedList(zones, profile?.forward_zones ?? []) ||
     changedList(before, savedBefore) ||
     changedList(after, savedAfter);
@@ -1529,7 +1545,7 @@ function computeMembershipState(params: {
     dirty,
     showOverrides,
     filtered: showOverrides && overridesOnly,
-    overrideCount: overridesCount + (log ? 1 : 0),
+    overrideCount: overridesCount + (log ? 1 : 0) + (upstream ? 1 : 0),
   };
 }
 
@@ -1662,7 +1678,6 @@ function Membership({
   const [cap, setCap] = useState(initialCap);
   const [source, setSource] = useState("");
   const [options, setOptions] = useState<Record<string, BundleFeed>>({});
-  const [upstream, setUpstream] = useState(profile?.upstream_group ?? "");
   const [zones, setZones] = useState(profile?.forward_zones ?? []);
   const providers = (timing: string) =>
     (profile?.lookup_providers ?? []).filter((l) => l.timing === timing).flatMap((l) => l.provider ?? []);
@@ -1680,6 +1695,8 @@ function Membership({
   const view = profile ? demo.profileView(ctx.copyFrom?.id ?? id) : undefined;
   const rules = useProfilePolicy(profile, view?.stored, view?.inherited);
   const dns = encryptedDns(data.settings.settings);
+  const originalUpstream = view?.stored.upstream_group ?? "";
+  const [upstream, setUpstream] = useState(originalUpstream);
   const originalLog = view?.stored.query_log ?? "";
   const [log, setLog] = useState<string>(originalLog);
   const inherited = view?.inherited.query_log;
@@ -1701,7 +1718,7 @@ function Membership({
   const eligible = eligibleTrialIds(profile, selected, attachments, data);
   const usedBy = bundle ? data.profiles.filter((p) => profileBundles(p).includes(id)) : [];
   const state = computeMembershipState({
-    profile, bundle, name, original, purpose, cap, initialCap, options, upstream, zones,
+    profile, bundle, name, original, purpose, cap, initialCap, options, upstream, originalUpstream, zones,
     before, after, savedBefore, savedAfter, colour, originalColour, log, originalLog,
     typedDns, savedDns, initial, selected, allowed, trials,
     rulesDirty: rules.dirty, overridesCount: rules.v.$overrides.length,
@@ -1717,7 +1734,7 @@ function Membership({
       name: name.trim(),
       colour,
       dns_name: dnsName,
-      upstream_group: upstream,
+      upstream_group: upstream || undefined,
       forward_zones: zones,
       lookup_providers: attachments,
       allow: allowed,
@@ -1737,7 +1754,7 @@ function Membership({
   }
   function saveBundle() {
     const limit = cap ? Number(cap) : null;
-    const extra = { hot_max_mib: limit, feeds: members };
+    const extra = { hot_max_mib: limit, feeds: members, picket_off: picketOff(bundle ?? {}, members) };
     if (members.some((m) => m.rule_types?.length === 0)) throw new Error("Choose at least one rule type for each source feed.");
     if (cancelNew) {
       demo.createBundle({ id, name: name.trim(), purpose, ...extra });
@@ -1768,7 +1785,7 @@ function Membership({
         (() => {
           set(original);
           setTypedDns(undefined);
-          setUpstream(profile?.upstream_group ?? "");
+          setUpstream(originalUpstream);
           setZones(profile?.forward_zones ?? []);
           setCap(initialCap);
           setOptions({});
@@ -1783,7 +1800,7 @@ function Membership({
         })
       }
     >
-      {showOverrides && <OverrideFilter title="Profile settings" count={overrideCount} pending={rules.dirty || log !== originalLog} ctx={ctx} />}
+      {showOverrides && <OverrideFilter title="Profile settings" count={overrideCount} pending={rules.dirty || log !== originalLog || upstream !== originalUpstream} ctx={ctx} />}
       <MembershipIdentityCard
         filtered={filtered}
         identityChanged={identityChanged}
@@ -1831,6 +1848,7 @@ function Membership({
       ) : (
         <BundleMembersSection
           ctx={ctx}
+          picket={[...(bundle?.picket ?? []), ...(bundle?.picket_off ?? [])]}
           purpose={purpose}
           edgeBundle={edgeBundle}
           bundlesChanged={bundlesChanged}
@@ -1851,11 +1869,11 @@ function Membership({
       {profile && view && (
         <ProfileDnsSection
           ctx={ctx}
-          profile={profile}
           view={view}
           filtered={filtered}
           cancelNew={cancelNew}
           upstream={upstream}
+          originalUpstream={originalUpstream}
           setUpstream={setUpstream}
           log={log}
           originalLog={originalLog}

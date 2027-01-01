@@ -467,7 +467,7 @@ function feedsTable(data: Data): Table {
       ["Updated", 95, 6, true],
     ],
     sort: 4,
-    filters: ["Provider", "Manual", "Held"],
+    filters: ["Provider", "Manual", "Picket", "Held"],
     groups: [
       choices("status", ["Unused", "Needs attention"]),
       {
@@ -490,7 +490,7 @@ function feedsTable(data: Data): Table {
       return {
         id: f.id,
         values: { status, category: [f.category ?? "mixed"] },
-        tags: [f.provider ? "Provider" : "Manual", ...(held ? ["Held"] : [])],
+        tags: [f.provider ? "Provider" : feedSource(f), ...(held ? ["Held"] : [])],
         search: [f.name, f.id, feedSource(f), f.category, f.format].join(" "),
         cells: [
           nameCell(f.name, <FeedIcon feed={f} />),

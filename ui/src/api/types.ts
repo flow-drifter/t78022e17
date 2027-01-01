@@ -52,6 +52,7 @@ export type Modes = S["Modes"];
 export type ModeSpec = S["ModeSpec"];
 export type UpdateGates = S["UpdateGates"];
 export type SaveResult = S["SaveResult"];
+export type PicketRule = S["PicketRule"];
 export type FeedStatus = S["FeedStatus"];
 export type FeedUses = S["FeedUses"];
 export type PendingUpdate = S["PendingUpdate"];

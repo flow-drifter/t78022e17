@@ -1223,8 +1223,13 @@ pub struct FeedDef {
     pub rule_policy: RulePolicy,
     pub modes: Modes,
     pub update_gates: UpdateGates,
-    /// System feeds can be edited but not deleted (read-only).
+    /// A system feed can't be deleted (read-only). It can be edited, unless it is one of Picket's own lists
+    /// (`picket`).
     pub system: bool,
+    /// One of Picket's own lists (read-only): a release keeps it up to date, and nobody else edits or deletes
+    /// it. `GET feeds/{id}/picket-rules` has its rules and `PUT feeds/{id}/picket-rules/{rule}` switches one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub picket: bool,
     /// What the feed stores (#70, `config::feed_live`): the parsing settings and update gates the
     /// admin set, without what it inherits. Not part of the entity's JSON (`GET
     /// feeds/{id}/resolved` serves it).
@@ -1248,6 +1253,7 @@ impl Default for FeedDef {
             modes: Modes::default(),
             update_gates: UpdateGates::default(),
             system: false,
+            picket: false,
             stored: None,
         }
     }
@@ -1340,7 +1346,17 @@ pub struct BundleDef {
     /// Empty for none.
     pub description: String,
     pub purpose: BundlePurpose,
+    /// The bundle's feeds, in order. In a system bundle some are Picket's (`picket`). One of those
+    /// that a save leaves out stays where it was, and the save warns of it: `picket_off` switches it off. So a
+    /// client that read the list before an update can't switch off what the update added.
     pub feeds: Vec<BundleFeed>,
+    /// Which of `feeds` are Picket's defaults (read-only): a release adds and removes them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub picket: Vec<String>,
+    /// Picket's defaults that are switched off. Saved, it is the whole list; left out, nothing changes. One that
+    /// `feeds` names is on in any case.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub picket_off: Vec<String>,
     /// Keys per shard; 0 = one shard.
     pub max_shard_keys: u64,
     /// Block bundles only: the hot part's cap for `auto` feeds; null = no cap. It limits what the names
@@ -1377,6 +1393,8 @@ impl Default for BundleDef {
             description: String::new(),
             purpose: BundlePurpose::Block,
             feeds: vec![],
+            picket: vec![],
+            picket_off: vec![],
             max_shard_keys: 1_000_000,
             hot_max_mib: None,
             pattern_budget_mib: 224,

@@ -87,7 +87,7 @@ export function manualCore(feed = "manual-block", opts: { enabled?: boolean; con
     return st.version;
   };
   /** A manual-feed write's answer (SaveResult, and Imported's file fields). */
-  const saved = (text: string) => (text === st.content ? { version: st.version, saved_at: st.savedAt, changed: false } : { version: write(text), saved_at: st.savedAt, changed: true });
+  const saved = (text: string) => (text === st.content ? { version: st.version, saved_at: st.savedAt, changed: false, warnings: [] } : { version: write(text), saved_at: st.savedAt, changed: true, warnings: [] });
   const item = (run: number): FeedRunItem => {
     const r = st.runs.find((x) => x.id === run);
     const str = (v: unknown) => (typeof v === "string" ? v : null);

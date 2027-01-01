@@ -221,6 +221,10 @@ pub(crate) struct Decode {
     pub opts: SaveOpts,
     /// When the change is made.
     pub now: jiff::Timestamp,
+    /// Whether the body of a bundle says which of Picket's entries are off.
+    pub picket_off_given: bool,
+    /// Picket's entries that the save of a bundle left out without switching them off.
+    pub kept_entries: Vec<String>,
     /// What the save converted on the way in, reported to the UI as warnings.
     pub notes: Vec<String>,
 }
@@ -703,6 +707,8 @@ fn apply_kind<H: Handler>(
         path_id: None,
         opts,
         now,
+        picket_off_given: false,
+        kept_entries: Vec::new(),
         notes: Vec::new(),
     };
     let id = match op {
@@ -790,6 +796,16 @@ fn apply_kind<H: Handler>(
         field: Some("config".into()),
         code: "converted".into(),
         message: n,
+    }));
+    warnings.extend(cx.kept_entries.into_iter().map(|f| Issue {
+        severity: Severity::Warning,
+        entity: kind.as_str().into(),
+        id: id.clone(),
+        field: Some("feeds".into()),
+        code: "picket_entry_kept".into(),
+        message: format!(
+            "\u{201c}{f}\u{201d} stays: it is one of Picket's defaults, which is switched off, not left out (picket_off)"
+        ),
     }));
     if !selected.skipped.is_empty() {
         warnings.push(Issue {

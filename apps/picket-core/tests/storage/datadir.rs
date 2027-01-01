@@ -953,7 +953,7 @@ async fn a_start_with_nothing_to_clear_writes_nothing_to_core_db() {
         async move {
             db.write(move |c| {
                 let tx = c.transaction()?;
-                picket_core::config::store::refresh_effective(&tx, &modules)?;
+                picket_core::config::store::refresh_effective(&tx, jiff::Timestamp::UNIX_EPOCH, &modules)?;
                 picket_core::config::store::refresh_feeds_effective(
                     &tx,
                     jiff::Timestamp::UNIX_EPOCH,

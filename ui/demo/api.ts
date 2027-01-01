@@ -200,7 +200,7 @@ export function handle(s: DemoState, method: string, rawPath: string, q: URLSear
  */
 function withEffects(s: DemoState, path: string, before: { config: DemoState["config"]; builds: Map<DemoBundle, DemoBundle["next"]> }, a: Answer): Answer {
   const changed = Object.entries(s.config).filter(([edge, id]) => id !== before.config[edge]);
-  const outcome = Array.isArray((a.body as { warnings?: unknown } | undefined)?.warnings) && !path.startsWith("/bundles");
+  const outcome = Array.isArray((a.body as { warnings?: unknown } | undefined)?.warnings) && !path.startsWith("/bundles") && !path.endsWith("/file/lines");
   if (a.status >= 300 || !(outcome || (path === "/settings" && changed.length > 0))) return a;
   const builds = s.bundles.filter((b) => b.next && b.next !== before.builds.get(b));
   const edges = s.edges.map((e) => e.def.id ?? "").filter((edge) => builds.length > 0 || changed.some(([x]) => x === edge));
@@ -273,7 +273,10 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
   if (method === "PUT" && seg[0] === "bundles" && seg.length === 2) {
     const b = s.bundles.find((x) => x.def.id === seg[1]);
     if (!b) return notFound("bundle");
-    b.def = { ...(body as BundleDef), id: b.def.id };
+    const next = body as BundleDef;
+    // Picket's entries stay Picket's, on or off.
+    const picket = [...(b.def.picket ?? []), ...(b.def.picket_off ?? [])].filter((id) => next.feeds?.some((f) => f.feed === id));
+    b.def = { ...next, id: b.def.id, picket };
     startBuild(s, b, now);
     return ok({ id: b.def.id, entity: b.def, warnings: [] });
   }

@@ -1944,9 +1944,10 @@ fn the_openapi_command_prints_the_document_without_an_instance() {
 /// PUTs without the version they were made from: the last of two saves wins. The console compares
 /// what it read with what core has just before it sends one, which leaves a short gap; these are
 /// seldom changed, and by one person at a time. The file of a plugin's upload replaces nothing: each upload
-/// takes one.
+/// takes one. The switch of a rule of Picket's own sets that rule alone to what it says.
 const PUTS_WITHOUT_A_BASE: &[&str] = &[
     "/account/preferences",
+    "/feeds/{id}/picket-rules/{rule}",
     "/forward-zones/{id}",
     "/plugin-uploads/{id}",
     "/proxies/{id}",

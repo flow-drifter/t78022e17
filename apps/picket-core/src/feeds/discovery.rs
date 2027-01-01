@@ -743,7 +743,10 @@ pub(super) mod tests {
         assert_eq!(bundle.name, "Edited by operator");
         assert_eq!(bundle.description, "Concurrent edit");
         let feed_ids: Vec<&str> = bundle.feeds.iter().map(|f| f.feed.as_str()).collect();
-        assert_eq!(feed_ids, vec!["manual-block", "canaries", "other-feed", "prov"]);
+        assert_eq!(
+            feed_ids,
+            vec!["manual-block", "picket--block", "other-feed", "prov"]
+        );
 
         let review_action: Option<String> = state
             .db
@@ -817,7 +820,7 @@ pub(super) mod tests {
         let bundle = state.config.model().await.unwrap().bundles["block-common"].clone();
         assert_eq!(bundle.name, "Operator added feed");
         let feed_ids: Vec<&str> = bundle.feeds.iter().map(|f| f.feed.as_str()).collect();
-        assert_eq!(feed_ids, vec!["manual-block", "canaries", "prov"]);
+        assert_eq!(feed_ids, vec!["manual-block", "picket--block", "prov"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -131,12 +131,9 @@ try {
   await p.setViewportSize({ width: 320, height: 740 });
   await open("profiles/new");
   await field("Name").fill("Fourth profile");
-  await p.locator('.multi-choice[data-label="Block bundles"] .multi-trigger').click();
-  await choose("Common blocks");
-  await p.keyboard.press("Escape");
-  await p.locator('.multi-choice[data-label="Allow bundles"] .multi-trigger').click();
-  await choose("Common allows");
-  await p.keyboard.press("Escape");
+  // It starts with the common bundles.
+  assert.match(await p.locator('.multi-choice[data-label="Block bundles"]').innerText(), /Common blocks/);
+  assert.match(await p.locator('.multi-choice[data-label="Allow bundles"]').innerText(), /Common allows/);
   await click("Create profile");
   await p.waitForURL(/#profiles\/(?!new)/);
   await open("profiles/guests/settings");

@@ -13,7 +13,27 @@ use crate::common::{self, Core};
 
 /// Answers that a later release changed on purpose: the release it came from, the path of the value in
 /// `answers.json` up to its first differing part, and why. An entry goes with the release's folder.
-const EXPECTED: &[(&str, &str, &str)] = &[];
+const EXPECTED: &[(&str, &str, &str)] = &[
+    ("1.0.4", "/bundles.items[allow-common].feeds", PICKET_LISTS),
+    ("1.0.4", "/bundles.items[allow-common].revision", PICKET_LISTS),
+    ("1.0.4", "/bundles.items[block-common].feeds", PICKET_LISTS),
+    ("1.0.4", "/bundles.items[block-common].revision", PICKET_LISTS),
+    ("1.0.4", "/bundles.items[lookup-exclude].feeds", PICKET_LISTS),
+    ("1.0.4", "/bundles.items[lookup-exclude].revision", PICKET_LISTS),
+    ("1.0.4", "/bundles.items[warn-common].revision", PICKET_LISTS),
+    ("1.0.4", "/feeds.items[canaries].system", CANARIES),
+    ("1.0.5", "/bundles.items[allow-common].feeds", PICKET_LISTS),
+    ("1.0.5", "/bundles.items[allow-common].revision", PICKET_LISTS),
+    ("1.0.5", "/bundles.items[block-common].feeds", PICKET_LISTS),
+    ("1.0.5", "/bundles.items[block-common].revision", PICKET_LISTS),
+    ("1.0.5", "/bundles.items[lookup-exclude].feeds", PICKET_LISTS),
+    ("1.0.5", "/bundles.items[lookup-exclude].revision", PICKET_LISTS),
+    ("1.0.5", "/bundles.items[warn-common].revision", PICKET_LISTS),
+    ("1.0.5", "/feeds.items[canaries].system", CANARIES),
+];
+const PICKET_LISTS: &str =
+    "the system bundles got Picket's own lists, with every rule off, and say which entries are Picket's";
+const CANARIES: &str = "the list is the admin's from now on, and can be deleted; Picket has its own";
 
 /// What follows from the test's own start: another release, without a signing key, on other ports and without
 /// TLS ([`plain_http`]).
@@ -86,6 +106,16 @@ fn differences(was: &Value, now: &Value, path: &str, out: &mut Vec<String>) {
                 }
             }
         }
+        // Entities by their id: one more doesn't hide what changed in the others.
+        (Value::Array(a), Value::Array(b)) if !a.is_empty() && a.iter().all(|v| v["id"].is_string()) => {
+            for v in a {
+                let path = format!("{path}[{}]", v["id"].as_str().unwrap());
+                match b.iter().find(|n| n["id"] == v["id"]) {
+                    Some(n) => differences(v, n, &path, out),
+                    None => out.push(format!("{path}: gone")),
+                }
+            }
+        }
         (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
             for (i, (v, n)) in a.iter().zip(b).enumerate() {
                 differences(v, n, &format!("{path}[{i}]"), out);
@@ -123,6 +153,30 @@ async fn compare(c: &Core, r: &Release, skip: &[&str]) {
     for b in bundles {
         assert_eq!(b["status"], "ok", "{}: {b}", r.version);
     }
+}
+
+/// What the upgrade to schema 122 leaves as it was (`db::upgrades::core_121`): no profile follows a default
+/// upstream group, and no rule of Picket's own lists takes effect, without an alert about it.
+async fn defaults_stay_as_they_were(c: &Core, r: &Release) {
+    for p in r.answers["/profiles"]["items"].as_array().unwrap() {
+        let id = p["id"].as_str().unwrap();
+        let (_, now) = get(c, &format!("/profiles/{id}/resolved")).await;
+        assert_eq!(
+            now["stored"]["upstream_group"], p["upstream_group"],
+            "{}: {id}",
+            r.version
+        );
+    }
+    for list in ["picket--allow", "picket--block", "picket--lookup-exclude"] {
+        let (_, rules) = get(c, &format!("/feeds/{list}/picket-rules")).await;
+        let rules = rules.as_array().unwrap();
+        assert!(
+            !rules.is_empty() && rules.iter().all(|r| r["on"] == false && r["why"] == "upgrade"),
+            "{rules:?}"
+        );
+    }
+    let (_, alerts) = get(c, "/alerts?kind=picket_rules_off").await;
+    assert_eq!(alerts["items"], serde_json::json!([]));
 }
 
 /// The tests' requests go without TLS, which needs a setting. Written as the release would have it: nothing
@@ -183,6 +237,7 @@ async fn data_of_every_supported_release_is_upgraded() {
             "the recording has logs"
         );
         compare(&c, &r, &[]).await;
+        defaults_stay_as_they_were(&c, &r).await;
         {
             // Core runs without foreign keys, so nothing else says that a step left a row without its parent.
             let db = rusqlite::Connection::open(c.dir.path().join("core.db")).unwrap();
@@ -209,7 +264,8 @@ async fn data_of_every_supported_release_is_upgraded() {
     }
 }
 
-async fn restored(r: &Release, archive: &Path) {
+/// A new instance that is about to start with the backup restored.
+fn recovered(r: &Release, archive: &Path) -> (tempfile::TempDir, InitOutcome) {
     let (dir, init, _, _) = common::init_dir();
     let out = common::run_bin(&[
         "recover",
@@ -229,7 +285,128 @@ async fn restored(r: &Release, archive: &Path) {
     for op in std::fs::read_dir(candidates).unwrap() {
         plain_http(&op.unwrap().path().join("data"));
     }
+    (dir, init)
+}
+
+async fn restored(r: &Release, archive: &Path) {
+    let (dir, init) = recovered(r, archive);
     let c = common::start_core_in(dir, init, options(r)).await;
     // A backup has no logs, and its dataset gets a new id.
     compare(&c, r, &["/logs/totals", "/identity", "/account"]).await;
+    defaults_stay_as_they_were(&c, r).await;
+}
+
+/// As if the next release had a new rule in the list that allows.
+fn with_new_allow(dir: &Path) {
+    let db = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+    db.execute_batch(
+        "DELETE FROM picket_off WHERE owner_id = 'picket--allow';
+         DELETE FROM manual_files WHERE feed_id = 'picket--allow';",
+    )
+    .unwrap();
+}
+
+async fn started_with_new_allow(c: Core, opts: StartOptions) -> Core {
+    c.stop.cancel();
+    let dir = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c.dir.path(), dir.path());
+    let init = c.init.clone();
+    drop(c);
+    with_new_allow(dir.path());
+    common::start_core_in(dir, init, opts).await
+}
+
+async fn allow_is_on(c: &Core, what: &str) {
+    let (_, rules) = get(c, "/feeds/picket--allow/picket-rules").await;
+    assert_eq!(rules[0]["on"], true, "{what}: {rules}");
+    let (_, alerts) = get(c, "/alerts?kind=picket_rules_off").await;
+    assert_eq!(alerts["items"], serde_json::json!([]), "{what}");
+}
+
+/// Core leaves a new allow off while it can't tell what the admin's lists block
+/// (`config::picket::own_block`). Lists in good order never look like that, however they came to be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lists_in_good_order_let_a_new_allow_on() {
+    let c = common::start_core_with(
+        Some(serde_json::json!({"web": {"tls": "off"}})),
+        StartOptions::default(),
+    )
+    .await;
+    let put = async |feed: &str, text: &'static str| {
+        let (_, file) = get(&c, &format!("/feeds/{feed}/file")).await;
+        let path = format!(
+            "/feeds/{feed}/file?base_version={}",
+            file["version"].as_str().unwrap()
+        );
+        let sent = ui(&c, reqwest::Method::PUT, &path)
+            .header("content-type", "text/plain")
+            .body(text);
+        assert!(sent.send().await.unwrap().status().is_success());
+        common::settled(&c).await;
+    };
+    // The same text again makes no run; and a list that is empty again.
+    for text in ["||x.example^\n", "||x.example^\n"] {
+        put("manual-block", text).await;
+    }
+    for text in ["||y.example^\n", ""] {
+        put("manual-warn", text).await;
+    }
+    // Imports, merged and replacing. One of a name that Picket allows says that the block has no effect.
+    for (feed, mode, text, warned) in [
+        ("lookup-exclude", "merge", "||z.example^\n", false),
+        ("manual-block", "merge", "||ipv4only.arpa^\n", true),
+        (
+            "manual-block",
+            "replace",
+            "||ipv4only.arpa^\n||w.example^\n",
+            true,
+        ),
+        ("manual-block", "replace", "||w.example^\n", false),
+    ] {
+        let (_, file) = get(&c, &format!("/feeds/{feed}/file")).await;
+        let base = file["version"].as_str().unwrap();
+        let path = format!("/feeds/{feed}/import?mode={mode}&base_version={base}");
+        let sent = ui(&c, reqwest::Method::POST, &path)
+            .header("content-type", "text/plain")
+            .body(text);
+        let did: Value = sent.send().await.unwrap().json().await.unwrap();
+        assert_eq!(did["changed"], true, "{did}");
+        assert_eq!(did["warnings"][0]["code"] == "picket_allows", warned, "{did}");
+        common::settled(&c).await;
+    }
+    let feeds = ["manual-block", "manual-warn", "lookup-exclude"].map(|f| serde_json::json!({"feed": f}));
+    let all = serde_json::json!({"id": "block-common", "name": "Common blocks", "purpose": "block", "feeds": feeds});
+    let saved = ui(&c, reqwest::Method::PUT, "/bundles/block-common")
+        .json(&all)
+        .send()
+        .await
+        .unwrap();
+    assert!(saved.status().is_success());
+    let c = started_with_new_allow(c, StartOptions::default()).await;
+    allow_is_on(&c, "a new install").await;
+    // A list whose run was lost, which the start reads by itself.
+    c.stop.cancel();
+    let db = rusqlite::Connection::open(c.dir.path().join("core.db")).unwrap();
+    db.execute("DELETE FROM feed_runs WHERE feed_id = 'manual-block'", [])
+        .unwrap();
+    drop(db);
+    let c = started_with_new_allow(c, StartOptions::default()).await;
+    allow_is_on(&c, "a lost run").await;
+    let c = started_with_new_allow(c, StartOptions::default()).await;
+    allow_is_on(&c, "after the start's own run").await;
+
+    for r in earlier() {
+        let dir = unpacked(&r).await;
+        let marker = init_outcome(dir.path());
+        let c = common::start_core_in(dir, marker, options(&r)).await;
+        let c = started_with_new_allow(c, options(&r)).await;
+        allow_is_on(&c, &format!("{} upgraded", r.version)).await;
+
+        let (dir, init) = recovered(&r, &r.dir.join("backup.tar.zst"));
+        for op in std::fs::read_dir(dir.path().join("recovery/candidates")).unwrap() {
+            with_new_allow(&op.unwrap().path().join("data"));
+        }
+        let c = common::start_core_in(dir, init, options(&r)).await;
+        allow_is_on(&c, &format!("{} restored", r.version)).await;
+    }
 }

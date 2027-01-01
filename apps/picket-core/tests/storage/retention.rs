@@ -99,7 +99,9 @@ async fn hourly_job_ages_out_foundation_data() {
             "manual-block",
             "manual-warn",
             "lookup-exclude",
-            "canaries",
+            "picket--allow",
+            "picket--block",
+            "picket--lookup-exclude",
         ]
         .iter()
         .any(|f| c.state.feeds.is_busy(f));

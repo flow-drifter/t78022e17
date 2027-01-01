@@ -38,6 +38,8 @@ const ELSEWHERE: &[&str] = &[
     "crosscheck_paused",
     "core_disk_low",
     "alert_evidence_full",
+    // About one of Picket's own lists, which nobody deletes.
+    "picket_rules_off",
     // tests/feeds/sqs
     "sqs_queue_down",
     // tests/feeds/plugins.rs: a plugin's, which ends with the last provider that waits.

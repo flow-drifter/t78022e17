@@ -831,7 +831,7 @@ fn crosscheck_group_independence_in_either_order() {
 fn system_objects_and_journal() {
     let mut c = Cfg::new();
     for (kind, id) in [
-        (EntityKind::Feed, "canaries"),
+        (EntityKind::Feed, "manual-block"),
         (EntityKind::Feed, "lookup-exclude"),
         (EntityKind::Bundle, "warn-common"),
         (EntityKind::UpstreamGroup, "cloudflare"),
@@ -843,7 +843,7 @@ fn system_objects_and_journal() {
         );
     }
     // System objects can be edited.
-    c.update(EntityKind::Feed, "canaries", json!({"name": "Canaries (edited)"}))
+    c.update(EntityKind::Feed, "manual-block", json!({"name": "My blocks"}))
         .unwrap();
     // Secrets never reach the journal; credential-looking config fields are masked.
     store::with_tx(&mut c.conn, |tx| {
@@ -986,7 +986,10 @@ fn ids_the_api_uses_itself_are_refused() {
             ("edge", "pending"),
             ("edge", "all"),
             ("edge", "each"),
-            ("feed", "import")
+            ("feed", "import"),
+            ("feed", "picket--allow"),
+            ("feed", "picket--block"),
+            ("feed", "picket--lookup-exclude"),
         ]
     );
 }

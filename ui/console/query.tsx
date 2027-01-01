@@ -300,9 +300,9 @@ type ActiveRewrite = {
 };
 
 export function manualDnsFeedIssue(
-  feed: Pick<DetailProps["data"]["feeds"][number], "name" | "provider" | "format" | "enabled" | "modes">,
+  feed: Pick<DetailProps["data"]["feeds"][number], "name" | "provider" | "picket" | "format" | "enabled" | "modes">,
 ): string | null {
-  if (feed.provider || feed.format !== "adblock") return `${feed.name} is not a manual Adblock feed.`;
+  if (feed.provider || feed.picket || feed.format !== "adblock") return `${feed.name} is not a manual Adblock feed.`;
   if (feed.enabled === false) return `${feed.name} is disabled. Enable it before adding this rule.`;
   if (feed.modes?.dns?.mode === "drop") return `${feed.name} ignores DNS rules.`;
   return null;

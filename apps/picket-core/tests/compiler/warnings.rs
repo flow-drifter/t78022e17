@@ -199,7 +199,7 @@ async fn a_lowered_budget_keeps_the_current_config() {
     let c = core().await;
     let e = common::edge::FakeEdge::registered(&c, "e1").await;
     // Core's startup work ends first. A system feed's first run landing after the build below
-    // (`canaries` is also in `block-common`) would replace `h`, and a system bundle's first build
+    // (`picket--block` is also in `block-common`) would replace `h`, and a system bundle's first build
     // would publish a manifest that replaces `before`.
     common::settled(&c).await;
     save(&c, "manual-block", "||blocked.example^\n").await;

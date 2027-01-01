@@ -13,7 +13,7 @@ import { isPlain } from "./layers";
 
 type Rec = Record<string, unknown>;
 
-const PROFILE_MANAGED = ["id", "name", "dns_name", "colour", "system", "allow", "block", "upstream_group", "forward_zones", "lookup_providers", "trial_bundles"];
+const PROFILE_MANAGED = ["id", "name", "dns_name", "colour", "system", "allow", "block", "forward_zones", "lookup_providers", "trial_bundles"];
 const PROFILE_LEAVES = ["block_response", "ttl"];
 const EDGE_MANAGED = ["id", "name", "key", "created_at", "unifi"];
 const EDGE_MANAGED_PATHS = [["logging", "retention_h"]];
@@ -47,6 +47,7 @@ function profileDefaults(): Rec {
     temporary_allows: { ips: false, max_duration: "1d", self_service: false },
     traffic_alerts: { feed_categories: ["security"], lookup_providers: null },
     ttl: { max: 300, min: 0 },
+    upstream_group: "cloudflare-security",
   };
 }
 

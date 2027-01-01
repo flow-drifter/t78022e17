@@ -1174,7 +1174,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
         path: "/feeds/manual-check/file",
         body: () => {
           stage = "accepted_reload";
-          return { version: "ver22222bbbb", saved_at: "2026-12-19T11:00:00Z", size: 46 };
+          return { version: "ver22222bbbb", saved_at: "2026-12-19T11:00:00Z", size: 46, warnings: [] };
         },
       },
       { method: "GET", path: "/feeds/manual-check/summaries", body: [] },

@@ -1,0 +1,20 @@
+# What Picket gives by default, by the ids under which installs remember what an admin switched off
+# (apps/picket-core/src/config/picket.rs). A release that renames an id switches the entry on again for
+# everybody who had it off, so an id never changes, and is never given to something else.
+#
+# Add a line for something new. For something that goes, write "gone" before its line and leave it here.
+bundle allow-common manual-allow
+bundle allow-common picket--allow
+bundle block-common manual-block
+bundle block-common picket--block
+bundle lookup-exclude lookup-exclude
+bundle lookup-exclude picket--lookup-exclude
+bundle warn-common manual-warn
+feed picket--allow nat64-discovery |ipv4only.arpa^
+feed picket--block firefox-dns-over-https ||use-application-dns.net^$dnsrewrite=NXDOMAIN;;
+feed picket--block icloud-private-relay ||mask.icloud.com^$dnsrewrite=NXDOMAIN;;
+feed picket--block icloud-private-relay-h2 ||mask-h2.icloud.com^$dnsrewrite=NXDOMAIN;;
+feed picket--lookup-exclude arpa ||arpa^
+feed picket--lookup-exclude home-arpa ||home.arpa^
+feed picket--lookup-exclude lan ||lan^
+feed picket--lookup-exclude local ||local^

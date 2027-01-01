@@ -112,7 +112,7 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
       {
         method: "POST",
         path: "/feeds/custom-block/file/lines",
-        body: { saved_at: "2026-12-19T10:10:00Z", version: "v2", changed: true },
+        body: { saved_at: "2026-12-19T10:10:00Z", version: "v2", changed: true, warnings: [] },
       },
       {
         method: "GET",

@@ -373,8 +373,7 @@ pub struct Profile {
     /// Maximum time in milliseconds (1–10000) the edge waits for `before_answer` lookup providers before
     /// answering; each provider also has its own `before_answer_timeout_ms`.
     pub before_answer_budget_ms: u32,
-    /// Upstream group id. Defaults to `cloudflare-security` when omitted on creation, and keeps the
-    /// stored value when omitted on update.
+    /// Upstream group id. In a profile saved on core it is inherited when left out.
     pub upstream_group: String,
     pub ttl: TtlClamp,
     pub block_response: BlockResponse,

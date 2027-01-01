@@ -59,6 +59,7 @@ import type {
   LogDetail,
   LogRecord,
   ProfileDef,
+  PicketRule,
 } from "../src/api/types";
 import type {
   AsyncWaterfall,
@@ -2110,6 +2111,12 @@ export function session(dataSet: DataSet = "basic") {
       refreshChecks();
       startBuild(state, b, Date.now());
     },
+    picketRules: (feed: string) => api("/feeds/" + feed + "/picket-rules") as PicketRule[],
+    switchPicketRule(feed: string, rule: string, on: boolean) {
+      api("/feeds/" + feed + "/picket-rules/" + rule, "PUT", { on });
+      refreshChecks();
+      return on ? "Rule switched on" : "Rule switched off";
+    },
     feedSettings(id: string) {
       return (api("/feeds/" + id + "/resolved") as ResolvedView).stored as FeedDef;
     },
@@ -2163,7 +2170,7 @@ export function session(dataSet: DataSet = "basic") {
       refreshChecks();
       return id;
     },
-    editBundle(id: string, name: string, changes?: Pick<DemoBundle["def"], "feeds" | "hot_max_mib">) {
+    editBundle(id: string, name: string, changes?: Pick<DemoBundle["def"], "feeds" | "hot_max_mib" | "picket_off">) {
       checkName("bundles", name, id);
       const def = required(state.bundles.find((b) => b.def.id === id), "bundle").def;
       api("/bundles/" + id, "PUT", { ...def, ...changes, name });

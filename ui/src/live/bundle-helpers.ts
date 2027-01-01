@@ -1,5 +1,6 @@
 import type { BundlePurpose, Tier } from "@/api/schema";
 import type { BundleDef, BundleDetail, BundleFeed, DryRun } from "@/api/types";
+import { picketOff } from "@/features/bundles/picket";
 import { answersWithRecords, outcomeName } from "@/features/check/preview";
 import { formatBytes, formatSeconds } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
@@ -53,6 +54,9 @@ export function mergeBundleEdits(
   }
   if (!sameBundleFeeds(mine.feeds ?? [], base.feeds ?? [])) {
     next.feeds = mine.feeds;
+    // Not one of Picket's that came or went meanwhile: Core keeps the one on, and doesn't know the other.
+    const picket = base.picket?.filter((id) => current.picket?.includes(id));
+    next.picket_off = picketOff({ picket, picket_off: current.picket_off }, mine.feeds ?? []);
   }
   return next;
 }

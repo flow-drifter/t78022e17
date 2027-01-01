@@ -1880,8 +1880,11 @@ async fn appends_to_hosts_and_adblock_manual_feeds() {
         file["content"], "0.0.0.0 first.example\n0.0.0.0 second.example\n192.0.2.1 mapped.example\n",
         "a newline first when the file lacks one"
     );
-    // System feeds stay: lookup-exclude and canaries were pre-loaded and ingested at start.
-    wait_until("canaries' run", || async { open_keys(&c, "canaries").len() == 3 }).await;
+    // System feeds stay: the lists Picket gives were ingested at start.
+    wait_until("the run of Picket's blocks", || async {
+        open_keys(&c, "picket--block").len() == 3
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

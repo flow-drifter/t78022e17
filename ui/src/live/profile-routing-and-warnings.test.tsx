@@ -10,7 +10,7 @@ import {
 } from "./profile-test-helpers";
 
 describe("profile routing dependencies, nested upstream group create, and warnings (#1310, #1311, #1334)", () => {
-  it("applies default upstream group when groups arrive late, and preserves saved IDs across failed dependency reads (#1310)", async () => {
+  it("leaves a new profile on the default upstream group, and preserves saved IDs across failed dependency reads (#1310)", async () => {
     const groupsGate = deferred();
     const createdBodies: Record<string, unknown>[] = [];
     const savedBodies: Record<string, unknown>[] = [];
@@ -45,6 +45,7 @@ describe("profile routing dependencies, nested upstream group create, and warnin
           return {
             items: [
               { id: "quad9", name: "Quad9", upstreams: ["u-q9"] },
+              { id: "cloudflare-security", name: "Cloudflare Security", upstreams: ["u-cs"] },
               { id: "cf", name: "Cloudflare", upstreams: ["u-cf"] },
             ],
             next_cursor: null,
@@ -100,12 +101,14 @@ describe("profile routing dependencies, nested upstream group create, and warnin
 
     groupsGate.resolve();
     await waitFor(() =>
-      expect(screen.getByRole("combobox", { name: "Upstream group" })).toHaveTextContent("Quad9"),
+      expect(screen.getByRole("combobox", { name: "Upstream group" })).toHaveTextContent("Cloudflare Security"),
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Create profile" }));
     await waitFor(() => expect(createdBodies).toHaveLength(1));
-    expect(createdBodies[0]?.upstream_group).toBe("quad9");
+    // It inherits the group, and starts with the common bundles.
+    expect(createdBodies[0]).not.toHaveProperty("upstream_group");
+    expect(createdBodies[0]).toMatchObject({ allow: ["allow-common"], block: ["block-common"] });
     unmount();
 
     // 2) Edit flow: upstream-groups & bundles fail on initial read -> selectors stay usable, saved IDs preserved, never falsely labeled Unavailable.
@@ -200,8 +203,7 @@ describe("profile routing dependencies, nested upstream group create, and warnin
     ]);
 
     renderLive("/profiles/new");
-    expect(await screen.findByText(/No upstream groups configured yet/i)).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Profile name"), { target: { value: "Guest" } });
+    fireEvent.change(await screen.findByLabelText("Profile name"), { target: { value: "Guest" } });
 
     // Open nested upstream group dialog and cancel: parent draft stays intact.
     await chooseOption("Upstream group", /\+ Create upstream group/i);
@@ -320,7 +322,7 @@ describe("profile routing dependencies, nested upstream group create, and warnin
 
     renderLive("/profiles/new");
     const groupCombo = await screen.findByRole("combobox", { name: "Upstream group" });
-    await waitFor(() => expect(groupCombo).toHaveTextContent("Cloudflare"));
+    await waitFor(() => expect(groupCombo).toHaveTextContent(/cloudflare-security/));
 
     fireEvent.change(screen.getByLabelText("Profile name"), { target: { value: "Blocktest" } });
 

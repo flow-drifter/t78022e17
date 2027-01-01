@@ -1350,6 +1350,48 @@ async fn put_file(
     .map_err(save_error)
 }
 
+async fn picket_rules(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+) -> ApiResult<Json<Vec<crate::config::picket::RuleView>>> {
+    let rules = s.db.read(move |c| crate::config::picket::rules(c, &id)).await?;
+    Ok(Json(rules))
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PicketRuleSwitch {
+    pub on: bool,
+}
+
+async fn switch_picket_rule(
+    State(s): State<SharedState>,
+    peer: Option<axum::Extension<PeerAddr>>,
+    ApiPath((id, rule)): ApiPath<(String, String)>,
+    ApiJson(body): ApiJson<PicketRuleSwitch>,
+) -> ApiResult<Json<Vec<crate::config::picket::RuleView>>> {
+    let by = actor(peer);
+    // The list's run follows the switch also when its client has gone away: a task of its own does both.
+    let switched = tokio::spawn(async move {
+        let (alerts, dir, now, feed) = (s.alerts.clone(), s.data_dir.clone(), s.clock.now(), id.clone());
+        let write = move |c: &mut rusqlite::Connection| {
+            let tx = c.transaction().map_err(anyhow::Error::from)?;
+            let mut ch = crate::alerts::Changes::default();
+            let to = (feed.as_str(), rule.as_str(), body.on);
+            let rules = crate::config::picket::switch(&tx, &alerts, now, &dir, to, &by, &mut ch)?;
+            tx.commit().map_err(anyhow::Error::from)?;
+            alerts.committed(&ch);
+            Ok::<_, crate::error::CoreError>((rules, ch))
+        };
+        let (rules, changes) = s.db.write(write).await?;
+        s.alerts.announce(changes);
+        let _ = s.feeds.trigger_manual(&s, &id);
+        Ok::<_, crate::error::CoreError>(rules)
+    });
+    let rules = switched.await.map_err(anyhow::Error::from)??;
+    Ok(Json(rules))
+}
+
 /// Optional server-side revalidation query parameters for permanent-rule appends.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1801,6 +1843,27 @@ pub fn routes() -> Routes {
             )
             .ok::<super::uses::FeedUses>(),
             feed_uses,
+        )
+        .route(
+            Op::get(
+                "/feeds/{id}/picket-rules",
+                "listPicketRules",
+                "The rules of one of Picket's own lists: what each is for, and whether it is on",
+                "feeds",
+            )
+            .ok_with(openapi::list::<crate::config::picket::RuleView>),
+            picket_rules,
+        )
+        .route(
+            Op::put(
+                "/feeds/{id}/picket-rules/{rule}",
+                "switchPicketRule",
+                "Switch a rule of one of Picket's own lists on or off. Answers with the list's rules; its run follows",
+                "feeds",
+            )
+            .body::<PicketRuleSwitch>()
+            .ok_with(openapi::list::<crate::config::picket::RuleView>),
+            switch_picket_rule,
         )
         .route(
             Op::get("/feeds/{id}/runs", "listFeedRuns", "The feed's runs, newest first; with from and to, those downloaded (else confirmed or applied) in the range", "feeds")

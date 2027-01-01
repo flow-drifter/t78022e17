@@ -17,6 +17,8 @@ import { captureQueries, deviceIdOf, mac } from "./unifi";
 import { FILE_DOWN } from "./lists";
 import { ANSWERED_BY, BOOTS, capturedStatus, recordManualRun, TABLET, KIDS, LISTED, areaOfKind, compareKeyDesc, feedRuns, hex, includesDns, iso, logCursorKey, observeDemoLogs, pageByKey, RUNNING, startBuild, type DemoBundle, type DemoState, VIDEO_ALLOW } from "./seed";
 import { getEvidencePerAlert, onEvidenceCapChange } from "./system";
+import { nameOfRule } from "../src/features/feeds/rule-name";
+import { PICKET_RULES } from "./picket";
 import { lookupsOf } from "./trace";
 
 interface Answer {
@@ -447,10 +449,8 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
     { feed: KIDS_VIDEO, text: "||search.example.com^$dnsrewrite=NOERROR;CNAME;safe.search.example.com", line: 21, name: "search.example.com", does: "rewrite", cname: "safe.search.example.com" },
     // A name a lookup provider is never asked about (the scope bundle lookup-exclude).
     { feed: "lookup-exclude", text: "||bank.example.com^", line: 5, name: "bank.example.com", does: "block" },
-    // What Core puts into its own feeds (config/system.rs).
-    { feed: "manual-allow", text: "|ipv4only.arpa^", line: 4, name: "ipv4only.arpa", does: "allow" },
-    ...["local", "lan", "arpa", "home.arpa"].map((name, i): Rule => ({ feed: "lookup-exclude", text: `||${name}^`, line: i + 1, name, does: "block" })),
-    ...["use-application-dns.net", "mask.icloud.com", "mask-h2.icloud.com"].map((name, i): Rule => ({ feed: "canaries", text: `||${name}^$dnsrewrite=NXDOMAIN;;`, line: i + 1, name, does: "rewrite", rcode: 3 })),
+    // What Core puts into its own feeds (config/picket.rs).
+    ...Object.keys(PICKET_RULES).flatMap((feed) => picketRules(feed)),
   ];
 
   // One profile asks a lookup provider, so a lookup's scope has something to show: the provider
@@ -465,6 +465,37 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
     for (const store of inv.evidence.values()) trimStoreToCap(store, cap);
   });
   return inv;
+}
+
+/** What a list of Picket's own holds: its rules that are on. */
+function picketRules(feed: string, off: readonly string[] = []): Rule[] {
+  return (PICKET_RULES[feed] ?? []).filter((r) => !off.includes(r.id)).map((r, i) => ({
+    feed,
+    text: r.rule,
+    line: 2 * i + 2,
+    name: nameOfRule(r.rule),
+    ...(feed === "picket--block" ? { does: "rewrite" as const, rcode: 3 } : { does: feed === "picket--allow" ? ("allow" as const) : ("block" as const) }),
+  }));
+}
+
+const picketView = (feed: string, rules: readonly Rule[]) =>
+  (PICKET_RULES[feed] ?? []).map((r) => {
+    const on = rules.some((x) => x.feed === feed && x.text === r.rule);
+    return { ...r, on, why: on ? null : "admin" };
+  });
+
+/** `PUT feeds/{id}/picket-rules/{rule}`. */
+function switchPicketRule(s: DemoState, inv: Investigate, feed: string, rule: string, on: boolean, now: number): Answer {
+  const view = picketView(feed, inv.rules);
+  const was = view.find((r) => r.id === rule)?.on;
+  if (was === undefined) return refuse(404, "not_found", "the list has no such rule");
+  const off = view.filter((r) => (r.id === rule ? !on : !r.on)).map((r) => r.id);
+  inv.rules = [...inv.rules.filter((r) => r.feed !== feed), ...picketRules(feed, off)];
+  if (was !== on) {
+    recordManualRun(s, feed, now, on ? { dns: 1 } : {}, on ? {} : { dns: 1 });
+    for (const b of s.bundles) if ((b.def.feeds ?? []).some((x) => x.feed === feed)) startBuild(s, b, now);
+  }
+  return ok(picketView(feed, inv.rules));
 }
 
 /** Eagerly initializes demo Investigate state and log-capture hooks at startup (idempotent). */
@@ -877,7 +908,7 @@ function explain(s: DemoState, inv: Investigate, b: DemoBundle, q: URLSearchPara
 function appendLines(s: DemoState, inv: Investigate, feed: string, body: unknown, now: number): Answer {
   const f = s.feeds.find((x) => x.id === feed);
   if (!f) return refuse(404, "not_found", "no such feed");
-  if (f.provider) return refuse(409, "conflict", "only a manual list can be edited");
+  if (f.provider || f.picket) return refuse(409, "conflict", "only a manual list can be edited");
   const lines: unknown[] = Array.isArray((body as { lines?: unknown } | undefined)?.lines) ? (body as { lines: unknown[] }).lines : [];
   const parsed: { text: string; m: RegExpExecArray }[] = [];
   for (const line of lines) {
@@ -903,7 +934,7 @@ function appendLines(s: DemoState, inv: Investigate, feed: string, body: unknown
       if ((b.def.feeds ?? []).some((x) => x.feed === feed)) startBuild(s, b, now);
     }
   }
-  return ok({ version: (s.manualRuns.get(feed)?.[0] ?? capturedStatus(s, feed)?.latest_run)?.version, changed: added > 0 });
+  return ok({ version: (s.manualRuns.get(feed)?.[0] ?? capturedStatus(s, feed)?.latest_run)?.version, changed: added > 0, warnings: [] });
 }
 
 /**
@@ -950,6 +981,12 @@ export function withInvestigate(inner: Inner): Inner {
         return done;
       }
       return pass();
+    }
+
+    if (seg[0] === "feeds" && seg[2] === "picket-rules" && PICKET_RULES[seg[1] ?? ""]) {
+      const feed = seg[1] ?? "";
+      if (method === "GET") return ok(picketView(feed, inv.rules));
+      if (method === "PUT" && seg[3]) return switchPicketRule(s, inv, feed, seg[3], (body as { on: boolean }).on, now);
     }
 
     if (method === "POST" && seg[0] === "edges" && seg[2] === "allows" && seg[4] === "revoke") {

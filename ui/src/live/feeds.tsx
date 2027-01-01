@@ -40,7 +40,7 @@ import type {
   ProfileDef,
 } from "@/api/types";
 import { ruleReach, type RuleReach } from "@/features/bundles/rule";
-import { feedState, FEED_STATE, hasHeldOrRejected, importMismatch, sum } from "@/features/feeds/state";
+import { feedSource, feedState, FEED_STATE, hasHeldOrRejected, importMismatch, isOwnList, sum } from "@/features/feeds/state";
 import { FEED_FORMATS, formatOptionKeys } from "@/lib/feed-formats";
 import { formatBytes } from "@/lib/format";
 import { generateEntityId } from "@/lib/ids";
@@ -103,6 +103,7 @@ import { Field } from "./field";
 import { asRecord, decisionTone } from "./helpers";
 import { ListPage, ListRow } from "./list-page";
 import type { TrackedManualSave } from "./manual-file";
+import { PicketRules } from "./picket-rules";
 import { isMissingManualFileError } from "./manual-file";
 import { ManualFileEditorPanel, ManualSaveOutcomeBanner, RuleAction, type ManualEdit } from "./manual-lines";
 import { bundleTakesFeedRuleType, LivePermanentRule, type PermanentRuleType } from "./permanent-rule";
@@ -914,7 +915,7 @@ export function LiveFeedsPage({
           const id = f.id ?? "";
           const st = id ? statuses.get(id) : undefined;
           if (showFilter === "provider" && !f.provider) return false;
-          if (showFilter === "manual" && f.provider) return false;
+          if (showFilter === "manual" && !isOwnList(f)) return false;
           if (showFilter === "unused" && usedFeedIds.has(id)) return false;
           if (showFilter === "attention" && !feedNeedsAttention(f, st)) return false;
           if (showFilter === "held" && !hasHeldOrRejected(st)) return false;
@@ -1032,7 +1033,7 @@ export function LiveFeedsPage({
             <td>
               <FeedStateLabel state={state} pending={statusesQuery.isPending} />
             </td>
-            <td className="col-secondary">{f.provider ? escapeControl(f.provider) : "Manual"}</td>
+            <td className="col-secondary">{feedSource(f)}</td>
             <td className="col-secondary">{CATEGORY[f.category ?? "mixed"]?.label ?? escapeControl(f.category ?? "mixed")}</td>
             <td className="col-secondary">
               {total !== null ? (
@@ -1127,6 +1128,7 @@ function activeEntriesLabel(status: FeedStatus | undefined): string {
 
 /** When a feed was read: from the file saved here, or from its provider. */
 function feedSourceRows(feed: FeedDef, status: FeedStatus | undefined): FactRow[] {
+  if (feed.picket) return [{ label: "Source", value: "Picket’s own list, updated with Picket" }];
   if (!feed.provider) return [{ label: "Saved file", value: manualSavedFileValue(status) }];
   return [
         ...(feed.file ? [{ label: "Provider file", value: escapeControl(feed.file) }] : []),
@@ -1404,7 +1406,7 @@ function FeedOverviewTab({
         <FeedStateLabel state={state} pending={statusPending} />
         <span>
           · {feedFormatLabel(feed.format)}
-          {isManual && " · Manual"}
+          {isManual && ` · ${feedSource(feed)}`}
         </span>
       </Identity>
 
@@ -2134,7 +2136,9 @@ export function LiveFeedInspector({
       },
       {
         label: "Records",
-        content: (
+        content: feed.picket ? (
+          <PicketRules feed={feed.id} />
+        ) : (
           <FeedRecordsTab
             active={tab === "Records"}
             feed={feed}
@@ -2160,18 +2164,23 @@ export function LiveFeedInspector({
           />
         ),
       },
-      {
-        label: "Settings",
-        content: (
-          <FeedSettingsTab
-            key={feed.id}
-            feed={feed}
-            status={statusQuery.data}
-            active={tab === "Settings"}
-            go={go}
-          />
-        ),
-      },
+      // Nobody edits Picket's own lists.
+      ...(feed.picket
+        ? []
+        : [
+            {
+              label: "Settings" as const,
+              content: (
+                <FeedSettingsTab
+                  key={feed.id}
+                  feed={feed}
+                  status={statusQuery.data}
+                  active={tab === "Settings"}
+                  go={go}
+                />
+              ),
+            },
+          ]),
     ];
     return <Panels items={items} tab={tab} setTab={setTab} />;
   }
@@ -2179,7 +2188,7 @@ export function LiveFeedInspector({
   return (
     <InspectorShell
       title={escapeControl(feed?.name || feedId)}
-      rename={feed ? { id: feedId, name: feed.name || feedId, save: saveName } : undefined}
+      rename={feed && !feed.picket ? { id: feedId, name: feed.name || feedId, save: saveName } : undefined}
       dismiss={dismiss}
     >
       {renderContent()}

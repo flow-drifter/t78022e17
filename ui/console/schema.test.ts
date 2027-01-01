@@ -71,7 +71,7 @@ const IDS: Record<string, (s: DemoState) => (string | number | null | undefined)
 /** The routes the simulator answers: those the console reads. */
 const SIMULATED = [
   "/alert-kinds", "/alerts/{id}", "/alerts/{id}/evidence", "/bundle-status", "/bundles/{id}/explain", "/diagnostics/core", "/diagnostics/edges/{id}", "/dnssec/results",
-  "/edges/{id}/resolved", "/feed-providers", "/feed-providers/{id}/checks", "/feed-providers/{id}/listing", "/feeds/{id}/checks", "/feeds/{id}/resolved", "/feeds/{id}/runs",
+  "/edges/{id}/resolved", "/feed-providers", "/feed-providers/{id}/checks", "/feed-providers/{id}/listing", "/feeds/{id}/checks", "/feeds/{id}/picket-rules", "/feeds/{id}/resolved", "/feeds/{id}/runs",
   "/feeds/{id}/status", "/identity", "/metrics", "/profiles/{id}/resolved", "/queues", "/settings", "/sqs-queues/{id}/status", "/unifi/clients", "/unifi/devices",
   "/unifi/network-policies", "/unifi/networks", "/unifi/status",
 ] as const;
@@ -111,6 +111,7 @@ describe.each([["simulator", () => seed(structuredClone(fixtures), now)], ["cons
   /** The paths of a route: one for each record its id can name. */
   function targets(template: string): string[] {
     const [before = "", after] = template.split("{id}");
+    if (after === "/picket-rules") return state.feeds.filter((f) => f.picket).map((f) => `${before}${f.id}${after}`);
     return after === undefined ? [template] : (IDS[before]?.(state) ?? ["x"]).map((id) => before + encodeURIComponent(String(id)) + after);
   }
 

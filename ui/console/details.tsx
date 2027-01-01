@@ -9,6 +9,7 @@ import { icons } from "./icons";
 import { decisionColours } from "./decisions";
 import { isArea, protocolName } from "./catalog";
 import { CatalogDetails } from "./manage";
+import { PicketRuleList } from "../src/features/feeds/picket-rules";
 import { enforceTrial, stopTrial } from "../src/features/profiles/model";
 import { hasDraft } from "./drafts";
 import { acceptsFeed } from "./feed-files";
@@ -527,7 +528,9 @@ export function FeedDetails({ f, ctx }: Readonly<{ f: Feed; ctx: DetailProps }>)
           },
           {
             label: "Records",
-            content: <FeedRecords key={f.recordVersion} feed={f} ctx={ctx}>
+            content: f.picket ? (
+              <PicketRuleList rules={ctx.demo.picketRules(f.id)} onSwitch={(rule, on) => ctx.changed(ctx.demo.switchPicketRule(f.id, rule, on))} />
+            ) : <FeedRecords key={f.recordVersion} feed={f} ctx={ctx}>
               <section className="section">
                 <FactList
                   rows={[
@@ -548,7 +551,7 @@ export function FeedDetails({ f, ctx }: Readonly<{ f: Feed; ctx: DetailProps }>)
               )}
             </FeedRecords>,
           },
-          { label: "Settings", content: <Manage record={{ page: "feeds", item: f }} ctx={ctx} /> },
+          ...(f.picket ? [] : [{ label: "Settings" as const, content: <Manage record={{ page: "feeds", item: f }} ctx={ctx} /> }]),
         ]}
       />{" "}
     </>

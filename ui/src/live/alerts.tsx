@@ -111,6 +111,7 @@ import {
   FeedHeldAlertSection,
   FeedRedirectAddedSection,
   FeedRulesDroppedSection,
+  PicketRulesOffSection,
   formatZoneDisplay,
   PossibleOverblockSection,
   ResolutionHint,
@@ -2590,6 +2591,7 @@ function AlertKindBody({
   go: Go;
 }>) {
   const a = detail.alert;
+  if (a.kind === "picket_rules_off") return <PicketRulesOffSection alert={a} kindInfo={kindInfo} go={go} />;
   switch (a.kind) {
     case "edge_activation_failed":
       return <ActivationFailureSection alert={a} history={detail.history} edges={edges} go={go} />;

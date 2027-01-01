@@ -38,6 +38,9 @@ to a change. `docs/decisions/0250-production-upgrades.md` has the whole way.
 - **The tests start from what each supported release left behind** (`fixtures/releases/README.md`):
   `earlier_releases.rs` for Core, `tests/update/offline.rs` for the edge. When one fails, fix the
   change, not the data. `packages.yml` updates the real packages every night (stage E3).
+- **A changed default reaches existing installs**, not only new ones (`docs/decisions/0220-shared-configuration-and-live-defaults.md`,
+  "Picket's defaults"). One that lets more through or sends queries to another DNS company needs the owner's yes
+  and a release note.
 - **Only what a supported release needs.** Mark code that serves only old releases with
   `// until-floor: X.Y.Z`, the first floor that no longer needs it, and remove it once the floor is
   there. Write nothing for releases below the floor or for development builds.

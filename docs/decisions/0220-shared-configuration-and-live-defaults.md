@@ -193,7 +193,8 @@ from three layers:
   This is the opposite of a settings patch, where `null` resets a key, and the API descriptions
   say so.
 - Identity, relationships, secret values, runtime state and computed values are **managed** and
-  never come from a layer.
+  never come from a layer. Two relationships have defaults of their own since #3049, a profile's upstream group
+  and the feeds of a system bundle: see "Picket's defaults" below.
 - Fields that only make sense together move together. A `dns` provider no longer has such a pair:
   its `servers` name a group, and the group's members say how they are asked (no `transport` of
   the provider's own). An area that adopts live defaults declares its couplings, and its tagged
@@ -419,9 +420,9 @@ override nobody made, and an admin who explicitly set the default value was show
 - **Layers:** code defaults ← the profile's overrides. There are no profile presets: Duplicate
   copies a profile once (its intent: what the original sets, and nothing it inherits).
 - **Managed** (identity and relationships, never inherited): `id`, `name`, `dns_name`, `colour`,
-  `system`, `admitted_sources`, `allow`, `block`, `upstream_group`, `forward_zones`,
-  `lookup_providers`, `trial_bundles`.
-- **Inherited:** `ttl`, `block_response`, `response_checks`, `firewall`, `query_log`,
+  `system`, `admitted_sources`, `allow`, `block`, `forward_zones`, `lookup_providers`,
+  `trial_bundles`.
+- **Inherited:** `upstream_group` (since #3049), `ttl`, `block_response`, `response_checks`, `firewall`, `query_log`,
   `temporary_allows`, `before_answer_budget_ms`, `private_reverse`, `traffic_alerts`,
   `browser_list`. Objects merge key by key (`firewall.grace_s` set, `firewall.add_entries`
   inherited).
@@ -568,6 +569,42 @@ change, and call out these in particular:
 - edge `limits` (per-client rate limits change how a busy device is answered);
 - `auto_update`;
 - the cross-check's settings, which reach every installation that didn't set them.
+
+### Picket's defaults (#3049)
+
+Some defaults were copied once, when an install or a profile was made, and no later release reached them: a
+profile's upstream group, the feeds of the system bundles, and the rules the system feeds started with. What
+Picket gives is now kept apart from what the admin adds (`config::picket`). Each release may change it, and an
+install follows at its next start.
+
+- **A profile's upstream group** is inherited like its other settings. A profile that is saved without it inherits it.
+- **A profile's `allow` and `block` are still not inherited.** A profile may filter nothing on purpose, and there
+  is no telling that from one that was never looked at. Updates reach every profile through what is in the common
+  bundles instead, and the form for a new profile starts with these chosen.
+- **The feeds of a system bundle** are Picket's entries and the admin's. Only Picket's come and go with a release;
+  new ones go last. The order and each entry's `tier` and `rule_types` are the admin's. An entry that the admin
+  added stays theirs when Picket gives the same one, and when Picket takes it away again.
+- **Picket's rules** are in feeds of their own that nobody else writes (`picket--allow`, `picket--block`,
+  `picket--lookup-exclude`), each rule with a switch. Nothing edits an admin's list, or looks in it for Picket's
+  rules. Core writes the list's file from the rules that are on, so that a change goes the way of any saved file.
+- **Switched off** is kept by id (`picket_off`), with why. It outlasts releases without the entry. An id therefore
+  never changes and is never given to something else: `apps/picket-core/tests/picket_ids.txt` lists them all.
+- **The admin's own block wins over a new allow.** An allow beats every block, so a rule of `picket--allow` that is
+  new to an install stays off if one of the admin's manual lists in a block bundle blocks its name, or if Core can't
+  tell: the list can't be read, or keeps rules that its file no longer has. The alert `picket_rules_off` says so, until the admin switches the rule on or resolves the alert. Later
+  the admin decides: saving a block of a name that Picket allows answers with a warning.
+- **`PUT bundles/{id}`:** one of Picket's entries that `feeds` leaves out stays on, and the answer warns of it. Only
+  `picket_off` switches one off. A client that read the bundle before an update can't switch off what it brought.
+- **Ids:** an admin's feed that has the id of one of Picket's lists stays as it is, and that install goes without the
+  list. New feeds can't take these ids.
+- **The upgrade from 1.0.4 and 1.0.5** changes no effect. A profile's upstream group is set there. The lists of the
+  admin keep their whole text, edited or not, and the same rules are off in Picket's lists. `canaries` stays as an
+  ordinary list. Rules that a later release adds do arrive.
+
+Left out on purpose: taking over the starter files that nobody edited (it needs a comparison with each release's
+text, and saves the admin eight switches), Picket's rules inside the admin's file (two versions of one file, and the
+list's own settings would apply to them), and one overridden value for a whole list (adding one feed would end the
+updates).
 
 ### Adoption of earlier data
 

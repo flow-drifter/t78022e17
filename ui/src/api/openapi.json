@@ -2574,6 +2574,7 @@
           },
           "feeds": {
             "default": [],
+            "description": "The bundle's feeds, in order. In a system bundle some are Picket's (`picket`). One of those\nthat a save leaves out stays where it was, and the save warns of it: `picket_off` switches it off. So a\nclient that read the list before an update can't switch off what the update added.",
             "items": {
               "$ref": "#/components/schemas/BundleFeed"
             },
@@ -2619,6 +2620,20 @@
             "maximum": 1024,
             "minimum": 1,
             "type": "integer"
+          },
+          "picket": {
+            "description": "Which of `feeds` are Picket's defaults (read-only): a release adds and removes them.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "picket_off": {
+            "description": "Picket's defaults that are switched off. Saved, it is the whole list; left out, nothing changes. One that\n`feeds` names is on in any case.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "purpose": {
             "$ref": "#/components/schemas/BundlePurpose",
@@ -8549,6 +8564,10 @@
             "default": "",
             "type": "string"
           },
+          "picket": {
+            "description": "One of Picket's own lists (read-only): a release keeps it up to date, and nobody else edits or deletes\nit. `GET feeds/{id}/picket-rules` has its rules and `PUT feeds/{id}/picket-rules/{rule}` switches one.",
+            "type": "boolean"
+          },
           "provider": {
             "default": null,
             "description": "Its feed provider, set when the provider adds the feed and never\nchanged (read-only); null for a manual feed.",
@@ -8567,7 +8586,7 @@
           },
           "system": {
             "default": false,
-            "description": "System feeds can be edited but not deleted (read-only).",
+            "description": "A system feed can't be deleted (read-only). It can be edited, unless it is one of Picket's own lists\n(`picket`).",
             "type": "boolean"
           },
           "update_gates": {
@@ -10504,6 +10523,13 @@
               "string",
               "null"
             ]
+          },
+          "warnings": {
+            "description": "As a save of the file answers them (`SaveResult`).",
+            "items": {
+              "$ref": "#/components/schemas/Issue"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -10511,7 +10537,8 @@
           "created",
           "changed",
           "run_queued",
-          "left_out"
+          "left_out",
+          "warnings"
         ],
         "type": "object"
       },
@@ -17352,6 +17379,85 @@
           }
         ]
       },
+      "PicketRule": {
+        "description": "A rule of one of Picket's lists, as the console shows it.",
+        "properties": {
+          "about": {
+            "description": "What it is for.",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "on": {
+            "type": "boolean"
+          },
+          "rule": {
+            "type": "string"
+          },
+          "why": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PicketRuleOff"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why it is off; null while it is on."
+          }
+        },
+        "required": [
+          "id",
+          "rule",
+          "about",
+          "on"
+        ],
+        "type": "object"
+      },
+      "PicketRuleList": {
+        "items": {
+          "$ref": "#/components/schemas/PicketRule"
+        },
+        "type": "array"
+      },
+      "PicketRuleOff": {
+        "description": "Why a rule is off.",
+        "oneOf": [
+          {
+            "const": "admin",
+            "description": "The admin switched it off.",
+            "type": "string"
+          },
+          {
+            "const": "upgrade",
+            "description": "The update that brought the list changed nothing that was there.",
+            "type": "string"
+          },
+          {
+            "const": "blocked",
+            "description": "A list of the admin's blocks the name it allows.",
+            "type": "string"
+          },
+          {
+            "const": "unreadable",
+            "description": "A list of the admin's couldn't be read, or keeps rules that its file no longer has: it may block the name.",
+            "type": "string"
+          }
+        ]
+      },
+      "PicketRuleSwitch": {
+        "additionalProperties": false,
+        "properties": {
+          "on": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "on"
+        ],
+        "type": "object"
+      },
       "PlainAction": {
         "description": "`keep`, `disable` or `delete`.",
         "enum": [
@@ -18748,7 +18854,7 @@
           },
           "upstream_group": {
             "default": "cloudflare-security",
-            "description": "Upstream group id. Defaults to `cloudflare-security` when omitted on creation, and keeps the\nstored value when omitted on update.",
+            "description": "Upstream group id. In a profile saved on core it is inherited when left out.",
             "type": "string"
           }
         },
@@ -22616,11 +22722,19 @@
           },
           "version": {
             "type": "string"
+          },
+          "warnings": {
+            "description": "Names that the saved file blocks though Picket allows them, so that the block has no effect.",
+            "items": {
+              "$ref": "#/components/schemas/Issue"
+            },
+            "type": "array"
           }
         },
         "required": [
           "version",
-          "changed"
+          "changed",
+          "warnings"
         ],
         "type": "object"
       },
@@ -28637,6 +28751,7 @@
                 "broad_block",
                 "allow_override",
                 "bundle_guardrail",
+                "picket_rules_off",
                 "safety_finding",
                 "safety_check_incomplete",
                 "lookup_provider_down",
@@ -36321,6 +36436,134 @@
           }
         ],
         "summary": "Reading the feed's accepted file again after core's parser changed: approve a held replay, whose changes let more through (approve: its run, as reviewed), or try a rejected one again. Runs as a job; answers where it stands",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
+    "/api/ui/v1/feeds/{id}/picket-rules": {
+      "get": {
+        "operationId": "listPicketRules",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PicketRuleList"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The rules of one of Picket's own lists: what each is for, and whether it is on",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
+    "/api/ui/v1/feeds/{id}/picket-rules/{rule}": {
+      "put": {
+        "operationId": "switchPicketRule",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "rule",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PicketRuleSwitch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PicketRuleList"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Switch a rule of one of Picket's own lists on or off. Answers with the list's rules; its run follows",
         "tags": [
           "feeds"
         ]

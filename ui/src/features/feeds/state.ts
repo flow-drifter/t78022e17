@@ -1,8 +1,18 @@
 import type { BundleDef, FeedDef, FeedStatus } from "@/api/types";
 import { effectiveOptions, formatOptionKeys } from "@/lib/feed-formats";
 import type { DeclaredSettings } from "@/lib/import-file";
+import { escapeControl } from "@/lib/text";
 
 type Counts = { dns?: number; ip?: number; browser?: number } | null | undefined;
+
+/** A manual feed of the admin's own, whose file can be edited: no provider's, and none of Picket's own lists. */
+export const isOwnList = (feed: Pick<FeedDef, "provider" | "picket">) => !feed.provider && !feed.picket;
+
+/** Where a feed's rules come from. */
+export function feedSource(feed: Pick<FeedDef, "provider" | "picket">) {
+  if (feed.provider) return escapeControl(feed.provider);
+  return feed.picket ? "Picket" : "Manual";
+}
 
 /** Entries over all rule types. */
 export const sum = (c: Counts) => (c?.dns ?? 0) + (c?.ip ?? 0) + (c?.browser ?? 0);

@@ -1,7 +1,7 @@
 //! System objects (core.md §2): created at every start when missing; editable, never deletable.
 //!
-//! - manual feeds `manual-allow` (pre-loaded with [`MANUAL_ALLOW_FILE`]), `manual-block`,
-//!   `manual-warn`, `lookup-exclude` (pre-loaded with `||local^`, `||lan^`, `||arpa^`, `||home.arpa^`) and `canaries` (the three NXDOMAIN rewrites);
+//! - the admin's manual feeds `manual-allow`, `manual-block`, `manual-warn` and `lookup-exclude`, all empty at
+//!   first, and Picket's own lists (`config::picket`);
 //! - the scope bundle `lookup-exclude`; bundles `allow-common`, `block-common`, the warn bundle
 //!   `warn-common` and the IDS bundle `ids-common` (no feeds until a preset adds some);
 //! - the upstream group `cloudflare` with its upstreams, the DNSSEC audit's group by
@@ -27,38 +27,36 @@ const SYSTEM_GROUPS: &[(&str, &str)] = &[
 /// The starter profile `init` creates (not a system object: it may be deleted).
 pub const DEFAULT_PROFILE: &str = "default";
 
-pub const SYSTEM_FEEDS: &[&str] = &[
-    "manual-allow",
-    "manual-block",
-    "manual-warn",
-    "lookup-exclude",
-    "canaries",
-];
+pub const SYSTEM_FEEDS: &[&str] = &["manual-allow", "manual-block", "manual-warn", "lookup-exclude"];
 
-const SYSTEM_BUNDLES: &[(&str, BundlePurpose, &[&str])] = &[
-    ("lookup-exclude", BundlePurpose::LookupScope, &["lookup-exclude"]),
-    ("allow-common", BundlePurpose::Allow, &["manual-allow"]),
+/// The system bundles with their default feeds, which `config::picket` keeps up to date.
+pub const SYSTEM_BUNDLES: &[(&str, BundlePurpose, &[&str])] = &[
+    (
+        "lookup-exclude",
+        BundlePurpose::LookupScope,
+        &["lookup-exclude", "picket--lookup-exclude"],
+    ),
+    (
+        "allow-common",
+        BundlePurpose::Allow,
+        &["manual-allow", "picket--allow"],
+    ),
     (
         "block-common",
         BundlePurpose::Block,
-        &["manual-block", "canaries"],
+        &["manual-block", "picket--block"],
     ),
     ("warn-common", BundlePurpose::Reference, &["manual-warn"]),
     ("ids-common", BundlePurpose::Ids, &[]),
 ];
 
-/// `manual-allow`'s pre-loaded file. The name exactly: only it has the answers of RFC 7050.
-pub const MANUAL_ALLOW_FILE: &str = "\
-! Phones and computers ask for this name to find out whether the network has NAT64 (RFC 7050).
-! Its public answers are in the reserved network 192.0.0.0/24, which address lists such as
-! FireHOL level 1 block. Remove the rule to let them.
-|ipv4only.arpa^
-";
-/// `lookup-exclude`'s pre-loaded file.
-pub const LOOKUP_EXCLUDE_FILE: &str = "||local^\n||lan^\n||arpa^\n||home.arpa^\n";
-/// `canaries`' pre-loaded file: NXDOMAIN whatever `block_response` is, because Firefox and Apple
-/// treat 0.0.0.0 as a positive answer.
-pub const CANARIES_FILE: &str = "||use-application-dns.net^$dnsrewrite=NXDOMAIN;;\n||mask.icloud.com^$dnsrewrite=NXDOMAIN;;\n||mask-h2.icloud.com^$dnsrewrite=NXDOMAIN;;\n";
+/// The default feeds of a system bundle.
+pub fn default_feeds(id: &str) -> &'static [&'static str] {
+    SYSTEM_BUNDLES
+        .iter()
+        .find(|(b, ..)| *b == id)
+        .map_or(&[], |(.., f)| f)
+}
 
 /// The action a system bundle keeps.
 pub fn system_bundle_action(id: &str) -> Option<BundlePurpose> {
@@ -75,7 +73,7 @@ pub fn is_system(kind: EntityKind, id: &str) -> bool {
     }
 }
 
-fn manual_feed(id: &str, name: &str) -> FeedDef {
+pub(super) fn manual_feed(id: &str, name: &str) -> FeedDef {
     FeedDef {
         id: id.into(),
         name: name.into(),
@@ -88,16 +86,12 @@ fn manual_feed(id: &str, name: &str) -> FeedDef {
     }
 }
 
-fn system_feeds() -> Vec<(FeedDef, &'static str)> {
-    vec![
-        (manual_feed("manual-allow", "Manual allow"), MANUAL_ALLOW_FILE),
-        (manual_feed("manual-block", "Manual block"), ""),
-        (manual_feed("manual-warn", "Manual warn"), ""),
-        (
-            manual_feed("lookup-exclude", "Lookup exclusions"),
-            LOOKUP_EXCLUDE_FILE,
-        ),
-        (manual_feed("canaries", "Canaries"), CANARIES_FILE),
+fn system_feeds() -> [FeedDef; 4] {
+    [
+        manual_feed("manual-allow", "Manual allow"),
+        manual_feed("manual-block", "Manual block"),
+        manual_feed("manual-warn", "Manual warn"),
+        manual_feed("lookup-exclude", "Lookup exclusions"),
     ]
 }
 
@@ -105,15 +99,15 @@ fn system_bundle(id: &str, purpose: BundlePurpose, feeds: &[&str]) -> BundleDef 
     let (name, description) = match id {
         "lookup-exclude" => (
             "Lookup exclusions",
-            "Names to keep from lookup providers: exclude it in a provider's scope and these names are never sent to that provider. It never blocks or allows. Starts with the Lookup exclusions feed's local names (local, lan, arpa, home.arpa).",
+            "Names to keep from lookup providers: exclude it in a provider's scope and these names are never sent to that provider. It never blocks or allows. Starts with the Lookup exclusions feed, for your own names, and Picket's list of local names (local, lan, arpa, home.arpa).",
         ),
         "allow-common" => (
             "Common allows",
-            "Names answered even when a block bundle lists them, for the profiles that allow with it. Starts with the Manual allow feed, which has the name that devices look for NAT64 with (ipv4only.arpa).",
+            "Names answered even when a block bundle lists them, for the profiles that allow with it. Starts with the Manual allow feed, for your own names, and the names Picket allows.",
         ),
         "block-common" => (
             "Common blocks",
-            "Names blocked for the profiles that block with it. Starts with the Manual block feed and the Canaries feed, which asks browsers not to turn on their own encrypted DNS by themselves, and Apple devices not to use iCloud Private Relay.",
+            "Names blocked for the profiles that block with it. Starts with the Manual block feed, for your own names, and the names Picket blocks, which ask browsers not to turn on their own encrypted DNS by themselves, and Apple devices not to use iCloud Private Relay.",
         ),
         "warn-common" => (
             "Common warninglist",
@@ -138,6 +132,7 @@ fn system_bundle(id: &str, purpose: BundlePurpose, feeds: &[&str]) -> BundleDef 
                 tier: None,
             })
             .collect(),
+        picket: feeds.iter().map(|f| (*f).into()).collect(),
         system: true,
         ..BundleDef::default()
     }
@@ -152,7 +147,6 @@ pub fn default_profile() -> ProfileDef {
             dns_name: DEFAULT_PROFILE.into(),
             allow: vec!["allow-common".into()],
             block: vec!["block-common".into()],
-            upstream_group: CLOUDFLARE_SECURITY_GROUP.into(),
             ..Profile::default()
         },
         // It sets none of its behaviour: each follows the release's defaults (#71).
@@ -196,14 +190,13 @@ pub fn ensure(
 ) -> Result<Vec<(EntityKind, String)>> {
     let model = store::load_model(tx)?;
     let mut created = Vec::new();
-    for (feed, file) in system_feeds() {
+    for feed in system_feeds() {
         if !model.feeds.contains_key(&feed.id) {
             store::write_feed(tx, &feed)?;
-            store::write_manual_file(tx, now, data_dir, &feed.id, file.as_bytes())?;
+            store::write_manual_file(tx, now, data_dir, &feed.id, b"")?;
             created.push((EntityKind::Feed, feed.id.clone()));
         } else if !store::has_manual_file(tx, &feed.id)? {
-            // The pre-loaded file is part of the system object: it comes back too.
-            store::write_manual_file(tx, now, data_dir, &feed.id, file.as_bytes())?;
+            store::write_manual_file(tx, now, data_dir, &feed.id, b"")?;
             super::journal::record(
                 tx,
                 now,
@@ -215,9 +208,20 @@ pub fn ensure(
             )?;
         }
     }
+    // Picket's own lists. `picket::settle` writes their files and puts them into the bundles.
+    for l in super::picket::LISTS {
+        if !model.feeds.contains_key(l.feed) {
+            store::write_feed(tx, &super::picket::list_feed(l))?;
+            created.push((EntityKind::Feed, l.feed.to_owned()));
+        }
+    }
     for (id, action, feeds) in SYSTEM_BUNDLES {
         if !model.bundles.contains_key(*id) {
-            store::write_bundle(tx, &system_bundle(id, *action, feeds))?;
+            // An admin's feed with the id of one of Picket's lists isn't that list.
+            let taken =
+                |f: &str| !is_system(EntityKind::Feed, f) && model.feeds.get(f).is_some_and(|d| !d.picket);
+            let feeds: Vec<&str> = feeds.iter().copied().filter(|f| !taken(f)).collect();
+            store::write_bundle(tx, &system_bundle(id, *action, &feeds))?;
             created.push((EntityKind::Bundle, id.to_string()));
         }
     }
@@ -286,68 +290,29 @@ mod tests {
         assert_eq!(member.tls_host.as_deref(), Some("security.cloudflare-dns.com"));
         assert_eq!(member.operator.as_deref(), Some("cloudflare"));
         assert!(is_system(EntityKind::UpstreamGroup, CLOUDFLARE_SECURITY_GROUP));
-        let lookup_exclude = store::read_manual_file(&tx, d.path(), "lookup-exclude")
-            .unwrap()
-            .unwrap();
-        assert_eq!(lookup_exclude, LOOKUP_EXCLUDE_FILE.as_bytes());
-        let allow = store::read_manual_file(&tx, d.path(), "manual-allow")
-            .unwrap()
-            .unwrap();
-        assert_eq!(allow, MANUAL_ALLOW_FILE.as_bytes());
-        let canaries = store::read_manual_file(&tx, d.path(), "canaries")
-            .unwrap()
-            .unwrap();
-        assert!(
-            String::from_utf8(canaries)
-                .unwrap()
-                .contains("||mask-h2.icloud.com^$dnsrewrite=NXDOMAIN;;")
-        );
+        for feed in SYSTEM_FEEDS {
+            let file = store::read_manual_file(&tx, d.path(), feed).unwrap();
+            assert_eq!(file.as_deref(), Some(&b""[..]), "{feed}");
+        }
         tx.commit().unwrap();
     }
 
+    /// The file of a system feed comes back at a start when it is missing, and one that the admin edited stays.
     #[test]
-    fn a_missing_preloaded_file_comes_back() {
-        // core.md §2: system objects come back at every start when missing; the pre-loaded
-        // files of `lookup-exclude` and `canaries` are part of them.
+    fn a_missing_file_comes_back() {
         let d = tempfile::tempdir().unwrap();
         let opts = crate::db::DbOptions::core(d.path());
         crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
         let mut c = crate::db::open_connection(&opts, 1024).unwrap();
         let tx = c.transaction().unwrap();
-        ensure(&tx, jiff::Timestamp::now(), d.path()).unwrap();
-        tx.execute(
-            "DELETE FROM manual_files WHERE feed_id IN ('lookup-exclude', 'canaries')",
-            [],
-        )
-        .unwrap();
-        ensure(&tx, jiff::Timestamp::now(), d.path()).unwrap();
-        assert_eq!(
-            store::read_manual_file(&tx, d.path(), "lookup-exclude")
-                .unwrap()
-                .unwrap(),
-            LOOKUP_EXCLUDE_FILE.as_bytes()
-        );
-        assert_eq!(
-            store::read_manual_file(&tx, d.path(), "canaries")
-                .unwrap()
-                .unwrap(),
-            CANARIES_FILE.as_bytes()
-        );
-        // A file the admin edited is kept.
-        store::write_manual_file(
-            &tx,
-            jiff::Timestamp::now(),
-            d.path(),
-            "canaries",
-            b"||x.example^\n",
-        )
-        .unwrap();
-        ensure(&tx, jiff::Timestamp::now(), d.path()).unwrap();
-        assert_eq!(
-            store::read_manual_file(&tx, d.path(), "canaries")
-                .unwrap()
-                .unwrap(),
-            b"||x.example^\n"
-        );
+        let now = jiff::Timestamp::now();
+        ensure(&tx, now, d.path()).unwrap();
+        tx.execute("DELETE FROM manual_files WHERE feed_id = 'manual-block'", [])
+            .unwrap();
+        store::write_manual_file(&tx, now, d.path(), "lookup-exclude", b"||x.example^\n").unwrap();
+        ensure(&tx, now, d.path()).unwrap();
+        let file = |feed| store::read_manual_file(&tx, d.path(), feed).unwrap().unwrap();
+        assert_eq!(file("manual-block"), b"");
+        assert_eq!(file("lookup-exclude"), b"||x.example^\n");
     }
 }
