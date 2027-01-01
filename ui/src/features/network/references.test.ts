@@ -1,7 +1,7 @@
 // Network reference checks, address validation, proxy protocols, and UniFi assignment reasons.
 import { describe, expect, it } from "vitest";
 import {
-  crosscheckConflicts,
+  crosscheckOverlaps,
   encryptedGroupProblem,
   forwardingGroupProblem,
   forwardingUpstreams,
@@ -97,10 +97,10 @@ describe("network references", () => {
     const forwarding = forwardingUpstreams(profiles, zones, groups);
     expect([...forwarding.keys()]).toEqual(["cf1", "lan"]);
 
-    expect(crosscheckConflicts(["q9"], upstreams, forwarding)).toEqual([]);
-    expect(crosscheckConflicts(["cf1"], upstreams, forwarding)).toEqual([expect.stringMatching(/also forwards your devices' queries/)]);
-    expect(crosscheckConflicts(["cf2"], upstreams, forwarding)).toEqual([expect.stringMatching(/run by cloudflare/i)]);
-    expect(crosscheckConflicts(["dup-ip"], upstreams, forwarding)).toEqual([expect.stringMatching(/IP address of CF 1/)]);
+    expect(crosscheckOverlaps(["q9"], upstreams, forwarding)).toBe(false);
+    expect(crosscheckOverlaps(["cf1"], upstreams, forwarding)).toBe(true);
+    expect(crosscheckOverlaps(["cf2"], upstreams, forwarding)).toBe(true);
+    expect(crosscheckOverlaps(["dup-ip"], upstreams, forwarding)).toBe(true);
   });
 });
 
