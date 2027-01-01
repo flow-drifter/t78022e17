@@ -192,6 +192,29 @@ describe("Reload after a conflict", () => {
   });
 });
 
+it.each([
+  ["feed", "feeds", "/feeds/own/settings", FEED],
+  ["feed provider", "feed-providers", "/feed-providers/lists/settings", PROVIDER],
+])("keeps the space at the end of a %s's name, so that another word can follow", async (_, kind, path, saved) => {
+  serve<{ id: string; name: string }>(kind, saved);
+  window.history.replaceState(null, "", path);
+  render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
+  const name = await screen.findByLabelText("Name");
+  fireEvent.change(name, { target: { value: `${saved.name} ` } });
+  expect(name).toHaveValue(`${saved.name} `);
+  expect(screen.queryByRole("button", { name: "Apply Changes" })).toBeNull();
+  fireEvent.blur(name);
+  expect(name).toHaveValue(saved.name);
+
+  // Beside another edit it stays, and goes with that one.
+  fireEvent.click(screen.getByRole("switch", { name: "Enabled" }));
+  fireEvent.change(name, { target: { value: `${saved.name} ` } });
+  fireEvent.blur(name);
+  expect(screen.getByRole("button", { name: "Apply Changes" })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("switch", { name: "Enabled" }));
+  expect(name).toHaveValue(saved.name);
+});
+
 describe("A write that someone else's save overtakes", () => {
   it.each([
     ["Proxy", "proxies", "/proxies/egress/settings", "Name", PROXY, "name"],

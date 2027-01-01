@@ -1343,7 +1343,8 @@ function FeedSettingsForm({
     setSaveError("");
     const next = updater(draft);
     const stillDirty = isFeedSettingsDirty(activeFeed, layers, next, validationOptions);
-    if (!stillDirty) {
+    // A space at the end of the name isn't saved, but another word can follow it.
+    if (!stillDirty && (next.name === draft.name || next.name === activeFeed.name)) {
       setDraft({});
       setEditSnapshot(null);
       setConflict(null);
@@ -1491,6 +1492,9 @@ function FeedSettingsForm({
             onChange={(e) => {
               clearServerField("name");
               updateDraft((d) => ({ ...d, name: e.target.value }));
+            }}
+            onBlur={() => {
+              if (!dirty) resetForm();
             }}
           />
         </Field>

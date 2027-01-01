@@ -445,6 +445,18 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     fireEvent.change(leaveOut, { target: { value: "lists/*.bak\nlists/open.txt" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect((await screen.findAllByText(/To leave out one file, select it under Files/)).length).toBeGreaterThan(0);
+    // A new line alone is no edit yet, but the next pattern needs it. Without one it goes when the field is left.
+    fireEvent.change(leaveOut, { target: { value: "lists/*.bak" } });
+    fireEvent.change(leaveOut, { target: { value: "lists/*.bak\n" } });
+    expect(leaveOut).toHaveValue("lists/*.bak\n");
+    expect(screen.queryByRole("button", { name: "Apply Changes" })).toBeNull();
+    fireEvent.blur(leaveOut);
+    expect(leaveOut).toHaveValue("lists/*.bak");
+    const named = screen.getByLabelText("Name");
+    fireEvent.change(named, { target: { value: "Exclusions Provider " } });
+    expect(named).toHaveValue("Exclusions Provider ");
+    fireEvent.blur(named);
+    expect(named).toHaveValue("Exclusions Provider");
     fireEvent.change(leaveOut, { target: { value: "lists/*.bak\n lists/old-*.txt \n" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(provider.exclude).toEqual(["lists/ignored.txt", "lists/*.bak", "lists/old-*.txt"]));
