@@ -70,6 +70,10 @@
     let lastHdrKey = "";
     let lastLoginKey = "";
     let lastPopoverKey = "";
+    // The parts of the popover that change while the rest stays.
+    let popoverLive = null;
+    // Its content has changed, but something in it is selected.
+    let popoverWaits = false;
     let observedAnchor = null;
     let rafId = 0;
     const resizeObs =
@@ -252,6 +256,8 @@
         pointer-events: auto;
         display: none;
         box-sizing: border-box;
+        -webkit-user-select: text;
+        user-select: text;
       }
       .popover.open { display: block; }
       .pop-head {
@@ -642,20 +648,54 @@
       k.textContent = label;
       const v = document.createElement("span");
       v.className = "pop-v";
-      v.textContent = value;
+      v.append(value);
       row.append(k, v);
       return row;
     }
 
-    function statusDotEl(text, ok) {
+    function setText(el, text) {
+      if (el.textContent !== text) el.textContent = text;
+    }
+
+    function healthEl() {
       const wrap = document.createElement("span");
-      wrap.className = ok ? "status-dot-wrap" : "status-dot-wrap warn";
       const dot = document.createElement("span");
       dot.className = "status-dot";
-      const label = document.createElement("span");
-      label.textContent = text;
-      wrap.append(dot, label);
+      wrap.append(dot, document.createElement("span"));
       return wrap;
+    }
+
+    function setHealth(wrap, healthy) {
+      wrap.className = healthy ? "status-dot-wrap" : "status-dot-wrap warn";
+      setText(wrap.lastChild, healthy ? "Healthy" : "Needs attention");
+    }
+
+    // What is selected. The page itself sees only the host element of a selection in a shadow root, and not every
+    // browser has each of these ways to look inside.
+    function selectedRange() {
+      const sel = document.getSelection();
+      if (sel && sel.getComposedRanges) {
+        try {
+          return sel.getComposedRanges({ shadowRoots: [shadow] })[0];
+        } catch {
+          // Safari 17 and 18 take the roots themselves.
+          return sel.getComposedRanges(shadow)[0];
+        }
+      }
+      const own = shadow.getSelection ? shadow.getSelection() : sel;
+      return own && own.rangeCount > 0 ? own.getRangeAt(0) : null;
+    }
+
+    // Its start and its end, if one of them is in the popover.
+    function selectionEnds() {
+      try {
+        const range = selectedRange();
+        if (!range || range.collapsed) return [];
+        const ends = [range.startContainer, range.endContainer];
+        return ends.some((end) => popover.contains(end)) ? ends : [];
+      } catch {
+        return [];
+      }
     }
 
     function statusTextEl(text, ok) {
@@ -702,18 +742,31 @@
         sec.appendChild(row);
       }
       if (aps.more > 0) sec.appendChild(noteEl(`+${aps.more} more`));
-      sec.appendChild(kvRow("Last update", aps.age));
+      popoverLive.apsAge = document.createElement("span");
+      sec.appendChild(kvRow("Last update", popoverLive.apsAge));
       return sec;
     }
 
+    // Empty while closed, so that no selection is left in it.
+    function hidePopover() {
+      popover.classList.remove("open");
+      popover.replaceChildren();
+      popoverLive = null;
+      popoverWaits = false;
+      lastPopoverKey = "";
+    }
+
     function renderPopover(st, headerRect, rightOffset) {
+      if (!popoverOpen) {
+        hidePopover();
+        return;
+      }
       popover.style.top = `${Math.round(headerRect.bottom)}px`;
       popover.style.right = `${rightOffset}px`;
-      popover.classList.toggle("open", popoverOpen);
-      if (!popoverOpen) return;
+      popover.classList.add("open");
 
+      // Without the ages and the state at the top, which are updated in place.
       const popKey = JSON.stringify([
-        st.healthy,
         st.edgeKnown,
         st.edgeInstalled,
         st.edgeActive,
@@ -723,17 +776,36 @@
         st.mode,
         st.guardVersion,
         st.checkedAtUnix,
-        st.age,
         st.repairCount,
         st.failures,
         st.summary,
         st.picketUiUrl,
-        st.accessPoints,
+        st.accessPoints && { ...st.accessPoints, age: null },
       ]);
-      if (popKey === lastPopoverKey) return;
-      lastPopoverKey = popKey;
+      const ends = selectionEnds();
+      const changed = popKey !== lastPopoverKey;
+      // Not once the session has ended: what shows then is no longer for whoever looks at it.
+      const signedOut = latestData !== null && !latestIsAuth;
+      popoverWaits = changed && popoverLive !== null && ends.length > 0 && !signedOut;
+      if (changed && !popoverWaits) {
+        lastPopoverKey = popKey;
+        buildPopover(st);
+      }
+      setHealth(popoverLive.health, st.healthy);
+      // The ages of new values don't belong to the old ones that still show.
+      if (popoverWaits) return;
+      const ages = [
+        [popoverLive.checkedAge, st.age],
+        [popoverLive.apsAge, st.accessPoints && st.accessPoints.age],
+      ];
+      for (const [el, age] of ages) {
+        if (el && !ends.some((end) => el.contains(end))) setText(el, age);
+      }
+    }
 
+    function buildPopover(st) {
       popover.replaceChildren();
+      popoverLive = { health: healthEl(), checkedAge: document.createElement("span"), apsAge: null };
 
       const head = document.createElement("div");
       head.className = "pop-head";
@@ -743,7 +815,7 @@
       const titleText = document.createElement("span");
       titleText.textContent = "Picket";
       title.appendChild(titleText);
-      head.append(title, statusDotEl(st.healthy ? "Healthy" : "Needs attention", st.healthy));
+      head.append(title, popoverLive.health);
       popover.appendChild(head);
 
       if (st.edgeKnown) {
@@ -781,10 +853,11 @@
       if (st.guardVersion) {
         guardSec.appendChild(kvRow("Version", st.guardVersion));
       }
-      const checkedLabel = st.checkedAtUnix
-        ? `${st.age} (${new Date(st.checkedAtUnix * 1000).toLocaleTimeString()})`
-        : st.age;
-      guardSec.appendChild(kvRow("Last self-test", checkedLabel));
+      const checkedRow = kvRow("Last self-test", popoverLive.checkedAge);
+      if (st.checkedAtUnix) {
+        checkedRow.lastChild.append(` (${new Date(st.checkedAtUnix * 1000).toLocaleTimeString()})`);
+      }
+      guardSec.appendChild(checkedRow);
       if (st.repairCount !== null) {
         guardSec.appendChild(kvRow("Repairs", String(st.repairCount)));
       }
@@ -880,7 +953,7 @@
       if (!document.getElementById("portal-root")) {
         hdrSlot.classList.remove("visible");
         loginSlot.classList.remove("visible");
-        popover.classList.remove("open");
+        hidePopover();
         return;
       }
 
@@ -950,7 +1023,7 @@
 
       hdrSlot.classList.remove("visible");
       popoverOpen = false;
-      popover.classList.remove("open");
+      hidePopover();
 
       if (isLogin) {
         const form = document.querySelector("#portal-root main form");
@@ -1080,6 +1153,10 @@
       },
       true
     );
+
+    document.addEventListener("selectionchange", () => {
+      if (popoverWaits) scheduleRender();
+    });
 
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape" && (popoverOpen || loginTipOpen)) {
