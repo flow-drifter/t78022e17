@@ -135,7 +135,7 @@ export function LiveProxiesPage({
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
           />
-          <a className="action primary" {...go.link("proxies", CREATE_ID)}>
+          <a className="action secondary" {...go.link("proxies", CREATE_ID)}>
             <Plus size={15} />
             New proxy
           </a>

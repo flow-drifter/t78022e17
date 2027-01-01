@@ -428,7 +428,7 @@ export function LiveUnifiPage({
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
           />
-          <a className="action primary" {...go.link("unifi", CREATE_ID)}>
+          <a className="action secondary" {...go.link("unifi", CREATE_ID)}>
             <Plus size={15} /> New gateway
           </a>
         </>

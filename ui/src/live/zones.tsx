@@ -136,7 +136,7 @@ export function LiveForwardZonesPage({
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
           />
-          <a className="action primary" {...go.link("zones", CREATE_ID)}>
+          <a className="action secondary" {...go.link("zones", CREATE_ID)}>
             <Plus size={15} />
             New forward zone
           </a>

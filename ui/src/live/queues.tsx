@@ -137,7 +137,7 @@ export function LiveQueuesPage({
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
           />
-          <a className="action primary" {...go.link("queues", CREATE_ID)}>
+          <a className="action secondary" {...go.link("queues", CREATE_ID)}>
             <Plus size={15} />
             New SQS queue
           </a>

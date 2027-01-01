@@ -47,7 +47,7 @@ describe("live New header links", () => {
     renderLive(listPath);
     const link = await screen.findByRole("link", { name });
     expect(link).toHaveAttribute("href", createPath);
-    expect(link).toHaveClass("action", "primary");
+    expect(link).toHaveClass("action", "secondary");
     expect(screen.queryByRole("button", { name })).toBeNull();
 
     for (const init of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { button: 1 }]) {
