@@ -22,6 +22,7 @@ import {
 } from "../../console/primitives";
 import { CREATE_ID, countLabel, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { InspectorShell } from "./inspector-shell";
+import { copyableList, CopyPanel, DuplicateSection, freeId, useCopySeed } from "./duplicate";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";
 import { Loading, loadingPanels } from "./loading";
@@ -228,10 +229,17 @@ function groupOptionsOf(
 
 function ForwardZoneForm({
   existing,
+  copy,
+  duplicateProblem,
+  onDuplicate,
   onSaved,
   onCancel,
 }: Readonly<{
   existing?: ForwardZoneDef;
+  /** The zone that a new one starts as a copy of, and all zones. */
+  copy?: { source: ForwardZoneDef; zones: readonly ForwardZoneDef[] };
+  duplicateProblem?: string;
+  onDuplicate?: () => void;
   onSaved?: (id: string) => void;
   onCancel: () => void;
 }>) {
@@ -252,13 +260,14 @@ function ForwardZoneForm({
   const [staleEntity, setStaleEntity] = useState<StaleEntity<ForwardZoneDef> | null>(null);
   const [groupCreateReq, setGroupCreateReq] = useState<Dependency | null>(null);
 
-  const savedDraft = draftFromZone(existing);
+  // A copy is for another domain, so that is left to enter.
+  const savedDraft = draftFromZone(copy ? { ...copy.source, id: "", zone: "" } : existing);
   const draft = edits ?? savedDraft;
   const baseZone = editBase ?? existing;
   const baseDraft = draftFromZone(baseZone);
 
   const { id, zone, group, fallback } = draft;
-  const hasNewInput = Boolean(zone || id || group || fallback !== "none");
+  const hasNewInput = Boolean(zone || id) || group !== savedDraft.group || fallback !== savedDraft.fallback;
   const dirty = isNew
     ? true
     : edits !== null &&
@@ -364,7 +373,8 @@ function ForwardZoneForm({
       setEdits(null);
       setEditBase(undefined);
       setFieldErrors({});
-      notify(isNew ? "Forward zone created" : "Forward zone saved");
+      if (copy) notify("Forward zone duplicated");
+      else notify(isNew ? "Forward zone created" : "Forward zone saved");
       onSaved?.(trimmedId);
     } catch (e) {
       const mapped = mapWriteError(e);
@@ -424,7 +434,7 @@ function ForwardZoneForm({
               {...editMark(!isNew && zone !== baseDraft.zone)}
               onChange={(e) => {
                 const next = e.target.value;
-                patchDraft(isNew && !idEdited ? { zone: next, id: idFromName(next) } : { zone: next });
+                patchDraft(isNew && !idEdited ? { zone: next, id: freeId(idFromName(next), copy?.zones ?? []) } : { zone: next });
               }}
             />
           </Field>
@@ -506,12 +516,14 @@ function ForwardZoneForm({
           {isNew && (
             <Note title="Assign to profiles after creating">
               <p>
+                {copy && <>Profiles that use {escapeControl(copy.source.zone || copy.source.id || "")} keep the original. </>}
                 A new forward zone routes nothing until at least one profile selects it in Profile settings. Names in a
                 forward zone bypass bundles, lookup providers, and response checks.
               </p>
             </Note>
           )}
         </Section>
+        {onDuplicate && <DuplicateSection noun="forward zone" dirty={dirty} problem={duplicateProblem} onDuplicate={onDuplicate} />}
       </InlineEdit>
 
       <NestedCreateDialog request={groupCreateReq} onClose={() => setGroupCreateReq(null)} />
@@ -521,7 +533,7 @@ function ForwardZoneForm({
 
 export function LiveForwardZoneInspector({
   zoneId,
-  tab,
+  tab: routeTab,
   setTab,
   go,
   dismiss,
@@ -532,12 +544,17 @@ export function LiveForwardZoneInspector({
   go: Go;
   dismiss: () => void;
 }>) {
+  // Until a copy can start, its settings say what is missing.
+  const tab = routeTab === "Duplicate" ? "Settings" : routeTab;
   const { notify } = useLiveSession();
   const isCreate = zoneId === CREATE_ID;
   const zonesQuery = useEntities("forward-zones");
   const groupsQuery = useEntities("upstream-groups");
   const refsQuery = useReferences("forward_zone", zoneId, !isCreate);
   const deleteZone = useDeleteEntity("forward-zones");
+  const zone = zonesQuery.data?.find((z) => z.id === zoneId);
+  const { data: readable, problem: duplicateProblem } = copyableList(zonesQuery);
+  const copy = useCopySeed(routeTab === "Duplicate", zone && readable ? () => zone : undefined);
   if (isCreate) {
     return (
       <InspectorShell title="New forward zone" dismiss={dismiss}>
@@ -551,7 +568,20 @@ export function LiveForwardZoneInspector({
     );
   }
 
-  const zone = zonesQuery.data?.find((z) => z.id === zoneId);
+  if (copy) {
+    return (
+      <CopyPanel title="Duplicate forward zone" onClose={() => setTab("Settings")}>
+        {(close) => (
+          <ForwardZoneForm
+            copy={{ source: copy, zones: zonesQuery.data ?? [] }}
+            onSaved={(id) => go("zones", id)}
+            onCancel={close}
+          />
+        )}
+      </CopyPanel>
+    );
+  }
+
   const groups = groupsQuery.data;
 
   async function handleDelete() {
@@ -624,6 +654,8 @@ export function LiveForwardZoneInspector({
                 <ForwardZoneForm
                   key={id}
                   existing={zone}
+                  duplicateProblem={duplicateProblem}
+                  onDuplicate={() => setTab("Duplicate")}
                   onCancel={dismiss}
                 />
                 <LiveDeleteSection

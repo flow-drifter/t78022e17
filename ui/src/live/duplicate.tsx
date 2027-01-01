@@ -28,6 +28,15 @@ export function copySource(query: Readonly<{ data: ResolvedView | undefined; err
   return { view: query.data };
 }
 
+/** The same for a kind whose list has all that is set: the records, or why none can be copied. */
+export function copyableList<T>(query: Readonly<{ data: readonly T[] | undefined; error: unknown; isFetching: boolean }>): {
+  data?: readonly T[];
+  problem?: string;
+} {
+  if (query.isFetching) return {};
+  return query.error ? { problem: errorMessage(query.error) } : { data: query.data };
+}
+
 /** The row above Delete that opens the form for a copy. */
 export function DuplicateSection({
   noun,
