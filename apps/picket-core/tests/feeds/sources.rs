@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use common::Core;
-use common::feeds::{check_provider, open_entry_keys, ui, wait_until};
+use common::feeds::{check_provider, config_seen, open_entry_keys, ui, wait_until};
 use common::github::{self, Repo};
 use common::gitlab::{self, GitLab};
 use picket_core::alerts::{Alert, AlertState};
@@ -139,12 +139,13 @@ async fn send(c: &Core, method: Method, path: &str, body: &Value) -> Value {
     serde_json::from_str(&text).unwrap_or(Value::Null)
 }
 
-/// Sets one field of what the provider stores.
+/// Sets one field of what the provider stores, and waits until its checks know of it.
 async fn edit(c: &Core, field: &str, value: Value) {
     let view = send(c, Method::GET, "/feed-providers/hagezi/resolved", &Value::Null).await;
     let mut body = view["stored"].clone();
     body[field] = value;
     send(c, Method::PUT, "/feed-providers/hagezi", &body).await;
+    config_seen(c).await;
 }
 
 /// Waits until the provider has both feeds and nothing of it is under way.
