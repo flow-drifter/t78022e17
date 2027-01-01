@@ -2635,6 +2635,78 @@ test("System status and gateway Performance keep their place when metrics arrive
   }
 });
 
+test("charts stop their grid where there is no data, and every gap explains itself to pointer, touch and keyboard", async (t) => {
+  const step_s = 300;
+  // 48 steps of record changes: none before the first reading, a gap of one step, and quiet steps around it.
+  const count = 48;
+  const end = Math.floor(Date.now() / (step_s * 1000)) * step_s;
+  const start = end - count * step_s;
+  const [firstReading, gap] = [20, 35];
+  const metrics = (url) => ({
+    step_s,
+    series: [["core_disk_used", () => 4096], ["feed_records_added", (i) => (i === 40 ? 8 : 0)]].map(([name, value]) => ({
+      name, labels: {}, edge: null,
+      points: Array.from({ length: count }, (_, i) => [start + i * step_s, i < firstReading || i === gap ? null : value(i)]),
+    })),
+    range: {
+      from: url.searchParams.get("from"), to: url.searchParams.get("to"), step_s,
+      retained_from: null, clipped: false, complete: true, incomplete_reason: null,
+    },
+  });
+  const iso = (step) => new Date((start + step * step_s) * 1000).toISOString();
+
+  await Promise.all([[1280, "dark"], [390, "light"], [320, "dark"]].map(async ([width, colorScheme]) => {
+    const at = `at ${width}px`;
+    const page = await browser.newPage({ viewport: { width, height: 900 }, colorScheme, hasTouch: true, reducedMotion: "reduce" });
+    t.after(() => page.close());
+    await installLiveCoreStub(page, { startSignedIn: true, fixtures: { metrics } });
+    await page.route("**/api/ui/v1/coverage", (route) => route.fulfill({
+      json: { query_logs: {}, dnssec_results: {}, alerts: {}, metrics: { retained_from: iso(firstReading), retention_s: 604_800, sample_s: 30 } },
+    }));
+    await page.goto(`${liveURL}/overview?from=${iso(0)}&to=${iso(count)}`);
+    const chart = page.locator(".record-changes").getByRole("slider");
+    await chart.getByText("No data yet").waitFor();
+    await chart.scrollIntoViewIfNeeded();
+    assert.deepEqual(await layoutBoundsViolations(page), [], at);
+
+    const look = (selector, index) => chart.locator(selector).nth(index).evaluate((el) => {
+      const { borderTopColor, borderTopWidth, backgroundImage, backgroundSize } = getComputedStyle(el);
+      return { frame: Number.parseFloat(borderTopWidth) > 0 && borderTopColor !== "rgba(0, 0, 0, 0)", backgroundImage, backgroundSize };
+    });
+    // A quiet step keeps the frame and the grid. The two parts without data have a dotted baseline alone.
+    const quiet = await look(":scope > .bucket", 0);
+    assert.equal(quiet.frame, true, at);
+    assert.equal(quiet.backgroundSize, "100% 1px", at);
+    assert.equal(await chart.locator(".missing").count(), 2, at);
+    for (const index of [0, 1]) {
+      const missing = await look(".missing", index);
+      assert.equal(missing.frame, false, at);
+      assert.equal(missing.backgroundSize, "4px 1px", at);
+      assert.notEqual(missing.backgroundImage, "none", at);
+    }
+    // Each step is as wide as any other, and the label is inside its area.
+    const widths = await chart.locator(".bucket").evaluateAll((els) => els.map((el) => el.getBoundingClientRect().width));
+    assert.ok(Math.max(...widths) - Math.min(...widths) < 0.1, at);
+    const [label, area] = [await chart.locator(".missing-label").boundingBox(), await chart.locator(".missing").first().boundingBox()];
+    assert.ok(label.x >= area.x && label.x + label.width <= area.x + area.width, at);
+
+    const box = await chart.boundingBox();
+    const x = (step) => box.x + (box.width * (step + 0.5)) / count;
+    const tip = chart.locator(".chart-tip");
+    await page.mouse.move(x(gap), box.y + 20);
+    await tip.getByText("Data unavailable").waitFor();
+    await page.mouse.move(x(gap + 1), box.y + 20);
+    await tip.getByText("Changes").waitFor();
+    await page.touchscreen.tap(x(gap), box.y + 20);
+    await tip.getByText("Data unavailable").waitFor();
+    await page.touchscreen.tap(x(3), box.y + 20);
+    await tip.getByText("No data yet").waitFor();
+    await chart.press("Home");
+    for (let i = 0; i < gap; i++) await chart.press("ArrowRight");
+    await tip.getByText("Data unavailable").waitFor();
+  }));
+});
+
 test("the DNSSEC outcome filter keeps its icons and full selection on narrow screens", async (t) => {
   const page = await browser.newPage({ viewport: { width: 320, height: 844 } });
   t.after(() => page.close());

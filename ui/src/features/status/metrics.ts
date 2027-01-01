@@ -794,6 +794,14 @@ function sumLinesByStep(lines: readonly ChartLine[], name: string): Map<number, 
 }
 
 /**
+ * Where retention cuts into the range. It can cut through a completed grid step: look up that reading
+ * by the original step timestamp, but only draw the portion Core still retains.
+ */
+function clippedStart(range: Partial<Chart["range"]> | undefined): number | undefined {
+  return range?.clipped ? parseOptIso(range.from) : undefined;
+}
+
+/**
  * Maps Core's DNS metric series (`queries`, `by_decision.*`) into aligned Overview buckets,
  * treating steps with no edge heartbeat coverage as explicit `null` gaps while filling
  * absent decision lines (e.g. zero rewrites ever recorded) with `0` on covered steps.
@@ -803,9 +811,7 @@ export function buildOverviewDnsMetrics(
   fallbackRange?: { from: number; to: number },
   opts: { completedOnly?: boolean; now?: number } = {},
 ): OverviewDnsSummary {
-  // Retention can cut through a completed grid step. Look up its reading by the
-  // original step timestamp, but only draw the portion Core still retains.
-  const clippedFrom = chart.range?.clipped ? parseOptIso(chart.range.from) : undefined;
+  const clippedFrom = clippedStart(chart.range);
   const intervals = chartIntervals(chart, fallbackRange, {
     includeClippedStart: clippedFrom !== undefined,
     completedOnly: opts.completedOnly ?? true,
@@ -914,9 +920,11 @@ export function buildOverviewRecordChangesSummary(
   intervalsOrRange?: readonly StepInterval[] | { from: number; to: number },
   opts: { completedOnly?: boolean; now?: number } = {},
 ): RecordChangesSummary {
+  const clippedFrom = clippedStart(chart.range);
   const intervals = isStepIntervals(intervalsOrRange)
     ? intervalsOrRange
     : chartIntervals(chart, intervalsOrRange, {
+        includeClippedStart: clippedFrom !== undefined,
         completedOnly: opts.completedOnly ?? true,
         now: opts.now,
       });
@@ -928,8 +936,9 @@ export function buildOverviewRecordChangesSummary(
   let rawAddedTotal = 0;
   let rawRemovedTotal = 0;
 
-  const points: RecordChangeBucket[] = intervals.map(({ time, end }) => {
-    const ts = time / 1000;
+  const points: RecordChangeBucket[] = intervals.map(({ time: step, end }) => {
+    const ts = step / 1000;
+    const time = Math.max(step, clippedFrom ?? step);
     const rawAdded = addedMap.get(ts) ?? null;
     const rawRemoved = removedMap.get(ts) ?? null;
     const coreDisk = coreDiskMap.get(ts) ?? null;
