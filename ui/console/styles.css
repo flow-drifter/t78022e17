@@ -6089,6 +6089,12 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
     display: none;
   }
 }
+/* The picture of a UniFi device shows its type. */
+@container workspace (600px < width <= 800px) {
+  .grid.unifi .col-secondary:nth-child(2) {
+    display: none;
+  }
+}
 .grid.queries td .state {
   padding-block: 4px;
   text-align: left;

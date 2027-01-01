@@ -108,6 +108,7 @@ it("has clients without temporary access last in both directions", () => {
 it("puts the gateways first on UniFi Devices, and sorts both kinds together by another column", async () => {
   const device = (id: string, name: string, connected: boolean, last_seen: number) => ({
     edge: "e1", id, mac: `02:00:00:00:00:0${id}`, name, model: "U7PRO", type: "uap", connected, adoption: "adopted", last_seen, is_gateway: false,
+    profiles: [], effective: [],
   });
   mockApi([
     { path: "/edges", body: list([{ id: "e1", name: "Office gateway", status: { edge: "e1", online: true, last_seen: "2026-12-01T10:00:00Z", conditions: [] } }]) },
@@ -120,6 +121,34 @@ it("puts the gateways first on UniFi Devices, and sorts both kinds together by a
   expect(rowNames()).toEqual(["Attic", "Office gateway", "Barn"]);
   sortBy("Status");
   expect(rowNames()).toEqual(["Barn", "Attic", "Office gateway"]);
+});
+
+it("shows and sorts the profiles of UniFi devices, and of a gateway's own queries", async () => {
+  const device = (id: string, name: string, groups: string[], ordinary: Record<string, unknown>, more: Record<string, unknown> = {}) => ({
+    edge: "e1", id, mac: `02:00:00:00:00:0${id}`, name, model: "U7PRO", type: "uap", connected: true, adoption: "adopted", last_seen: 1, is_gateway: false,
+    profiles: groups, effective: [{ edge: "e1", ordinary, named: { profiles: groups, refusal: null } }], ...more,
+  });
+  mockApi([
+    { path: "/edges", body: list([{ id: "e1", name: "Office gateway", gateway_id: "9" }, { id: "e2", name: "New gateway", gateway_id: null }]) },
+    { path: "/profiles", body: list([{ id: "kids", name: "Kids" }, { id: "work", name: "Work" }]) },
+    {
+      path: "/unifi/devices",
+      body: [
+        device("9", "Dream Machine", ["work"], { profile: "work" }, { is_gateway: true }),
+        device("1", "Attic", ["kids", "work"], { refusal: "group_conflict" }),
+        device("2", "Barn", ["kids"], { profile: "kids" }),
+        device("3", "Cellar", [], {}),
+      ],
+    },
+  ]);
+  renderLive("/unifi-devices");
+  await screen.findByRole("link", { name: "Barn" });
+  const index = screen.getAllByRole("columnheader").findIndex((heading) => heading.textContent === "Profiles");
+  const shown = () => screen.getAllByRole("row").slice(1).map((row) => within(row).getAllByRole("cell")[index]?.textContent);
+  sortBy("Profiles");
+  await waitFor(() => expect(shown()).toEqual(["Kids", "KidsWork", "Unassigned", "Work", "—"]));
+  expect(rowNames()).toEqual(["Barn", "Attic", "Cellar", "Office gateway", "New gateway"]);
+  expect(screen.getByRole("button", { name: /Conflicting default profiles\. Ordinary DNS is refused\./ })).toBeInTheDocument();
 });
 
 const TOTALS = { dns_keys: 0, hot_keys: 0, cold_keys: 0, wildcard_patterns: 0, regex_patterns: 0, rich_rules: 0, ip_runs: 0, browser_rules: 0, suricata_signatures: 0 };

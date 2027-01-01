@@ -50,10 +50,8 @@ import { isIpAddress } from "@/lib/ip";
 import { escapeControl } from "@/lib/text";
 import { DeviceArt } from "../../console/art";
 import { CopyValue } from "../../console/copy";
-import { TouchHint } from "../../console/hint";
 import {
   Action,
-  AlertIcon,
   FactList,
   HeaderLink,
   Identity,
@@ -104,9 +102,10 @@ import {
   scopedQueriesFilters,
   useRecentQueries,
 } from "./edge-telemetry";
+import { EffectiveProfiles } from "./effective-profiles";
 import { encodeNetworkKey, networkNames } from "./network-model";
 import { LivePermanentRule } from "./permanent-rule";
-import { profileChoice, ProfileLabel, ProfileName, ProfileNames } from "./profile-label";
+import { profileChoice, ProfileLabel, ProfileName } from "./profile-label";
 import { useLiveSession } from "./provider";
 import { ClientsLeftOutNote } from "./clients-left-out";
 import { PageReadGap, ReadErrorNote, useLastRead } from "./read-note";
@@ -166,38 +165,6 @@ function formatClientRowAllows(opts: {
   return formatAllowsSummary(opts.counts, opts.truncated, tag);
 }
 
-function EffectiveProfiles({
-  effective,
-  profiles,
-}: Readonly<{ effective: ClientRowContext["effective"]; profiles: readonly ProfileDef[] }>) {
-  if (effective.profileIds.length === 0) return effective.tableText;
-  return <ProfileNames ids={effective.profileIds} profiles={profiles} />;
-}
-
-/** A client whose UniFi groups give it several default profiles: these, and a sign that says what comes of it. */
-function ConflictingProfiles({
-  effective,
-  groupProfiles,
-  profiles,
-}: Readonly<{ effective: ClientRowContext["effective"]; groupProfiles: readonly string[]; profiles: readonly ProfileDef[] }>) {
-  const ids = effective.profileIds.length > 0 ? effective.profileIds : groupProfiles;
-  let result = "Choose one in the client’s settings.";
-  if (effective.ordinaryRefusal) {
-    result = "Ordinary DNS is refused." + (effective.namedOnly ? " DoH and DoT that name one of its profiles still work." : "");
-  }
-  const hint = `Conflicting default profiles. ${result}`;
-  return (
-    <span className="profile-names with-sign">
-      <TouchHint hint={hint}>
-        <button type="button" title="" aria-label={hint} className="state amber">
-          <AlertIcon severity="warning" size={16} />
-        </button>
-      </TouchHint>
-      {ids.length > 0 ? <ProfileNames ids={ids} profiles={profiles} /> : effective.tableText}
-    </span>
-  );
-}
-
 function queriesText(row: CombinedClientRow): string {
   return row.seen ? `${fmt(row.seen.queries)} (${fmt(row.seen.blocked)} blocked)` : "—";
 }
@@ -239,11 +206,7 @@ function ClientsTableRow({
         {row.networkId && networksPending ? <Loading layout="text">Loading network…</Loading> : escapeControl(netName)}
       </td>
       <td className="col-secondary">
-        {effective.hasGroupConflict ? (
-          <ConflictingProfiles effective={effective} groupProfiles={row.client.profiles} profiles={profiles} />
-        ) : (
-          <EffectiveProfiles effective={effective} profiles={profiles} />
-        )}
+        <EffectiveProfiles effective={effective} groupProfiles={row.client.profiles} profiles={profiles} kind="client" />
       </td>
       <td className="col-secondary">
         {!row.seen && countsPending ? <Loading layout="text">Loading query count…</Loading> : queriesText(row)}
