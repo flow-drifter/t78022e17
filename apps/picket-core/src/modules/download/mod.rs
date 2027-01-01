@@ -21,7 +21,7 @@ pub fn all_modules() -> Vec<std::sync::Arc<dyn DownloadModule>> {
     vec![
         std::sync::Arc::new(alphamountain_threat_1000::Module),
         std::sync::Arc::new(emerging_threats::Module),
-        std::sync::Arc::new(github::Module),
+        std::sync::Arc::new(github::Module::default()),
         std::sync::Arc::new(gitlab::Module),
         std::sync::Arc::new(http::Module),
         std::sync::Arc::new(misp::Module),

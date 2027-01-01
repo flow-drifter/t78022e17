@@ -266,7 +266,8 @@ pub fn from_unix(s: f64) -> Timestamp {
 /// first (feed-scheduling.md §4 "Rebuild": the current epoch's last 60 days of `feed_checks` /
 /// `feed_changes`; `since` is the later of 60 days ago and the epoch's start). A check whose
 /// changes a warm start read from the feed's history (origin `history`) is a history
-/// observation, taken change by change (#190, [`Obs::history`]). None is later than `until`
+/// observation, taken change by change (#190, [`Obs::history`]), before a check of the same time: one that was
+/// read later than the feed's first check is dated just before that, and not before the epoch. None is later than `until`
 /// ([`crate::clock::Clock::wrong_after`]): the learner would take in no check before its date.
 pub fn load_observations(
     c: &rusqlite::Connection,
@@ -277,7 +278,8 @@ pub fn load_observations(
     let since_s = crate::util::ts(&since);
     let until_s = crate::util::ts(&until);
     let mut st = c.prepare_cached(
-        "SELECT id, t FROM feed_checks WHERE feed_id = ?1 AND ok = 1 AND t >= ?2 AND t <= ?3 ORDER BY t, id LIMIT 200000",
+        "SELECT id, t FROM feed_checks WHERE feed_id = ?1 AND ok = 1 AND t >= ?2 AND t <= ?3
+         ORDER BY t, method <> 'bootstrap', id LIMIT 200000",
     )?;
     let checks: Vec<(i64, String)> = st
         .query_map(rusqlite::params![feed, since_s, until_s], |r| {

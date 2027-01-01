@@ -1,8 +1,12 @@
-//! What the download modules for git hosts (`github`, `gitlab`) share: one git smart-HTTP protocol v2
-//! `ls-refs` for a branch's head ([`Remote`]), branch and path checks, git's blob ids, and what a
-//! provider and its files keep between checks. Each host's own API stays in its module.
+//! What the download modules for git hosts (`github`, `gitlab`) share: a provider's whole check over git's smart
+//! HTTP (protocol v2; [`check`]), branch and path checks, git's blob ids, and what a provider and its files
+//! keep between checks. Each host's addresses, limits and accounts stay in its module.
 
+pub mod check;
+pub mod pack;
 pub mod pktline;
+#[cfg(any(test, feature = "testkit"))]
+pub mod testkit;
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -15,11 +19,11 @@ use sha1::Digest;
 use url::Url;
 
 use picket_provider_sdk::download::http::{Req, Resp};
-use picket_provider_sdk::download::{CheckError, CheckOutcome, Ctx, FileCheck};
+use picket_provider_sdk::download::{CheckError, CheckOutcome, FileCheck};
 use picket_provider_sdk::time;
 
-/// The longest one `ls-refs` exchange may take (a small answer).
-const LS_REFS_DEADLINE: Duration = Duration::from_secs(60);
+/// The longest that a server may take until it answers.
+const DEADLINE: Duration = Duration::from_secs(60);
 /// The largest `ls-refs` answer read.
 pub const MAX_LS_REFS: usize = 256 * 1024;
 /// The longest file path in a repository core takes ([`check_path`]; a feed's `file` must pass
@@ -116,9 +120,14 @@ pub struct Remote {
 impl Remote {
     /// The `ls-refs` request for one branch (`None`: the default branch).
     pub fn request(&self, branch: Option<&str>) -> Result<Req, CheckError> {
+        self.post(pktline::ls_refs_request(branch))
+    }
+
+    /// A request with the command in `body`.
+    pub fn post(&self, body: Vec<u8>) -> Result<Req, CheckError> {
         let url =
             Url::parse(&format!("{}/git-upload-pack", self.url)).map_err(|_| failed("bad repository URL"))?;
-        let req = Req::post(url, bytes::Bytes::from(pktline::ls_refs_request(branch)))
+        let req = Req::post(url, bytes::Bytes::from(body))
             .header("git-protocol", "version=2")?
             .header("content-type", "application/x-git-upload-pack-request")?
             .header("accept", "application/x-git-upload-pack-result")?;
@@ -129,16 +138,15 @@ impl Remote {
         Ok(req.credential("authorization", &format!("Basic {basic}"))?)
     }
 
-    /// The answer to an `ls-refs` request being sent, its body not read yet. The deadline is the
-    /// head's. A host answers `401` for a repository that isn't there when no token is sent, and for a
+    /// The answer to a request being sent, its body not read yet. A host answers `401` for a repository that isn't there when no token is sent, and for a
     /// token it doesn't take whatever the repository; `404` for one that the token can't see.
     pub async fn answer(
         &self,
         sent: impl Future<Output = Result<Resp, CheckError>>,
     ) -> Result<Resp, CheckError> {
-        let resp = tokio::time::timeout(LS_REFS_DEADLINE, sent)
+        let resp = tokio::time::timeout(DEADLINE, sent)
             .await
-            .map_err(|_| failed("git ls-refs timed out"))??;
+            .map_err(|_| failed("git timed out"))??;
         let (what, server) = (&self.what, self.server);
         let status = resp.status.as_u16();
         let why = match (status, &self.login) {
@@ -147,30 +155,13 @@ impl Remote {
             (401, Some(_)) => format!("not read: {server} refused the token, which {}", self.refused),
             (404, Some(_)) => "not found: it doesn't exist, was moved, or the token can't read it".to_owned(),
             (403, _) => format!("not read: {server} refused access to it"),
-            _ => return Err(failed(format!("git ls-refs answered HTTP {status}"))),
+            _ => return Err(failed(format!("git answered HTTP {status}"))),
         };
-        let error = format!("{what} {why} (git ls-refs answered HTTP {status})");
+        let error = format!("{what} {why} (git answered HTTP {status})");
         Err(match (status, &self.login) {
             (401, None) | (404, _) => not_there(error),
             _ => failed(error),
         })
-    }
-
-    /// The head of `branch` (`None`: the default branch): one `ls-refs`. `cooldown` reads the host's
-    /// rate-limit answers ([`Ctx::send_with`]).
-    pub async fn head(
-        &self,
-        ctx: &Ctx,
-        branch: Option<&str>,
-        cooldown: fn(&Resp, Timestamp) -> Option<Timestamp>,
-    ) -> Result<String, CheckError> {
-        let sent = ctx.send_with(self.request(branch)?, cooldown);
-        let answer = self.answer(sent).await?;
-        let answer = ctx.bytes_limited(answer, MAX_LS_REFS).await?;
-        let refname = branch.map_or_else(|| "HEAD".to_owned(), |b| format!("refs/heads/{b}"));
-        pktline::find_ref(&answer, &refname)
-            .map_err(|e| failed(format!("git ls-refs: {e}")))?
-            .ok_or_else(|| failed(format!("the repository has no {refname}")))
     }
 }
 

@@ -35,7 +35,7 @@ fn main() -> ExitCode {
         "asking" => plugin::main(asking::Module, &version),
         "emerging_threats" => plugin::main(picket_download_emerging_threats::Module, &version),
         "example_list" => plugin::main(reference_download::Example, &version),
-        "github" => plugin::main(picket_download_github::Module, &version),
+        "github" => plugin::main(picket_download_github::Module::default(), &version),
         "gitlab" => plugin::main(picket_download_gitlab::Module, &version),
         "http" => plugin::main(picket_download_http::Module, &version),
         "misp" => plugin::main(picket_download_misp::Module, &version),

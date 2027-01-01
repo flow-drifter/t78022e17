@@ -14,12 +14,11 @@ can register the name and publish any list under it, and every installation with
 `owner.id`, or GitLab's `namespace.id`. An account keeps its number when it is renamed, or suspended and restored. Whoever
 registers the name later gets another one.
 
-**The module asks for it before it reads anything new.** As before, a check first asks git for the branch's head, and if
-that hasn't moved and no file is still to be read, that is all. Otherwise the module asks the host for the project by its
-name, compares the account's number, and goes on **by the project's own number**. GitHub's raw files have no such address:
-they are asked for by name, and checked against the blob id that came by number. So nothing comes from a stranger who gets
-the name after the check. This takes one request per push, and one for each new feed, whose history is read by number too.
-While the check fails, it is asked as often as the provider is checked then: at most about once an hour after the first hour.
+**Nothing new is used before the module has asked for it.** A check first asks git for the branch's head, and if
+that hasn't moved and no file is still to be read, that is all. Otherwise git gives the files' ids at that head, then the
+module asks the host whose the project with that name is, and compares the account's number. After that, each list is asked
+for by its id, so nothing comes from a stranger who gets the name meanwhile. How GitHub is asked without its API:
+[0470](0470-lists-over-git-instead-of-the-hosts-apis.md).
 
 **Another account, or one that can't be read, is a failed check.** The lists in place stay. For another account there is an
 alert at once (`feed_provider_other_account`). It says what to do, and ends with the next check that reads something new from
@@ -40,5 +39,5 @@ anew for each check, so the check is back as soon as the built-in module runs ag
 ## Not covered
 
 If a stranger had the name while git was asked for the head, and the account had it back a moment later, the module would
-ask the account's project for the stranger's commit. That project doesn't have it, unless the stranger's is a fork of it at
-GitHub, which serves the commits of forks too.
+ask the account's project for the stranger's lists by their ids. That project doesn't have them, unless the stranger's is a fork
+of it at GitHub, which serves the objects of forks too.

@@ -31,39 +31,39 @@ pub fn write_line(out: &mut Vec<u8>, line: &str) {
     out.extend_from_slice(line.as_bytes());
 }
 
+/// What a frame's four hex digits say: its whole length, or 0, 1 or 2 for a frame without a payload.
+pub fn length(head: [u8; 4]) -> Result<usize, PktError> {
+    let hex = std::str::from_utf8(&head).map_err(|_| PktError::BadLength)?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(PktError::BadLength);
+    }
+    match usize::from_str_radix(hex, 16) {
+        Ok(n) if n != 3 && n <= MAX_PKT => Ok(n),
+        _ => Err(PktError::BadLength),
+    }
+}
+
 /// Splits a buffer into frames.
 pub fn parse(mut buf: &[u8]) -> Result<Vec<Pkt<'_>>, PktError> {
     let mut out = Vec::new();
-    while !buf.is_empty() {
-        let head = buf.get(..4).ok_or(PktError::Truncated)?;
-        let hex = std::str::from_utf8(head).map_err(|_| PktError::BadLength)?;
-        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(PktError::BadLength);
-        }
-        let len = usize::from_str_radix(hex, 16).map_err(|_| PktError::BadLength)?;
-        match len {
-            0 => {
-                out.push(Pkt::Flush);
-                buf = &buf[4..];
-            }
-            1 => {
-                out.push(Pkt::Delim);
-                buf = &buf[4..];
-            }
-            2 => {
-                out.push(Pkt::End);
-                buf = &buf[4..];
-            }
-            3 => return Err(PktError::BadLength),
-            n if n > MAX_PKT => return Err(PktError::BadLength),
+    while let Some((head, rest)) = buf.split_first_chunk::<4>() {
+        let (pkt, rest) = match length(*head)? {
+            0 => (Pkt::Flush, rest),
+            1 => (Pkt::Delim, rest),
+            2 => (Pkt::End, rest),
             n => {
-                let data = buf.get(4..n).ok_or(PktError::Truncated)?;
-                out.push(Pkt::Data(data));
-                buf = &buf[n..];
+                let (data, rest) = rest.split_at_checked(n - 4).ok_or(PktError::Truncated)?;
+                (Pkt::Data(data), rest)
             }
-        }
+        };
+        out.push(pkt);
+        buf = rest;
     }
-    Ok(out)
+    if buf.is_empty() {
+        Ok(out)
+    } else {
+        Err(PktError::Truncated)
+    }
 }
 
 /// The `ls-refs` request (protocol v2) for one ref: `refs/heads/<branch>`, or `HEAD` for the

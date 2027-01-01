@@ -265,23 +265,32 @@ async fn failures_before_the_check_are_recorded_and_back_off() {
     assert!(gaps[0] >= 55 && gaps[1] >= 115, "{gaps:?}");
 }
 
-/// F9: the warm-start history runs inside the check's light-lane job, and a rate-limited
-/// history pauses the provider like a rate-limited check (no `ls-refs` is sent).
+/// The history of a new feed is read after its list, inside the check's light-lane job. Without it, the list
+/// is taken all the same, and the next check reads the history: of the time before the first one, as the changes
+/// since then are recorded by themselves.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_rate_limited_history_pauses_the_provider() {
-    let srv = TestServer::start(
-        &["github.com", "api.github.com", "raw.githubusercontent.com"],
-        |s: &Seen| {
-            if s.host.starts_with("api.github.com") && s.path.contains("/commits") {
-                return Reply::status(429).header("retry-after", "600");
-            }
-            Reply::status(500)
-        },
-    )
+async fn a_history_that_comes_later_repeats_no_change() {
+    let repo = Arc::new(Mutex::new(common::github::Repo::default()));
+    let before = common::github::commit("2026-05-30T12:00:00Z", false);
+    {
+        let mut r = repo.lock().unwrap();
+        r.set(1, &[("list.txt", "||a.example^\n")]);
+        r.commits = vec![before.clone()];
+    }
+    // The history asks for the branch's head again.
+    let heads = std::sync::atomic::AtomicUsize::new(0);
+    let of_server = repo.clone();
+    let srv = TestServer::start(common::github::HOSTS, move |s: &Seen| {
+        let head = picket_git::testkit::asked(&s.body).is_none();
+        if head && heads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            return Reply::status(429).header("retry-after", "600");
+        }
+        common::github::handle(&of_server.lock().unwrap(), s)
+    })
     .await;
     // Far from the host's clock, so a time read from that one shows.
     let time = picket_core::clock::ManualTime::starting_at("2026-06-01T12:00:00Z".parse().unwrap());
-    let c = core_with_time(Some(&srv), None, Some(time)).await;
+    let c = core_with_time(Some(&srv), None, Some(time.clone())).await;
     // A provider whose stored listing selects list.txt: its feed exists before any check.
     let r = ui(&c, Method::POST, "/feed-providers")
         .json(&json!({"id": "gh", "name": "GH", "enabled": false, "module": "github", "config": {"owner": "o", "repo": "r"},
@@ -305,25 +314,32 @@ async fn a_rate_limited_history_pauses_the_provider() {
         checks(&c, "gh-list").await >= 1 && !c.state.feeds.is_busy("gh-list")
     })
     .await;
-    let until = c.state.feeds.paused_until("github");
-    assert_eq!(until, Some("2026-06-01T12:10:00Z".parse().unwrap()));
-    let err: String = c
-        .state
-        .db
-        .read(|db| {
-            Ok::<_, anyhow::Error>(db.query_row(
-                "SELECT error FROM feed_checks WHERE feed_id = 'gh-list' ORDER BY id DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .await
-        .unwrap();
-    assert!(err.contains("rate limited"), "{err}");
-    assert!(
-        !srv.seen().iter().any(|s| s.path.ends_with("git-upload-pack")),
-        "no check request while rate limited"
-    );
+    assert_eq!(runs(&c, "gh-list").await, 1, "the list came first");
+    assert_eq!(c.state.feeds.paused_until("github"), None);
+    let warm = "SELECT count(*) FROM feed_state WHERE feed_id = ?1 AND warm_started_at IS NOT NULL";
+    assert_eq!(q_i64(&c, warm, "gh-list").await, 0);
+
+    time.advance(std::time::Duration::from_secs(900));
+    {
+        let mut r = repo.lock().unwrap();
+        r.set(2, &[("list.txt", "||a.example^\n||b.example^\n")]);
+        r.commits = vec![common::github::commit("2026-06-01T12:05:00Z", false), before];
+    }
+    common::feeds::check_provider(&c, "gh").await;
+    wait_until("the second run", || async {
+        runs(&c, "gh-list").await == 2 && !c.state.feeds.is_busy("gh-list")
+    })
+    .await;
+    assert_eq!(q_i64(&c, warm, "gh-list").await, 1);
+    for (origin, changes) in [("history", 1), ("check", 1)] {
+        let sql = format!("SELECT count(*) FROM feed_changes WHERE feed_id = ?1 AND origin = '{origin}'");
+        assert_eq!(q_i64(&c, &sql, "gh-list").await, changes, "{origin}");
+    }
+    // The model knows both, now and after the rebuild at a restart.
+    let learned = || c.state.feeds.learner("gh-list").unwrap().changes.len();
+    assert_eq!(learned(), 2);
+    c.state.feeds.rebuild_learners_now(&c.state).await;
+    assert_eq!(learned(), 2);
 }
 
 /// Issue #65: an `http` list server's `429` with `Retry-After` pauses every provider on that
