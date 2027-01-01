@@ -205,10 +205,11 @@ struct Group {
 
 /// Whether `r`'s answer led the device nowhere ([`picket_wire::log::leads_nowhere`]) or was a refusal, as
 /// when its upstream blocks the name, or the upstream says that it does.
-fn blocked_upstream(r: &Rec) -> bool {
+fn blocked_upstream(r: &Rec, model: &Model) -> bool {
+    let block_page = crate::config::shared::block_page_ips(model);
     if r.answer_wire
         .as_deref()
-        .is_some_and(super::record::upstream_blocked)
+        .is_some_and(|w| super::record::upstream_blocked(w, &block_page))
     {
         return true;
     }
@@ -984,7 +985,7 @@ impl<'a> StepMatch<'a> {
                 }
             }
         }
-        let blocked = !found.is_empty() && blocked_upstream(r);
+        let blocked = !found.is_empty() && blocked_upstream(r, self.env.model);
         for (a, stage, v) in found {
             if let Some(run) = self.m.runs.get(&a.run) {
                 self.tallied = self.tallied.saturating_add(a.listed_bytes());

@@ -5,8 +5,8 @@
 //!   records ([`classify`]; light lane, never delaying ingest or the ack). Each `q` record with
 //!   decision `allow` or `servfail` counts once in `dnssec_answers{edge}` and once in
 //!   `dnssec_coverage{edge, class, outcome}`: at once under `edge`, `forward_zone`,
-//!   `plain_upstream`, `off`, `upstream_servfail` (the client got no answer) or `upstream_blocked` (the
-//!   upstream blocks the name), or when its check ends under the check's result. Admission is
+//!   `plain_upstream`, `off`, `upstream_servfail` or `upstream_refused` (the client got no answer), or
+//!   `upstream_blocked` (the upstream blocks the name), or when its check ends under the check's result. Admission is
 //!   once per record: it commits with the analysis progress past the record
 //!   ([`Candidates::admit_in`]), so a batch that runs again counts and joins nothing twice.
 //! - **Queue** ([`queue`]): `dnssec_queue` in `core.db`, worked by [`start`]'s loop in the light
@@ -415,7 +415,7 @@ pub(crate) async fn classify(
                         .parts
                         .get(c, &r.edge, &short)?
                         .unwrap_or_else(|| current.clone());
-                    let class = candidate::classify(&r, &parts, enabled);
+                    let class = candidate::classify(&r, &parts, enabled, &block_page);
                     let sink = if cc.enabled && cc.sinkhole && cc.group.is_some() {
                         crosscheck::sinkhole_candidate(c, &st.entries, &model, &parts, &r, &block_page)?
                     } else {

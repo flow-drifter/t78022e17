@@ -250,9 +250,10 @@ async fn detail(
     let store = s.logs.writer().store().clone();
     let now = s.clock.now();
     let state = Arc::clone(&s);
+    let block_page = s.config.refs().block_page_ips.clone();
     let held = move |edge: &str| crate::edges::grants::HeldPolicy::of(&state.edges.publisher, edge);
     let mut d =
-        s.db.read(move |c| query::detail(&store, c, &id, now, held))
+        s.db.read(move |c| query::detail(&store, c, &id, now, &block_page, held))
             .await
             .map_err(|e| read_err(&s, e))?
             .ok_or_else(|| ApiError::not_found("no such record (it may have aged out of the log)"))?;

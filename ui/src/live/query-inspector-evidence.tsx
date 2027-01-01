@@ -557,6 +557,9 @@ function ExactDnssecBlock({
     );
   }
   if (evidence.exactResult) return <FactList rows={buildDnssecResultRows(evidence.exactResult, flagged)} />;
+  if (detail.decision === "allow" && detail.rcode === "REFUSED") {
+    return <p>The upstream refused the query, so the device got no answer that Core could validate.</p>;
+  }
   if (blockedByUpstream(detail)) return <p>The upstream blocked this name. Core does not check such an answer.</p>;
 
   if (evidence.exactTruncatedAt !== null) {

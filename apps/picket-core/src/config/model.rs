@@ -512,7 +512,8 @@ pub struct UpstreamDef {
     /// resolver independent; edges log it with the answers it gives.
     pub operator: Option<String>,
     /// Addresses it answers with when it blocks a name (its block page), at most 16: the
-    /// cross-check treats an answer holding one like a sinkhole answer. Its preset
+    /// cross-check treats an answer holding one like a sinkhole answer, and an unsigned answer with nothing
+    /// else counts as the upstream's block of the name. Its preset
     /// says what the service does; empty when it blocks without a block page.
     pub block_page_ips: Vec<IpAddr>,
     /// The upstream preset it inherits from, `{"id", "params"}`; null for none.

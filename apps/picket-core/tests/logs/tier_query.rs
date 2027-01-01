@@ -942,12 +942,20 @@ async fn bundle_cold_share_waits_for_its_threshold_both_ways() {
 
 /// The details give what the upstream said of its failure (RFC 8914): each code with its name, and its own
 /// text, cut and with spaces for control characters. Nothing when it said nothing, or when the reply isn't kept.
-/// They also say whether one of the codes means that it blocked the name.
+/// They also say whether one of the codes, or an upstream's block page address, means that it blocked the name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn details_give_the_upstreams_extended_errors() {
     let time = picket_core::clock::ManualTime::new();
     let s = Setup::new_at(None, &time).await;
     let now = time.now() - jiff::SignedDuration::from_secs(30);
+    put_entity(
+        &s.c,
+        "upstreams",
+        "pages",
+        json!({"id": "pages", "name": "Pages", "protocol": "dot", "ip": "192.0.2.53", "port": 853,
+            "tls_host": "pages.example", "operator": "pages", "block_page_ips": ["203.0.113.5"]}),
+    )
+    .await;
     let servfail = |errors: &[(u16, &[u8])]| error_wire("broken.example", 2, errors);
     let long = "x".repeat(300);
     let no_sep = "no SEP matching the DS found for broken.example.";
@@ -971,6 +979,11 @@ async fn details_give_the_upstreams_extended_errors() {
             Some(true),
         ),
         (Some(servfail(&[])), json!([]), Some(false)),
+        (
+            Some(answer_wire("page.example", &[], &[[203, 0, 113, 5]])),
+            json!([]),
+            Some(true),
+        ),
         (None, Value::Null, None),
     ];
     let mut lines = Vec::new();

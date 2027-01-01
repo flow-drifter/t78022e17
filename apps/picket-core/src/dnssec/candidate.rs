@@ -233,7 +233,7 @@ pub enum Class {
     /// Not an answer a client got (decision `block`, `rewrite`, `refused`): not counted.
     NotAnswer,
     /// Counted at once under this coverage class: `edge`, `forward_zone`, `plain_upstream`, `off`,
-    /// `upstream_servfail`, `upstream_blocked`.
+    /// `upstream_servfail`, `upstream_refused`, `upstream_blocked`.
     Unchecked(&'static str),
     /// Validated: the logged answer (`answer_id` with its wire held in the partition).
     Answer,
@@ -244,11 +244,11 @@ pub enum Class {
 /// The coverage class of an answer by which the upstream blocks the name.
 pub const UPSTREAM_BLOCKED: &str = "upstream_blocked";
 
-/// Classifies `r`: the first class that fits. The edge records an upstream's SERVFAIL as it does any
+/// Classifies `r`: the first class that fits. The edge records an upstream's SERVFAIL or REFUSED as it does any
 /// answer, with the decision `allow`; the decision `servfail` is a SERVFAIL of its own (no upstream
 /// answered, or its firewall refused the answer). Neither is checked: the client got no answer. Nor is an
 /// answer by which the upstream blocks the name ([`upstream_blocked`]): it is never signed.
-pub fn classify(r: &Rec, parts: &ConfigParts, enabled: bool) -> Class {
+pub fn classify(r: &Rec, parts: &ConfigParts, enabled: bool, block_page: &[IpAddr]) -> Class {
     let own = r.decision == "servfail";
     if r.decision != "allow" && !own {
         return Class::NotAnswer;
@@ -265,11 +265,17 @@ pub fn classify(r: &Rec, parts: &ConfigParts, enabled: bool) -> Class {
     if !enabled {
         return Class::Unchecked("off");
     }
-    if r.answer_wire.as_deref().is_some_and(upstream_blocked) {
+    if r.answer_wire
+        .as_deref()
+        .is_some_and(|w| upstream_blocked(w, block_page))
+    {
         return Class::Unchecked(UPSTREAM_BLOCKED);
     }
     if r.rcode == "SERVFAIL" {
         return Class::Unchecked("upstream_servfail");
+    }
+    if r.rcode == "REFUSED" {
+        return Class::Unchecked("upstream_refused");
     }
     // `truncated` says that the preview was cut, which holds four addresses: the answer may still be whole.
     if r.answer_id.is_some() && !r.answer_missing && r.answer_wire.is_some() {
@@ -389,36 +395,41 @@ mod tests {
     #[test]
     fn coverage_classes_in_order() {
         let p = parts();
-        assert_eq!(classify(&rec("block", None), &p, true), Class::NotAnswer);
-        assert_eq!(classify(&rec("allow", None), &p, true), Class::Unchecked("edge"));
+        assert_eq!(classify(&rec("block", None), &p, true, &[]), Class::NotAnswer);
         assert_eq!(
-            classify(&rec("allow", Some("null")), &p, true),
+            classify(&rec("allow", None), &p, true, &[]),
+            Class::Unchecked("edge")
+        );
+        assert_eq!(
+            classify(&rec("allow", Some("null")), &p, true, &[]),
             Class::Unchecked("edge")
         );
         let mut r = rec("allow", Some(r#"{"group":"local","upstream":"dnsmasq"}"#));
         r.qname = "nas.home.arpa".into();
-        assert_eq!(classify(&r, &p, true), Class::Unchecked("forward_zone"));
+        assert_eq!(classify(&r, &p, true, &[]), Class::Unchecked("forward_zone"));
         r.qname = "example.org".into();
-        assert_eq!(classify(&r, &p, true), Class::Unchecked("plain_upstream"));
+        assert_eq!(classify(&r, &p, true, &[]), Class::Unchecked("plain_upstream"));
         let mut r = rec("allow", Some(r#"{"group":"cloudflare","upstream":"cf"}"#));
-        assert_eq!(classify(&r, &p, false), Class::Unchecked("off"));
-        assert_eq!(classify(&r, &p, true), Class::Fallback, "no answer held");
+        assert_eq!(classify(&r, &p, false, &[]), Class::Unchecked("off"));
+        assert_eq!(classify(&r, &p, true, &[]), Class::Fallback, "no answer held");
         r.answer_id = Some("0123456789abcdef".into());
         r.answer_wire = Some(vec![0; 12]);
-        assert_eq!(classify(&r, &p, true), Class::Answer);
+        assert_eq!(classify(&r, &p, true, &[]), Class::Answer);
         r.answer_missing = true;
-        assert_eq!(classify(&r, &p, true), Class::Fallback);
+        assert_eq!(classify(&r, &p, true, &[]), Class::Fallback);
         // An upstream's SERVFAIL, its reply held or not; from a plain upstream or a forward zone it
         // stays out, as every answer from there.
         r.rcode = "SERVFAIL".into();
-        assert_eq!(classify(&r, &p, true), Class::Unchecked("upstream_servfail"));
+        assert_eq!(classify(&r, &p, true, &[]), Class::Unchecked("upstream_servfail"));
         r.answer_missing = false;
-        assert_eq!(classify(&r, &p, true), Class::Unchecked("upstream_servfail"));
-        assert_eq!(classify(&r, &p, false), Class::Unchecked("off"));
+        assert_eq!(classify(&r, &p, true, &[]), Class::Unchecked("upstream_servfail"));
+        r.rcode = "REFUSED".into();
+        assert_eq!(classify(&r, &p, true, &[]), Class::Unchecked("upstream_refused"));
+        assert_eq!(classify(&r, &p, false, &[]), Class::Unchecked("off"));
         r.upstream_json = Some(r#"{"group":"local","upstream":"dnsmasq"}"#.into());
-        assert_eq!(classify(&r, &p, true), Class::Unchecked("plain_upstream"));
+        assert_eq!(classify(&r, &p, true, &[]), Class::Unchecked("plain_upstream"));
         r.qname = "nas.home.arpa".into();
-        assert_eq!(classify(&r, &p, true), Class::Unchecked("forward_zone"));
+        assert_eq!(classify(&r, &p, true, &[]), Class::Unchecked("forward_zone"));
         // The edge's own: no upstream answered, or its firewall refused the answer.
         for up in [
             r#"{"group":"cloudflare","upstream":null,"cause":"timeout"}"#,
@@ -426,7 +437,7 @@ mod tests {
         ] {
             let mut r = rec("servfail", Some(up));
             r.rcode = "SERVFAIL".into();
-            assert_eq!(classify(&r, &p, true), Class::Unchecked("edge"));
+            assert_eq!(classify(&r, &p, true, &[]), Class::Unchecked("edge"));
         }
     }
 
@@ -450,8 +461,8 @@ mod tests {
                 .insert(EdnsOption::Unknown(15, code.to_be_bytes().to_vec()));
             m.edns = Some(edns);
             r.answer_wire = Some(m.to_vec().unwrap());
-            assert_eq!(classify(&r, &p, true), class, "{code}");
-            assert_eq!(classify(&r, &p, false), Class::Unchecked("off"));
+            assert_eq!(classify(&r, &p, true, &[]), class, "{code}");
+            assert_eq!(classify(&r, &p, false, &[]), Class::Unchecked("off"));
         }
         // Also when the upstream blocks with a SERVFAIL.
         let mut edns = Edns::new();
@@ -459,7 +470,7 @@ mod tests {
         m.edns = Some(edns);
         r.answer_wire = Some(m.to_vec().unwrap());
         r.rcode = "SERVFAIL".into();
-        assert_eq!(classify(&r, &p, true), Class::Unchecked("upstream_blocked"));
+        assert_eq!(classify(&r, &p, true, &[]), Class::Unchecked("upstream_blocked"));
     }
 
     #[test]

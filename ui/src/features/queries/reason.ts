@@ -86,7 +86,7 @@ export function upstreamFailureText(errors: UpstreamErrors | undefined): string 
 
 /** Why an answer counts as the upstream's block (`blockedByUpstream`). */
 export function upstreamBlockText(errors: UpstreamErrors): string {
-  if (errors.length === 0) return "The upstream gave only the address 0.0.0.0 or ::, as it does for a name that it blocks. It gave no reason.";
+  if (errors.length === 0) return "The upstream gave only an address that stands for a blocked name: 0.0.0.0, :: or a block page. It gave no reason.";
   return `The upstream blocked this name. It said with its answer: ${upstreamReasons(errors)}`;
 }
 

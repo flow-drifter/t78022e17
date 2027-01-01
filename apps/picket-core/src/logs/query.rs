@@ -1138,7 +1138,7 @@ pub struct AnswerView {
     /// which Picket hasn't checked.
     pub errors: Vec<UpstreamError>,
     /// The upstream blocked the name: one of `errors` says so (code 15, 16 or 17), or the answer's addresses
-    /// are only `0.0.0.0` or `::`, unsigned.
+    /// are only `0.0.0.0`, `::` or a block page address that an upstream has now, unsigned.
     pub blocked: bool,
 }
 
@@ -1782,6 +1782,7 @@ pub fn detail(
     core: &Connection,
     id: &str,
     now: jiff::Timestamp,
+    block_page: &[std::net::IpAddr],
     held: impl FnOnce(&str) -> Option<crate::edges::grants::HeldPolicy>,
 ) -> Result<Option<LogDetail>> {
     let now_s = crate::util::ts(&now);
@@ -1860,7 +1861,7 @@ pub fn detail(
             records: records_text(w),
             decoded: decode_message(w),
             errors: upstream_errors(w),
-            blocked: super::record::upstream_blocked(w),
+            blocked: super::record::upstream_blocked(w, block_page),
         }),
         _ => None,
     };
@@ -2906,7 +2907,8 @@ pub struct TrialPartial {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct TrialCoverage {
     /// The profile's `query_log` now: `all` (every query is logged), `blocked_and_problems` (blocks, rewrites,
-    /// REFUSED, SERVFAIL, and allowed queries only after a lookup failure or an unchecked cold lookup: a
+    /// REFUSED, SERVFAIL, and allowed queries only when the upstream blocked the name, or after a lookup
+    /// failure or an unchecked cold lookup: a
     /// selective subset of allowed traffic). `null`: no such
     /// profile (records already stored are still checked).
     pub query_log: Option<picket_api::edge_config::QueryLog>,

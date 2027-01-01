@@ -102,6 +102,21 @@ pub fn leads_nowhere(qtype: u16, addrs: impl IntoIterator<Item = IpAddr>, has_ta
     addrs.all(picket_api::is_unspecified)
 }
 
+/// Whether an upstream's answer blocks the name instead of answering for it: it says so with an Extended
+/// DNS Error (`filtered`: one that [`ede_code::is_filtered`](crate::types::ede_code::is_filtered)), or its A
+/// and AAAA records (`addrs`) hold only `0.0.0.0`, `::` or a `block_page` address, unsigned. Nothing else
+/// unsigned counts: a denial without such a code may be forged. The one rule for the edge and core.
+pub fn upstream_blocks(
+    filtered: bool,
+    addrs: impl IntoIterator<Item = IpAddr>,
+    signed: bool,
+    block_page: &[IpAddr],
+) -> bool {
+    let mut addrs = addrs.into_iter().peekable();
+    let blocks = |ip: IpAddr| picket_api::is_unspecified(ip) || block_page.contains(&ip.to_canonical());
+    filtered || (!signed && addrs.peek().is_some() && addrs.all(blocks))
+}
+
 /// A real answer whose name a lookup provider's Block could concern: what the edge sends
 /// `check` records for (a profile's `checks.answers`, decision record 0042) and what core checks
 /// against Blocks (core.md §7 `category_answered`), the one rule for both.
@@ -139,6 +154,27 @@ mod tests {
         assert!(!nowhere(rtype::A, &["127.0.0.1"], false));
         assert!(!nowhere(rtype::A, &[], false) && !nowhere(rtype::TXT, &[], false));
         assert!(!nowhere(rtype::HTTPS, &["192.0.2.1"], false) && !nowhere(rtype::HTTPS, &[], true));
+    }
+
+    /// Only unsigned null or block page addresses, all of them, or a code mark an upstream's block.
+    #[test]
+    fn an_upstream_blocks_with_a_code_or_an_address_of_its_own() {
+        let page: [IpAddr; 1] = ["203.0.113.5".parse().unwrap()];
+        let blocks = |filtered, addrs: &[&str], signed| {
+            upstream_blocks(filtered, addrs.iter().map(|a| a.parse().unwrap()), signed, &page)
+        };
+        assert!(blocks(true, &[], false) && blocks(true, &["192.0.2.1"], true));
+        for only in [
+            &["0.0.0.0"][..],
+            &["::"],
+            &["203.0.113.5"],
+            &["::ffff:203.0.113.5", "0.0.0.0"],
+        ] {
+            assert!(blocks(false, only, false), "{only:?}");
+            assert!(!blocks(false, only, true), "{only:?} signed");
+        }
+        assert!(!blocks(false, &[], false));
+        assert!(!blocks(false, &["0.0.0.0", "192.0.2.1"], false) && !blocks(false, &["127.0.0.1"], false));
     }
 
     /// The checked-answer rule: a managed name the edge answered, a forward zone's name and a
