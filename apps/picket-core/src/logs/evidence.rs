@@ -1323,7 +1323,7 @@ pub async fn check_budget(state: &AppState, alerts: &Alerts) -> anyhow::Result<u
             if full {
                 "Alert evidence is full: some new records aren't copied".to_string()
             } else {
-                "Alert evidence is over 80 % of alerts.evidence_total_mib".to_string()
+                "Alert evidence is over 80 % of its space".to_string()
             },
             serde_json::json!({"used_bytes": used, "total_bytes": total}),
         );

@@ -375,7 +375,11 @@ function LiveStorageRow({
             title={escapeControl(evidenceAlert.title)}
             action={<LiveAlertLink id={evidenceAlert.id} title={evidenceAlert.title} go={go} />}
           >
-            <p>Alert evidence storage reached its configured limit.</p>
+            <p>
+              {evidenceAlert.severity === "critical"
+                ? "Alert evidence storage reached its configured limit."
+                : "Once alert evidence storage is full, some new records aren’t copied."}
+            </p>
           </Note>
         </div>
       )}

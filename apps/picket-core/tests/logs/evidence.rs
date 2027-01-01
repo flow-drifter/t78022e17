@@ -525,6 +525,10 @@ async fn a_refused_copy_raises_the_critical_alert_until_there_is_room() {
     while fill().await < evidence::raised_at(total) {}
     let warning = ("open".to_string(), "warning".to_string(), 1);
     assert_eq!(check(&s).await, Some(warning));
+    assert_eq!(
+        s.alert("alert_evidence_full").await.unwrap()["title"],
+        "Alert evidence is over 80 % of its space"
+    );
     let mut used = 0;
     loop {
         let now = fill().await;
