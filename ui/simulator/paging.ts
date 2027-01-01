@@ -11,7 +11,7 @@ function decode(cursor: string): string {
 
 /**
  * One page of `items`. The cursor names the last item given, by `keyOf`, so an item added before the next
- * page is asked for doesn't shift it.
+ * page is asked for doesn't shift it. Of the items after it, those that `keep` takes are given.
  */
 export function pageOf<T>(
   items: readonly T[],
@@ -19,6 +19,7 @@ export function pageOf<T>(
   keyOf: (item: T) => string | number,
   usual = 100,
   most = 500,
+  keep: (item: T) => boolean = () => true,
 ): { items: T[]; next_cursor: string | null } {
   const limit = Number(q.limit ?? usual);
   if (!Number.isInteger(limit) || limit < 1 || limit > most) throw new Refusal(400, "bad_request", `limit: 1 to ${most}`);
@@ -28,7 +29,8 @@ export function pageOf<T>(
     start = items.findIndex((x) => String(keyOf(x)) === last) + 1;
     if (start === 0) throw new Refusal(400, "bad_request", "bad cursor");
   }
-  const page = items.slice(start, start + limit);
+  const rest = items.slice(start).filter(keep);
+  const page = rest.slice(0, limit);
   const end = page.at(-1);
-  return { items: page, next_cursor: end !== undefined && start + limit < items.length ? encode(String(keyOf(end))) : null };
+  return { items: page, next_cursor: end !== undefined && limit < rest.length ? encode(String(keyOf(end))) : null };
 }
