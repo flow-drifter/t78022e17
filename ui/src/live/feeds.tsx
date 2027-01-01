@@ -101,6 +101,7 @@ import { FeedUsesSummary } from "./feed-uses";
 import { FIELD_HELP } from "./field-help";
 import { Field } from "./field";
 import { asRecord, decisionTone } from "./helpers";
+import { ListFilters } from "./filter-menu";
 import { ListPage, ListRow } from "./list-page";
 import type { TrackedManualSave } from "./manual-file";
 import { PicketRules } from "./picket-rules";
@@ -798,6 +799,14 @@ function ImportFeedPanel({
 type FeedShowFilter = "all" | "provider" | "manual" | "unused" | "attention" | "held";
 type FeedCategoryFilter = "" | Category;
 
+const FEED_SHOW_OPTIONS = [
+  { value: "attention", label: "Needs attention" },
+  { value: "held", label: "Held / rejected" },
+  { value: "unused", label: "Unused" },
+  { value: "provider", label: "Provider" },
+  { value: "manual", label: "Manual" },
+] as const;
+
 function asFeedShowFilter(value: string | undefined): FeedShowFilter {
   if (
     value === "provider" ||
@@ -852,7 +861,7 @@ export function LiveFeedsPage({
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
   filters?: LiveFilters;
-  onRouteChange?: (patch: { search?: string; filters?: LiveFilters }) => void;
+  onRouteChange: (patch: { search?: string; filters?: LiveFilters }) => void;
   go: Go;
 }>) {
   const importRoute = useCreateRoute("Import");
@@ -861,27 +870,8 @@ export function LiveFeedsPage({
   const statusesQuery = useFeedStatuses();
   const { notify } = useLiveSession();
   const [presetOutcome, setPresetOutcome] = useState<PresetInstallOutcome | null>(null);
-  const [localShow, setLocalShow] = useState<FeedShowFilter>("all");
-  const [localCategory, setLocalCategory] = useState<FeedCategoryFilter>("");
-
-  const showFilter = onRouteChange ? asFeedShowFilter(filters?.show) : localShow;
-  const categoryFilter = onRouteChange ? asFeedCategoryFilter(filters?.category) : localCategory;
-
-  function updateFeedFilter(key: "show" | "category", value: string) {
-    if (!onRouteChange) {
-      if (key === "show") setLocalShow(asFeedShowFilter(value));
-      else setLocalCategory(asFeedCategoryFilter(value));
-      return;
-    }
-    const nextShow = key === "show" ? asFeedShowFilter(value) : showFilter;
-    const nextCategory = key === "category" ? asFeedCategoryFilter(value) : categoryFilter;
-    const nextFilters: LiveFilters = { ...filters };
-    if (nextShow === "all") Reflect.deleteProperty(nextFilters, "show");
-    else nextFilters.show = nextShow;
-    if (!nextCategory) Reflect.deleteProperty(nextFilters, "category");
-    else nextFilters.category = nextCategory;
-    onRouteChange({ filters: Object.keys(nextFilters).length > 0 ? nextFilters : undefined });
-  }
+  const showFilter = asFeedShowFilter(filters?.show);
+  const categoryFilter = asFeedCategoryFilter(filters?.category);
 
   const feeds = feedsQuery.data ?? [];
   const statusesLoaded = statusesQuery.data !== undefined;
@@ -944,27 +934,14 @@ export function LiveFeedsPage({
         </>
       }
       tools={
-        <>
-          <Choice
-            label="Filter feeds"
-            value={showFilter}
-            onChange={(v) => updateFeedFilter("show", v)}
-            options={[
-              { value: "all", label: "All feeds" },
-              { value: "provider", label: "Provider" },
-              { value: "manual", label: "Manual" },
-              { value: "unused", label: "Unused" },
-              { value: "attention", label: "Needs attention" },
-              { value: "held", label: "Held / rejected" },
-            ]}
-          />
-          <Choice
-            label="Filter by category"
-            value={categoryFilter}
-            onChange={(v) => updateFeedFilter("category", v)}
-            options={[{ value: "", label: "All categories" }, ...CATEGORY_OPTIONS]}
-          />
-        </>
+        <ListFilters
+          filters={filters}
+          onChange={onRouteChange}
+          items={[
+            { kind: "status", param: "show", value: showFilter, all: "all", options: FEED_SHOW_OPTIONS },
+            { kind: "category", param: "category", value: categoryFilter, options: CATEGORY_OPTIONS },
+          ]}
+        />
       }
       notes={
         <>

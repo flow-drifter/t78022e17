@@ -6,7 +6,7 @@ import { qk } from "@/api/queries/keys";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
-import { chooseComboboxOption as choose } from "./provider-test-helpers";
+import { chooseComboboxOption as choose, chooseFilter } from "./provider-test-helpers";
 
 function renderLive(routePath: string) {
   window.history.replaceState(null, "", routePath);
@@ -781,7 +781,7 @@ describe("Unread status states and URL-persisted filters on Feeds, Bundles, and 
     expect(within(usedRow).queryByText("0")).not.toBeInTheDocument();
 
     // Switching to Needs attention while statuses failed must NOT claim "No feeds found."
-    await choose("Filter feeds", "Needs attention");
+    await chooseFilter("Needs attention");
     expect(window.location.search).toContain("show=attention");
     expect(await screen.findByText(/Feed statuses could not be loaded/i)).toBeInTheDocument();
     expect(screen.queryByText("No feeds found.")).not.toBeInTheDocument();
@@ -792,8 +792,8 @@ describe("Unread status states and URL-persisted filters on Feeds, Bundles, and 
     expect(await screen.findByText("120")).toBeInTheDocument();
 
     // Filter to Unused + Privacy -> persists in URL through deep link / reload
-    await choose("Filter feeds", "Unused");
-    await choose("Filter by category", "Privacy");
+    await chooseFilter("Unused");
+    await chooseFilter("Privacy", "Category");
     expect(window.location.search).toContain("show=unused");
     expect(window.location.search).toContain("category=privacy");
     expect(within(screen.getByRole("table", { name: "Feeds" })).getByText("Unused Privacy")).toBeInTheDocument();
@@ -859,7 +859,7 @@ describe("Unread status states and URL-persisted filters on Feeds, Bundles, and 
     const activeRow = within(provTable).getByText("Active Provider").closest("tr")!;
     // Must NOT show green "Enabled" when status read failed!
     expect(within(activeRow).queryByText("Enabled")).not.toBeInTheDocument();
-    await choose("Filter providers", "Disabled");
+    await chooseFilter("Disabled");
     expect(window.location.search).toContain("state=disabled");
     expect(within(screen.getByRole("table", { name: "Feed providers" })).getByText("Paused Provider")).toBeInTheDocument();
     expect(within(screen.getByRole("table", { name: "Feed providers" })).queryByText("Active Provider")).not.toBeInTheDocument();

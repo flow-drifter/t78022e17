@@ -19,6 +19,7 @@ export function profileChoice(profile: ProfileDef) {
   return {
     value: profile.id ?? "",
     label: <ProfileLabel profile={profile} />,
+    name: profile.name || profile.id,
     search: [profile.name, profile.id].join(" "),
   };
 }

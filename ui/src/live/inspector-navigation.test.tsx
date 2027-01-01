@@ -100,6 +100,18 @@ describe("live inspector keyboard navigation and list history", () => {
     expect(row("Home DNS")).toHaveFocus();
   });
 
+  it("goes to the Filter button of a list that has no other control", async () => {
+    const alert = { id: 41, kind: "edge_offline", title: "Gateway offline", severity: "warning", type: "operational", area: "health", state: "resolved", first_seen: "2026-12-19T10:00:00Z", last_seen: "2026-12-19T10:00:00Z", count: 1, details: {} };
+    mockApi([
+      { path: "/alerts", body: { items: [], next_cursor: null } },
+      { path: "/alerts/41", body: { alert, history: [], evidence: [] } },
+    ]);
+    renderProfileLive("/alerts/41");
+    fireEvent.keyDown(await screen.findByRole("button", { name: "Close details" }), { key: "Escape" });
+    await waitFor(() => expect(currentPath()).toBe("/alerts"));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Filter" })).toHaveFocus());
+  });
+
   it("preserves editing and guards close once, including after a cancelled discard", async () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     openProfiles("/profiles");

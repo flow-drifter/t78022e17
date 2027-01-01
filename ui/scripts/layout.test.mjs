@@ -3022,14 +3022,14 @@ test("live New header links open creation routes by click, Enter and new tab, ke
   }
 });
 
-// What each list has above its table: the buttons beside the title, and its filters.
+// What each list has beside its title: the buttons that add a record, and what its filter opens on.
 const LIST_CONTROLS = {
   "unifi-devices": [["New gateway"], []],
-  networks: [[], ["All", "Assigned", "Unassigned", "Needs attention"]],
+  networks: [[], ["State", "Profiles"]],
   profiles: [["New profile"], []],
-  feeds: [["New feed", "Import feed"], ["Filter feeds", "Filter by category"]],
-  bundles: [["New bundle"], ["Filter by purpose"]],
-  "feed-providers": [["New provider"], ["Filter providers"]],
+  feeds: [["New feed", "Import feed"], ["Status", "Category"]],
+  bundles: [["New bundle"], ["All purposes"]],
+  "feed-providers": [["New provider"], ["All statuses"]],
   "lookup-providers": [["New lookup provider"], []],
   upstreams: [["New upstream"], []],
   "upstream-groups": [["New upstream group"], []],
@@ -3041,7 +3041,32 @@ const LIST_CONTROLS = {
   plugins: [["Upload plugin"], []],
 };
 
-test("live lists have their buttons beside the title and their filters right above the table", async (t) => {
+async function checkListHeading(page, width, slug) {
+  const [actions, filters] = LIST_CONTROLS[slug];
+  const heading = page.locator(".page-heading");
+  const filter = heading.getByRole("button", { name: "Filter", exact: true });
+  assert.deepEqual(await layoutBoundsViolations(page), [], `${slug} at ${width}px`);
+  const title = await heading.locator("h1").boundingBox();
+  const box = await heading.boundingBox();
+  // A long button goes below the title on a narrow screen, and starts where the title does.
+  for (const name of actions) {
+    const button = await heading.getByRole("link", { name, exact: true }).boundingBox();
+    assert.ok(button.x > title.x + title.width || (width === 320 && button.x === title.x), `${slug}: ${name} at ${width}px`);
+  }
+  assert.ok(box.height <= (width === 320 ? 110 : 80), `${slug}: heading of ${box.height}px at ${width}px`);
+  if (!filters.length) return;
+  // The Filter button shares the title's row, and its panel is on the screen.
+  const button = await filter.boundingBox();
+  assert.ok(Math.abs(button.y + button.height / 2 - title.y - title.height / 2) < 4, `${slug}: Filter beside the title at ${width}px`);
+  await filter.click();
+  const panel = page.getByRole("dialog", { name: "Filter" });
+  for (const name of filters) await panel.getByRole("button", { name, exact: true }).waitFor();
+  assert.deepEqual(await layoutBoundsViolations(page), [], `${slug}: open filter at ${width}px`);
+  await page.keyboard.press("Escape");
+  await panel.waitFor({ state: "detached" });
+}
+
+test("live lists have their buttons and their filter beside the title", async (t) => {
   const page = await browser.newPage();
   t.after(() => page.close());
   page.setDefaultTimeout(5_000);
@@ -3050,22 +3075,14 @@ test("live lists have their buttons beside the title and their filters right abo
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto(liveURL + "/" + slug);
     const heading = page.locator(".page-heading");
-    const tools = page.locator("main.workspace .log-tools");
+    const filter = heading.getByRole("button", { name: "Filter", exact: true });
     for (const name of actions) await heading.getByRole("link", { name, exact: true }).waitFor();
-    for (const name of filters) await tools.locator(`[aria-label="${name}"], button:text-is("${name}")`).waitFor();
-    assert.equal(await tools.count(), filters.length ? 1 : 0, slug);
+    if (filters.length) await filter.waitFor();
+    assert.equal(await filter.count(), filters.length ? 1 : 0, slug);
     assert.equal(await page.locator("main.workspace").getByRole("searchbox").count(), 0, slug);
     for (const width of [1280, 390, 320]) {
       await page.setViewportSize({ width, height: 800 });
-      assert.deepEqual(await layoutBoundsViolations(page), [], `${slug} at ${width}px`);
-      const title = await heading.locator("h1").boundingBox();
-      const box = await heading.boundingBox();
-      // A long button goes below the title on a narrow screen, and starts where the title does.
-      for (const name of actions) {
-        const button = await heading.getByRole("link", { name, exact: true }).boundingBox();
-        assert.ok(button.x > title.x + title.width || (width === 320 && button.x === title.x), `${slug}: ${name} at ${width}px`);
-      }
-      assert.ok(box.height <= (width === 320 ? 110 : 80), `${slug}: heading of ${box.height}px at ${width}px`);
+      await checkListHeading(page, width, slug);
     }
   }
 });
@@ -3767,8 +3784,9 @@ for (const mode of ["live", "demo"]) {
     await page.getByRole("link", { name: "Networks" }).first().click();
     await page.getByRole("heading", { name: "Networks", level: 1 }).waitFor();
     await page.goBack();
-    // The demo has its search in a menu.
+    // Nor does text selected in the search of the open Filter panel.
     if (mode === "live") {
+      await page.getByRole("button", { name: "Filter", exact: true }).click();
       await page.getByRole("searchbox").first().fill("architecture");
       await page.getByRole("searchbox").first().selectText();
     }

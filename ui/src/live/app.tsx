@@ -37,7 +37,7 @@ import { hasDraft, useDiscardPrompt } from "../../console/drafts";
 import { handleFinderInputKey, showFirstResult } from "../../console/finder-input";
 import { isComposingKey } from "../../console/keyboard";
 import { icons } from "../../console/icons";
-import { HeadingActions, SaveDock, ShellOverlayContext, UnreachableShown, useShellOverlay } from "../../console/overlay-context";
+import { HeadingActions, HeadingTools, SaveDock, ShellOverlayContext, UnreachableShown, useShellOverlay } from "../../console/overlay-context";
 import { AlertIcon, LinkRow, Note, Panels, Section, Toggle } from "../../console/primitives";
 import {
   cleanLiveFilters,
@@ -807,7 +807,6 @@ function LivePageContent({
       />
     );
   }
-  const onSearchChange = (next: string) => updateRoute({ search: next });
   switch (page) {
     case "overview":
       return <LiveOverview go={go} range={range} onRangeChange={onRangeChange} />;
@@ -881,7 +880,6 @@ function LivePageContent({
           selectedId={id}
           rowLink={rowLink("clients")}
           search={search}
-          onSearchChange={onSearchChange}
           filters={filters}
           onRouteChange={updateRoute}
           range={range}
@@ -1038,7 +1036,7 @@ function leavesLiveEditor(current: LiveRoute, next: LiveRoute): boolean {
 }
 
 /** The first control of a list: what adds a record, a search or a filter. */
-const LIST_START = ".workspace :is(.heading-actions, .log-tools) :is(a, button, input)";
+const LIST_START = ".workspace :is(.heading-actions, .heading-tools, .log-tools) :is(a, button, input)";
 
 function selectedRowLink() {
   return document.querySelector<HTMLAnchorElement>(".workspace tr[aria-selected=true] a.row-link");
@@ -1883,6 +1881,7 @@ function LiveAuthenticatedShell({
   const panel = useRef<HTMLElement>(null);
   const [dock, setDock] = useState<HTMLElement | null>(null);
   const [headingActions, setHeadingActions] = useState<HTMLElement | null>(null);
+  const [headingTools, setHeadingTools] = useState<HTMLElement | null>(null);
   const [passwordHandle] = useState(() => Dialog.createHandle());
   const passwordOpener = useRef<HTMLButtonElement>(null);
   const changePassword = (from: HTMLButtonElement | null) => {
@@ -2089,6 +2088,7 @@ function LiveAuthenticatedShell({
               </>
             )}
             {!notFound && TIME_SCOPED_PAGES.has(page) && <LiveTimePicker range={range} onChange={setRange} />}
+            <div className="heading-tools" ref={setHeadingTools} />
           </div>
         )}
         <SaveDock value={dock}>
@@ -2096,20 +2096,22 @@ function LiveAuthenticatedShell({
           <CreateRouteContext value={dock ? createRoutes : { ...createRoutes, kind: undefined }}>
             <ViewContext value={viewRoute}>
               <HeadingActions value={headingActions}>
-                <LivePageContent
-                  route={route}
-                  range={range}
-                  queriesFallbackSpan={queriesFallbackSpan}
-                  queriesFollowing={queriesFollowing}
-                  onPauseQueriesFollow={pauseQueriesFollow}
-                  onRangeChange={setRange}
-                  onPendingRootChange={onPendingRootChange}
-                  go={go}
-                  rowLink={rowLink}
-                  updateRoute={updateRoute}
-                  replaceDeviceTarget={replaceDeviceTarget}
-                  onChangePassword={changePassword}
-                />
+                <HeadingTools value={headingTools}>
+                  <LivePageContent
+                    route={route}
+                    range={range}
+                    queriesFallbackSpan={queriesFallbackSpan}
+                    queriesFollowing={queriesFollowing}
+                    onPauseQueriesFollow={pauseQueriesFollow}
+                    onRangeChange={setRange}
+                    onPendingRootChange={onPendingRootChange}
+                    go={go}
+                    rowLink={rowLink}
+                    updateRoute={updateRoute}
+                    replaceDeviceTarget={replaceDeviceTarget}
+                    onChangePassword={changePassword}
+                  />
+                </HeadingTools>
               </HeadingActions>
             </ViewContext>
           </CreateRouteContext>

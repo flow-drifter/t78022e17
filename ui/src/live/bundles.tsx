@@ -81,6 +81,7 @@ import {
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
 import { Field } from "./field";
 import { formatConflictMessage, isIntentChangedError } from "./intent-conflict";
+import { ListFilters } from "./filter-menu";
 import { ListPage, ListRow } from "./list-page";
 import { availableFeedRuleTypes, effectiveMemberRuleTypes } from "./permanent-rule";
 import { useCreateRoute } from "./create-route";
@@ -363,25 +364,12 @@ export function LiveBundlesPage({
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
   filters?: LiveFilters;
-  onRouteChange?: (patch: { search?: string; filters?: LiveFilters }) => void;
+  onRouteChange: (patch: { search?: string; filters?: LiveFilters }) => void;
   go: Go;
 }>) {
   const bundlesQuery = useEntities("bundles");
   const statusesQuery = useBundleStatuses();
-  const [localPurpose, setLocalPurpose] = useState<"" | BundlePurpose>("");
-  const purposeFilter = onRouteChange ? asBundlePurposeFilter(filters?.purpose) : localPurpose;
-
-  function setPurposeFilter(next: string) {
-    const normalized = asBundlePurposeFilter(next);
-    if (!onRouteChange) {
-      setLocalPurpose(normalized);
-      return;
-    }
-    const nextFilters: LiveFilters = { ...filters };
-    if (!normalized) Reflect.deleteProperty(nextFilters, "purpose");
-    else nextFilters.purpose = normalized;
-    onRouteChange({ filters: Object.keys(nextFilters).length > 0 ? nextFilters : undefined });
-  }
+  const purposeFilter = asBundlePurposeFilter(filters?.purpose);
 
   const bundles = bundlesQuery.data ?? [];
   const statuses = useMemo(
@@ -397,11 +385,10 @@ export function LiveBundlesPage({
       className="bundles"
       actions={<CreateBundlePanel go={go} />}
       tools={
-        <Choice
-          label="Filter by purpose"
-          value={purposeFilter}
-          onChange={setPurposeFilter}
-          options={[{ value: "", label: "All purposes" }, ...PURPOSE_OPTIONS]}
+        <ListFilters
+          filters={filters}
+          onChange={onRouteChange}
+          items={[{ kind: "purpose", param: "purpose", value: purposeFilter, options: PURPOSE_OPTIONS }]}
         />
       }
       notes={

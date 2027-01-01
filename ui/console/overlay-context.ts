@@ -17,3 +17,6 @@ export const SaveDock = createContext<HTMLElement | null>(null);
 
 /** Where a list page shows the buttons that add a record: in the page's heading, beside its title. */
 export const HeadingActions = createContext<HTMLElement | null>(null);
+
+/** Where a list page shows its Filter button: at the end of the page's heading. */
+export const HeadingTools = createContext<HTMLElement | null>(null);

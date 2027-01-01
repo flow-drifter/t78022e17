@@ -1,4 +1,5 @@
-import { fireEvent, screen } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { expect } from "vitest";
 import type { ProviderFile, ProviderStatus, ProxyDef, SecretView } from "@/api/types";
 
 export async function chooseComboboxOption(label: string, optionLabel: string) {
@@ -7,6 +8,17 @@ export async function chooseComboboxOption(label: string, optionLabel: string) {
   fireEvent.pointerDown(opt);
   fireEvent.mouseUp(opt);
   fireEvent.click(opt);
+}
+
+/** Chooses in a list's Filter panel, in the group it opens on or in `group`, and closes it again. */
+export async function chooseFilter(option: string, group?: string) {
+  fireEvent.click(await screen.findByRole("button", { name: "Filter" }));
+  const panel = within(await screen.findByRole("dialog", { name: "Filter" }));
+  // A group's name is followed by how many are chosen in it.
+  if (group) fireEvent.click(panel.getByRole("button", { name: new RegExp(`^${group}\\d*$`) }));
+  fireEvent.click(await panel.findByRole("button", { name: option }));
+  fireEvent.keyDown(panel.getByText("Clear all"), { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Filter" })).not.toBeInTheDocument());
 }
 
 export function makeProviderFile(overrides: Partial<ProviderFile> & { file: string }): ProviderFile {

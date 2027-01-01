@@ -4,7 +4,7 @@ import type { AllowGrant, SeenDevice, TempAllowView, UnifiClientView, UnifiEdgeS
 import {
   buildClientInspectorNotices,
   combineClients,
-  DEFAULT_CLIENT_FILTERS,
+  clientFiltersOf,
   describeClientEffective,
   matchesClientFilters,
   matchesDeviceAllows,
@@ -41,7 +41,7 @@ describe("a client whose assignment Core didn't report", () => {
     const effective = describeClientEffective({ edge: "e1", effective: [] } as unknown as UnifiClientView, [], true);
     expect(effective.tableText).toBe("Unavailable");
     const ctx = { row: {}, connection: {}, allows: {}, effective } as unknown as ClientRowContext;
-    const matches = (over: object) => matchesClientFilters({ ...ctx, ...over }, { ...DEFAULT_CLIENT_FILTERS, profile: "none" });
+    const matches = (over: object) => matchesClientFilters({ ...ctx, ...over }, clientFiltersOf({ profile: "none" }));
     expect(matches({})).toBe(false);
     expect(matches({ effective: { ...effective, hasEffective: true } })).toBe(true);
   });

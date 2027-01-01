@@ -136,6 +136,7 @@ import {
   type TriggerDraft,
 } from "./provider-trigger";
 import { asRecord } from "./helpers";
+import { ListFilters } from "./filter-menu";
 import { ListPage, ListRow } from "./list-page";
 import { describeQueueActivity } from "./queue-activity";
 import { PageReadNote, ReadErrorNote } from "./read-note";
@@ -998,7 +999,7 @@ export function LiveProvidersPage({
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
   filters?: LiveFilters;
-  onRouteChange?: (patch: { search?: string; filters?: LiveFilters }) => void;
+  onRouteChange: (patch: { search?: string; filters?: LiveFilters }) => void;
   go: Go;
 }>) {
   const providersQuery = useEntities("feed-providers");
@@ -1006,19 +1007,7 @@ export function LiveProvidersPage({
   const modules = new Map(useDownloadModules().data?.map((m) => [m.id, m]));
   const { notify, datasetReplaced } = useLiveSession();
   const [presetOutcome, setPresetOutcome] = useState<PresetInstallOutcome | null>(null);
-  const [localStateFilter, setLocalStateFilter] = useState<ProviderStateFilter>("all");
-  const stateFilter = onRouteChange ? asProviderStateFilter(filters?.state) : localStateFilter;
-
-  function setStateFilter(next: ProviderStateFilter) {
-    if (!onRouteChange) {
-      setLocalStateFilter(next);
-      return;
-    }
-    const nextFilters: LiveFilters = { ...filters };
-    if (next === "all") Reflect.deleteProperty(nextFilters, "state");
-    else nextFilters.state = next;
-    onRouteChange({ filters: Object.keys(nextFilters).length > 0 ? nextFilters : undefined });
-  }
+  const stateFilter = asProviderStateFilter(filters?.state);
 
   const providers = providersQuery.data ?? [];
   const statusesLoaded = statusesQuery.data !== undefined;
@@ -1062,17 +1051,20 @@ export function LiveProvidersPage({
         )
       }
       tools={
-        <Choice
-          label="Filter providers"
-          value={stateFilter}
-          onChange={(v) => setStateFilter(v as "all" | "enabled" | "disabled" | "review")}
-          options={[
-            { value: "all", label: "All providers" },
-            { value: "enabled", label: "Enabled" },
-            { value: "disabled", label: "Disabled" },
+        <ListFilters
+          filters={filters}
+          onChange={onRouteChange}
+          items={[
             {
-              value: "review",
-              label: totalPendingReview > 0 ? `Needs review (${fmt(totalPendingReview)})` : "Needs review",
+              kind: "status",
+              param: "state",
+              value: stateFilter,
+              all: "all",
+              options: [
+                { value: "review", label: totalPendingReview > 0 ? `Needs review (${fmt(totalPendingReview)})` : "Needs review" },
+                { value: "enabled", label: "Enabled" },
+                { value: "disabled", label: "Disabled" },
+              ],
             },
           ]}
         />
