@@ -1131,6 +1131,34 @@ describe("live upstream port validation (#1510)", () => {
   });
 });
 
+describe("an upstream's preset problem", () => {
+  const GONE = 'module "upstream" has no preset "gone"';
+  it("belongs to the preset it was met with, not to the one chosen instead", async () => {
+    const stored = { id: "u-old", name: "Old", preset: { id: "gone", params: {} } };
+    const saved: Call[] = [];
+    const save = (c: Call) => {
+      saved.push(c);
+      return { id: "u-old", entity: c.body, warnings: [] };
+    };
+    mockApi([
+      { method: "GET", path: "/upstreams", pure: true, body: { items: [{ ...stored, protocol: "dot", ip: "192.0.2.1", port: 853 }], next_cursor: null } },
+      { method: "GET", path: "/upstreams/u-old/resolved", pure: true, body: { stored, effective: stored, inherited: {}, provenance: {}, chain: [], preset_problem: GONE } },
+      { method: "GET", path: "/upstreams/u-old/health", pure: true, body: { upstream_id: "u-old", sender: "core", paths: [] } },
+      { method: "GET", path: "/trust-stores", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/references", pure: true, body: { used_by: [], uses: [] } },
+      // The new preset's preview never arrives.
+      { method: "POST", path: "/upstream-drafts/resolve", body: () => new Promise(() => undefined) },
+      { method: "PUT", path: "/upstreams/u-old", body: save },
+    ]);
+    renderLive("/upstreams/u-old/settings");
+    expect(await screen.findByText("Preset problem")).toBeInTheDocument();
+    await chooseOption("Preset", /Quad9/);
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(saved).toHaveLength(1));
+    expect(saved[0]?.body).toMatchObject({ preset: { id: "quad9" } });
+  });
+});
+
 describe("live #1333 upstreams and upstream groups parity", () => {
   it("offers only Fastest and Failover strategies, renders oneOf/const address options with defaults, and preserves overrides and excluded members across same-preset parameter changes", async () => {
     const store = new NetStore(

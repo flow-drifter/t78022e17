@@ -991,12 +991,10 @@ function UpstreamSettingsForm({
       overrides: nextOverrides,
     };
     setDraftOverride(next);
-    if (nextPreset) {
-      refreshPreview(next);
-    } else {
-      setPresetProblemOverride(null);
-      setPreviewOverride(nextOverrides);
-    }
+    // The problem was the old choice's. Core refuses a new one that it can't use, also before its preview came.
+    setPresetProblemOverride(null);
+    if (nextPreset) refreshPreview(next);
+    else setPreviewOverride(nextOverrides);
   }
 
   function handlePatchOverrides(patch: Record<string, unknown>) {
@@ -1260,12 +1258,9 @@ function NewUpstreamDialog({
     }
     setPreset(nextPreset);
     setOverrides(nextOverrides);
-    if (nextPreset) {
-      refreshPreview(nextPreset, nextOverrides);
-    } else {
-      setPresetProblem(null);
-      setPreview(nextOverrides);
-    }
+    setPresetProblem(null);
+    if (nextPreset) refreshPreview(nextPreset, nextOverrides);
+    else setPreview(nextOverrides);
   }
 
   async function create() {
