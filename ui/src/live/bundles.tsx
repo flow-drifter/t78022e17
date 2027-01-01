@@ -739,13 +739,14 @@ function useBundleDraft({ bundle, bundles, feedsQuery, formats, copy, go }: Read
   const externallyChanged = Boolean(
     draft && !conflict && bundle.revision && draft.base.revision && bundle.revision !== draft.base.revision,
   );
-  const dirty =
+  const feedsDirty = draft !== null && !sameBundleFeeds(currentFeeds, savedFeeds);
+  const settingsDirty =
     draft !== null &&
     (name.trim() !== (base.name ?? "").trim() ||
       patternBudget !== String(base.pattern_budget_mib ?? "") ||
       hotMaxMib !== (base.hot_max_mib == null ? "" : String(base.hot_max_mib)) ||
-      !sameIgnore(ignore, base.ignore) ||
-      !sameBundleFeeds(currentFeeds, savedFeeds));
+      !sameIgnore(ignore, base.ignore));
+  const dirty = feedsDirty || settingsDirty;
 
   const compatibleFeeds = feeds.filter(
     (f): f is CompatibleFeed => Boolean(f.id && bundleAcceptsFeed(bundle.purpose, f)),
@@ -966,8 +967,8 @@ function useBundleDraft({ bundle, bundles, feedsQuery, formats, copy, go }: Read
   const save = (over: BundleConflictState | null) =>
     saveWithBase(over).catch((err: unknown) => setSaveError(errorMessage(err)));
 
-  /** The form around what a tab edits. */
-  const form = (fields: ReactNode) => (
+  /** The form around what a tab edits. `edited`: the tab itself has edits. Without, its buttons are for the other's. */
+  const form = (fields: ReactNode, edited: boolean) => (
     <InlineEdit
       dirty={dirty || copy !== undefined}
       // The save takes the edits of both forms along.
@@ -1000,10 +1001,13 @@ function useBundleDraft({ bundle, bundles, feedsQuery, formats, copy, go }: Read
       }
     >
       {fields}
+      {!edited && <span hidden data-unedited />}
     </InlineEdit>
   );
 
-  return { form, memberFeeds, dirty, name, hotMaxMib, patternBudget, ignore, ignoreEdited, supportsMemoryCap, patchDraft, handleDelete };
+  return {
+    form, memberFeeds, dirty, feedsDirty, settingsDirty, name, hotMaxMib, patternBudget, ignore, ignoreEdited, supportsMemoryCap, patchDraft, handleDelete,
+  };
 }
 
 type BundleDraft = ReturnType<typeof useBundleDraft>;
@@ -1075,6 +1079,7 @@ function BundleCopyForm(props: Readonly<BundleEditing>) {
       <BundleSettingsFields bundle={props.bundle} bundles={props.bundles} draft={draft} />
       <Section title="Feeds">{draft.memberFeeds}</Section>
     </>,
+    draft.dirty,
   );
 }
 
@@ -1094,7 +1099,7 @@ function BundleSettingsPanel({
   const refsQuery = useReferences("bundle", bundle.id);
   return (
     <>
-      {draft.form(<BundleSettingsFields bundle={bundle} bundles={bundles} draft={draft} />)}
+      {draft.form(<BundleSettingsFields bundle={bundle} bundles={bundles} draft={draft} />, draft.settingsDirty)}
 
       <DuplicateSection noun="bundle" dirty={draft.dirty} problem={duplicateProblem} onDuplicate={onDuplicate} />
 
@@ -1523,7 +1528,7 @@ function BundleTabs({ profiles, status, build, duplicateProblem, tab, setTab, ..
         />
       ),
     },
-    { label: "Feeds", content: draft.form(draft.memberFeeds) },
+    { label: "Feeds", content: draft.form(draft.memberFeeds, draft.feedsDirty) },
     ...(bundle.purpose === "ids" || ignores
       ? []
       : [{ label: "Safety" as const, content: <BundleSafetyTab bundleId={bundle.id} detail={detail} error={detailQuery.error} onRetry={() => void detailQuery.refetch()} go={go} /> }]),

@@ -2465,11 +2465,11 @@ test("long names are whole in link rows and on phones, and desktop rows keep one
     }
     assert.deepEqual(await layoutBoundsViolations(page, { checkTableHorizontalFit: true }), []);
 
-    await page.goto(liveURL + "/bundles/core-block");
-    const members = page.locator("aside.inspector .linkrow").filter({ hasText: /ET Open|xxx/ });
+    await page.goto(liveURL + "/bundles/core-block/feeds");
+    const members = page.locator("aside.inspector .member-name strong").filter({ hasText: /ET Open|xxx/ });
     await members.nth(names.length - 1).waitFor();
-    assert.deepEqual(await cut(members.locator("> span")), []);
-    assert.deepEqual(await layoutBoundsViolations(page), []);
+    assert.deepEqual(await cut(members), []);
+    assert.deepEqual(await layoutBoundsViolations(page, { checkTableHorizontalFit: true }), []);
   }
 
   const demo = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 320, height: 844 } });
