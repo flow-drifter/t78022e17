@@ -25,6 +25,7 @@ import { InspectorShell } from "./inspector-shell";
 import { copyableList, CopyPanel, DuplicateSection, freeId, useCopySeed } from "./duplicate";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";
+import { sortedList, type ListRoute } from "./sorting";
 import { Loading, loadingPanels } from "./loading";
 import { classifyLiveDnsGroups } from "./dns-groups";
 import { omitKey } from "./helpers";
@@ -95,11 +96,12 @@ export function LiveForwardZonesPage({
   selectedId,
   rowLink,
   go,
+  ...route
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
   go: Go;
-}>) {
+} & ListRoute>) {
   const zonesQuery = useEntities("forward-zones");
   const groupsQuery = useEntities("upstream-groups");
   const profilesQuery = useEntities("profiles");
@@ -108,6 +110,17 @@ export function LiveForwardZonesPage({
   const groupNameById = useMemo(
     () => new Map((groupsQuery.data ?? []).map((g) => [g.id ?? "", g.name || g.id || ""])),
     [groupsQuery.data],
+  );
+
+  const list = sortedList(
+    zones,
+    [
+      { column: "zone", name: "Zone", value: (z) => z.zone || z.id },
+      { column: "group", name: "Upstream group", value: (z) => z.group && (groupNameById.get(z.group) ?? z.group) },
+      { column: "fallback", name: "Fallback", className: "col-secondary", value: (z) => termLabel(ZONE_FALLBACK, zoneFallbackOf(z)) },
+      { column: "profiles", name: "Profiles", className: "col-secondary", value: (z) => profilesQuery.data && zoneUsers(z.id ?? "", profilesQuery.data).length, desc: true },
+    ],
+    route,
   );
 
   return (
@@ -120,18 +133,13 @@ export function LiveForwardZonesPage({
         </a>
       }
       notes={<PageReadNote query={zonesQuery} severity="critical" title="Could not load forward zones" />}
-      columns={[
-        "Zone",
-        "Upstream group",
-        { name: "Fallback", className: "col-secondary" },
-        { name: "Profiles", className: "col-secondary" },
-      ]}
+      columns={list.columns}
       query={zonesQuery}
       loading="Loading forward zones…"
       empty={zones.length === 0 && "No forward zones configured."}
       count={liveCountText(zones.length, "forward zone", "forward zones")}
     >
-      {zones.map((z) => {
+      {list.rows.map((z) => {
         const id = z.id ?? "";
         const groupId = z.group ?? "";
         const groupLabel = groupId ? escapeControl(groupNameById.get(groupId) ?? groupId) : "—";

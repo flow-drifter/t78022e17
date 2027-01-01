@@ -1061,6 +1061,17 @@ input::placeholder {
   height: 34px;
   width: 100%;
 }
+/* Beside its (?). */
+.grid th:has(> .setting-help) > button:not(.setting-help) {
+  display: inline-flex;
+  width: auto;
+  vertical-align: middle;
+}
+.grid th > .setting-help {
+  display: inline-grid;
+  width: 26px;
+  height: 26px;
+}
 .grid th .lucide {
   width: 13px;
   height: 13px;
@@ -6031,7 +6042,7 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   flex: none;
   color: var(--muted);
 }
-.grid.clients th button,
+.grid:is(.clients, .profiles) th button,
 .grid.clients td .state,
 .grid.profiles th,
 .grid.providers th.col-time {
@@ -6039,12 +6050,18 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   line-height: 1.25;
   text-align: left;
 }
-.grid.clients th button {
+.grid:is(.clients, .profiles) th button {
   height: auto;
   min-height: 34px;
 }
 .grid.clients td .state {
   justify-content: start;
+}
+/* Seven columns of one width would cut the names. */
+@container workspace (width > 960px) {
+  .grid:is(.bundles, .feeds) th:first-child {
+    width: 22%;
+  }
 }
 @container workspace (600px < width <= 960px) {
   /* Names identify the row, so they get the room that short columns don't need. */
@@ -6060,10 +6077,12 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   .grid.feeds .col-status {
     width: 116px;
   }
-  /* Fold gateway, network and profile ID before folding all secondary columns. */
+  /* Fold gateway, network, profile ID, a bundle's memory and build time, and what a feed decided before folding all secondary columns. */
   .grid.clients .col-secondary:nth-child(4),
   .grid.clients .col-secondary:nth-child(5),
-  .grid.profiles .col-secondary:nth-child(2) {
+  .grid.profiles .col-secondary:nth-child(2),
+  .grid.bundles .col-secondary:is(:nth-child(5), :nth-child(7)),
+  .grid.feeds .col-secondary:nth-child(6) {
     display: none;
   }
 }

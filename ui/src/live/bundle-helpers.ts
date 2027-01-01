@@ -1,5 +1,5 @@
 import type { BundlePurpose, Tier } from "@/api/schema";
-import type { BundleDef, BundleDetail, BundleFeed, DryRun } from "@/api/types";
+import type { BundleDef, BundleDetail, BundleFeed, BundleStatus, DryRun } from "@/api/types";
 import { picketOff, sameIgnore } from "@/features/bundles/picket";
 import { answersWithRecords, outcomeName } from "@/features/check/preview";
 import { formatBytes, formatSeconds } from "@/lib/format";
@@ -84,6 +84,11 @@ export interface BundleStorageMetrics {
   coldKeys: number;
 }
 
+/** What the built version takes on each gateway that uses it. Null for a bundle that gateways don't hold. */
+export function bundleMemory({ head, stats }: Pick<BundleStatus, "head" | "stats">): number | null {
+  return head ? ((stats as { edge_mem_bytes?: number } | null | undefined)?.edge_mem_bytes ?? null) : null;
+}
+
 export function computeBundleStorage(detail: BundleDetail | undefined): BundleStorageMetrics | null {
   if (!detail) return null;
   const shards = Array.isArray(detail.shards) ? detail.shards : [];
@@ -101,10 +106,9 @@ export function computeBundleStorage(detail: BundleDetail | undefined): BundleSt
   for (const ip of ipShards) {
     hotMemBytes += ip.mem_bytes;
   }
-  const { edge_mem_bytes } = (detail.stats ?? {}) as { edge_mem_bytes?: number };
   return {
     hasShards,
-    totalMemBytes: detail.head ? (edge_mem_bytes ?? null) : null,
+    totalMemBytes: bundleMemory(detail),
     hotMemBytes,
     coldDiskBytes,
     hotKeys: detail.compiled_totals.hot_keys,

@@ -22,6 +22,7 @@ import { PLUGIN_PERFORMANCE_SERIES, buildPluginPerformance, chartIntervals, metr
 import { escapeControl } from "@/lib/text";
 import {
   PluginPanels,
+  pluginBadge,
   PluginState,
   PluginUploadForm,
   type PluginUploads,
@@ -37,6 +38,7 @@ import { CreatePanel } from "./create-panel";
 import { useCreateRoute } from "./create-route";
 import { InspectorShell } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
+import { sortedList, stateValue, timeValue, type ListRoute } from "./sorting";
 import { loadingPanels } from "./loading";
 import { useLiveSession } from "./provider";
 import { PageReadNote, useLastRead } from "./read-note";
@@ -115,13 +117,26 @@ export function LivePluginsPage({
   selectedId,
   rowLink,
   go,
+  ...route
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
   go: Go;
-}>) {
+} & ListRoute>) {
   const query = usePlugins();
   const plugins = query.data?.items ?? [];
+  const list = sortedList(
+    plugins,
+    [
+      { column: "name", name: "Plugin", value: (p) => p.name ?? p.module },
+      { column: "version", name: "Version", className: "col-secondary", value: (p) => p.version },
+      { column: "status", name: "Status", className: "col-status", value: (p) => stateValue(pluginBadge(p)) },
+      { column: "providers", name: "Providers", className: "col-secondary", value: (p) => p.providers.length, desc: true },
+      { column: "uploaded", name: "Uploaded", className: "col-time", value: (p) => timeValue(p.uploaded_at), desc: true },
+    ],
+    route,
+  );
+
   return (
     <ListPage
       label="Plugins"
@@ -130,13 +145,7 @@ export function LivePluginsPage({
       notes={
         <PageReadNote query={query} severity="critical" title="Could not load plugins" />
       }
-      columns={[
-        "Plugin",
-        { name: "Version", className: "col-secondary" },
-        { name: "Status", className: "col-status" },
-        { name: "Providers", className: "col-secondary" },
-        { name: "Uploaded", className: "col-time" },
-      ]}
+      columns={list.columns}
       query={query}
       loading="Loading plugins…"
       empty={
@@ -145,7 +154,7 @@ export function LivePluginsPage({
       }
       count={liveCountText(plugins.length, "plugin", "plugins")}
     >
-      {plugins.map((p) => (
+      {list.rows.map((p) => (
         <ListRow
           key={p.module}
           selected={selectedId === p.module}

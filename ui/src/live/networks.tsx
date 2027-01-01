@@ -52,7 +52,6 @@ import {
   MultiChoice,
 } from "../../console/primitives";
 import {
-  cleanLiveFilters,
   fmt,
   type Go,
   type LinkProps,
@@ -61,7 +60,7 @@ import {
 } from "../../console/routes";
 import { CopyValue } from "../../console/copy";
 import { useListPage } from "../../console/table";
-import { readSort, writeSort } from "./sorting";
+import { sortedList } from "./sorting";
 import { relativeTime, timestamp } from "../../console/time";
 import { Field } from "./field";
 import { ListFilters } from "./filter-menu";
@@ -77,10 +76,10 @@ import {
   bindingStateLabel,
   buildUnifiedNetworkRows,
   cleanupOwnershipKind,
-  compareUnifiedNetworkRows,
   decodeNetworkKey,
   destinationStateLabel,
   displayedFirewallText,
+  displayedProfileSortKey,
   dnsStateLabel,
   formatFirewallGranularity,
   formatFirewallSummary,
@@ -97,8 +96,6 @@ import {
   protectionDetailsAreFine,
   type NatRuleView,
   type NetworkProtectionSummary,
-  type NetworkSortColumn,
-  type NetworkSortState,
   type UnifiedNetworkRow,
 } from "./network-model";
 import { profileChoice, ProfileNames } from "./profile-label";
@@ -123,15 +120,6 @@ function sameSortedStrings(a: readonly string[], b: readonly string[]): boolean 
 function bindingBase(bindings: readonly BindingView[]): BindingChanges["base"] {
   return Object.fromEntries(bindings.map((b) => [b.id, b.profile]));
 }
-
-const NETWORK_ORDER: NetworkSortState = { column: "network", desc: false };
-const NETWORK_COLUMNS: readonly { column: NetworkSortColumn; name: string; className?: string }[] = [
-  { column: "network", name: "Network" },
-  { column: "gateway", name: "Gateway" },
-  { column: "profile", name: "Default profile", className: "col-secondary" },
-  { column: "firewall", name: "Firewall", className: "col-secondary" },
-  { column: "redirect", name: "Redirect", className: "col-secondary" },
-];
 
 function tableProfileText(
   profiles: readonly ProfileDef[],
@@ -272,16 +260,9 @@ export function LiveNetworksPage({
   const edgesQuery = useEdges();
   const profilesQuery = useEntities("profiles");
 
-  const sortKey = filters?.sort;
-  const sort = useMemo<NetworkSortState>(() => readSort(sortKey, NETWORK_COLUMNS, NETWORK_ORDER), [sortKey]);
   const stateFilter = NETWORK_STATES.find(({ value }) => value === filters?.state)?.value ?? "";
   const edgeFilter = filters?.edge ?? "";
   const profileFilter = filters?.profile ?? "";
-
-  function toggleSort(column: NetworkSortColumn) {
-    const next = writeSort({ column, desc: sort.column === column && !sort.desc }, NETWORK_ORDER);
-    onRouteChange({ filters: cleanLiveFilters({ ...filters, sort: next }) });
-  }
 
   const networks = useMemo(() => networksQuery.data ?? [], [networksQuery.data]);
   const bindings = useMemo(() => bindingsQuery.data ?? [], [bindingsQuery.data]);
@@ -356,7 +337,7 @@ export function LiveNetworksPage({
   const bindingsUnavailable = (bindingsQuery.isPending || Boolean(bindingsQuery.error)) && bindingsQuery.data === undefined;
 
   const visible = useMemo(() => {
-    const filtered = allRows.filter((row) => {
+    return allRows.filter((row) => {
       const protection = protections.get(row.key) ?? protectionOf(row);
       if (stateFilter === "assigned" && !row.primary) return false;
       if (stateFilter === "unassigned" && Boolean(row.primary)) return false;
@@ -369,26 +350,19 @@ export function LiveNetworksPage({
       }
       return true;
     });
-    return filtered.toSorted((a, b) =>
-      compareUnifiedNetworkRows(a, b, sort, {
-        profiles,
-        bindingsUnavailable,
-        policyState,
-        protections,
-      }),
-    );
-  }, [
-    allRows,
-    protections,
-    protectionOf,
-    policyState,
-    stateFilter,
-    edgeFilter,
-    profileFilter,
-    profiles,
-    sort,
-    bindingsUnavailable,
-  ]);
+  }, [allRows, protections, protectionOf, stateFilter, edgeFilter, profileFilter]);
+
+  const list = sortedList(
+    visible,
+    [
+      { column: "network", name: "Network", value: (r) => r.name },
+      { column: "gateway", name: "Gateway", value: (r) => r.gatewayLabel },
+      { column: "profile", name: "Default profile", className: "col-secondary", value: (r) => displayedProfileSortKey(r, profiles, bindingsUnavailable) },
+      { column: "firewall", name: "Firewall", className: "col-secondary", value: (r) => displayedFirewallText(r.policyRow, policyState) },
+      { column: "redirect", name: "Redirect", className: "col-secondary", value: (r) => protections.get(r.key)?.label },
+    ],
+    { filters, onRouteChange },
+  );
 
   const initialLoading =
     allRows.length === 0 && (networksQuery.isPending || bindingsQuery.isPending || policiesQuery.isPending);
@@ -438,10 +412,7 @@ export function LiveNetworksPage({
           />
         </>
       }
-      columns={NETWORK_COLUMNS.map(({ column, ...rest }) => ({
-        ...rest,
-        sort: { active: sort.column === column, desc: sort.desc, toggle: () => toggleSort(column) },
-      }))}
+      columns={list.columns}
       query={{ isPending: initialLoading, error: anyHardError }}
       loading="Loading networks…"
       empty={
@@ -452,7 +423,7 @@ export function LiveNetworksPage({
       }
       count={liveListCount(visible.length, allRows.length, "network", "networks")}
     >
-      {visible.map((row) => (
+      {list.rows.map((row) => (
         <NetworksTableRow
           key={row.key}
           row={row}

@@ -105,6 +105,7 @@ import { Field } from "./field";
 import { asRecord, decisionTone } from "./helpers";
 import { ListFilters } from "./filter-menu";
 import { ListPage, ListRow } from "./list-page";
+import { sortedList, stateValue, timeValue } from "./sorting";
 import type { TrackedManualSave } from "./manual-file";
 import { PicketRules } from "./picket-rules";
 import { isMissingManualFileError } from "./manual-file";
@@ -922,6 +923,40 @@ export function LiveFeedsPage({
     bundlesLoaded,
   });
 
+  const statusOf = (f: FeedDef) => statuses.get(f.id ?? "");
+  const decidedOf = (f: FeedDef) => statusOf(f)?.hits_24h?.decisive;
+  const list = sortedList(
+    visible,
+    [
+      { column: "name", name: "Feed", value: (f) => f.name || f.id },
+      {
+        column: "status",
+        name: "Status",
+        className: "col-status",
+        value: (f) => {
+          const state = feedState(f, statusOf(f));
+          return state && stateValue({ tone: stateToneForFeed(state), label: FEED_STATE[state].label });
+        },
+      },
+      { column: "source", name: "Source", className: "col-secondary", value: (f) => feedSource(f, sources) },
+      { column: "category", name: "Category", className: "col-secondary", value: (f) => CATEGORY[f.category ?? "mixed"]?.label ?? f.category },
+      {
+        column: "records",
+        name: "Records",
+        className: "col-secondary",
+        value: (f) => {
+          const st = statusOf(f);
+          // Equal records go by the signatures shown after them.
+          return st && sum(st.totals) + st.original_signatures / 1e9;
+        },
+        desc: true,
+      },
+      { column: "decided", name: "Decided · 24h", className: "col-secondary", value: decidedOf, desc: true },
+      { column: "updated", name: "Updated", className: "col-time", value: (f) => timeValue(statusOf(f)?.last_change), desc: true },
+    ],
+    { filters, onRouteChange },
+  );
+
   return (
     <ListPage
       label="Feeds"
@@ -972,14 +1007,7 @@ export function LiveFeedsPage({
           )}
         </>
       }
-      columns={[
-        "Feed",
-        { name: "Status", className: "col-status" },
-        { name: "Source", className: "col-secondary" },
-        { name: "Category", className: "col-secondary" },
-        { name: "Records", className: "col-secondary" },
-        { name: "Updated", className: "col-time" },
-      ]}
+      columns={list.columns}
       query={{
         isPending: feedsQuery.isPending || (!feedsQuery.error && filterStatus.loading !== undefined),
         error: feedsQuery.error,
@@ -988,12 +1016,13 @@ export function LiveFeedsPage({
       empty={visible.length === 0 && filterStatus.empty}
       count={`Showing ${fmt(visible.length)} of ${fmt(feeds.length)} ${feeds.length === 1 ? "feed" : "feeds"}`}
     >
-      {visible.map((f) => {
+      {list.rows.map((f) => {
         const id = f.id ?? "";
         const st = statuses.get(id);
         const state = feedState(f, st);
         const total = st ? sum(st.totals) : null;
         const sigs = st?.original_signatures ?? 0;
+        const decided = decidedOf(f);
         const updated = st?.last_change;
         const unread = statusesQuery.isPending ? <Loading layout="text">Loading feed status…</Loading> : "—";
         return (
@@ -1019,6 +1048,7 @@ export function LiveFeedsPage({
                 unread
               )}
             </td>
+            <td className="col-secondary">{decided === undefined ? unread : fmt(decided)}</td>
             <td>{updated ? relativeTime(updated, undefined, { inline: true }) : unread}</td>
           </ListRow>
         );

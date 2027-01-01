@@ -61,6 +61,10 @@ export const BUNDLE_PURPOSE: Terms = {
   ids: { label: "IDS", help: "A Suricata rules file for a firewall's IDS, from the bundle's Suricata feeds. Never blocks or allows.", mode: "observing" },
 };
 
+/** What a bundle's "Records" count (`CompiledTotals`), which is not what a feed's do. */
+export const BUNDLE_RECORDS_HELP =
+  "Counted after merging the bundle’s feeds: duplicates and most names already covered by another record are left out.";
+
 /** A feed's category (`FeedDef.category`). */
 export const CATEGORY: Terms = {
   security: { label: "Security", help: "Threats: malware, phishing, command and control." },

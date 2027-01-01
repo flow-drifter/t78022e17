@@ -151,7 +151,7 @@ describe("the state of a page in its address", () => {
 
   it("forgets what a tab shows with its record, and keeps it from other pages and tabs", () => {
     const at = (path: string) => readLiveRoute(new URL(path, "http://picket.test"));
-    const records = at("/feeds/manual-block/records?q=block&find=example&update=4&sort=name");
+    const records = at("/feeds/manual-block/records?q=block&find=example&update=4&temporary=any");
     expect(records).toMatchObject({ search: "", view: { find: "example" } });
     expect(records.filters).toBeUndefined();
     expect(livePathOf({ ...records, tab: "History" })).toBe("/feeds/manual-block/history");
@@ -163,7 +163,7 @@ describe("the state of a page in its address", () => {
 
   it("shows no list's filters under a key that its inspector uses", () => {
     const taken: [Page, string][] = [["clients", "Activity"], ["unifi", "Activity"], ["profiles", "Overview"], ["feeds", "Records"], ["feeds", "History"], ["providers", "Files"], ["bundles", "Safety"]];
-    const lists = ["state", "category", "purpose", "type", "severity", "area", "connection", "temporary", "sort", "edge", "network"];
+    const lists = ["state", "category", "purpose", "type", "severity", "area", "connection", "temporary", "sort", "edge", "network", "feed"];
     for (const [page, tab] of taken) for (const key of viewKeys(page, "id", tab)) expect(lists).not.toContain(key);
   });
 

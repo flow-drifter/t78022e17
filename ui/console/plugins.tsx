@@ -38,10 +38,17 @@ export interface PluginUploads {
   describe: (error: unknown) => string;
 }
 
-export function PluginState({ plugin }: Readonly<{ plugin: Pick<PluginView, "waiting" | "off" | "set_aside"> }>) {
-  if (plugin.off) return <State>Switched off</State>;
-  if (plugin.set_aside) return <State tone="amber">Built-in version runs</State>;
-  return plugin.waiting ? <State tone="amber">Waiting</State> : <State tone="green">Running</State>;
+type PluginStanding = Pick<PluginView, "waiting" | "off" | "set_aside">;
+
+export function pluginBadge({ waiting, off, set_aside }: PluginStanding): { tone?: string; label: string } {
+  if (off) return { label: "Switched off" };
+  if (set_aside) return { tone: "amber", label: "Built-in version runs" };
+  return waiting ? { tone: "amber", label: "Waiting" } : { tone: "green", label: "Running" };
+}
+
+export function PluginState({ plugin }: Readonly<{ plugin: PluginStanding }>) {
+  const { tone, label } = pluginBadge(plugin);
+  return <State tone={tone}>{label}</State>;
 }
 
 /** For a provider that fails: how to go on without the plugin. */

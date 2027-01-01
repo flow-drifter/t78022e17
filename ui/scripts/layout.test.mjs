@@ -4553,7 +4553,7 @@ test("live keyboard entry and close follow visible profile rows in both themes",
     await page.keyboard.press("Enter");
     await close.and(page.locator(":focus-visible")).waitFor();
     await page.keyboard.press("ArrowDown");
-    await page.waitForURL(liveURL + "/profiles/work");
+    await page.waitForURL(liveURL + "/profiles/kids");
     await close.and(page.locator(":focus-visible")).waitFor();
     await page.keyboard.press("ArrowUp");
     await page.waitForURL(liveURL + "/profiles/default");

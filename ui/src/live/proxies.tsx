@@ -33,6 +33,7 @@ import {
 import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
+import { sortedList, type ListRoute } from "./sorting";
 import { Loading, loadingPanels } from "./loading";
 import { copyableList, CopyPanel, copyName, copyNameProblem, DuplicateSection, freeId, useCopySeed } from "./duplicate";
 import { Field } from "./field";
@@ -98,15 +99,27 @@ export function LiveProxiesPage({
   selectedId,
   rowLink,
   go,
+  ...route
 }: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
   go: Go;
-}>) {
+} & ListRoute>) {
   const proxiesQuery = useEntities("proxies");
   const openAlertsQuery = useOpenAlerts();
   const proxies = proxiesQuery.data ?? [];
   const openAlerts = openAlertsQuery.data ?? [];
+
+  const list = sortedList(
+    proxies,
+    [
+      { column: "name", name: "Proxy", value: (p) => p.name || p.id },
+      { column: "protocol", name: "Protocol", className: "col-secondary", value: (p) => protocolLabel(p.protocol) },
+      { column: "address", name: "Address", value: (p) => p.address },
+      { column: "reach", name: "Reachable from", className: "col-secondary", value: (p) => `${p.reachable_from?.core !== false ? "Core" : "Edges only"} ${edgeReachLabel(p.reachable_from)}` },
+    ],
+    route,
+  );
 
   return (
     <ListPage
@@ -118,18 +131,13 @@ export function LiveProxiesPage({
         </a>
       }
       notes={<PageReadNote query={proxiesQuery} severity="critical" title="Could not load proxies" />}
-      columns={[
-        "Proxy",
-        { name: "Protocol", className: "col-secondary" },
-        "Address",
-        { name: "Reachable from", className: "col-secondary" },
-      ]}
+      columns={list.columns}
       query={proxiesQuery}
       loading="Loading proxies…"
       empty={proxies.length === 0 && "No outbound proxies configured."}
       count={liveCountText(proxies.length, "proxy", "proxies")}
     >
-      {proxies.map((p) => (
+      {list.rows.map((p) => (
         <ListRow
           key={p.id}
           selected={selectedId === p.id}

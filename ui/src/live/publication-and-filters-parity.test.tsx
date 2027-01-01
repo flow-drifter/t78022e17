@@ -756,6 +756,7 @@ describe("Unread status states and URL-persisted filters on Feeds, Bundles, and 
                   {
                     feed: "f-used",
                     totals: { dns: 120, ip: 0, browser: 0 },
+                    hits_24h: { decisive: 3, also_matched: 0 },
                     original_signatures: 0,
                     failures: 2,
                     busy: false,
@@ -763,6 +764,7 @@ describe("Unread status states and URL-persisted filters on Feeds, Bundles, and 
                   {
                     feed: "f-unused",
                     totals: { dns: 5, ip: 0, browser: 0 },
+                    hits_24h: { decisive: 2, also_matched: 0 },
                     original_signatures: 0,
                     failures: 0,
                     busy: false,

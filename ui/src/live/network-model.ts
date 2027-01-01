@@ -13,13 +13,6 @@ export const NONE_PROFILE = "none";
 
 export type NatRuleView = PolicyRow["nat"][number];
 export type NatStateValue = NonNullable<NatRuleView["state"]>;
-export type NetworkSortColumn = "network" | "gateway" | "profile" | "firewall" | "redirect";
-
-export interface NetworkSortState {
-  column: NetworkSortColumn;
-  desc: boolean;
-}
-
 export interface NetworkProtectionSummary {
   label: string;
   tone: string;
@@ -668,54 +661,4 @@ export function displayedFirewallText(
   const suffix = policyRow.suspended ? " (Suspended)" : "";
   const stale = opts.error && opts.hasData ? " (stale)" : "";
   return base + suffix + stale;
-}
-
-export function compareUnifiedNetworkRows(
-  a: UnifiedNetworkRow,
-  b: UnifiedNetworkRow,
-  sort: NetworkSortState,
-  ctx: {
-    profiles: readonly ProfileDef[];
-    bindingsUnavailable: boolean;
-    policyState: { loading: boolean; error: boolean; hasData: boolean };
-    protections: ReadonlyMap<string, NetworkProtectionSummary>;
-  },
-): number {
-  let cmp = 0;
-  switch (sort.column) {
-    case "network":
-      cmp = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
-      break;
-    case "gateway":
-      cmp = a.gatewayLabel.localeCompare(b.gatewayLabel, undefined, { numeric: true, sensitivity: "base" });
-      break;
-    case "profile":
-      cmp = displayedProfileSortKey(a, ctx.profiles, ctx.bindingsUnavailable).localeCompare(
-        displayedProfileSortKey(b, ctx.profiles, ctx.bindingsUnavailable),
-        undefined,
-        { numeric: true, sensitivity: "base" },
-      );
-      break;
-    case "firewall":
-      cmp = displayedFirewallText(a.policyRow, ctx.policyState).localeCompare(
-        displayedFirewallText(b.policyRow, ctx.policyState),
-        undefined,
-        { sensitivity: "base" },
-      );
-      break;
-    case "redirect":
-      cmp = (ctx.protections.get(a.key)?.label ?? "—").localeCompare(
-        ctx.protections.get(b.key)?.label ?? "—",
-        undefined,
-        { sensitivity: "base" },
-      );
-      break;
-  }
-  if (cmp === 0) {
-    cmp = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
-  }
-  if (cmp === 0) {
-    cmp = a.key.localeCompare(b.key);
-  }
-  return sort.desc ? -cmp : cmp;
 }

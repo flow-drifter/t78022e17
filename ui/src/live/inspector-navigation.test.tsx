@@ -77,12 +77,14 @@ describe("live inspector keyboard navigation and list history", () => {
   it("uses the refreshed order, and stops when the selected row disappears", async () => {
     const { qc } = openProfiles("/profiles");
     fireEvent.click(await screen.findByRole("link", { name: "Home DNS" }));
-    qc.setQueryData(qk.config("profiles"), [work, home]);
+    // By name, whatever order Core sends.
+    const renamed = { ...work, name: "Away DNS" };
+    qc.setQueryData(qk.config("profiles"), [home, renamed]);
     await waitFor(() => expect(screen.queryByRole("link", { name: "Guest" })).toBeNull());
     fireEvent.keyDown(closeButton(), { key: "ArrowUp" });
     expect(currentPath()).toBe("/profiles/work");
     qc.setQueryData(qk.config("profiles"), [home]);
-    await waitFor(() => expect(screen.queryByRole("link", { name: "Work DNS" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("link", { name: "Away DNS" })).toBeNull());
     fireEvent.keyDown(closeButton(), { key: "ArrowDown" });
     expect(currentPath()).toBe("/profiles/work");
     fireEvent.keyDown(closeButton(), { key: "Escape" });

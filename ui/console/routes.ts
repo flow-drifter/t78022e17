@@ -94,6 +94,7 @@ export const LIVE_FILTER_KEYS = [
   "show",
   "category",
   "purpose",
+  "feed",
   "connection",
   "temporary",
   "sort",
@@ -105,7 +106,12 @@ export type LiveFilters = Partial<Record<LiveFilterKey, string>>;
 const FILTER_PAGES: Partial<Record<LiveFilterKey, readonly Page[]>> = {
   connection: ["clients"],
   temporary: ["clients"],
-  sort: ["clients", "networks"],
+  feed: ["bundles"],
+  // The lists that Core gives whole.
+  sort: [
+    "clients", "unifi", "networks", "profiles", "bundles", "feeds", "providers", "lookups", "upstreams", "groups",
+    "zones", "stores", "proxies", "secrets", "queues", "plugins",
+  ],
 };
 
 /**

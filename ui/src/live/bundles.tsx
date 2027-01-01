@@ -32,7 +32,7 @@ import type {
 import { PARTIAL_EXPLANATION, REWRITE_ORDER_UNKNOWN, validateBundleCheckInput } from "@/features/check/preview";
 import { formatBytes, formatSeconds } from "@/lib/format";
 import { generateEntityId } from "@/lib/ids";
-import { BUILD_STATE, BUNDLE_PURPOSE, failedBuildEffect, label, matchRoleLabel, TIER } from "@/lib/terms";
+import { BUILD_STATE, BUNDLE_PURPOSE, BUNDLE_RECORDS_HELP, failedBuildEffect, label, matchRoleLabel, TIER } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
   ActionHint,
@@ -65,6 +65,7 @@ import { Loading, loadingFacts, loadingPanels } from "./loading";
 import { ignoringBundles, picketOff, sameIgnore } from "@/features/bundles/picket";
 import { BroadReviewNote, useBroadReview } from "./broad-review";
 import {
+  bundleMemory,
   classifyBundleCheck,
   computeBundleStorage,
   findBundleConflictFields,
@@ -83,6 +84,7 @@ import { formatConflictMessage, isIntentChangedError } from "./intent-conflict";
 import { ListFilters } from "./filter-menu";
 import { ListPage, ListRow } from "./list-page";
 import { type CompatibleFeed, MemberFeeds } from "./member-feeds";
+import { sortedList, stateValue, timeValue } from "./sorting";
 import { availableFeedRuleTypes, type FeedMemberRuleType as MemberRuleType } from "./permanent-rule";
 import { useCreateRoute } from "./create-route";
 import { useLiveSession } from "./provider";
@@ -314,6 +316,10 @@ function asBundlePurposeFilter(value: string | undefined): "" | BundlePurpose {
   return PURPOSE_OPTIONS.find((o) => o.value === value)?.value ?? "";
 }
 
+/** Core doesn't count the names of a reference bundle, which gateways don't hold. */
+const recordsOf = (b: BundleDef, status: BundleStatus | undefined) =>
+  status?.built_at && b.purpose !== "reference" ? compiledTotalSum(status.compiled_totals) : null;
+
 export function LiveBundlesPage({
   selectedId,
   rowLink,
@@ -337,7 +343,35 @@ export function LiveBundlesPage({
     [statusesQuery.data],
   );
 
-  const visible = bundles.filter((b) => !purposeFilter || (b.purpose ?? "block") === purposeFilter);
+  const feedFilter = filters?.feed ?? "";
+  const feedOptions = (useEntities("feeds").data ?? [])
+    .map(({ id = "", name }) => ({ value: id, label: escapeControl(name || id), search: `${name} ${id}` }))
+    .toSorted((a, b) => a.label.localeCompare(b.label));
+  const visible = bundles.filter(
+    (b) =>
+      (!purposeFilter || (b.purpose ?? "block") === purposeFilter) &&
+      (!feedFilter || (b.feeds ?? []).some((m) => m.feed === feedFilter)),
+  );
+
+  // An ignore bundle is never built.
+  const statusOf = (b: BundleDef) => (b.purpose === "ignore" ? undefined : statuses.get(b.id ?? ""));
+  const memoryOf = (b: BundleDef) => {
+    const st = statusOf(b);
+    return st ? bundleMemory(st) : null;
+  };
+  const list = sortedList(
+    visible,
+    [
+      { column: "name", name: "Bundle", value: (b) => b.name || b.id },
+      { column: "purpose", name: "Purpose", className: "col-secondary", value: (b) => BUNDLE_PURPOSE[b.purpose ?? "block"]?.label ?? b.purpose },
+      { column: "status", name: "Status", className: "col-status", value: (b) => stateValue(bundleBuildBadge(statusOf(b))) },
+      { column: "records", name: "Records", help: BUNDLE_RECORDS_HELP, className: "col-secondary", value: (b) => recordsOf(b, statusOf(b)), desc: true },
+      { column: "memory", name: "Memory", className: "col-secondary", value: memoryOf, desc: true },
+      { column: "feeds", name: "Feeds", className: "col-secondary", value: (b) => b.feeds?.length ?? 0, desc: true },
+      { column: "built", name: "Last built", className: "col-secondary", value: (b) => timeValue(statusOf(b)?.built_at), desc: true },
+    ],
+    { filters, onRouteChange },
+  );
 
   return (
     <ListPage
@@ -348,7 +382,10 @@ export function LiveBundlesPage({
         <ListFilters
           filters={filters}
           onChange={onRouteChange}
-          items={[{ kind: "purpose", param: "purpose", value: purposeFilter, options: PURPOSE_OPTIONS }]}
+          items={[
+            { kind: "purpose", param: "purpose", value: purposeFilter, options: PURPOSE_OPTIONS },
+            { kind: "feed", param: "feed", value: feedFilter, options: feedOptions },
+          ]}
         />
       }
       notes={
@@ -362,24 +399,19 @@ export function LiveBundlesPage({
           )}
         </>
       }
-      columns={[
-        "Bundle",
-        { name: "Purpose", className: "col-secondary" },
-        { name: "Status", className: "col-status" },
-        { name: "Compiled", className: "col-secondary" },
-        { name: "Feeds", className: "col-secondary" },
-      ]}
+      columns={list.columns}
       query={bundlesQuery}
       loading="Loading bundles…"
       empty={visible.length === 0 && "No matching bundles."}
       count={`Showing ${fmt(visible.length)} of ${fmt(bundles.length)} ${bundles.length === 1 ? "bundle" : "bundles"}`}
     >
-      {visible.map((b) => {
+      {list.rows.map((b) => {
         const id = b.id ?? "";
-        // An ignore bundle is never built.
-        const st = b.purpose === "ignore" ? undefined : statuses.get(id);
+        const st = statusOf(b);
         const badge = bundleBuildBadge(st);
-        const unread = statusesQuery.isPending && b.purpose !== "ignore" ? <Loading layout="text">Loading bundle status…</Loading> : "—";
+        const records = recordsOf(b, st);
+        const memory = memoryOf(b);
+        const missing = statusesQuery.isPending && b.purpose !== "ignore" ? <Loading layout="text">Loading bundle status…</Loading> : "—";
         return (
           <ListRow
             key={id}
@@ -395,12 +427,12 @@ export function LiveBundlesPage({
           >
             <td className="col-secondary">{BUNDLE_PURPOSE[b.purpose ?? "block"]?.label ?? escapeControl(b.purpose ?? "block")}</td>
             <td>
-              {st ? <State tone={badge.tone}>{badge.label}</State> : unread}
+              {st ? <State tone={badge.tone}>{badge.label}</State> : missing}
             </td>
-            <td className="col-secondary">
-              {st ? fmt(compiledTotalSum(st.compiled_totals)) : unread}
-            </td>
+            <td className="col-secondary">{records === null ? missing : fmt(records)}</td>
+            <td className="col-secondary">{memory === null ? missing : formatBytes(memory)}</td>
             <td className="col-secondary">{fmt(b.feeds?.length ?? 0)}</td>
+            <td className="col-secondary">{st?.built_at ? relativeTime(st.built_at, undefined, { inline: true }) : missing}</td>
           </ListRow>
         );
       })}
@@ -553,11 +585,13 @@ const COMPILED_LABELS = [
   "Original Suricata signatures",
 ];
 
+const RECORDS_TITLE = <SettingLabel label="Records" help={BUNDLE_RECORDS_HELP} />;
+
 /** `totals` is left out while they load. */
 function CompiledTotalsSection({ totals }: Readonly<{ totals: CompiledTotals | undefined }>) {
   if (!totals) {
     return (
-      <Section title="Compiled totals">
+      <Section title={RECORDS_TITLE}>
         <FactList rows={loadingFacts(COMPILED_LABELS)} />
       </Section>
     );
@@ -573,7 +607,7 @@ function CompiledTotalsSection({ totals }: Readonly<{ totals: CompiledTotals | u
   ];
   const rows: FactRow[] = COMPILED_LABELS.map((label, i) => ({ label, value: values[i] }));
   return (
-    <Section title="Compiled totals">
+    <Section title={RECORDS_TITLE}>
       <FactList rows={rows} />
     </Section>
   );

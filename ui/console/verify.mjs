@@ -1363,7 +1363,7 @@ try {
   assert.match(await multi.innerText(), /^Manual allow\s+Names Picket allows$/);
   await row("Kids: video");
   await tab("Overview");
-  assert.match(await panel(), /Compiled records/);
+  assert.match(await panel(), /Records/);
   assert.doesNotMatch(await panel(), /rule breakdown/);
   await tab("Settings");
   assert.ok(await deleteControl.isDisabled());
