@@ -327,6 +327,22 @@ describe("trust store certificate health consistency", () => {
 });
 
 describe("trust store save warnings and validation separation", () => {
+  it("refuses to save once after a key was discarded, and then saves without certificates", async () => {
+    const saved: unknown[] = [];
+    mockApi([
+      { method: "GET", path: "/trust-stores", body: { items: [], next_cursor: null } },
+      { method: "POST", path: "/trust-stores", body: (c: Call) => { saved.push(c.body); return reply(201, { id: "branch-ca", entity: c.body, warnings: [] }); } },
+    ]);
+    renderLive("/trust-stores/new");
+    fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Branch CA" } });
+    fireEvent.change(screen.getByLabelText("Additional CA certificates (PEM) (optional)"), { target: { value: "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create trust store" }));
+    await screen.findByText("Could not create trust store");
+    expect(saved).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "Create trust store" }));
+    await waitFor(() => expect(saved).toEqual([{ id: "branch-ca", name: "Branch CA", mozilla_roots: true, pem: "" }]));
+  });
+
   it("surfaces relevant Core warnings on creation and replacement while keeping validation errors distinct", async () => {
     const nowMs = Date.now();
     const expiringCert = makeCert(nowMs, {
@@ -449,14 +465,24 @@ describe("trust store save warnings and validation separation", () => {
     renderLive("/trust-stores");
     fireEvent.click(await screen.findByRole("link", { name: /New trust store/i }));
 
-    // 1. Client-side invalid PEM on creation shows a validation error and never creates the store.
+    // 1. A private key pasted with a certificate is discarded at once, and nothing of it is kept.
     fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Branch CA" } });
-    fireEvent.change(screen.getByLabelText("Additional CA certificates (PEM) (optional)"), {
-      target: { value: "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n" },
-    });
+    const pem = screen.getByLabelText("Additional CA certificates (PEM) (optional)");
+    fireEvent.change(pem, { target: { value: `${SAMPLE_CERT_PEM}-----BEGIN PRIVATE KEY-----\nbm90IGEga2V5\n-----END PRIVATE KEY-----\n` } });
+    expect(pem).toHaveValue("");
+    expect(screen.getByText(/That text holds a private key, so it was discarded/)).toBeInTheDocument();
+    expect(document.body.innerHTML).not.toContain("bm90IGEga2V5");
+
     fireEvent.click(screen.getByRole("button", { name: "Create trust store" }));
     expect(await screen.findByText("Could not create trust store")).toBeInTheDocument();
-    expect(screen.getAllByText(/never paste a key here/i).length).toBeGreaterThanOrEqual(1);
+    expect(stores).toHaveLength(0);
+
+    // Client-side invalid PEM on creation shows a validation error and never creates the store.
+    fireEvent.change(pem, { target: { value: "not a certificate" } });
+    expect(screen.queryByText(/so it was discarded/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Create trust store" }));
+    expect(await screen.findByText("Could not create trust store")).toBeInTheDocument();
+    expect(screen.getAllByText(/Only certificates can be pasted here/).length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByText(/saved with a warning/)).not.toBeInTheDocument();
     expect(stores).toHaveLength(0);
 

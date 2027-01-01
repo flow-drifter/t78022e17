@@ -1571,20 +1571,14 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     await chooseOption("Trust store", "Existing CA", parentDialog);
     expect(within(parentDialog).getByRole("combobox", { name: "Trust store" })).toHaveTextContent("Existing CA");
 
-    // 1. Import an invalid PEM file (private key) -> validation error stays local; cancel preserves parent draft & selection.
+    // 1. Import a private key -> discarded, and the error stays local; cancel preserves parent draft & selection.
     await chooseOption("Trust store", "+ Create trust store", parentDialog);
     const invalidChild = await screen.findByRole("dialog", { name: "New trust store" });
     fireEvent.change(within(invalidChild).getByLabelText("Name"), { target: { value: "Bad Key CA" } });
     const badFile = new File([INVALID_KEY_PEM], "private.key", { type: "application/x-pem-file" });
     fireEvent.change(within(invalidChild).getByLabelText(/Import PEM/i), { target: { files: [badFile] } });
-    await waitFor(() =>
-      expect(within(invalidChild).getByLabelText<HTMLTextAreaElement>("Additional CA certificates (PEM) (optional)").value).toContain(
-        "BEGIN PRIVATE KEY",
-      ),
-    );
-    fireEvent.click(within(invalidChild).getByRole("button", { name: "Create trust store" }));
-    expect(await within(invalidChild).findByText("Could not create trust store")).toBeInTheDocument();
-    expect(within(invalidChild).getAllByText(/never paste a key here/i).length).toBeGreaterThan(0);
+    expect(await within(invalidChild).findByText(/That text holds a private key, so it was discarded/)).toBeInTheDocument();
+    expect(within(invalidChild).getByLabelText("Additional CA certificates (PEM) (optional)")).toHaveValue("");
     expect(api.calls.filter((c) => c.method === "POST" && c.path === "/trust-stores")).toHaveLength(0);
 
     fireEvent.click(within(invalidChild).getByRole("button", { name: "Cancel" }));

@@ -1,7 +1,7 @@
 // Certificate PEM validation, LAN CA root decoding/fingerprinting, entity ID derivation, IP parsing, and OpenAPI schema lookups.
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { derFingerprint, MAX_PEM_BYTES, pemProblem, rootCertificate } from "./pem";
+import { derFingerprint, holdsPrivateKey, MAX_PEM_BYTES, pemProblem, rootCertificate } from "./pem";
 import { generateEntityId, idFromName, isDnsLabel, isProfileId, isSlug, profileIdFromName, slugFromName } from "./ids";
 import { isIpAddress, isIpv4Address, isIpv6Address } from "./ip";
 import { componentSchema } from "./openapi";
@@ -20,6 +20,11 @@ describe("PEM validation and LAN CA root decoding", () => {
     expect(pemProblem("-----BEGIN CERTIFICATE-----\nAAAA\n-----BEGIN CERTIFICATE-----", false)).toMatch(/not closed/);
     expect(pemProblem("-----BEGIN CERTIFICATE-----\nAAAA", false)).toMatch(/not closed/);
     expect(pemProblem("a".repeat(MAX_PEM_BYTES + 1), true)).toMatch(/at most 64 KiB/);
+  });
+
+  it.each(["PRIVATE KEY", "RSA PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "OPENSSH PRIVATE KEY", "PRIVATE  KEY", "PRIVATE\u00a0KEY", "PRIVATEKEY"])("finds a %s beside a certificate", (label) => {
+    expect(holdsPrivateKey(SAMPLE_CERT)).toBe(false);
+    expect(holdsPrivateKey(`${SAMPLE_CERT}-----BEGIN ${label}-----\nAAAA\n-----END ${label}-----`)).toBe(true);
   });
 
   it("decodes a single root certificate, re-encodes canonical PEM, and rejects missing, multiple, or corrupt certificates", async () => {
