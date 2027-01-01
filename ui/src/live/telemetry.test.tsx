@@ -450,6 +450,44 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     expect(screen.queryByText("Disk capacity")).not.toBeInTheDocument();
   });
 
+  it("says that alert evidence reached its limit only when it is full", async () => {
+    let severity = "warning";
+    const evidenceFull = () => ({
+      items: [
+        {
+          id: 78,
+          kind: "alert_evidence_full",
+          dedupe_key: "alert_evidence_full",
+          title: "Alert evidence title from Core",
+          type: "operational",
+          area: "health",
+          severity,
+          edge: null,
+          bundle: null,
+          feed: null,
+          feed_provider: null,
+          first_seen: "2026-11-24T01:00:00Z",
+          last_seen: "2026-11-24T01:04:00Z",
+          count: 1,
+          state: "open",
+          resolved_by_hand: false,
+          details: null,
+        },
+      ],
+      next_cursor: null,
+    });
+    mockApi([{ method: "GET", path: "/alerts", body: evidenceFull }]);
+    const limit = "Alert evidence storage reached its configured limit.";
+    const { unmount } = renderLive("/status");
+    expect(await screen.findByText("Once alert evidence storage is full, some new records aren’t copied.")).toBeInTheDocument();
+    expect(screen.queryByText(limit)).not.toBeInTheDocument();
+    unmount();
+
+    severity = "critical";
+    renderLive("/status");
+    expect(await screen.findByText(limit)).toBeInTheDocument();
+  });
+
   it("shows the lanes as loading, never as empty, until Core has answered, and says when it can't", async () => {
     let answer: (v: unknown) => void = () => undefined;
     let first = true;
