@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use common::{Bench, program};
+use picket_download::plugin::Declined;
 use picket_download::plugin::Runner;
 use picket_download::process::usage::{Taken, Usage};
 use picket_download::{CheckError, Ctx, FileCheck, NewFiles, ProviderCheck};
@@ -340,15 +341,16 @@ async fn wrong_results() {
 
 #[tokio::test]
 async fn a_description_that_fails() {
-    for (fault, why) in [
-        ("panic", "the plugin panicked"),
-        ("refuse", "fault: not this one"),
+    for (fault, why, refused) in [
+        ("panic", "the plugin panicked", false),
+        ("refuse", "fault: not this one", true),
     ] {
         let e = program("faulty")
             .describe(&json!({"fault": fault}))
             .await
             .unwrap_err();
-        assert!(e.starts_with(why), "{fault}: {e}");
+        assert!(e.to_string().starts_with(why), "{fault}: {e}");
+        assert_eq!(matches!(e, Declined::Refused(_)), refused, "{fault}");
     }
     let config = json!({"fault": "hang"});
     let plugin = program("faulty");

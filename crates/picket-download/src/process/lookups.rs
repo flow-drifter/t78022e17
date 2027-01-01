@@ -32,6 +32,7 @@ use super::usage::memory_of;
 use super::{
     AnyModule, DescribedLookup, End, OTHER_RESULT, Place, Process, Program, json, lock, messages_of, short,
 };
+use crate::plugin::Declined;
 
 /// The most lookups that a plugin has open at once, over all its providers.
 pub const MAX_CALLS: usize = 64;
@@ -217,11 +218,12 @@ impl Program {
     }
 
     /// What the module says of `config`, whose secrets are placeholders, or why it refuses it.
-    pub async fn describe_settings(&self, config: &Value) -> Result<ConfigDescription, String> {
+    pub async fn describe_settings(&self, config: &Value) -> Result<ConfigDescription, Declined> {
         let config = config.clone();
-        match self.describe_by(Job::DescribeSettings { config }).await? {
-            Outcome::Settings(described) => described,
-            _ => Err(OTHER_RESULT.into()),
+        match self.describe_by(Job::DescribeSettings { config }).await {
+            Ok(Outcome::Settings(described)) => described.map_err(Declined::Refused),
+            Ok(_) => Err(Declined::Unanswered(OTHER_RESULT.into())),
+            Err(why) => Err(Declined::Unanswered(why)),
         }
     }
 }

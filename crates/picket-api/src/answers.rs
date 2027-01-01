@@ -32,8 +32,24 @@ pub fn unasked<T>(f: impl FnOnce() -> T) -> (T, Vec<Question>) {
     (out, UNASKED.take().unwrap_or_default())
 }
 
-/// A description of a configuration, or why the plugin refuses it.
-pub type Answer<D> = Result<Arc<D>, String>;
+/// Why a plugin didn't accept a configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Declined {
+    /// It refuses it, and would again.
+    Refused(String),
+    /// It gave no answer: it took too long, crashed, didn't start, or said something that can't be read.
+    Unanswered(String),
+}
+
+impl std::fmt::Display for Declined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Refused(why) | Self::Unanswered(why)) = self;
+        f.write_str(why)
+    }
+}
+
+/// A description of a configuration, or why there is none.
+pub type Answer<D> = Result<Arc<D>, Declined>;
 
 struct Inner<D> {
     /// Those of stored configurations.

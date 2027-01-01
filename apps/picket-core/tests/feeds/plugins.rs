@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use picket_core::clock::far_away_schedule;
 use picket_core::run::StartOptions;
+use picket_download::plugin::Declined;
 use picket_download::{
     ChangeTime, CheckError, CheckOutcome, ConfigDescription, Ctx, DownloadModule, FileCheck,
     ModuleDescription, Normalized, Plugin, ProviderCheck, Runner,
@@ -112,10 +113,10 @@ impl Build {
 
 #[async_trait::async_trait]
 impl Runner for Build {
-    async fn describe(&self, config: &Value) -> Result<ConfigDescription, String> {
+    async fn describe(&self, config: &Value) -> Result<ConfigDescription, Declined> {
         self.described.lock().unwrap().push(config.clone());
         self.answer.acquire().await.unwrap().forget();
-        ConfigDescription::of(&Sample, config)
+        ConfigDescription::of(&Sample, config).map_err(Declined::Refused)
     }
     async fn check(
         &self,

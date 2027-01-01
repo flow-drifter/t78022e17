@@ -69,7 +69,9 @@ knows. The next check is a full one then. The lists, their history and the secre
 A module has to take a state that it can't read for none; the built-in ones do.
 
 **Presets.** A new release can have other presets. A built-in module's providers follow them at the start. A plugin has to be
-asked first, so its providers follow after the start, in the background (`plugins::switch::follow_presets`).
+asked first, so its providers follow after the start, in the background (`plugins::switch::follow_presets`). A provider
+keeps what it has as its own if the plugin refuses the new settings. If the plugin doesn't answer, nothing is stored, and the
+next start asks again.
 
 **A plugin that crashes or hangs** isn't replaced by itself: its feeds keep their last version, and the alert about the
 failing provider says how to go back. An automatic change would hide the fault, and could repeat.

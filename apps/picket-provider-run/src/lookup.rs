@@ -41,7 +41,7 @@ struct Plugin {
 
 #[async_trait::async_trait]
 impl plugin::Runner for Plugin {
-    async fn describe(&self, config: &Value) -> Result<plugin::ConfigDescription, String> {
+    async fn describe(&self, config: &Value) -> Result<plugin::ConfigDescription, plugin::Declined> {
         self.program.describe_settings(config).await
     }
     async fn lookup(

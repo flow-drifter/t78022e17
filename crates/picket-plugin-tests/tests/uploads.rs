@@ -437,6 +437,37 @@ async fn another_build_brings_its_defaults_and_refusals() {
     assert_eq!(stored(&c).await[0].1, r#"{"part":"new"}"#);
 }
 
+/// A plugin that crashes at a provider's new default hasn't refused it: the upload ends with that and stores nothing,
+/// and the next one brings the default.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_at_a_new_default_isnt_a_refusal() {
+    let srv = server().await;
+    let c = start(options(&srv)).await;
+    c.upload("versions", "1.0.0").await;
+    let mut body = provider("");
+    body["module"] = "versions".into();
+    body["config"] = json!({"crash": true});
+    body.as_object_mut().unwrap().remove("files");
+    let (status, body) = c.send(Method::POST, "/feed-providers", body).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let own = async || c.get("/feed-providers/list/resolved").await["stored"]["config"].clone();
+    let before = own().await;
+    let permit = c.permit().await;
+    let (status, body) = c.put(&permit, program("versions", "3.0.0")).await;
+    assert_eq!(
+        (status, &body["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("plugin_refuses"))
+    );
+    let why = body["error"]["message"].as_str().unwrap();
+    assert!(
+        why.contains("The list") && why.contains("nothing has changed"),
+        "{why}"
+    );
+    assert_eq!(own().await, before);
+    c.upload("versions", "2.0.0").await;
+    assert_eq!(c.get("/feed-providers/list").await["config"]["part"], "new");
+}
+
 /// The session is all that an upload and a removal ask for, so each of their steps does.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_signed_in_console_uploads_and_removes() {

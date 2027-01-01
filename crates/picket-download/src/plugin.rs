@@ -41,7 +41,7 @@ const MAX_CONCURRENT: usize = 4;
 #[async_trait::async_trait]
 pub trait Runner: Send + Sync {
     /// [`ConfigDescription::of`] in the plugin.
-    async fn describe(&self, config: &Value) -> Result<ConfigDescription, String>;
+    async fn describe(&self, config: &Value) -> Result<ConfigDescription, Declined>;
     async fn check(
         &self,
         ctx: &Ctx,
@@ -54,7 +54,7 @@ pub trait Runner: Send + Sync {
     async fn maintain(&self, ctx: &Ctx, config: &Value, task: &str) -> anyhow::Result<()>;
 }
 
-pub use picket_api::answers::{Question, unasked};
+pub use picket_api::answers::{Declined, Question, unasked};
 
 pub struct Plugin {
     identity: String,
@@ -113,9 +113,14 @@ impl Plugin {
             return;
         }
         let answer = match tokio::time::timeout(DESCRIBE_DEADLINE, runner.describe(config)).await {
-            Ok(Ok(d)) => check_config(&d, &self.module.formats).map(|()| Arc::new(d)),
+            // What Core can't work with stays so, however often it is asked.
+            Ok(Ok(d)) => check_config(&d, &self.module.formats)
+                .map(|()| Arc::new(d))
+                .map_err(Declined::Refused),
             Ok(Err(e)) => Err(e),
-            Err(_) => Err("the plugin didn't answer in time: save again, or look at its log".into()),
+            Err(_) => Err(Declined::Unanswered(
+                "the plugin didn't answer in time: save again, or look at its log".into(),
+            )),
         };
         let normal = answer.as_ref().ok().map(|d| d.config.clone());
         self.answers.tell(config, normal.as_ref(), answer);
@@ -131,7 +136,8 @@ impl Plugin {
         self.answers.forget_refusal(config);
     }
 
-    fn answer(&self, config: &Value) -> Option<Answer<ConfigDescription>> {
+    /// What the plugin said of `config`, if it was asked.
+    pub fn answer(&self, config: &Value) -> Option<Answer<ConfigDescription>> {
         self.answers.of(&self.module.id, config, self.runner.is_ok())
     }
 
@@ -189,7 +195,7 @@ impl DownloadModule for Plugin {
 
     fn normalize_config(&self, config: &Value) -> Result<Normalized, String> {
         match (self.answer(config), self.waiting()) {
-            (Some(answer), _) => answer.map(|d| Normalized {
+            (Some(answer), _) => answer.map_err(|e| e.to_string()).map(|d| Normalized {
                 config: d.config.clone(),
                 notice: d.notice.clone(),
             }),
@@ -398,12 +404,12 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Runner for Answers {
-        async fn describe(&self, c: &Value) -> Result<ConfigDescription, String> {
+        async fn describe(&self, c: &Value) -> Result<ConfigDescription, Declined> {
             match c["url"].as_str() {
                 Some("good" | "normal") => Ok(config(json!({"url": "normal"}))),
                 Some("hang") => std::future::pending().await,
                 Some("wrong") => Ok(config(json!(["not an object"]))),
-                _ => Err("url: not that one".into()),
+                _ => Err(Declined::Refused("url: not that one".into())),
             }
         }
         async fn check(
@@ -475,11 +481,11 @@ mod tests {
         struct Fails;
         #[async_trait::async_trait]
         impl Runner for Fails {
-            async fn describe(&self, c: &Value) -> Result<ConfigDescription, String> {
+            async fn describe(&self, c: &Value) -> Result<ConfigDescription, Declined> {
                 if c["first"] == true {
                     return Ok(config(c.clone()));
                 }
-                Err("no".into())
+                Err(Declined::Refused("no".into()))
             }
             async fn check(
                 &self,
@@ -501,7 +507,8 @@ mod tests {
         let plugin = Plugin::new("a".into(), module(), [], Ok(Arc::new(Fails)));
         let used = json!({"first": true});
         plugin.describe(&used).await;
-        plugin.answers.tell(&used, None, Err("no".into()));
+        let no = Declined::Unanswered("no".into());
+        plugin.answers.tell(&used, None, Err(no));
         assert!(
             plugin.described(&used).is_some(),
             "a later refusal doesn't replace it"

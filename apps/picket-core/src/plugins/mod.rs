@@ -415,7 +415,7 @@ impl picket_lookup::plugin::Runner for Asked {
     async fn describe(
         &self,
         config: &serde_json::Value,
-    ) -> Result<picket_lookup::plugin::ConfigDescription, String> {
+    ) -> Result<picket_lookup::plugin::ConfigDescription, picket_lookup::plugin::Declined> {
         self.0.describe_settings(config).await
     }
     async fn lookup(
@@ -467,9 +467,7 @@ async fn look_at_download(
     // Not one that the built-in module stands in for, unless somebody chose that.
     let row = row.filter(|r| r.off || downloads.plugin(&module).is_some());
     let plan = switch::plan(state, &upload.identity, &upload.described, Arc::new(program)).await?;
-    if let Some(said) = plan.refused.first() {
-        return Err(switch::refused(said));
-    }
+    plan.stops()?;
     upload.told = switch::telling(&plan.moved);
     let version = &upload.described.version;
     let runs = matches!(downloads.runnable(&module), Some(Ok(_))) && downloads.plugin(&module).is_some();

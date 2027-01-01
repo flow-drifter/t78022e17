@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 /// - From version 2 on, `part` has the default "new" instead of "old".
 /// - Version 3 refuses that default for a provider with `"strict": true`.
+/// - Version 3 crashes at that default for a provider with `"crash": true`.
 /// - Version 3 reads from another host than the others.
 /// - Version 4 takes no provider with `"strict": true` at all.
 /// - Version 5 marks `part` as a secret.
@@ -38,7 +39,8 @@ impl DownloadModule for Module {
             "type": "object",
             "properties": {
                 "part": {"type": "string", "default": self.part(), "format": format},
-                "strict": {"type": "boolean"}
+                "strict": {"type": "boolean"},
+                "crash": {"type": "boolean"}
             }
         })
     }
@@ -50,6 +52,9 @@ impl DownloadModule for Module {
         vec![("list".into(), json!({"format": "plain"}))]
     }
     fn normalize_config(&self, config: &Value) -> Result<Normalized, String> {
+        if self.number == 3 && config["crash"] == true && config["part"] == "new" {
+            std::process::abort();
+        }
         if config["strict"] == true && (self.number == 4 || self.number == 3 && config["part"] == "new") {
             return Err(format!("version {} doesn't take this", self.number));
         }

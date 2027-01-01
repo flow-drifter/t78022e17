@@ -101,7 +101,9 @@ async fn ready(state: &SharedState, module: &str, told: &Told) -> CoreResult<Rea
 pub async fn look(state: &SharedState, module: &str) -> CoreResult<SwitchOn> {
     Ok(match ready(state, module, &Told::new()).await? {
         Ready::Download(u, program) => {
-            let plan = switch::plan(state, &u.identity, &u.described, program).await?;
+            let mut plan = switch::plan(state, &u.identity, &u.described, program).await?;
+            // It doesn't go on before the plugin has answered.
+            plan.refused.append(&mut plan.unanswered);
             SwitchOn {
                 build: u.identity,
                 version: u.described.version,
