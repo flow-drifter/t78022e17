@@ -263,6 +263,14 @@ const FEED_DOWNLOAD_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "feeds", field: "Confirmation delay", aliases: "update thresholds gates confirm after" },
 ];
 
+/** A feed shows these only where they are set or stopped its newest update. Links lead to them, and the search leaves them out. */
+const FEED_STOPPING_SETTINGS: readonly ResourceSettingSpec[] = [
+  { page: "feeds", field: "Unreadable lines (%)", aliases: "" },
+  { page: "feeds", field: "Large drop (%)", aliases: "" },
+  { page: "feeds", field: "Fewest entries", aliases: "" },
+  { page: "feeds", field: "Most entries", aliases: "" },
+];
+
 const FEED_MODE_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "feeds", field: "DNS rules", aliases: "rule handling modes" },
   { page: "feeds", field: "IP rules", aliases: "rule handling modes" },
@@ -402,6 +410,7 @@ const ALL_RESOURCE_SPECS: readonly ResourceSettingSpec[] = [
   ...FEED_COMMON_SETTINGS,
   { page: "feeds", field: "Domain matching", aliases: "format options domains as subdomains" },
   ...FEED_DOWNLOAD_SETTINGS,
+  ...FEED_STOPPING_SETTINGS,
   ...FEED_MODE_SETTINGS,
   ...PROFILE_SETTINGS,
   ...NETWORK_SETTINGS,

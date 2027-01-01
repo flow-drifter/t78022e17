@@ -39,7 +39,7 @@ import {
 import { fmt, type Go } from "../../console/routes";
 import { LoadingCards } from "./loading";
 import { feedFormatLabel } from "./download-url";
-import { allRulesText } from "./feed-history";
+import { allRulesText, stoppingThreshold } from "./feed-history";
 import { FIELD_HELP } from "./field-help";
 import { Field } from "./field";
 import {
@@ -161,7 +161,7 @@ const GATE_SPECS: readonly GateSpec[] = [
   GATE_SPEC_BY_KEY.max_entries,
 ];
 
-/** The thresholds every downloaded feed offers. Core applies the others with their defaults, and one set on the feed shows too. */
+/** The thresholds every downloaded feed offers. Core applies the others with their defaults. One set on the feed shows too, and the one that stopped its newest update. */
 const OFFERED_GATES: ReadonlySet<GateKey> = new Set(["max_change_ratio", "confirm_after"]);
 
 const MANUAL_GATE_SPECS: readonly GateSpec[] = GATE_SPECS.filter((g) => !g.providerOnly);
@@ -896,6 +896,7 @@ function GateInputField({
   error,
   onChange,
   onReset,
+  onFocusChange,
 }: Readonly<{
   id: string;
   spec: GateSpec;
@@ -904,6 +905,7 @@ function GateInputField({
   error?: string;
   onChange: (value: string) => void;
   onReset: () => void;
+  onFocusChange: (focused: boolean) => void;
 }>) {
   const eff = formatGateValue(spec.kind, layers.effective.update_gates?.[spec.key]);
   const inherited = formatGateValue(spec.kind, layers.inherited.update_gates?.[spec.key]);
@@ -922,7 +924,7 @@ function GateInputField({
       baseline={baseline}
       reset={overridden ? onReset : undefined}
     >
-      <div className="field">
+      <div className="field" onFocus={() => onFocusChange(true)} onBlur={() => onFocusChange(false)}>
         {isPercent ? (
           <SettingInput
             id={id}
@@ -1216,6 +1218,7 @@ function FeedSettingsForm({
   const [draft, setDraft] = useState<FeedSettingsDraft>({});
   const [serverErrors, setServerErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState("");
+  const [focusedGate, setFocusedGate] = useState<GateKey | null>(null);
   const [conflict, setConflict] = useState<IntentConflict<FeedDef> | null>(null);
 
   const layers = editSnapshot?.layers ?? liveLayers;
@@ -1284,9 +1287,14 @@ function FeedSettingsForm({
   const shownPolicies = isManual
     ? policyEntries.filter(({ spec }) => fieldErrors[`rule_policy.${spec.key}`] || policyDiffersFromDefault(layers, spec.key))
     : policyEntries;
+  const stoppedBy = stoppingThreshold(status?.pending_update);
   const gates = (isManual ? MANUAL_GATE_SPECS : GATE_SPECS).filter(
     ({ key }) =>
       (!isManual && OFFERED_GATES.has(key)) ||
+      key === stoppedBy ||
+      // A newer update may pass while somebody edits it.
+      key === focusedGate ||
+      draft.gates?.[key] !== undefined ||
       fieldErrors[`update_gates.${key}`] ||
       isStoredOverride(layers.stored, "update_gates", key),
   );
@@ -1668,6 +1676,8 @@ function FeedSettingsForm({
         onUpdatePolicy={(updater) => updateDraft((d) => ({ ...d, rulePolicy: updater(d.rulePolicy) }))}
       />
 
+      {/* The status says which threshold stopped the newest update. */}
+      {!status && <span hidden data-settings-loading="true" />}
       {gates.length > 0 && (
         <SettingsGroup
           title="Update thresholds"
@@ -1698,6 +1708,7 @@ function FeedSettingsForm({
               error={fieldErrors[`update_gates.${spec.key}`]}
               onChange={(v) => setGateDraft(spec, v)}
               onReset={() => resetGateField(spec)}
+              onFocusChange={(focused) => setFocusedGate(focused ? spec.key : null)}
             />
           ))}
         </SettingsGroup>

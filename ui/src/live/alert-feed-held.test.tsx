@@ -253,6 +253,7 @@ describe("Held feed alert review (#1204)", () => {
     expect(await screen.findByText("Rejected feed update")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Accept update" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Discard update" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Change threshold" })).toHaveAttribute("href", "/feeds/adblock/settings/unreadable-lines");
 
     fireEvent.click(screen.getByRole("button", { name: "Discard update" }));
     fireEvent.click(await screen.findByRole("button", { name: "Discard" }));

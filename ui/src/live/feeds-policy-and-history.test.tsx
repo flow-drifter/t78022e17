@@ -721,6 +721,156 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     }
   });
 
+  describe("a threshold that stopped the newest update", () => {
+    const list: FeedDef & { id: string } = {
+      id: "stopped",
+      name: "Stopped list",
+      format: "plain",
+      category: "privacy",
+      provider: "gh-lists",
+      file: "stopped.txt",
+      enabled: true,
+    };
+    type Pending = NonNullable<FeedStatus["pending_update"]>;
+    const stoppedUpdate = (status: "held" | "rejected", gate: string, reason: string): Pending => ({
+      run: 54,
+      status,
+      gate,
+      reason,
+      actions: ["discard", "check_now"],
+      changes: [],
+      next: { kind: "none", explanation: "", ways: [] },
+      regate_queued: false,
+    });
+    const UNREADABLE = stoppedUpdate("rejected", "parse_errors", "20 of 1000 rule lines can't be read (2.00 % > 1.00 %)");
+
+    function openStopped(path: string, pending: Pending | null, set?: FeedDef["update_gates"], statusAnswers: Promise<void> | null = null) {
+      let stored: FeedDef = set ? { ...list, update_gates: set } : list;
+      let current = pending;
+      const effective = () => ({ ...stored, update_gates: { ...CORE_UPDATE_GATE_DEFAULTS, ...stored.update_gates }, modes: CORE_MODE_DEFAULTS });
+      const api = mockApi([
+        { method: "GET", path: "/feeds", pure: true, body: () => ({ items: [effective()], next_cursor: null }) },
+        { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+        {
+          method: "GET",
+          path: "/feeds/stopped/status",
+          pure: true,
+          body: async () => {
+            await statusAnswers;
+            return baseFeedStatus({ feed: "stopped", name: "Stopped list", file: "stopped.txt", pending_update: current });
+          },
+        },
+        { method: "GET", path: "/feeds/stopped/resolved", pure: true, body: () => makeResolvedView(stored, effective()) },
+        { method: "GET", path: "/feeds/stopped/summaries", body: [] },
+        { method: "GET", path: "/feeds/stopped/entries", body: { items: [], next_cursor: null } },
+        { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+        { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+        {
+          method: "PUT",
+          path: "/feeds/stopped",
+          body: (call: Call) => {
+            stored = call.body as FeedDef;
+            return effective();
+          },
+        },
+      ]);
+      const { qc } = renderLive(path);
+      /** A newer update passes, and the console reads the status again. */
+      const pass = async () => {
+        current = null;
+        await act(() => qc.invalidateQueries({ queryKey: qk.feed("stopped", "status") }));
+        await waitFor(() => expect(qc.getQueryData<FeedStatus>(qk.feed("stopped", "status"))?.pending_update).toBeNull());
+      };
+      return { api, pass };
+    }
+
+    const offered = async () => {
+      const details = (await screen.findByLabelText("Change limit (%)")).closest("details")!;
+      return within(details).getAllByRole("textbox", { hidden: true }).map((input) => input.getAttribute("aria-label"));
+    };
+    const TWO = ["Change limit (%)", "Confirmation delay"];
+
+    it("leads from the rejected update to its field, which stays while it is edited and can be reset once set", async () => {
+      const { api, pass } = openStopped("/feeds/stopped", UNREADABLE);
+      fireEvent.click(await screen.findByRole("link", { name: "Change threshold" }));
+      const input = await screen.findByLabelText<HTMLInputElement>("Unreadable lines (%)");
+      await waitFor(() => expect(input).toHaveFocus());
+      expect(input.closest("details")).toHaveAttribute("open");
+      expect(input.value).toBe("1");
+      expect(await offered()).toEqual([...TWO, "Unreadable lines (%)"]);
+      expect(screen.queryByRole("button", { name: "Reset Unreadable lines (%) to default" })).not.toBeInTheDocument();
+
+      fireEvent.change(input, { target: { value: "3" } });
+      fireEvent.blur(input);
+      await pass();
+      expect(input).toBeInTheDocument();
+      expect(input.value).toBe("3");
+
+      fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+      await waitFor(() => {
+        const put = api.calls.find((c) => c.method === "PUT");
+        expect(put?.body).toEqual({ ...list, update_gates: { max_parse_error_ratio: 0.03 } });
+      });
+      fireEvent.click(await screen.findByRole("button", { name: "Reset Unreadable lines (%) to default" }));
+      fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+      await waitFor(async () => expect(await offered()).toEqual(TWO));
+    });
+
+    it("opens the field from its address, also where the status comes last", async () => {
+      let answer!: () => void;
+      openStopped("/feeds/stopped/settings/unreadable-lines", UNREADABLE, undefined, new Promise((resolve) => (answer = resolve)));
+      expect(await offered()).toEqual(TWO);
+      answer();
+      const input = await screen.findByLabelText("Unreadable lines (%)");
+      await waitFor(() => expect(input).toHaveFocus());
+      expect(screen.queryByText(/unavailable for the current configuration/)).not.toBeInTheDocument();
+    });
+
+    it("goes when a newer update passes, but not from under the cursor", async () => {
+      const { pass } = openStopped("/feeds/stopped/settings", UNREADABLE);
+      const input = await screen.findByLabelText<HTMLInputElement>("Unreadable lines (%)");
+      fireEvent.focus(input);
+      await pass();
+      expect(input).toBeInTheDocument();
+      fireEvent.blur(input);
+      expect(await offered()).toEqual(TWO);
+    });
+
+    it("shows no third threshold for an update with too many changes, and leads to the change limit", async () => {
+      openStopped("/feeds/stopped", stoppedUpdate("held", "change_ratio", "900 dns changes against 1000 entries, over the limit of 500"));
+      fireEvent.click(await screen.findByRole("link", { name: "Change threshold" }));
+      const input = await screen.findByLabelText("Change limit (%)");
+      await waitFor(() => expect(input).toHaveFocus());
+      expect(await offered()).toEqual(TWO);
+    });
+
+    it("shows a threshold that is set and stopped the update once, with its value and reset", async () => {
+      openStopped("/feeds/stopped/settings", UNREADABLE, { max_parse_error_ratio: 0.015 });
+      expect((await screen.findByLabelText<HTMLInputElement>("Unreadable lines (%)")).value).toBe("1.5");
+      expect(await offered()).toEqual([...TWO, "Unreadable lines (%)"]);
+      expect(screen.getByRole("button", { name: "Reset Unreadable lines (%) to default" })).toBeInTheDocument();
+    });
+
+    it.each([
+      ["drop", "dns entries down from 1000 to 0 (−100.00 %, at least 99.00 %)", "Large drop (%)"],
+      ["entries", "0 entries, fewer than min_entries 1", "Fewest entries"],
+      ["entries", "900 entries, more than max_entries 500", "Most entries"],
+      ["too_large", "With this update the feed would have too much. This limit is fixed.", null],
+    ])("knows the threshold of %s: %s", async (gate, reason, field) => {
+      openStopped("/feeds/stopped", stoppedUpdate("rejected", gate, reason));
+      expect(await screen.findByText(reason)).toBeInTheDocument();
+      const link = screen.queryByRole("link", { name: "Change threshold" });
+      if (field) {
+        fireEvent.click(link!);
+        await waitFor(() => expect(screen.getByLabelText(field)).toHaveFocus());
+      } else {
+        expect(link).not.toBeInTheDocument();
+        fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+      }
+      expect(await offered()).toEqual(field ? [...TWO, field] : TWO);
+    });
+  });
+
   it("shows what the $all and xn-- switches reach before they are turned on, and saves only what changed", async () => {
     let stored: FeedDef = {
       id: "all-rules", name: "All Rules", format: "adblock", category: "security",

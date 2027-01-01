@@ -392,7 +392,9 @@ A manual list takes its rules as they are written, so its settings have no rule 
 rule handling. What is set on the list otherwise still shows there, with its reset.
 
 A downloaded list offers two update thresholds, the change limit and the confirmation delay. Core applies the
-others with their defaults. One of them that is set on the list shows too, with its reset.
+others with their defaults. One of them that is set on the list shows too, with its reset. So does the one that
+held back or rejected the newest update, and the note about that update links to it: a rejected update can't be
+accepted by hand.
 
 Upstreams (`features/upstreams/upstream-page.tsx`): a standalone upstream may name an upstream
 preset (a service's address by slot, over DoT or DoH); protocol, address, port, TLS name, path,

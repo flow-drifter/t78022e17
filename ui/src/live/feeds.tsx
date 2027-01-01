@@ -1404,6 +1404,7 @@ function FeedOverviewTab({
 
       {pending && (
         <FeedPendingUpdateBanner
+          feedId={feed.id}
           pending={pending}
           relatedAlertId={relatedAlert?.id}
           go={go}
