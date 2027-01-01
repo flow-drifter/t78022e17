@@ -1,9 +1,12 @@
 // What a network's protection is called, and which networks ask for attention.
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { BindingView, PolicyRow } from "@/api/types";
 import { assignmentStatusBadge, networkProtectionSummary, networkRowNeedsAttention, type UnifiedNetworkRow } from "./network-model";
 
 const SUSPENDED = "confirmed under another controller: suspended until it is confirmed again";
+/** What the helper says of every guest network with a sign-in portal. */
+const AFTER_SIGN_IN_REASON = /"(UniFi's own resolver answers guests[^"]+)"/.exec(readFileSync("../apps/picket-edge-helper/src/engine.rs", "utf8"))![1]!;
 const read = { loading: false, error: false, hasData: true, edgeOffline: false };
 const natRule = { family: "ipv4", state: "verified" };
 const proven = [
@@ -21,7 +24,12 @@ describe("the protection of a network", () => {
       return [s.label, s.verified, s.needsAttention];
     };
     expect(summary()).toEqual(["Verified", true, false]);
-    expect(summary(families({ dns: "redirect_after_sign_in" }))).toEqual(["Verified after sign-in", true, false]);
+    const guests = (dns_reason?: string) => summary(families({ dns: "redirect_after_sign_in", dns_reason }));
+    expect(guests()).toEqual(["Verified after sign-in", true, false]);
+    expect(guests(AFTER_SIGN_IN_REASON)).toEqual(["Verified after sign-in", true, false]);
+    // Anything beside that, or in its place, is something to look at.
+    expect(guests(AFTER_SIGN_IN_REASON + "; some clients may not reach Picket")).toEqual(["Partly verified", false, true]);
+    expect(guests("another reason")).toEqual(["Partly verified", false, true]);
     for (const [over, label] of [
       [{ nat: [] }, "Pending"],
       [{ nat: [{ ...natRule, state: "accepted" }] }, "Accepted (unverified)"],
@@ -37,6 +45,7 @@ describe("the protection of a network", () => {
       [families({}, { dns: "off" }), "IPv6 unverified"],
       [{ status: { families: proven.slice(0, 1) } }, "IPv6 unverified"],
       [{ policy: { destination: "enforce" }, ...families({ destination: "partial" }) }, "Firewall unverified"],
+      [families({ dns: "redirect", dns_reason: "some clients may not reach Picket" }), "Partly verified"],
     ] as const) {
       expect(summary(over), JSON.stringify(over)).toEqual([label, false, true]);
     }
