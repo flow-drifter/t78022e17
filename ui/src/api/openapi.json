@@ -10552,13 +10552,14 @@
                 "type": "null"
               }
             ],
-            "description": "What blocks the name all the same."
+            "description": "What blocks or rewrites the name all the same."
           },
           "bundles": {
-            "description": "The block bundles that it applies to.",
-            "format": "uint",
-            "minimum": 0,
-            "type": "integer"
+            "description": "The block bundles that it applies to, by id.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "entry": {
             "description": "The line to save.",
@@ -10579,6 +10580,13 @@
           "more": {
             "description": "There are more rules than were counted.",
             "type": "boolean"
+          },
+          "profiles": {
+            "description": "The profiles that block with one of them, by id.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "reason": {
             "anyOf": [
@@ -10619,6 +10627,7 @@
           "subdomains",
           "exists",
           "bundles",
+          "profiles",
           "rules",
           "feeds",
           "more"
@@ -16710,6 +16719,11 @@
           {
             "const": "not_a_block",
             "description": "An exception, a rewrite or something else that isn't a block.",
+            "type": "string"
+          },
+          {
+            "const": "gone",
+            "description": "No block bundle has the rule now: it left the feed, or the feed left the bundle.",
             "type": "string"
           },
           {
@@ -25494,7 +25508,7 @@
         ]
       },
       "StillBlocked": {
-        "description": "A rule that still blocks the name.",
+        "description": "A rule that still decides the name.",
         "properties": {
           "bundle": {
             "type": "string"
@@ -25509,6 +25523,10 @@
               "null"
             ]
           },
+          "rewrites": {
+            "description": "It gives another answer instead of blocking the name.",
+            "type": "boolean"
+          },
           "rule": {
             "type": "string"
           }
@@ -25516,7 +25534,8 @@
         "required": [
           "bundle",
           "feed",
-          "rule"
+          "rule",
+          "rewrites"
         ],
         "type": "object"
       },
@@ -38014,6 +38033,15 @@
         "operationId": "previewIgnore",
         "parameters": [
           {
+            "description": "`name` is a value of the answer, not what was asked for.",
+            "in": "query",
+            "name": "answer",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "description": "The block bundle it decided in. Without one, every block bundle that has the feed counts.",
             "in": "query",
             "name": "bundle",
@@ -38051,7 +38079,7 @@
             }
           },
           {
-            "description": "What was asked for, for `blocked_by`: a record type (default A).",
+            "description": "What was asked for, for `blocked_by`: a record type (default A). For a value of the answer, the type of its\nrecord there.",
             "in": "query",
             "name": "qtype",
             "required": false,
@@ -38075,6 +38103,19 @@
             "name": "source_addr",
             "required": false,
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "What `name` is: a name in an answer can be spelled like an address. Without it, text that reads as an address\nis one.",
+            "in": "query",
+            "name": "value_type",
+            "required": false,
+            "schema": {
+              "enum": [
+                "name",
+                "address"
+              ],
               "type": "string"
             }
           }

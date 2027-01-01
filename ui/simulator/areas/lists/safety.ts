@@ -141,7 +141,7 @@ export function byReference(s: ListsState): Schemas["ReferenceSafetyFindings"][]
 // Ignoring a rule
 
 const NOTHING: Schemas["IgnorePreview"] = {
-  target: null, entry: null, subdomains: false, save_to: null, exists: false, reason: null, bundles: 0, rules: 0, feeds: 0, more: false, blocked_by: null,
+  target: null, entry: null, subdomains: false, save_to: null, exists: false, reason: null, bundles: [], profiles: [], rules: 0, feeds: 0, more: false, blocked_by: null,
 };
 
 /** The manual feed of an ignore bundle that takes new lines. */
@@ -153,7 +153,7 @@ export function previewIgnore(s: ListsState, q: { feed: string; rule: string; bu
   if (!feed.provider) return { ...NOTHING, reason: "manual_rule" };
   const target = ruleTarget(q.rule);
   const holdsRule = (r: Rule) => r.raw === q.rule && r.effect === "block";
-  if (q.rule.startsWith("@@") || (target && !s.feed(q.feed).content.blocksOf(target).some(holdsRule))) return { ...NOTHING, reason: "not_a_block" };
+  if (q.rule.startsWith("@@") || (target && !s.feed(q.feed).content.blocksOf(target).some(holdsRule))) return { ...NOTHING, reason: q.rule.startsWith("@@") ? "not_a_block" : "gone" };
   if (!target) return { ...NOTHING, reason: "pattern" };
   const blocks = config.bundles.list().filter(isBlock);
   const holds = (b: BundleDef | undefined, id: string) => b?.feeds?.some((m) => m.feed === id) === true;
@@ -170,7 +170,9 @@ export function previewIgnore(s: ListsState, q: { feed: string; rule: string; bu
   return {
     target, entry: target, subdomains: skipped.some((r) => r.raw.startsWith("||")), save_to: saveTo, reason: saveTo ? null : "no_manual_feed",
     exists: (ignore.feeds ?? []).some((m) => s.feed(m.feed).content.blocksOf(target).length > 0),
-    bundles: users.length, rules: skipped.length, feeds: new Set(skipped.map((r) => r.feed)).size, more: false,
-    blocked_by: left && block ? { bundle: idOf(block), feed: left.feed, line: left.rule.line, rule: left.rule.raw } : null,
+    bundles: users.map(idOf),
+    profiles: config.profiles.list().filter((p) => p.block?.some((id) => users.some((b) => b.id === id))).map((p) => p.id ?? ""),
+    rules: skipped.length, feeds: new Set(skipped.map((r) => r.feed)).size, more: false,
+    blocked_by: left && block ? { bundle: idOf(block), feed: left.feed, line: left.rule.line, rule: left.rule.raw, rewrites: false } : null,
   };
 }

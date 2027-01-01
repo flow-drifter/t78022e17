@@ -70,7 +70,8 @@ The result is stored with the record's attribution (`comparisons`) and shown wit
 
 One `possible_overblock` alert per cause, profile, bundle, feed and exception. A repeat adds to its
 count. Its details hold the exception and the block, the deciding hop, how many hits had a whole
-answer and how many were blocked at the query, the time of the last hit and the first five records.
+answer and how many were blocked at the query, the time and the record of the last hit and the first five
+records. The block and the hop are the last hit's, so its record is the one that shows the rule that decided.
 
 - An unsupported exception with a whole answer that would pass is a warning.
 - One seen only at the query, and every difference of answer policy, is informational. The second

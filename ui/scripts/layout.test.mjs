@@ -1198,7 +1198,7 @@ async function installLiveCoreStub(
       const target = "tracker.analytics.example";
       return json(200, {
         target, entry: target, subdomains: true, save_to: "manual-ignore", exists: false, reason: null,
-        bundles: 1, rules: 2, feeds: 2, more: false, blocked_by: null,
+        bundles: ["core-block"], profiles: ["default"], rules: 2, feeds: 2, more: false, blocked_by: null,
       });
     }
     const explained = /^\/bundles\/([^/]+)\/explain$/.exec(apiPath);

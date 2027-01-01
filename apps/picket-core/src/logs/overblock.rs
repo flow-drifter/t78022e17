@@ -595,20 +595,21 @@ pub fn raise_in(
             "result": c.result,
         }));
     }
-    // The block, why its exception isn't applied and the hop are the latest hit's, which a
-    // record that arrives late isn't.
+    // The block, why its exception isn't applied, the hop and the record are the latest hit's, which
+    // a record that arrives late isn't.
     let shown = |s: &str| crate::util::sanitize_for_message(s, SHOWN);
     let mut latest = json!({
         "block": {"text": shown(&c.block.text), "line": c.block.line},
         "unsupported": c.unsupported,
         "hop": {"stage": c.stage, "value": c.value},
+        "record": record::record_id(&r.ts, &r.edge, &r.boot, r.seq),
         "last_hit_at": r.ts,
     });
     if let Some(o) = old
         .as_ref()
         .filter(|o| o["last_hit_at"].as_str().is_some_and(|at| at > r.ts.as_str()))
     {
-        for field in ["block", "unsupported", "hop", "last_hit_at"] {
+        for field in ["block", "unsupported", "hop", "record", "last_hit_at"] {
             latest[field] = o[field].clone();
         }
     }
@@ -637,6 +638,7 @@ pub fn raise_in(
         "cause": c.cause, "profile": profile, "bundle": c.bundle, "feed": c.feed,
         "exception": {"text": shown(&c.exception.text), "line": c.exception.line, "id": c.exception.id},
         "block": latest["block"], "unsupported": latest["unsupported"], "hop": latest["hop"],
+        "record": latest["record"],
         "answers": answers, "queries": queries, "last_hit_at": latest["last_hit_at"], "examples": examples,
     });
     let spec = RaiseSpec::new("possible_overblock", severity, key, title, details)

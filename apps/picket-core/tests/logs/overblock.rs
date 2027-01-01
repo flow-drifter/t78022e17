@@ -454,6 +454,9 @@ async fn a_later_block_keeps_the_explanation_and_a_whole_answer_alerts_once() {
     assert_eq!(examples[0]["name"], "www0.pass.example", "{d}");
     let last = f.now + jiff::SignedDuration::from_millis(i64::try_from(passes[hits - 1]).unwrap());
     assert_eq!(d["last_hit_at"], ts(last), "{d}");
+    // The record of the last hit, which the first ones don't hold.
+    let record = d["record"].as_str().expect("a record").to_owned();
+    assert!(examples.iter().all(|e| e["record"] != record.as_str()), "{d}");
     // Each profile and bundle has its own.
     for (profile, bundle) in [("p-allow", "ab"), ("p-a2", "a")] {
         let a = f.alert(Cause::UnsupportedException, profile, bundle, OK).await;
@@ -461,7 +464,11 @@ async fn a_later_block_keeps_the_explanation_and_a_whole_answer_alerts_once() {
     }
     assert_eq!(f.overblock_alerts().await, 3);
 
-    // An earlier hit that arrives late is counted, and the last hit and its hop stay.
+    // An earlier hit that arrives late is counted, and the last hit with its hop and record stays.
+    let before = f
+        .alert(Cause::UnsupportedException, "p-a2", "a", OK)
+        .await
+        .expect("an alert");
     let mut lines = Vec::new();
     let late = [
         Rr::Cname("x.ok.cond.example", "cdn.later.example"),
@@ -489,6 +496,7 @@ async fn a_later_block_keeps_the_explanation_and_a_whole_answer_alerts_once() {
         "{a}"
     );
     assert_eq!(d["hop"]["value"], "ok.cond.example", "{d}");
+    assert_eq!(d["record"], before["details"]["record"], "{d}");
     let last = f.now + jiff::SignedDuration::from_millis(i64::try_from(other).unwrap());
     assert_eq!(d["last_hit_at"], ts(last), "{d}");
 }

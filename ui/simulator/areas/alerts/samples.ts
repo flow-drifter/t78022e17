@@ -180,7 +180,7 @@ function cite(core: Core, kind: string, alert: Past): Past {
     const { rule, via } = OVERBLOCKED;
     const example = q && { record: idOf(q), at: iso(q.at), name: q.name, qtype: q.type, stage: "cname", value: via, result: "pass" };
     return q && example ? { ...alert, raised: [q.at], bundle: rule.bundle, feed: rule.feed, title: `Feed ${feedName(core, rule.feed)} in bundle Common blocks blocked the answer of a name it exempts`, details: {
-      ...details, profile: q.access.profile, bundle: rule.bundle, feed: rule.feed, block: { text: rule.rule, line: rule.line }, hop: { stage: "cname", value: via }, last_hit_at: iso(q.at), examples: [example] } } : alert;
+      ...details, profile: q.access.profile, bundle: rule.bundle, feed: rule.feed, block: { text: rule.rule, line: rule.line }, hop: { stage: "cname", value: via }, record: idOf(q), last_hit_at: iso(q.at), examples: [example] } } : alert;
   }
   if (kind !== "attribution_mismatch") return alert;
   const q = log.between(from, core.startedAt - HOUR).findLast((r) => r.edge === EDGE_HOME && r.logged && r.decision === "block" && r.name === "ads.example.net");
