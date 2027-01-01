@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import openapi from "@/api/openapi.json";
 import { makeQueryClient } from "@/lib/query-client";
@@ -567,5 +567,34 @@ describe("duplicating a profile", () => {
     ]);
     expect(await screen.findByLabelText("Profile name")).toHaveValue("Kids copy 2");
     expect(screen.getByLabelText("Profile ID")).toHaveValue("kids-copy-2-2");
+  });
+
+  it("copies what was saved last, and nothing while that can't be read", async () => {
+    let kids = { id: "kids", name: "Kids", upstream_group: "cloudflare" };
+    let fails = false;
+    mockApi([
+      { path: "/profiles", pure: true, body: () => ({ items: [kids], next_cursor: null }) },
+      {
+        path: "/profiles/kids/resolved",
+        refuses: true,
+        body: () => (fails ? reply(503, { error: { code: "unavailable", message: "busy" } }) : { revision: "r1", stored: kids, inherited: {}, effective: kids }),
+      },
+    ]);
+    window.history.replaceState(null, "", "/profiles/kids/settings");
+    const qc = makeQueryClient({ retry: false });
+    render(<LiveApp queryClient={qc} />);
+    await screen.findByRole("button", { name: "Duplicate profile" });
+
+    // Another name was saved, and the read after the save fails.
+    kids = { ...kids, name: "Teens" };
+    fails = true;
+    await act(() => qc.invalidateQueries());
+    expect(await screen.findByText("This profile can’t be duplicated now")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Duplicate profile" })).toBeNull();
+
+    fails = false;
+    await act(() => qc.invalidateQueries());
+    await duplicate("profile");
+    expect(await screen.findByLabelText("Profile name")).toHaveValue("Teens copy");
   });
 });
