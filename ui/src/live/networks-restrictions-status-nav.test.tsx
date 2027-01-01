@@ -881,6 +881,22 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
               resolved_by_hand: false,
               details: { network: "lan", family: "ipv4" },
             },
+            {
+              id: 89,
+              kind: "category_blocked",
+              dedupe_key: "category_blocked:e1:bad.example",
+              title: "Reception Desk was blocked from bad.example",
+              type: "security",
+              area: "traffic",
+              severity: "critical",
+              edge: "e1",
+              first_seen: "2026-12-19T05:00:00Z",
+              last_seen: "2026-12-19T05:00:00Z",
+              count: 1,
+              state: "open",
+              resolved_by_hand: false,
+              details: { network: "lan" },
+            },
           ],
           next_cursor: null,
         }),
@@ -917,7 +933,10 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
     expect(related.getByRole("link", { name: /Family Filter/i })).toHaveAttribute("href", "/profiles/p-home");
     expect(related.getByRole("link", { name: /Kids Bedtime/i })).toHaveAttribute("href", "/profiles/p-kids");
     expect(await related.findByRole("link", { name: /Reception Desk/i })).toHaveAttribute("href", "/client-devices/cli-1");
-    expect(related.getByRole("link", { name: /IPv4 DNS exposure/i })).toHaveAttribute("href", "/alerts/88");
+    // Its own alerts come first. One about a device's query isn't the network's.
+    const alerts = within((await screen.findByText("Open alerts")).closest("section") as HTMLElement);
+    expect(alerts.getByRole("link")).toHaveAttribute("href", "/alerts/88");
+    expect(screen.queryByText(/was blocked from bad\.example/)).not.toBeInTheDocument();
   });
 
   it("never treats failed network reads as absent inventory, requires IPv6 reject proof, and surfaces expired gateway leases", async () => {
