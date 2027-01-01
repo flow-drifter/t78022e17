@@ -792,6 +792,29 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     };
     const TWO = ["Change limit (%)", "Confirmation delay"];
 
+    it("shows the change limit as it was typed, and saves it without rounding", async () => {
+      const { api } = openStopped("/feeds/stopped/settings", null);
+      const input = await screen.findByLabelText<HTMLInputElement>("Change limit (%)");
+      const type = (value: string) => {
+        fireEvent.change(input, { target: { value } });
+        expect(input.value).toBe(value);
+      };
+      // In floating point 0.14 * 100 is 14.000000000000002, and 1.4 / 100 is 0.013999999999999999.
+      for (const [steps, ratio] of [
+        [["14"], 0.14],
+        [["29"], 0.29],
+        [["1.4"], 0.014],
+        [["12.5"], 0.125],
+        [["0", "0.0", "0.05"], 0.0005],
+      ] as const) {
+        steps.forEach(type);
+        fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+        await waitFor(() => expect(api.calls.findLast((c) => c.method === "PUT")?.body).toEqual({ ...list, update_gates: { max_change_ratio: ratio } }));
+        await saveEnded();
+        expect(input.value).toBe(steps.at(-1));
+      }
+    });
+
     it("leads from the rejected update to its field, which stays while it is edited and can be reset once set", async () => {
       const { api, pass } = openStopped("/feeds/stopped", UNREADABLE);
       fireEvent.click(await screen.findByRole("link", { name: "Change threshold" }));

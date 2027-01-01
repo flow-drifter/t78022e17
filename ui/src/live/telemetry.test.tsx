@@ -481,6 +481,45 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     expect(fact("Heavy worker")).toHaveTextContent("Running");
   });
 
+  it("names the gateway whose readings are missing, until it is deleted", async () => {
+    const from = "2026-11-22T00:00:00.000Z";
+    const to = "2026-11-22T00:10:00.000Z";
+    const t0 = Date.parse(from) / 1000;
+    const t1 = t0 + 300;
+    const gateway = (id: string, name: string) => ({
+      id, name, created_at: "2026-11-01T00:00:00Z", status: { online: id === "e-home", last_seen: from },
+    });
+    let edges = [gateway("e-home", "Home"), gateway("e-cabin", "Cabin")];
+    mockApi([
+      {
+        method: "GET",
+        path: "/metrics",
+        body: {
+          step_s: 300,
+          range: makeChartRange(from, to, 300),
+          boundaries: [],
+          series: [
+            { name: "core_rss", labels: {}, edge: null, points: [[t0, 2 ** 27], [t1, 2 ** 27]] },
+            { name: "queries", labels: {}, edge: "e-home", points: [[t0, 12], [t1, 9]] },
+            { name: "queries", labels: {}, edge: "e-cabin", points: [[t0, 4], [t1, null]] },
+          ],
+        },
+      },
+      { method: "GET", path: "/edges", body: () => ({ items: edges, next_cursor: null }) },
+    ]);
+    const { qc } = renderLive(`/status?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);
+    const delivery = (await screen.findByText("Query log delivery")).closest("summary")!;
+    fireEvent.click(delivery);
+    expect(await screen.findByText("Missing heartbeat readings from: Cabin.")).toBeInTheDocument();
+    expect(delivery).toHaveTextContent("Stale data");
+
+    // What was read before its deletion is complete.
+    edges = edges.slice(0, 1);
+    await act(() => qc.invalidateQueries());
+    await waitFor(() => expect(screen.queryByText(/Missing heartbeat readings/)).not.toBeInTheDocument());
+    expect(delivery).toHaveTextContent("No losses");
+  });
+
   it("wires live System status: Core resources, container limit, catalogue thresholds (including absent), delivery, queues, historical ranges, pagination, and WS job invalidation", async () => {
     const histFrom = "2026-11-22T00:00:00.000Z";
     const histTo = "2026-11-22T02:00:00.000Z";

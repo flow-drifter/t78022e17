@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { nextRuns, parseCron } from "./cron";
 import { formatBytes, formatSeconds, timeOrder } from "./format";
 import { ruleFor, ruleSafe } from "@/features/bundles/rule";
-import { importBody, inspectFile, inspectImport, topLevelKeys } from "./import-file";
+import { importBody, inspectFile, inspectImport, textWithoutBom, topLevelKeys, withoutBom } from "./import-file";
 import { dohUrl, dotName, encryptedDns } from "@/features/network/edge-dns";
 
 describe("cron (self-test schedules)", () => {
@@ -76,6 +76,30 @@ describe("feed imports (api.md §7, feeds.md §4)", () => {
   it("sends a chosen file as it is: no copy, no escaping", async () => {
     const text = 'a "quoted" \\ line\twith tab\n\u0001ctl é 😀\n'.repeat(5000);
     expect(await body(text, true)).toEqual({ type: "application/octet-stream", text });
+  });
+
+  it("recognises an import that starts with a byte order mark, and sends JSON and pasted text without it", async () => {
+    const mark = "\uFEFF";
+    const json = JSON.stringify({ picket_feed_export: 1, feed: { id: "x", format: "hosts" }, entries: [] });
+    const misp = JSON.stringify({ name: "n", type: "hostname", list: ["a.example"] });
+    const header = "! picket-feed-export: 1\n! feed: sec-a\n! format: adblock\n||x^\n";
+    for (const [text, kind] of [[json, "json-export"], [misp, "misp-list"], [header, "file-export"], ["ads.example\n", "list"]] as const) {
+      expect(inspectImport(mark + text)).toEqual(inspectImport(text));
+      expect(inspectImport(mark + text).kind).toBe(kind);
+      expect(textWithoutBom(mark + text)).toBe(text);
+      expect(textWithoutBom(text)).toBe(text);
+    }
+    // `Blob.text()` drops the mark, so the bytes are compared: Core refuses JSON that starts with it.
+    const bytes = async (blob: Blob) => [...new Uint8Array(await blob.arrayBuffer())];
+    const plain = async (text: string) => bytes(new Blob([text]));
+    const file = new File([mark + json], "x");
+    expect(await bytes(await withoutBom(file))).toEqual(await plain(json));
+    expect(await bytes(await withoutBom(new Blob([json])))).toEqual(await plain(json));
+    const sent = async (src: Parameters<typeof importBody>[0]) => bytes((await importBody(src)).body);
+    expect(await sent({ file, text: "", info: await inspectFile(file) })).toEqual(await plain(json));
+    for (const text of [json, misp, header]) {
+      expect(await sent({ file: null, text: mark + text, info: null })).toEqual(await plain(text));
+    }
   });
 
   it("tells exports from plain lists by their head", () => {

@@ -884,6 +884,14 @@ describe("live #1001, #1002, and #1003 console flows", () => {
       "http://picket.home.arpa:8444/browser-extension/picket-0.2.0-brave.zip",
     );
     expect(screen.getAllByText("Use HTTPS for downloads")).toHaveLength(1);
+    for (const [name, file, sha256] of [["Brave", "picket-0.2.0-brave.zip", "a".repeat(64)], ["Firefox", "picket-0.2.0-firefox.xpi", "b".repeat(64)]] as const) {
+      expect(screen.getByRole("link", { name: `Download for ${name}` })).toHaveAttribute("download", file);
+      expect(screen.getByText(sha256)).toBeInTheDocument();
+    }
+    // Firefox only takes an unsigned extension with its protection switched off.
+    for (const step of [/Firefox ESR 128\+/, /dedicated profile in about:profiles/, /xpinstall\.signatures\.required to false/, /disables signature checks for every add-on in the profile/]) {
+      expect(screen.getByText(step)).toBeInTheDocument();
+    }
     expect(await screen.findByText("http://picket.home.arpa:8444/lists/default.txt")).toBeInTheDocument();
     first.unmount();
 
