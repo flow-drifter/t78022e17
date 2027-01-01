@@ -96,7 +96,8 @@ pub struct IgnorePreview {
     pub reason: Option<NotIgnored>,
     /// The block bundles that it applies to.
     pub bundles: usize,
-    /// The rules that it takes in them, and the feeds that have them.
+    /// The rules that it takes in them, and the feeds that have them. A browser rule whose host is written in
+    /// another form (upper case, Unicode, a longer form of an IPv6 address) is taken too, but not counted.
     pub rules: usize,
     pub feeds: usize,
     /// There are more rules than were counted.
@@ -319,8 +320,12 @@ fn taken(
             browser.insert(m.feed.clone(), snapshot.runs.get(&m.feed).copied().unwrap_or(0));
         }
     }
-    let Some(host) = written(target).map(|(shown, _)| shown) else {
+    let Some((shown, _)) = written(target) else {
         return Ok(out);
+    };
+    let host = match target {
+        Target::Range(r) if !r.v4 => format!("[{shown}]"),
+        _ => shown,
     };
     let src = entries.open(c);
     for (feed, run) in &browser {

@@ -17,7 +17,7 @@ use super::{Cascade, Decode, Handler, parse};
 use crate::config::model::{BundleDef, BundlePurpose, EntityKind, Model, Tier};
 use crate::config::store::write_bundle;
 use crate::config::{picket, system};
-use crate::error::CoreResult;
+use crate::error::{CoreError, CoreResult};
 
 /// Content revision of a bundle definition (16 bytes of BLAKE3, rendered as 32 lowercase hex
 /// digits on [`BundleDef::revision`]). Changes whenever any stored field of the bundle changes.
@@ -66,6 +66,16 @@ impl Handler for Bundle {
         // An admin's own can have an id that became Picket's later.
         let old = m.bundles.get(id);
         b.system = old.map_or_else(|| system::is_system(Self::KIND, id), |b| b.system);
+        let purpose = old.map(|b| b.purpose);
+        if !b.system
+            && id == system::DEFAULT_IGNORE_BUNDLE
+            && b.purpose == BundlePurpose::Ignore
+            && purpose != Some(b.purpose)
+        {
+            return Err(CoreError::Invalid(format!(
+                "purpose: {id} is the id of Picket's own ignore bundle, which every block bundle uses by default; make your ignore bundle with another id"
+            )));
+        }
         b.id = id.into();
         let kept = picket::keep_entries(m, m.bundles.get(id), &mut b, cx.picket_off_given)?;
         cx.kept_entries = kept;

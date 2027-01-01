@@ -838,6 +838,16 @@ async fn the_preview_says_what_an_entry_does() {
         (&json!("192.0.2.1"), &json!(1)),
         "{v}"
     );
+    // A browser rule for an address of IPv6 has it in brackets.
+    let modes = json!({"modes": {"browser": {"mode": "replace"}}});
+    lists.set_as(&c, "web", "||[2001:db8::1]^$script\n", modes).await;
+    block_bundle(&c, "wb", json!([{"feed": "web"}]), json!({})).await;
+    let v = ask("web", "||[2001:db8::1]^$script", "").await;
+    assert_eq!(
+        (&v["entry"], &v["rules"]),
+        (&json!("2001:db8::1"), &json!(1)),
+        "{v}"
+    );
     // Still blocked: by an own rule, and by a rule above.
     let v = ask("ads", "||mine.example^", "&bundle=bb").await;
     assert_eq!(

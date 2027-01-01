@@ -5358,7 +5358,8 @@ export type IgnorePreview = {
     more: boolean;
     reason?: NotIgnored | null;
     /**
-     * The rules that it takes in them, and the feeds that have them.
+     * The rules that it takes in them, and the feeds that have them. A browser rule whose host is written in
+     * another form (upper case, Unicode, a longer form of an IPv6 address) is taken too, but not counted.
      */
     rules: number;
     /**

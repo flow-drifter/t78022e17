@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use picket_rules::RuleType;
 use serde_json::json;
 
-use crate::config::model::{BundleDef, BundlePurpose, Model, Tier};
+use crate::config::model::{BundleDef, BundlePurpose, FeedDef, Model, Tier};
 use crate::entries::{Entries, Snapshot};
 
 /// Included in every definition hash. Version 4 resolves `$badfilter` within each feed of a block
@@ -112,7 +112,11 @@ impl Spec {
             members,
             ignores: model
                 .ignore_bundle(def)
-                .map(|b| b.feeds.iter().map(|f| f.feed.clone()).collect())
+                .map(|b| {
+                    // A provider's list could let names through.
+                    let manual = |f: &&String| model.feeds.get(*f).is_some_and(FeedDef::is_manual);
+                    b.feeds.iter().map(|f| &f.feed).filter(manual).cloned().collect()
+                })
                 .unwrap_or_default(),
             max_shard_keys: def.max_shard_keys,
             pattern_budget: (def.pattern_budget_mib as usize) << 20,
