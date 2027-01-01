@@ -536,7 +536,8 @@ fn hex_lower(bytes: &[u8]) -> String {
 /// Loads or creates the persistent self-signed ECDSA P-256 certificate for the LAN AP guard
 /// HTTPS report receiver, returning its `rustls::ServerConfig`, which lets in only `certs`, and
 /// 64-hex SHA-256 leaf pin. A failed read of an existing one is an error: the access points pin it, and
-/// each would refuse a new one until the edge has set it up again.
+/// each would refuse a new one until the edge has set it up again. A damaged one is replaced, as no access
+/// point can report to it: they are set up again, since the pin changed ([`needs_deploy`]).
 fn load_or_create_listener_tls(
     dir: &Path,
     san_host: Option<&str>,
@@ -544,11 +545,18 @@ fn load_or_create_listener_tls(
 ) -> Result<ListenerIdentity> {
     let cert_path = dir.join("listener.crt");
     let key_path = dir.join("listener.key");
-    let (cert_pem, key_pem) = match (
+    match (
         fsutil::read_bounded(&cert_path, 64 << 10),
         fsutil::read_bounded(&key_path, 64 << 10),
     ) {
-        (Ok(c), Ok(k)) => (c, k),
+        (Ok(c), Ok(k)) => match listener_identity(&c, &k, Arc::clone(&certs)) {
+            Ok(identity) => return Ok(identity),
+            Err(e) => tracing::warn!(
+                "the AP guard receiver's certificate or key is damaged, so a new one is made and the access \
+                 points are set up again: {}",
+                crate::diag::cap_chain(&e)
+            ),
+        },
         (Err(e), _) | (_, Err(e))
             if !matches!(
                 e.kind(),
@@ -557,36 +565,41 @@ fn load_or_create_listener_tls(
         {
             return Err(e).context("reading the AP guard receiver's certificate and key");
         }
-        _ => {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("creating AP guard directory {}", dir.display()))?;
-            let mut sans = vec!["127.0.0.1".to_owned()];
-            if let Some(h) = san_host
-                && !h.is_empty()
-                && !sans.iter().any(|s| s == h)
-            {
-                sans.push(h.to_owned());
-            }
-            let cert = rcgen::generate_simple_self_signed(sans)
-                .context("generating AP guard receiver self-signed TLS certificate")?;
-            let cert_pem = cert.cert.pem().into_bytes();
-            let key_pem = cert.signing_key.serialize_pem().into_bytes();
-            fsutil::atomic_write(&key_path, &key_pem, WriteOpts::mode(0o600))
-                .with_context(|| format!("writing {}", key_path.display()))?;
-            fsutil::atomic_write(&cert_path, &cert_pem, WriteOpts::mode(0o644))
-                .with_context(|| format!("writing {}", cert_path.display()))?;
-            (cert_pem, key_pem)
-        }
-    };
+        _ => {}
+    }
+    std::fs::create_dir_all(dir).with_context(|| format!("creating AP guard directory {}", dir.display()))?;
+    let mut sans = vec!["127.0.0.1".to_owned()];
+    if let Some(h) = san_host
+        && !h.is_empty()
+        && !sans.iter().any(|s| s == h)
+    {
+        sans.push(h.to_owned());
+    }
+    let cert = rcgen::generate_simple_self_signed(sans)
+        .context("generating AP guard receiver self-signed TLS certificate")?;
+    let cert_pem = cert.cert.pem().into_bytes();
+    let key_pem = cert.signing_key.serialize_pem().into_bytes();
+    fsutil::atomic_write(&key_path, &key_pem, WriteOpts::mode(0o600))
+        .with_context(|| format!("writing {}", key_path.display()))?;
+    fsutil::atomic_write(&cert_path, &cert_pem, WriteOpts::mode(0o644))
+        .with_context(|| format!("writing {}", cert_path.display()))?;
+    listener_identity(&cert_pem, &key_pem, certs)
+}
 
-    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
+/// The receiver's identity from its certificate and key. An error if they are damaged or don't belong together.
+fn listener_identity(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    certs: Arc<Mutex<CertStore>>,
+) -> Result<ListenerIdentity> {
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<std::result::Result<Vec<_>, _>>()
         .context("parsing AP guard receiver certificate PEM")?;
     let leaf = chain
         .first()
         .ok_or_else(|| anyhow!("AP guard receiver certificate PEM is empty"))?;
     let pin_sha256 = hex_lower(&sha256(leaf.as_ref()));
-    let key = PrivateKeyDer::from_pem_slice(&key_pem).context("parsing AP guard receiver key PEM")?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem).context("parsing AP guard receiver key PEM")?;
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = Arc::new(ApCertVerifier {
         certs,
@@ -2676,6 +2689,20 @@ pub(crate) mod tests {
             Some(&ok_health),
             1005,
         ));
+        // So does a new certificate of the receiver: the access point would refuse it.
+        let new = "cd".repeat(32);
+        let health = Some(&ok_health);
+        assert!(needs_deploy(
+            &target,
+            "0.1.0",
+            &hash,
+            url,
+            &new,
+            true,
+            Some(&rec),
+            health,
+            1005
+        ));
         // Version/hash bump triggers immediate update.
         assert!(needs_deploy(
             &target,
@@ -3108,6 +3135,25 @@ pub(crate) mod tests {
             assert!(load_or_create_listener_tls(tmp.path(), Some("192.0.2.1"), Arc::default()).is_err());
             mode(name, before);
             assert_eq!(listener().pin_sha256, first.pin_sha256, "{name}");
+        }
+        // Damaged, or not made for each other: a new pair, which is kept, and a new pin.
+        let other = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+        let mut pin = first.pin_sha256;
+        for (name, damaged) in [
+            ("listener.crt", String::new()),
+            (
+                "listener.crt",
+                "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".to_owned(),
+            ),
+            ("listener.crt", other.cert.pem()),
+            ("listener.key", "-----BEGIN PRIVATE KEY-----\n".to_owned()),
+            ("listener.key", other.signing_key.serialize_pem()),
+        ] {
+            std::fs::write(tmp.path().join(name), &damaged).unwrap();
+            let new = listener().pin_sha256;
+            assert_ne!(new, pin, "{name}: {damaged}");
+            assert_eq!(listener().pin_sha256, new);
+            pin = new;
         }
         mode("known_hosts", 0o000);
         known_hosts_has_alias(&kh, &alias2).unwrap_err();
