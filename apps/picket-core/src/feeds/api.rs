@@ -146,7 +146,8 @@ pub struct FeedStatus {
     pub k: Option<f64>,
     /// How long after the source changed core saw it, over the last 7 days (UI need A-29).
     pub delay: DelayStats,
-    pub hits_24h: Hits,
+    /// Null while core can't read its metrics.
+    pub hits_24h: Option<Hits>,
     /// A manual feed's file version, as `GET feeds/{id}/file` gives it without the content
     /// (null for a provider feed, or before the first save).
     pub version: Option<String>,
@@ -334,13 +335,14 @@ async fn feed_formats() -> Json<Vec<crate::config::applies::FormatInfo>> {
     Json(crate::config::applies::formats())
 }
 
-async fn hits_24h(s: &SharedState, feed: &str) -> Hits {
+async fn hits_24h(s: &SharedState, feed: &str) -> Option<Hits> {
     let since = (s.clock.now() - jiff::SignedDuration::from_hours(24)).as_millisecond();
     let f = feed.to_string();
     s.metrics_db
         .read(move |c| Ok::<_, anyhow::Error>(hits_in(c, &f, since)?))
         .await
-        .unwrap_or_default()
+        .inspect_err(|e| tracing::warn!(feed, error = %format!("{e:#}"), "can't read a feed's decisions"))
+        .ok()
 }
 
 /// A feed's `feed_hits` since `since` (Unix ms; core.md §6, §10): its two series found by their

@@ -960,6 +960,27 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     expect(screen.queryByText(/files that Picket doesn't fetch/)).not.toBeInTheDocument();
   });
 
+  it("shows a feed's decisions as unknown while Core can't read its metrics", async () => {
+    const feed: FeedDef = { id: "parts", name: "Parts", format: "adblock", category: "privacy", provider: "gh-lists", file: "parts.txt", enabled: true };
+    let hits: FeedStatus["hits_24h"] = { decisive: 0, also_matched: 0 };
+    mockApi([
+      { method: "GET", path: "/feeds", body: { items: [feed], next_cursor: null } },
+      { method: "GET", path: "/feeds/parts/status", pure: true, body: () => baseFeedStatus({ feed: "parts", name: "Parts", hits_24h: hits }) },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+    ]);
+    const decided = async (value: string) => {
+      const page = renderLive("/feeds/parts");
+      const label = await screen.findByText("24h decided / also matched");
+      await waitFor(() => expect(label.parentElement).toHaveTextContent(`24h decided / also matched${value}`));
+      expect(screen.getByText("Active entries").parentElement).toHaveTextContent("100");
+      page.unmount();
+    };
+    await decided("0 / 0");
+    hits = null;
+    await decided("—");
+  });
+
   it("displays successful, held, rejected, and expired run details with samples and retains daily summaries when runs expire", async () => {
     const feed: FeedDef = {
       id: "adblock-feed",

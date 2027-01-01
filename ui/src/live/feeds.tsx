@@ -1136,7 +1136,7 @@ function buildFeedDetailRows(
     { label: "Last change", value: status?.last_change ? timestamp(status.last_change) : "—" },
     {
       label: "24h decided / also matched",
-      value: status ? `${fmt(status.hits_24h.decisive)} / ${fmt(status.hits_24h.also_matched)}` : "—",
+      value: status?.hits_24h ? `${fmt(status.hits_24h.decisive)} / ${fmt(status.hits_24h.also_matched)}` : "—",
     },
   ];
 }
