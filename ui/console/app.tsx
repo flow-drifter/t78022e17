@@ -1,4 +1,5 @@
 import { EDGE_HOME } from "../demo/ids";
+import { disabledLabel } from "../src/features/feeds/state";
 import { required } from "../src/lib/required";
 import { hasDraft, useDiscardPrompt } from "./drafts";
 import { canDuplicate } from "./layers";
@@ -59,7 +60,7 @@ import {
 } from "./routes";
 import { ConsoleShell, overlayBlocksShortcut, SignedOutFrame, useApplyTheme, useBrowserDark, type Theme } from "./shell";
 import { readQueryWindow, TimePicker, writeQueryWindow } from "./period";
-import { DeviceLabel, DisabledMark, ProfileLabel, FeedIcon, AlertIcon, Toggle } from "./shared";
+import { DeviceLabel, DisabledMark, ProfileLabel, FeedIcon, AlertIcon, providerStates, Toggle } from "./shared";
 import { Administration, Diagnostics } from "./administration";
 import "./styles.css";
 
@@ -342,10 +343,10 @@ function finderResultLabel(page: Page, id: string | undefined, name: string, dat
 }
 
 function finderDisabledMark(data: Data, { page, id }: FinderResult) {
-  const disabled = page === "feeds" || page === "networks"
-    ? data[page].some((item) => item.id === id && item.enabled === false)
-    : page === "providers" && data.providers.some((item) => item.id === id && item.values.enabled === "No");
-  return disabled && <> ·<DisabledMark /></>;
+  const providers = providerStates(data);
+  const lists = { feeds: data.feeds, networks: data.networks, providers };
+  const label = Object.hasOwn(lists, page) && disabledLabel(lists[page as keyof typeof lists].find((item) => item.id === id), providers);
+  return label && <> ·<DisabledMark>{label}</DisabledMark></>;
 }
 
 function FinderResultRow({

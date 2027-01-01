@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { afterEach, describe, expect, it } from "vitest";
 import type { FeedDef, FeedUses } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
-import { mockApi, reply } from "@/test/mock-api";
+import { mockApi, reply, type Route } from "@/test/mock-api";
 import { openFeedText } from "@/test/feed-files";
 import { LiveApp } from "./app";
 
@@ -10,8 +10,9 @@ const FEED: FeedDef = { id: "own", name: "Own rules", format: "adblock", categor
 const NONE: FeedUses = { blocks: [], trials: [], allows: [], sent_to: [], kept_from: [], ignored_in: [], other_bundles: [] };
 const named = (...ids: string[]) => ids.map((id) => ({ id, name: id.charAt(0).toUpperCase() + id.slice(1) }));
 
-function open(uses: FeedUses | (() => unknown), path = "/feeds/own", feed: Partial<FeedDef> = {}) {
+function open(uses: FeedUses | (() => unknown), path = "/feeds/own", feed: Partial<FeedDef> = {}, more: Route[] = []) {
   const api = mockApi([
+    ...more,
     { method: "GET", path: "/feeds", body: { items: [{ ...FEED, ...feed }], next_cursor: null } },
     { method: "GET", path: "/feeds/own/uses", pure: true, refuses: true, body: typeof uses === "function" ? uses : () => uses },
     { method: "GET", path: "/feeds/own/file", body: { content: "||ads.example^\n", version: "v1" } },
@@ -113,6 +114,14 @@ describe("what uses a feed (#1771)", () => {
     const found = await section();
     expect(await within(found).findByText("This feed is disabled, but the entries it has stay in effect.")).toBeInTheDocument();
     expect(await within(found).findByRole("link", { name: /Kids.*Allows via Base/ })).toBeInTheDocument();
+  });
+
+  it("says that a feed of a disabled provider still acts where it is used", async () => {
+    open({ ...NONE, blocks: [{ profile: "kids", bundles: ["base"] }] }, "/feeds/own", { provider: "lists", file: "own.txt" }, [
+      { method: "GET", path: "/feed-providers", body: { items: [{ id: "lists", name: "List house", module: "http", enabled: false, files: [] }], next_cursor: null } },
+    ]);
+    const found = await section();
+    expect(await within(found).findByText("Its feed provider is disabled, but the entries this feed has stay in effect.")).toBeInTheDocument();
   });
 
   it("links a reference bundle without claiming it affects any profile", async () => {

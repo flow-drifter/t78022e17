@@ -11,9 +11,10 @@ import type {
   SqsQueueDef,
   TrustStoreDef,
 } from "@/api/types";
+import { disabledLabel } from "@/features/feeds/state";
 import { secretRefs } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
-import { Choice, FactList, Note } from "../../console/primitives";
+import { Choice, DisabledMark, FactList, Note } from "../../console/primitives";
 import { type Go } from "../../console/routes";
 import { nameIn, presetTitleIn } from "./entity-name";
 import { Field } from "./field";
@@ -120,6 +121,9 @@ export function PresetInstallOutcomeBanner({
   const isManual = !installed.provider;
   const providers = useEntities("feed-providers").data;
   const feeds = useEntities("feeds").data;
+  const provider = providers?.find((p) => p.id === installed.provider);
+  const links = installed.feeds.map((id) => ({ id, disabled: disabledLabel(feeds?.find((f) => f.id === id), providers) }));
+  const ready = links.some((f) => f.disabled) ? "Manual preset feed is disabled. Its file is read once it is enabled." : "Manual preset feed is ready.";
 
   return (
     <div className="log-gap">
@@ -137,7 +141,7 @@ export function PresetInstallOutcomeBanner({
         ) : (
           <p>
             {isManual
-              ? "Manual preset feed is ready."
+              ? ready
               : "Preset provider and feed selections are up to date."}
           </p>
         )}
@@ -145,11 +149,13 @@ export function PresetInstallOutcomeBanner({
           {installed.provider && (
             <a className="text-link" {...go.link("providers", installed.provider)}>
               Open provider {escapeControl(nameIn(providers, installed.provider))}
+              {provider?.enabled === false && <DisabledMark />}
             </a>
           )}
-          {installed.feeds.map((feedId) => (
-            <a key={feedId} className="text-link" {...go.link("feeds", feedId)}>
-              Open feed {escapeControl(nameIn(feeds, feedId))}
+          {links.map(({ id, disabled }) => (
+            <a key={id} className="text-link" {...go.link("feeds", id)}>
+              Open feed {escapeControl(nameIn(feeds, id))}
+              {disabled && <DisabledMark>{disabled}</DisabledMark>}
             </a>
           ))}
         </div>

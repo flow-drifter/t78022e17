@@ -2454,6 +2454,34 @@ test("the mark of a disabled network stays in sight beside a name that is cut of
   }
 });
 
+test("a search result keeps its name and its mark beside a long provider name on phones", async (t) => {
+  const fixtures = buildDefaultLiveFixtures(true);
+  const feedProviders = [{ ...fixtures.feedProviders[0], id: "community", name: "Community threat intelligence lists", enabled: false }];
+  const feeds = [["Newly registered domains", true], ["Phishing campaigns of the last hours", true], ["Cryptominers", false]]
+    .map(([name, enabled], i) => ({ ...fixtures.feeds[0], id: `feed-${i}`, name, enabled, provider: "community" }));
+  for (const width of [390, 320]) {
+    const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width, height: 844 } });
+    t.after(() => page.close());
+    page.setDefaultTimeout(10_000);
+    await installLiveCoreStub(page, { startSignedIn: true, fixtures: { feeds, feedProviders } });
+    await page.goto(liveURL + "/feeds");
+    await page.getByRole("button", { name: "Search Picket" }).click();
+    await page.getByLabel("Search everywhere").fill("community");
+    const results = page.locator(".finder .matches a").filter({ hasText: /isabled/ });
+    await results.nth(feeds.length).waitFor();
+    const measured = await results.evaluateAll((rows) => rows.map((row) => {
+      const panel = row.closest(".finder").getBoundingClientRect();
+      const [name, detail] = [row.querySelector(":scope > span"), row.querySelector(":scope > small")];
+      const inside = [name, detail, detail.querySelector(".state")].every((el) => {
+        const { left, right } = el.getBoundingClientRect();
+        return left >= panel.left && right <= panel.right && el.scrollWidth <= el.clientWidth + 1;
+      });
+      return { text: name.textContent, readable: name.getBoundingClientRect().width >= 64, inside };
+    }));
+    for (const { text, readable, inside } of measured) assert.deepEqual({ readable, inside }, { readable: true, inside: true }, `${text} at ${width}px`);
+  }
+});
+
 test("long names are whole in link rows and on phones, and desktop rows keep one line with a title", async (t) => {
   const names = [
     "ET Open web client attacks (alerts)",

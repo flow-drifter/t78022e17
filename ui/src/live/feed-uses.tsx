@@ -1,7 +1,7 @@
 import { CloudDownload, Layers, Radar, ShieldCheck } from "lucide-react";
 import { useEntities } from "@/api/queries/entities";
 import { useFeedUses } from "@/api/queries/lists";
-import type { FeedDef, FeedUses } from "@/api/types";
+import type { FeedDef, FeedProviderDef, FeedUses } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { firstNames } from "../../console/more";
 import { LinkRow, Section } from "../../console/primitives";
@@ -22,6 +22,12 @@ type Relation = {
   id: string;
   effects: string[];
 };
+
+/** Why nothing updates the feed, although it works as before. */
+function notUpdated(feed: FeedDef, source: FeedProviderDef | undefined) {
+  if (feed.enabled === false) return "This feed is disabled, but the entries it has stay in effect.";
+  return source?.enabled === false && "Its feed provider is disabled, but the entries this feed has stay in effect.";
+}
 
 function scopeNames(ids: readonly string[], name: (id: string) => string) {
   return firstNames(ids.slice(0, 3).map(name), { all: ids.length });
@@ -71,6 +77,7 @@ export function FeedUsesSummary({ feed, go }: Readonly<{ feed: FeedDef & { id: s
   const bundles = new Map(useEntities("bundles").data?.map((b) => [b.id, b.name]));
   const providers = new Map(useEntities("lookup-providers").data?.map((p) => [p.id, p.name]));
   const source = useEntities("feed-providers").data?.find((p) => p.id === feed.provider);
+  const notes = notUpdated(feed, source);
   const uses = query.data;
   const { rows, effective } = uses
     ? feedRelations(uses, (id) => profiles.get(id)?.name || id, (id) => bundles.get(id) || id)
@@ -125,9 +132,7 @@ export function FeedUsesSummary({ feed, go }: Readonly<{ feed: FeedDef & { id: s
         );
       })}
       {pager}
-      {effective && feed.enabled === false && (
-        <p className="muted">This feed is disabled, but the entries it has stay in effect.</p>
-      )}
+      {effective && notes && <p className="muted">{notes}</p>}
     </Section>
   );
 }

@@ -4,6 +4,7 @@ import { useOpenAlerts } from "@/api/queries/alerts";
 import { useEntities } from "@/api/queries/entities";
 import { useBundleSafetyFindings } from "@/api/queries/lists";
 import type { BundleDef, BundleDetail, FeedDef, SafetyCheck, SafetyFinding } from "@/api/types";
+import { disabledLabel } from "@/features/feeds/state";
 import { SAFETY_CHECK_OVER, SAFETY_CHECK_PENDING, SAFETY_CHECK_STATE, SAFETY_FINDING } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { Choice, DisabledMark, FactList, type FactRow, HeaderLink, LinkRow, Note, Section, State } from "../../console/primitives";
@@ -19,7 +20,7 @@ import { ResourceAlertsSection } from "./references";
 const FINDINGS_PAGE = 50;
 const SAFETY_ALERTS = new Set(["safety_finding", "allow_override", "safety_check_incomplete"]);
 
-type Names = Readonly<{ bundles: ReadonlyMap<string, string>; feeds: ReadonlyMap<string, string>; disabled: ReadonlySet<string>; bundlesRead: boolean; feedsRead: boolean }>;
+type Names = Readonly<{ bundles: ReadonlyMap<string, string>; feeds: ReadonlyMap<string, string>; marks: ReadonlyMap<string, string | undefined>; bundlesRead: boolean; feedsRead: boolean }>;
 
 function namesOf(items: readonly (BundleDef | FeedDef)[] | undefined): ReadonlyMap<string, string> {
   return new Map((items ?? []).flatMap((item) => (item.id ? [[item.id, item.name || item.id] as const] : [])));
@@ -38,13 +39,14 @@ function EntityRef({ kind, id, names, go }: Readonly<{ kind: "bundle" | "feed"; 
       </span>
     );
   }
+  const mark = bundle ? undefined : names.marks.get(id);
   const link = bundle ? go.link("bundles", id) : go.link("feeds", id, undefined, "Records");
   return (
     <>
       <a className="text-link" {...link}>
         {escapeControl(name)}
       </a>
-      {!bundle && names.disabled.has(id) && <DisabledMark />}
+      {mark && <DisabledMark>{mark}</DisabledMark>}
     </>
   );
 }
@@ -202,15 +204,16 @@ export function BundleSafetyTab({ bundleId, detail, error, onRetry, go }: Readon
   const bundlesQuery = useEntities("bundles");
   const feedsQuery = useEntities("feeds");
   const alerts = useBundleSafetyFindings(bundleId, { limit: FINDINGS_PAGE }).data?.alerts ?? [];
+  const providers = useEntities("feed-providers").data;
   const names = useMemo<Names>(
     () => ({
       bundles: namesOf(bundlesQuery.data),
       feeds: namesOf(feedsQuery.data),
-      disabled: new Set((feedsQuery.data ?? []).flatMap((f) => (f.id && f.enabled === false ? [f.id] : []))),
+      marks: new Map(feedsQuery.data?.map((f) => [f.id ?? "", disabledLabel(f, providers)])),
       bundlesRead: bundlesQuery.isSuccess,
       feedsRead: feedsQuery.isSuccess,
     }),
-    [bundlesQuery.data, bundlesQuery.isSuccess, feedsQuery.data, feedsQuery.isSuccess],
+    [bundlesQuery.data, bundlesQuery.isSuccess, feedsQuery.data, feedsQuery.isSuccess, providers],
   );
   const checks = detail?.safety_checks ?? [];
   const checkPage = useListPage(checks, "checks");

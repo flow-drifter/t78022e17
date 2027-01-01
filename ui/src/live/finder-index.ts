@@ -24,6 +24,7 @@ import type {
 } from "@/api/types";
 import { connectionWords } from "@/features/edges/facts";
 import { guardDisplay } from "@/features/edges/guard";
+import { disabledLabel } from "@/features/feeds/state";
 import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
 import { formatOptionKeys } from "@/lib/feed-formats";
 import { isIpAddress } from "@/lib/ip";
@@ -65,6 +66,7 @@ export interface LiveSettingTarget {
   id: string;
   name: string;
   detail?: string;
+  disabled?: string;
 }
 
 export interface LiveSettingHit {
@@ -90,7 +92,8 @@ export interface FinderResult {
   detail: string;
   severity?: "critical" | "warning" | "info";
   state?: string;
-  disabled?: boolean;
+  /** The mark of something disabled. */
+  disabled?: string;
   setting?: LiveSettingHit;
   /** Shows every match of the page in the search itself. */
   all?: true;
@@ -673,20 +676,20 @@ function addRecordSettingHits<T>(
   data: FinderData,
   specs: readonly RecordSettingSpec<T>[],
   records: readonly T[] | undefined,
-  nameOf: (record: T) => { id?: string; name?: string | null },
+  nameOf: (record: T) => { id?: string; name?: string | null; enabled?: boolean },
 ): void {
   for (const record of records ?? []) {
-    const { id, name } = nameOf(record);
+    const { id, name, enabled } = nameOf(record);
     if (!id) continue;
     const shown = specs.filter(({ when }) => when?.(record, data) ?? true);
-    addResourceSpecs(map, shown, { id, name: escapeControl(name || id) });
+    addResourceSpecs(map, shown, { id, name: escapeControl(name || id), disabled: disabledLabel({ enabled }) });
   }
 }
 
-function addFeedSettingHits(map: Map<string, LiveSettingHit>, feeds: readonly FeedDef[]): void {
+function addFeedSettingHits(map: Map<string, LiveSettingHit>, feeds: readonly FeedDef[], providers: FeedProviderDef[] | undefined): void {
   for (const feed of feeds) {
     if (!feed.id) continue;
-    addResourceSpecs(map, specsForFeed(feed), { id: feed.id, name: escapeControl(feed.name || feed.id) });
+    addResourceSpecs(map, specsForFeed(feed), { id: feed.id, name: escapeControl(feed.name || feed.id), disabled: disabledLabel(feed, providers) });
   }
 }
 
@@ -743,6 +746,7 @@ function addNetworkSettingHits(
       id: key,
       name: escapeControl(network.name || network.id),
       detail: escapeControl(edgeNames.get(network.edge) || network.edge),
+      disabled: disabledLabel(network),
     });
   }
 }
@@ -850,7 +854,7 @@ function buildResourceSettingHits(data: FinderData): LiveSettingHit[] {
   const edges = data.edges ?? [];
   const edgeNames = new Map(edges.map((e) => [e.id ?? "", e.name || e.id || ""]));
 
-  addFeedSettingHits(map, data.feeds ?? []);
+  addFeedSettingHits(map, data.feeds ?? [], data.providers);
   addProfileSettingHits(map, data.profiles ?? []);
   addNetworkSettingHits(map, data.networks ?? [], data.networkBindings ?? [], data.networkPolicies ?? [], edgeNames);
   addEdgeSettingHits(map, edges);
@@ -1148,12 +1152,13 @@ function collectAlertFinderResults(
 }
 
 /** Records whose name or ID matches come first. Another one names what matched. */
-function collectNamedFinderResults<T extends { id?: string; name?: string; enabled?: boolean }>(
+function collectNamedFinderResults<T extends { id?: string; name?: string; enabled?: boolean; provider?: string | null }>(
   items: readonly T[] | undefined,
   page: Page,
   detail: string,
   needle: string,
   others?: (item: T) => readonly (string | null | undefined)[],
+  providers?: readonly FeedProviderDef[],
 ): FinderResult[] {
   const named: FinderResult[] = [];
   const related: FinderResult[] = [];
@@ -1162,7 +1167,7 @@ function collectNamedFinderResults<T extends { id?: string; name?: string; enabl
     const id = item.id ?? "";
     if (!id) continue;
     const name = item.name || id;
-    const result: FinderResult = { page, id, name: escapeControl(name), detail, disabled: item.enabled === false };
+    const result: FinderResult = { page, id, name: escapeControl(name), detail, disabled: disabledLabel(item, providers) };
     if (matches(name) || matches(id)) {
       named.push(result);
       continue;
@@ -1201,7 +1206,7 @@ function collectNetworkFinderResults(data: FinderData, needle: string): FinderRe
       id: row.key,
       name: escapeControl(row.name),
       detail: "Network · " + escapeControl(row.gatewayLabel),
-      disabled: row.network?.enabled === false,
+      disabled: disabledLabel(row.network),
     };
     if ([row.name, row.networkId].some((v) => v.toLowerCase().includes(needle))) named.push(result);
     else if (networkSearchTokens(row, profiles, protection).some((v) => v.toLowerCase().includes(needle))) related.push(result);
@@ -1268,6 +1273,7 @@ export function collectChosenSettingTargets(chosen: LiveSettingHit, objectTerm: 
         field: chosen.tab ? undefined : slug,
         name: target.name,
         detail: target.detail ? `${pages[chosen.page]} · ${target.detail}` : pages[chosen.page],
+        disabled: target.disabled,
       });
     }
   }
@@ -1345,7 +1351,7 @@ export function buildFinderResults(term: string, data: FinderData, only?: Page):
     ["bundles", collectBundleFinderResults(data.bundles, needle)],
     ["feeds", collectNamedFinderResults(data.feeds, "feeds", "Feeds", needle, (f) => [
       f.provider && providerNames.get(f.provider), f.provider,
-    ])],
+    ], data.providers)],
     ["providers", collectNamedFinderResults(data.providers, "providers", "Feed providers", needle, (p) => [
       downloadNames.get(p.module ?? ""), p.module,
     ])],

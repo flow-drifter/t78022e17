@@ -4,7 +4,7 @@ import { useEntities } from "@/api/queries/entities";
 import { useFeedStatuses } from "@/api/queries/lists";
 import type { BundlePurpose } from "@/api/schema";
 import type { BundleFeed, FeedDef, FeedStatus, FormatInfo } from "@/api/types";
-import { feedSource, sum } from "@/features/feeds/state";
+import { disabledLabel, feedSource, sum } from "@/features/feeds/state";
 import { label as termLabel, options, RULE_TYPE, TIER } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { Choice, DisabledMark, editMark, HeaderLink, ListSearch, Toggle } from "../../console/primitives";
@@ -226,6 +226,7 @@ export function MemberFeeds({ saved, current, picket, compatible, purpose, forma
     const { feed, name, member, types, records } = row;
     const expanded = open === feed.id && member !== undefined;
     const tier = hasStorage && member && !row.missing ? memberTier(member) : undefined;
+    const disabled = disabledLabel(feed, sources);
     const sameName = (names.get(feed.name ?? "") ?? 0) > 1;
     const about = [
       sameName && feedSource(feed, sources),
@@ -233,7 +234,7 @@ export function MemberFeeds({ saved, current, picket, compatible, purpose, forma
     ].filter(Boolean).join(" · ");
     const title = (
       <>
-        <span><strong>{name}</strong>{feed.enabled === false && <DisabledMark />}</span>
+        <span><strong>{name}</strong>{disabled && <DisabledMark>{disabled}</DisabledMark>}</span>
         {about && <small>{about}</small>}
       </>
     );

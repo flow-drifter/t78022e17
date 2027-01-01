@@ -33,6 +33,7 @@ import type {
   BundleDef,
   EntryView,
   FeedDef,
+  FeedProviderDef,
   FeedStatus,
   FormatInfo,
   MatchKindCounts,
@@ -934,7 +935,7 @@ export function LiveFeedsPage({
         name: "Status",
         className: "col-status",
         value: (f) => {
-          const state = feedState(f, statusOf(f));
+          const state = feedState(f, statusOf(f), sources);
           return state && stateValue({ tone: stateToneForFeed(state), label: FEED_STATE[state].label });
         },
       },
@@ -1019,7 +1020,7 @@ export function LiveFeedsPage({
       {list.rows.map((f) => {
         const id = f.id ?? "";
         const st = statuses.get(id);
-        const state = feedState(f, st);
+        const state = feedState(f, st, sources);
         const total = st ? sum(st.totals) : null;
         const sigs = st?.original_signatures ?? 0;
         const decided = decidedOf(f);
@@ -1192,10 +1193,11 @@ function acceptInFlightReason(accept: string | null | undefined): string | null 
   return null;
 }
 
-function checkProviderDisabledReason(feed: FeedDef, status: FeedStatus | undefined): ReactNode {
+function checkProviderDisabledReason(feed: FeedDef, status: FeedStatus | undefined, provider: FeedProviderDef | undefined): ReactNode {
   if (feed.enabled === false) {
     return "Enable this feed in Settings before checking its provider.";
   }
+  if (provider?.enabled === false) return "Enable the feed provider before checking it.";
   if (status?.paused_until) {
     return <>Provider checks are paused until {timestamp(status.paused_until, undefined, { inline: true })}.</>;
   }
@@ -1300,7 +1302,7 @@ function FeedPendingActions({
     }
   }
 
-  const checkDisabledReason = checkProviderDisabledReason(feed, status);
+  const checkDisabledReason = checkProviderDisabledReason(feed, status, providers?.find((p) => p.id === feed.provider));
 
   return (
     <>
@@ -1393,7 +1395,8 @@ function FeedOverviewTab({
   const openAlertsQuery = useOpenAlerts();
   const [actionErrorState, setActionErrorState] = useState<{ run: number | undefined; message: string } | null>(null);
 
-  const state = feedState(feed, status);
+  const providers = useEntities("feed-providers").data;
+  const state = feedState(feed, status, providers);
   const pending = status?.pending_update;
   const relatedAlert = pending
     ? (openAlertsQuery.data ?? []).find((a) => matchesHeldUpdateAlert(a, feed.id, pending.run))

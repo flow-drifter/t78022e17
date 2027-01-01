@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { afterEach, describe, expect, it } from "vitest";
 import type { BundleDef, FeedDef, FeedProviderDef } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
+import core from "@/test/fixtures/core.json";
 import w5 from "@/test/fixtures/w5.json";
 import { mockApi } from "@/test/mock-api";
 import { LiveApp } from "./app";
@@ -11,11 +12,15 @@ const feed = (id: string, name: string, enabled: boolean, over: Partial<FeedDef>
   ({ id, name, format: "adblock", category: "mixed", enabled, provider: "lists", file: `${id}.txt`, ...over });
 const FEEDS = [
   feed("ads", "Ads", false),
-  feed("malware", "Malware", true),
+  feed("malware", "Malware", true, { provider: "mirror" }),
   feed("spare", "Spare rules", false),
-  feed("extra", "Extra rules", true),
+  feed("extra", "Extra rules", true, { provider: "mirror" }),
+  feed("late", "Late rules", true),
   feed("f-sec", "Sec rules", false),
 ];
+/** Checked and up to date, but for one that fails. */
+const STATUSES = FEEDS.map(({ id, name, enabled }) => ({ ...core["/feed-status"].items[0], feed: id, name, enabled, busy: false, failures: id === "extra" ? 2 : 0, totals: { dns: 4, ip: 0, browser: 0 } }));
+const TOTALS = { dns_keys: 4, hot_keys: 4, cold_keys: 0, wildcard_patterns: 0, regex_patterns: 0, rich_rules: 0, ip_runs: 0, browser_rules: 0, suricata_signatures: 0 };
 const provider = (id: string, name: string, enabled: boolean): FeedProviderDef => ({ id, name, module: "http", enabled, files: [] });
 const PROVIDERS = [provider("lists", "List house", false), provider("mirror", "Mirror", true)];
 const BUNDLE: BundleDef = { id: "base", name: "Base", purpose: "block", feeds: [{ feed: "ads" }, { feed: "malware" }] };
@@ -43,6 +48,7 @@ const ALERT = {
 function open(path: string) {
   mockApi([
     { method: "GET", path: "/feeds", body: { items: FEEDS, next_cursor: null } },
+    { method: "GET", path: "/feed-status", body: { items: STATUSES, next_cursor: null } },
     { method: "GET", path: "/feed-providers", body: { items: PROVIDERS, next_cursor: null } },
     { method: "GET", path: "/bundles", body: { items: [BUNDLE], next_cursor: null } },
     { method: "GET", path: "/profiles", body: { items: [{ id: "kids", name: "Kids" }], next_cursor: null } },
@@ -51,8 +57,9 @@ function open(path: string) {
     { method: "GET", path: "/unifi/bindings", body: [binding] },
     { method: "GET", path: "/unifi/profile-usage", body: [{ profile: "kids", bindings: BINDINGS, members: [], objects: [] }] },
     { method: "GET", path: "/bundles/base/safety-findings", body: { counts: { warn: 1, allow: 0, complete: true }, alerts: [], findings: { items: [FINDING], next_cursor: null } } },
+    { method: "GET", path: "/bundles/base/status", body: { ...core["/bundles/block-common/status"], bundle: "base", compiled_totals: TOTALS, earlier_parser_feeds: ["ads", "late", "malware"] } },
     { method: "GET", path: "/alerts/7", body: { alert: ALERT, history: [] } },
-    { method: "GET", path: "/feed-providers/lists/listing", body: { items: [file("ads"), file("malware")], total: 2, prefixes: [], next_cursor: null, listing: null } },
+    { method: "GET", path: "/feed-providers/lists/listing", body: { items: [file("ads"), file("late")], total: 2, prefixes: [], next_cursor: null, listing: null } },
     { method: "GET", path: "/references", body: { uses: [], used_by: ["lists", "mirror"].map((id) => ({ kind: "feed_provider", id, name: id, exists: true, field: "proxy", role: "proxy" })) } },
     { method: "GET", path: "/proxies", body: { items: [{ id: "out", name: "Out", address: "192.0.2.9:1080" }], next_cursor: null } },
   ]);
@@ -73,6 +80,7 @@ describe("the mark of something disabled", () => {
     expect(row("Spare rules")).toHaveTextContent(/^Spare rules Disabled/);
     expect(row("Malware")).not.toHaveTextContent("Disabled");
     expect(row("Extra rules")).not.toHaveTextContent("Disabled");
+    expect(row("Late rules")).toHaveTextContent(/^Late rules Provider disabled/);
     expect(table).not.toHaveTextContent("Enabled");
   });
 
@@ -86,16 +94,27 @@ describe("the mark of something disabled", () => {
     expect(row).not.toHaveTextContent("Off");
   });
 
-  it("is on the feeds of a provider", async () => {
+  it("says in the list which enabled feeds have a disabled provider, unless there is something to do", async () => {
+    open("/feeds?sort=status");
+    const table = await screen.findByRole("table", { name: "Feeds" });
+    const status = (name: string) => within(table).getByRole("link", { name }).closest("tr")?.cells[1];
+    await waitFor(() => expect(status("Late rules")).toHaveTextContent(/^Provider disabled$/));
+    expect(status("Malware")).toHaveTextContent("Up to date");
+    expect(status("Ads")).toHaveTextContent(/^Disabled$/);
+    const names = within(table).getAllByRole("link").map((a) => a.textContent);
+    expect(names).toEqual(["Extra rules", "Malware", "Ads", "Sec rules", "Spare rules", "Late rules"]);
+  });
+
+  it("is on the feeds of a provider, whose own state stands above them", async () => {
     open("/feed-providers/lists");
     expect(await link(/^Ads.*· Disabled$/)).toBeInTheDocument();
-    expect(await link(/^Malware/)).not.toHaveAccessibleName(/Disabled/);
+    expect(await link(/^Late rules/)).not.toHaveAccessibleName(/disabled/i);
   });
 
   it("is on the files of a provider that a disabled feed reads", async () => {
     open("/feed-providers/lists/files");
     expect((await link(/^Ads$/)).closest("tr")).toHaveTextContent("Disabled");
-    expect((await link(/^Malware$/)).closest("tr")).not.toHaveTextContent("Disabled");
+    expect((await link(/^Late rules$/)).closest("tr")).not.toHaveTextContent(/disabled/i);
   });
 
   it("is on the feed that decided a query", async () => {
@@ -141,6 +160,12 @@ describe("the mark of something disabled", () => {
     await waitFor(() => expect(other.nextElementSibling).toHaveTextContent(/^VLAN 30$/));
   });
 
+  it("is on the feeds that a bundle has from an earlier parser", async () => {
+    open("/bundles/base");
+    const note = (await screen.findByText("Some feeds are as an earlier Picket version read them")).closest(".note");
+    await waitFor(() => expect(note).toHaveTextContent("Ads Disabled, Late rules Provider disabled, Malware. Each feed's page"));
+  });
+
   it("is on the feeds that a safety finding names", async () => {
     open("/bundles/base/safety");
     fireEvent.click(await screen.findByRole("button", { name: /bad\.example/ }));
@@ -157,8 +182,25 @@ describe("the mark of something disabled", () => {
     find("list house");
     expect(await within(dialog).findByRole("link", { name: /^List house.*Feed providers · Disabled$/ })).toBeInTheDocument();
     expect(within(dialog).getByRole("link", { name: /^Ads.*List house · Disabled$/ })).toBeInTheDocument();
-    expect(within(dialog).getByRole("link", { name: /^Malware/ })).not.toHaveAccessibleName(/Disabled/);
+    expect(within(dialog).getByRole("link", { name: /^Late rules.*List house · Provider disabled$/ })).toBeInTheDocument();
+    find("malware");
+    expect(await within(dialog).findByRole("link", { name: /^Malware/ })).not.toHaveAccessibleName(/disabled/i);
     find("lab");
     expect(await within(dialog).findByRole("link", { name: /^Lab.*Network · Home · Disabled$/ })).toBeInTheDocument();
+    // The records that have a setting, too.
+    find("default profile");
+    fireEvent.click(await within(dialog).findByRole("button", { name: /^Default profile.*Networks/ }));
+    expect(await within(dialog).findByRole("link", { name: /^Guest LAN.*Networks · Home · Disabled$/ })).toBeInTheDocument();
+    expect(within(dialog).getByRole("link", { name: /^Home LAN/ })).not.toHaveAccessibleName(/disabled/i);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Back to search" }));
+    find("check schedule");
+    fireEvent.click(await within(dialog).findByRole("button", { name: /^Check schedule.*Feed providers/ }));
+    expect(await within(dialog).findByRole("link", { name: /^List house.*Feed providers · Disabled$/ })).toBeInTheDocument();
+    expect(within(dialog).getByRole("link", { name: /^Mirror/ })).not.toHaveAccessibleName(/disabled/i);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Back to search" }));
+    find("category");
+    fireEvent.click(await within(dialog).findByRole("button", { name: /^Category.*Feeds/ }));
+    expect(await within(dialog).findByRole("link", { name: /^Ads.*Feeds · Disabled$/ })).toBeInTheDocument();
+    expect(within(dialog).getByRole("link", { name: /^Late rules.*Feeds · Provider disabled$/ })).toBeInTheDocument();
   });
 });

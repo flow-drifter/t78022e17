@@ -732,8 +732,8 @@ export function State({ tone = "gray", attention, children }: Readonly<{ tone?: 
 }
 
 /** The one mark of something disabled, after its name. Something enabled has none. */
-export function DisabledMark() {
-  return <>{" "}<State>Disabled</State></>;
+export function DisabledMark({ children = "Disabled" }: Readonly<{ children?: string }>) {
+  return <>{" "}<State>{children}</State></>;
 }
 
 export type ListSearchChangeEvent = {
@@ -1034,8 +1034,8 @@ function linkType(page: Page) {
 type LinkRowContent = {
   label: ReactNode;
   meta?: ReactNode;
-  /** What it leads to is disabled. */
-  disabled?: boolean;
+  /** What it leads to is disabled, in other words where it is a text. */
+  disabled?: boolean | string;
   icon?: ReactNode;
 };
 
@@ -1070,7 +1070,7 @@ export function LinkRowAnchor({ link, icon, label, meta, disabled }: Readonly<Li
     <a className="linkrow" {...link}>
       {icon}
       <span>{label}</span>
-      {(meta || disabled) && <small>{meta}{meta && disabled && " ·"}{disabled && <DisabledMark />}</small>}
+      {(meta || disabled) && <small>{meta}{meta && disabled && " ·"}{disabled && <DisabledMark>{disabled === true ? undefined : disabled}</DisabledMark>}</small>}
       <ChevronRight size={14} />
     </a>
   );

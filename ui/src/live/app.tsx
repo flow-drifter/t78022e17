@@ -191,7 +191,7 @@ function LiveFinderRow({
         <Icon size={16} />
       )}
       <span>{result.name}</span>
-      <small>{result.detail}{result.disabled && <> ·<DisabledMark /></>}</small>
+      <small>{result.detail}{result.disabled && <> ·<DisabledMark>{result.disabled}</DisabledMark></>}</small>
     </a>
   );
 }
