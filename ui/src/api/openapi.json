@@ -9558,6 +9558,36 @@
         ],
         "type": "object"
       },
+      "FileStatus": {
+        "description": "What the files of a listing can be narrowed to.",
+        "oneOf": [
+          {
+            "const": "feed",
+            "description": "A feed reads it.",
+            "type": "string"
+          },
+          {
+            "const": "available",
+            "description": "It could be added as a feed: it has none, and is neither excluded nor skipped.",
+            "type": "string"
+          },
+          {
+            "const": "excluded",
+            "description": "An `exclude` entry matches it.",
+            "type": "string"
+          },
+          {
+            "const": "pending_review",
+            "description": "Its feed waits for a review (`discoveries`).",
+            "type": "string"
+          },
+          {
+            "const": "skipped",
+            "description": "Selected, but without a feed (`no_feed`).",
+            "type": "string"
+          }
+        ]
+      },
       "FirewallSettings": {
         "description": "Global destination-firewall settings shared across all gateways and networks.",
         "properties": {
@@ -35089,6 +35119,22 @@
             "required": false,
             "schema": {
               "maxLength": 256,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only the files of this status, under prefix and with q, no grouping.",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "enum": [
+                "feed",
+                "available",
+                "excluded",
+                "pending_review",
+                "skipped"
+              ],
               "type": "string"
             }
           }

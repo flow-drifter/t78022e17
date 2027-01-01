@@ -2179,11 +2179,11 @@ function ProviderSkippedFilesSection({
 }
 
 const FILE_STATUS_FILTERS = ["all", "feed", "available", "excluded", "pending_review", "skipped"] as const;
-type ProviderFileStatusFilter = (typeof FILE_STATUS_FILTERS)[number];
 
 interface ProviderFilesState {
   sourceVersion: string | null;
-  cursorStack: string[];
+  /** The pages gone through, and the listing that they are of: another search or filter starts on the first. */
+  pages: { of: string; stack: string[] };
   // Retain full ProviderFile records across pages and tab switches so selections validate and
   // submit cleanly.
   selectedMap: Map<string, ProviderFile>;
@@ -2200,7 +2200,7 @@ interface ProviderFilesState {
 function initialProviderFilesState(sourceVersion: string | null = null, sourceNotice = ""): ProviderFilesState {
   return {
     sourceVersion,
-    cursorStack: [],
+    pages: { of: "", stack: [] },
     selectedMap: new Map(),
     missingFiles: new Set(),
     manualFormats: new Map(),
@@ -2219,19 +2219,6 @@ function hasSourceBoundFilesDrafts(state: ProviderFilesState): boolean {
     state.manualFormats.size > 0 ||
     state.review.selected.size > 0
   );
-}
-
-function matchesFileStatusFilter(
-  file: ProviderFile,
-  filter: ProviderFileStatusFilter,
-  pendingByFeedId: ReadonlyMap<string, PendingFeed>,
-): boolean {
-  if (filter === "all") return true;
-  if (filter === "feed") return Boolean(file.feed);
-  if (filter === "available") return !file.feed && !file.excluded && !file.no_feed;
-  if (filter === "excluded") return file.excluded;
-  if (filter === "pending_review") return Boolean(file.feed && pendingByFeedId.has(file.feed));
-  return Boolean(file.no_feed);
 }
 
 function isUnprobedFile(file: ProviderFile): boolean {
@@ -2329,7 +2316,7 @@ function ProviderFilesTab({
 
   const {
     sourceVersion,
-    cursorStack,
+    pages,
     selectedMap,
     missingFiles,
     manualFormats,
@@ -2354,10 +2341,13 @@ function ProviderFilesTab({
   const applyFiles = useApplyProviderFiles();
 
   const grid = useRef<HTMLDivElement>(null);
-  const cursor = cursorStack.at(-1);
   const trimmed = search.trim();
+  const listed = `${statusFilter} ${trimmed}`;
+  const cursorStack = pages.of === listed ? pages.stack : [];
+  const cursor = cursorStack.at(-1);
   const listingQuery = useProviderListing(provider.id, {
     ...(trimmed ? { q: trimmed } : {}),
+    ...(statusFilter === "all" ? {} : { status: statusFilter }),
     ...(cursor ? { cursor } : {}),
     limit: LISTING_PAGE_LIMIT,
   });
@@ -2384,10 +2374,6 @@ function ProviderFilesTab({
   }, [listingSourceVersion, provider.id, qc, sourceReconciling, statusSourceVersion]);
 
   const items = useMemo(() => listingQuery.data?.items ?? [], [listingQuery.data?.items]);
-  const visibleItems = useMemo(
-    () => items.filter((f) => matchesFileStatusFilter(f, statusFilter, pendingByFeedId)),
-    [items, statusFilter, pendingByFeedId],
-  );
   const liveByPath = useMemo(() => new Map(items.map((f) => [f.file, f])), [items]);
   const chosen = useMemo(
     () => Array.from(selectedMap.values(), (saved) => liveByPath.get(saved.file) ?? saved),
@@ -2399,6 +2385,7 @@ function ProviderFilesTab({
     !listingQuery.isError &&
     !sourceReconciling &&
     listingQuery.data.listing?.whole === true &&
+    statusFilter === "all" &&
     cursorStack.length === 0 &&
     !listingQuery.data.next_cursor;
 
@@ -2679,10 +2666,7 @@ function ProviderFilesTab({
         <ListSearch
           label="Search files"
           value={search}
-          onChange={(e) => {
-            setSearch(e.target.value);
-            patchFiles({ cursorStack: [] });
-          }}
+          onChange={(e) => setSearch(e.target.value)}
         />
         <Choice
           small
@@ -2729,7 +2713,7 @@ function ProviderFilesTab({
 
       <div className="grid-scroll" ref={grid}>
         <RecordTable label="Provider files" heading="File" selectable>
-          {visibleItems.map((f) => {
+          {items.map((f) => {
             const st = fileStateLabel(f);
             const checked = selectedMap.has(f.file);
             const pendingItem = f.feed ? pendingByFeedId.get(f.feed) : undefined;
@@ -2767,10 +2751,11 @@ function ProviderFilesTab({
         </RecordTable>
         {listingQuery.isPending && <Loading layout="list">Loading files…</Loading>}
         {!listingQuery.isPending && !listingQuery.error && items.length === 0 && (
-          <p className="log-empty">No files discovered yet. Run Check now to fetch the listing.</p>
-        )}
-        {!listingQuery.isPending && items.length > 0 && visibleItems.length === 0 && (
-          <p className="log-empty">No files on this page match the selected status filter.</p>
+          <p className="log-empty">
+            {statusFilter === "all"
+              ? "No files discovered yet. Run Check now to fetch the listing."
+              : `No files ${cursorStack.length > 0 ? "on this page " : ""}match the selected status filter.`}
+          </p>
         )}
       </div>
 
@@ -2823,10 +2808,10 @@ function ProviderFilesTab({
           always
           stack={cursorStack}
           nextCursor={listingQuery.data?.next_cursor}
-          shown={listingQuery.isSuccess ? visibleItems.length : undefined}
+          shown={listingQuery.isSuccess ? items.length : undefined}
           pages={listingQuery.isSuccess ? Math.ceil(listingQuery.data.total / LISTING_PAGE_LIMIT) : undefined}
           onChange={(stack) => {
-            patchFiles({ cursorStack: stack });
+            patchFiles({ pages: { of: listed, stack } });
             grid.current?.scrollIntoView({ block: "start" });
           }}
         />

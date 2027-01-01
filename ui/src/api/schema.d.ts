@@ -4863,6 +4863,11 @@ export type FileSelect = {
 };
 
 /**
+ * What the files of a listing can be narrowed to.
+ */
+export type FileStatus = 'feed' | 'available' | 'excluded' | 'pending_review' | 'skipped';
+
+/**
  * Global destination-firewall settings shared across all gateways and networks.
  */
 export type FirewallSettings = {
@@ -17095,6 +17100,10 @@ export type ListFeedProviderListingData = {
          * Unicode), under prefix, no grouping; at most 256 characters, else 400.
          */
         q?: string;
+        /**
+         * Only the files of this status, under prefix and with q, no grouping.
+         */
+        status?: 'feed' | 'available' | 'excluded' | 'pending_review' | 'skipped';
     };
     url: '/api/ui/v1/feed-providers/{id}/listing';
 };
@@ -24261,6 +24270,7 @@ export interface components {
     FileFormatProbeList: FileFormatProbeList;
     FilePrefix: FilePrefix;
     FileSelect: FileSelect;
+    FileStatus: FileStatus;
     FirewallSettings: FirewallSettings;
     FleetRollout: FleetRollout;
     FlushRequest: FlushRequest;
