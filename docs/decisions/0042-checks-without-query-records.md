@@ -105,8 +105,8 @@ record of their own that carries only what the checks use.
   without an address or a target.
 - **Evidence**: a `category_answered` alert for a recorded answer gets an evidence rule. Its details
   say `evidence_retained`, true only when such a profile has `query_log: all` (`query_log: blocked_and_problems` keeps
-  only some real answers: rewrites, answers whose sync lookup failed or whose on-disk lookup was
-  unchecked), and count
+  only some real answers: rewrites, answers by which the upstream blocked the name, and those whose sync lookup failed or whose
+  on-disk lookup was unchecked), and count
   `unrecorded_answers`.
 
 - **No `none`** (#2321). `query_log` had a third value that kept no query records at all. It was

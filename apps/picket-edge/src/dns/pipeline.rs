@@ -265,6 +265,8 @@ struct QLog<'a> {
     profile: Option<Arc<str>>,
     /// The reply's rcode, if a reply was made.
     rcode: Option<u16>,
+    /// The answer is the upstream's block of the name.
+    upstream_blocked: bool,
     /// The step that let the query through, kept as it was found: its `reason` is built when the
     /// record is filled, so a record kept only by what came later (an unchecked cold lookup in
     /// the response checks) still carries it.
@@ -367,13 +369,14 @@ impl<'a> QLog<'a> {
             assigned,
             profile: None,
             rcode: None,
+            upstream_blocked: false,
             pass: None,
         }
     }
 
     /// True when the profile's `query_log` keeps the record as it stands (its decision set first).
     fn keeps(&self) -> bool {
-        crate::logs::query_admitted(self.level, &self.rec, self.rcode)
+        crate::logs::query_admitted(self.level, &self.rec, self.rcode, self.upstream_blocked)
     }
 
     /// True when the record goes to core as it stands: its `query_log` keeps it, or the snapshot
@@ -1556,8 +1559,9 @@ impl<'a> Ctx<'a> {
                 let est = 12 + to.question.len() + entry.value.blob(to.do_bit()).len() + 11 + 160 + 468;
                 let out = self.write_reply(to, est, |b| picket_wire::serve_hit(b, to, &entry.value, &params));
                 log.rec.decision = Decision::Allow;
-                // Whether the log keeps the record depends on it.
+                // Whether the log keeps the record depends on these.
                 log.rcode = out.as_ref().map(|(v, _)| reply_rcode(v));
+                log.upstream_blocked = facts.blocked;
                 let ips = facts.addrs.iter().map(|a| a.ip);
                 log.checks.answers = log.checks.answers
                     && !picket_wire::log::leads_nowhere(self.q.qtype, ips, !facts.targets.is_empty());

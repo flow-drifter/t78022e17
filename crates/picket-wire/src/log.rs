@@ -208,6 +208,7 @@ mod tests {
             targets: vec![],
             ede: vec![],
             stale: false,
+            blocked: false,
             negative: None,
             soa: false,
             negative_ttl: None,

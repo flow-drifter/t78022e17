@@ -66,9 +66,9 @@
 //! commit still copies the window's matching records; then each new one is copied as it is
 //! ingested. Its details
 //! say `evidence_retained` true only when the answer's profile has `query_log: all`: one with
-//! `query_log: blocked_and_problems` keeps only some of its real answers (rewrites, answers whose
-//! sync lookup failed or whose on-disk lookup was unchecked), so its rule may copy a few, but
-//! most of what the alert counts has no copy.
+//! `query_log: blocked_and_problems` keeps only some of its real answers (rewrites, answers by
+//! which the upstream blocked the name, and those whose sync lookup failed or whose on-disk lookup was
+//! unchecked), so its rule may copy a few, but most of what the alert counts has no copy.
 //!
 //! Answers no query record holds name no device: they raise one alert per (provider, name) of
 //! their own, never a device's, with `unrecorded_answers` their count, no evidence and no device

@@ -2907,9 +2907,8 @@ pub struct TrialPartial {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct TrialCoverage {
     /// The profile's `query_log` now: `all` (every query is logged), `blocked_and_problems` (blocks, rewrites,
-    /// REFUSED, SERVFAIL, and allowed queries only when the upstream blocked the name, or after a lookup
-    /// failure or an unchecked cold lookup: a
-    /// selective subset of allowed traffic). `null`: no such
+    /// REFUSED, SERVFAIL, and allowed queries only when the upstream blocked the name with an Extended DNS
+    /// Error or a null address, or after a lookup failure or an unchecked cold lookup: a selective subset of allowed traffic). `null`: no such
     /// profile (records already stored are still checked).
     pub query_log: Option<picket_api::edge_config::QueryLog>,
     /// Records of the profile in the range core hasn't checked against the bundle yet (A-19):
