@@ -482,14 +482,14 @@ function SessionLimitsEditor({
 
   function stageDraftChange(
     key: "idle" | "lifetime",
-    path: string,
     nextValue: string | null | undefined,
     nowMs: number,
   ) {
     setConflict(null);
     setSaveError("");
     setCheckedAt(nowMs);
-    setFieldErrors((prev) => removeErrorKey(prev, path));
+    // An error can be about both limits together.
+    setFieldErrors({});
     const savedStr = key === "idle" ? savedIdleStr : savedLifetimeStr;
     const nextDraft = updateLimitDraft(draft, key, nextValue, savedStr);
     setDraft(nextDraft);
@@ -594,8 +594,8 @@ function SessionLimitsEditor({
             key={spec.key}
             spec={spec}
             fieldError={fieldErrors[spec.path]}
-            onReset={() => stageDraftChange(spec.key, spec.path, spec.isStored ? null : undefined, Date.now())}
-            onChange={(value) => stageDraftChange(spec.key, spec.path, value, Date.now())}
+            onReset={() => stageDraftChange(spec.key, spec.isStored ? null : undefined, Date.now())}
+            onChange={(value) => stageDraftChange(spec.key, value, Date.now())}
           />
         ))}
         {expiryCheck.warn && (
@@ -1863,7 +1863,7 @@ function CoreServicePortRow({
   isPortDirty: boolean;
   isBindDirty: boolean;
   httpPortDirty: boolean;
-  onUpdateField: (draftKey: keyof PortDraft, errorPath: string, nextVal: string | null | undefined, savedVal: string) => void;
+  onUpdateField: (draftKey: keyof PortDraft, nextVal: string | null | undefined, savedVal: string) => void;
 }>) {
   const path = `${serviceKey}.port`;
   const isReset = draft[serviceKey] === null;
@@ -1882,7 +1882,7 @@ function CoreServicePortRow({
           label={label}
           help={help}
           baseline={String(basePort)}
-          reset={canReset ? () => onUpdateField(serviceKey, path, isStored ? null : undefined, savedPort) : undefined}
+          reset={canReset ? () => onUpdateField(serviceKey, isStored ? null : undefined, savedPort) : undefined}
         >
           <SettingInput
             aria-label={label}
@@ -1893,7 +1893,7 @@ function CoreServicePortRow({
             placeholder={isReset ? "Picket default" : undefined}
             value={inputVal}
             {...editMark(isPortDirty)}
-            onChange={(e) => onUpdateField(serviceKey, path, e.target.value, savedPort)}
+            onChange={(e) => onUpdateField(serviceKey, e.target.value, savedPort)}
           />
         </InheritedField>
         <FieldError message={fieldErrors[path]} />
@@ -1908,7 +1908,7 @@ function CoreServicePortRow({
             reset={
               canResetBind
                 ? () =>
-                    onUpdateField(bindSpec.draftKey, bindSpec.path, bindStored ? null : undefined, savedBind)
+                    onUpdateField(bindSpec.draftKey, bindStored ? null : undefined, savedBind)
                 : undefined
             }
           >
@@ -1918,7 +1918,7 @@ function CoreServicePortRow({
               placeholder="All addresses"
               value={bindValues[bindSpec.draftKey]}
               {...editMark(isBindDirty)}
-              onChange={(e) => onUpdateField(bindSpec.draftKey, bindSpec.path, e.target.value, savedBind)}
+              onChange={(e) => onUpdateField(bindSpec.draftKey, e.target.value, savedBind)}
             />
           </InheritedField>
           <FieldError message={fieldErrors[bindSpec.path]} />
@@ -1936,7 +1936,6 @@ function CoreServicePortRow({
                 ? () =>
                     onUpdateField(
                       "downloadsHttp",
-                      "downloads.http_port",
                       stored.has("downloads.http_port") ? null : undefined,
                       savedHttpPort,
                     )
@@ -1951,7 +1950,7 @@ function CoreServicePortRow({
               placeholder="Off"
               value={httpPortInputVal}
               {...editMark(httpPortDirty)}
-              onChange={(e) => onUpdateField("downloadsHttp", "downloads.http_port", e.target.value, savedHttpPort)}
+              onChange={(e) => onUpdateField("downloadsHttp", e.target.value, savedHttpPort)}
             />
           </InheritedField>
           <FieldError message={fieldErrors["downloads.http_port"]} />
@@ -2086,10 +2085,11 @@ function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
     reconnectUrl: nextConsoleUrl && nextConsoleUrl !== openedLoc.origin ? nextConsoleUrl : null,
   });
 
-  function updateField(draftKey: keyof PortDraft, errorPath: string, nextVal: string | null | undefined, savedVal: string) {
+  function updateField(draftKey: keyof PortDraft, nextVal: string | null | undefined, savedVal: string) {
     setConflict(null);
     setSaveError("");
-    setFieldErrors((prev) => removeErrorKey(prev, errorPath));
+    // An error can be about two ports together.
+    setFieldErrors({});
     const next: PortDraft = { ...draft };
     if (nextVal === undefined || nextVal === savedVal) Reflect.deleteProperty(next, draftKey);
     else next[draftKey] = nextVal;
