@@ -354,6 +354,18 @@ impl FeedBefore {
     fn has_download(&self) -> bool {
         self.st.last.is_some() || (self.newest_download.is_some() && self.st.seen_blake3.is_some())
     }
+
+    /// The version that the source of an unchanged check still serves: `last`'s, or the newest download's when an
+    /// edit of the provider cleared `last`. None for a source with older content, so that it confirms no run.
+    fn still_served(&self, method: &str) -> Option<String> {
+        if method == picket_git::OLDER {
+            return None;
+        }
+        match &self.st.last {
+            Some(l) => Some(l.version.clone()),
+            None => self.newest_download.as_ref().and_then(|r| r.version.clone()),
+        }
+    }
 }
 
 pub(crate) fn load_feed_before(c: &rusqlite::Connection, f: &str, now: Timestamp) -> Result<FeedBefore> {
@@ -2034,15 +2046,9 @@ async fn finish_feeds(
                     }),
                     _ => None,
                 };
-                // The module says the source still serves `last`'s version, or the newest download's
-                // when an edit of the provider cleared `last`.
-                let version = match &before.st.last {
-                    Some(l) => Some(l.version.clone()),
-                    None => before.newest_download.as_ref().and_then(|r| r.version.clone()),
-                };
                 let seen = Seen {
                     blob: None,
-                    version,
+                    version: before.still_served(method),
                     full: crate::modules::download::is_full_download(method),
                 };
                 on_unchanged(&fc, bytes, method, times, new_last, seen).await?
@@ -4030,6 +4036,27 @@ async fn replay_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_source_with_older_content_serves_no_run() {
+        let last = LastRun {
+            updated_at: Timestamp::UNIX_EPOCH,
+            version: "held".into(),
+            state: Value::Null,
+        };
+        let before = FeedBefore {
+            st: FeedState {
+                last: Some(last),
+                ..FeedState::default()
+            },
+            newest_download: None,
+            newest_blob: None,
+            mean_unchanged_bytes: None,
+            source: None,
+        };
+        assert_eq!(before.still_served("tree").as_deref(), Some("held"));
+        assert_eq!(before.still_served(picket_git::OLDER), None);
+    }
 
     /// A module's error can be as long as the answer it is about.
     #[test]

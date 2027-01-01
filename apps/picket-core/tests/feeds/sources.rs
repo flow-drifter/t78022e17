@@ -455,6 +455,49 @@ async fn a_backup_that_is_no_better() {
     }
 }
 
+/// A held list of the backup isn't confirmed once the preset is removed, however long it has waited: the first source,
+/// which still has the older one, is the only one then, and what it has replaces the held list.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_list_is_not_confirmed_by_the_source_without_it() {
+    let places = Places::new().await;
+    let (time, c) = (&places.time, places.core().await);
+    places.push_backup(1, "one.example", 4);
+    places.gitlab().down = true;
+    for _ in 0..4 {
+        check_after(&c, time, 9).await;
+    }
+    assert!(backup_since(&c).await.is_some());
+
+    let path = format!("/feeds/{TIF}");
+    let view = send(&c, Method::GET, &format!("{path}/resolved"), &Value::Null).await;
+    let mut feed = view["stored"].clone();
+    feed["update_gates"] = json!({"max_change_ratio": 0.1, "min_change_allowance": 1, "confirm_after": "2h"});
+    send(&c, Method::PUT, &path, &feed).await;
+    config_seen(&c).await;
+    places.push_backup(2, "two.example", 0);
+    check_after(&c, time, 1).await;
+    let held = send(&c, Method::GET, &format!("{path}/runs?limit=1"), &Value::Null).await["items"][0].clone();
+    assert_eq!(held["status"], "held", "{held}");
+
+    places.gitlab().down = false;
+    let config = json!({"project": "hagezi/mirror", "folder": "dns-blocklists"});
+    edit(&c, "config", config).await;
+    edit(&c, "preset", Value::Null).await;
+    for _ in 0..2 {
+        check_after(&c, time, 3).await;
+        assert_eq!(blocks(&c), "one.example");
+    }
+    let run = send(
+        &c,
+        Method::GET,
+        &format!("{path}/runs/{}", held["id"]),
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(run["run"]["status"], "rejected", "{run}");
+    assert_eq!(run["run"]["confirmed_at"], Value::Null, "{run}");
+}
+
 /// The provider's own token goes to its own server alone. Without the preset, or with another source, there is no
 /// backup any more.
 #[tokio::test(flavor = "multi_thread")]
