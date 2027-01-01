@@ -77,6 +77,14 @@ describe("where a setting's value comes from", () => {
     expect(valueWords("forward_zones", base())).toBe("no forward zone");
   });
 
+  it("names bundles, lookup providers and the upstream group", () => {
+    const names: Record<string, string> = { b1: "Everyday", p1: "Reputation", g1: "Family DNS" };
+    const nameOf = (_: string, id: string) => names[id] ?? id;
+    expect(valueWords("block", base({ block: ["b1", "gone"] }), nameOf)).toBe("Everyday, gone");
+    expect(valueWords("lookup_providers", base({ lookup_providers: [{ provider: "p1" }] }), nameOf)).toBe("Reputation");
+    expect(valueWords("upstream_group", base({ upstream_group: "g1" }), nameOf)).toBe("Family DNS");
+  });
+
   it("keeps the paths a stored intent sets, a blocked reply and the TTL range whole", () => {
     expect(overridesOf({ id: "kids", name: "Kids", block: ["b"], query_log: "blocked_and_problems", temporary_allows: { max_duration: "2h" }, block_response: { type: "nxdomain" }, ttl: { max: 60 } })).toEqual(["block_response", "query_log", "temporary_allows.max_duration", "ttl"]);
     const v = base({}, ["block_response"]);

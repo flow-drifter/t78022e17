@@ -30,6 +30,7 @@ import { escapeControl } from "@/lib/text";
 import { Note, Section, State } from "../../console/primitives";
 import { fmt } from "../../console/routes";
 import { keyedEntries } from "./dns-message";
+import { nameIn } from "./entity-name";
 
 export interface FormattedProfileDecision {
   label: string;
@@ -192,7 +193,7 @@ function decisionNotes(check: NameCheck, { providers }: CheckNames): string[] {
   const notes = lookupNotes(steps, providers);
   for (const s of steps) {
     if (s.step === "lookup" && s.reason === "query_type") {
-      notes.push(`The lookup provider ${escapeControl(s.id)} is not asked for ${qtype} queries, but a verdict it already gave for this name can still block it.`);
+      notes.push(`The lookup provider ${escapeControl(nameIn(providers, s.id))} is not asked for ${qtype} queries, but a verdict it already gave for this name can still block it.`);
     }
   }
   if (check.checks_answer && decision.kind === "allow") notes.push(CHECKS_EVERY_ANSWER);

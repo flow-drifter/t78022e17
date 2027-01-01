@@ -11,6 +11,7 @@ import { escapeControl } from "@/lib/text";
 import { Choice, Note, Section, State } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { relativeTime } from "../../console/time";
+import { nameIn } from "./entity-name";
 import { Loading } from "./loading";
 import { bundleAcceptsFormat } from "./download-url";
 import { useLiveSession } from "./provider";
@@ -362,7 +363,7 @@ export function ProviderDiscoveryReviewSection({
                   <ul>
                     {state.failures.map((f) => (
                       <li key={f.feed}>
-                        <code>{escapeControl(f.feed)}</code>:{" "}
+                        {escapeControl(nameIn(feeds, f.feed))}:{" "}
                         {escapeControl(f.message ?? f.code ?? "review failed")}
                       </li>
                     ))}

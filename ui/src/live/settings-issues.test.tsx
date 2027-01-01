@@ -57,6 +57,7 @@ describe("LiveSettingsPage configuration issues banner", () => {
   it("lists configuration issues sorted errors first, links known destinations, and escapes control characters", async () => {
     mockApi([
       { method: "GET", path: "/settings", pure: true, body: () => baseSettingsView() },
+      { method: "GET", path: "/profiles", body: { items: [{ id: "kids", name: "Children", upstream_group: "g1" }], next_cursor: null } },
       {
         method: "GET",
         path: "/config/issues",
@@ -131,7 +132,8 @@ describe("LiveSettingsPage configuration issues banner", () => {
     expect(within(items[2]!).getByText("Warning")).toBeInTheDocument();
 
     // Known entities and settings sections map to console links.
-    expect(within(note).getByRole("link", { name: /Profile kids/ })).toHaveAttribute("href", "/profiles/kids");
+    // By name; the proxy is gone, so its ID stands in.
+    expect(await within(note).findByRole("link", { name: /Profile Children/ })).toHaveAttribute("href", "/profiles/kids");
     expect(within(note).getByRole("link", { name: /Proxy corp-proxy/ })).toHaveAttribute("href", "/proxies/corp-proxy");
     expect(within(note).getByRole("link", { name: /Settings web\.port/ })).toHaveAttribute("href", "/administration");
     expect(within(note).getByRole("link", { name: /Settings lanca\.zones/ })).toHaveAttribute("href", "/lan-ca");

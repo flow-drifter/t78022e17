@@ -17,6 +17,7 @@ import { assignmentReason } from "@/features/unifi/reasons";
 import { displayText } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
 import { ActionHint, Note, Section, State, UnavailableAction } from "../../console/primitives";
+import { nameIn } from "./entity-name";
 import { Loading } from "./loading";
 import {
   asResponseStage,
@@ -289,7 +290,7 @@ async function runQueryProfileCheck(params: {
   };
 }
 
-function collectIncompleteWarnings(outcome: QueryProfileCheckOutcome): string[] {
+function collectIncompleteWarnings(outcome: QueryProfileCheckOutcome, bundles: readonly BundleDef[]): string[] {
   const warnings: string[] = [];
   const missing = outcome.check.steps.filter((s) => s.step !== "lookup" && s.reason === "missing").map((s) => s.id);
   if (missing.length > 0) {
@@ -302,7 +303,7 @@ function collectIncompleteWarnings(outcome: QueryProfileCheckOutcome): string[] 
   }
   if (failedBundles.size > 0) {
     warnings.push(
-      `Check incomplete: could not evaluate ${Array.from(failedBundles).map((id) => escapeControl(id)).join(", ")}. Result cannot be treated as clean.`,
+      `Check incomplete: could not evaluate ${Array.from(failedBundles).map((id) => escapeControl(nameIn(bundles, id))).join(", ")}. Result cannot be treated as clean.`,
     );
   }
   return warnings;
@@ -321,7 +322,7 @@ function QueryProfileCheckResultView({
   flagged: ReadonlySet<string>;
   contextWarnings: readonly string[];
 }>) {
-  const incompleteWarnings = collectIncompleteWarnings(outcome);
+  const incompleteWarnings = collectIncompleteWarnings(outcome, bundles);
   const queryIncomplete = outcome.check.decision.kind === "unknown";
 
   return (

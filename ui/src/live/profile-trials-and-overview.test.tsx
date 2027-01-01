@@ -124,7 +124,7 @@ describe("explicit bundle trial enrollment, overview trial range & counts, and o
     fireEvent.click(trials);
     const refused = await screen.findByRole("option", { name: /Core Block.*Blocks for this profile/ });
     expect(refused).toHaveAttribute("aria-disabled", "true");
-    expect(screen.getByRole("option", { name: /Lookup Scope Block.*In scope of before-answering lookup lp-sync/ }))
+    expect(screen.getByRole("option", { name: /Lookup Scope Block.*In scope of before-answering lookup Sync Lookup/ }))
       .toHaveAttribute("aria-disabled", "true");
     const generated = screen.getByRole("option", { name: /Generated Social Trial.*Use Enforce or Stop on Overview/, selected: true });
     expect(generated).toHaveAttribute("aria-disabled", "true");

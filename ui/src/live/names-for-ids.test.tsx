@@ -1,0 +1,82 @@
+// A provider, feed, bundle, group or gateway is shown by its name. Its ID stands in while no name is known.
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { makeQueryClient } from "@/lib/query-client";
+import { mockApi, reply, type Route } from "@/test/mock-api";
+import { LiveApp } from "./app";
+
+const list = (...items: object[]) => ({ items, next_cursor: null });
+const feed = (id: string, name: string, provider?: string) => ({ id, name, provider, format: "adblock", category: "mixed", enabled: true });
+const FEEDS = [feed("f1", "Ads", "gh-lists"), feed("f2", "Trackers", "gone-lists"), feed("f3", "Own rules")];
+
+function open(path: string, routes: Route[] = []) {
+  mockApi([
+    ...routes,
+    { method: "GET", path: "/feeds", body: list(...FEEDS) },
+    { method: "GET", path: "/feed-providers", body: list({ id: "gh-lists", name: "GitHub lists" }) },
+    { method: "GET", path: "/feed-status", body: [] },
+    { method: "GET", path: "/bundles", body: list({ id: "b1", name: "Everyday", purpose: "block", feeds: [{ feed: "f1" }, { feed: "f2" }] }) },
+  ]);
+  window.history.replaceState(null, "", path);
+  render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
+}
+
+describe("the Feeds list", () => {
+  const source = async (name: string) => (await screen.findByText(name)).closest("tr")!.querySelectorAll("td")[2];
+
+  it("names each feed's provider", async () => {
+    open("/feeds");
+    await screen.findByText("GitHub lists");
+    expect(await source("Ads")).toHaveTextContent(/^GitHub lists$/);
+    // Deleted: nothing but the ID is known.
+    expect(await source("Trackers")).toHaveTextContent(/^gone-lists$/);
+    expect(await source("Own rules")).toHaveTextContent(/^Manual$/);
+  });
+
+  it("falls back to the ID when the providers can't be read", async () => {
+    open("/feeds", [{ method: "GET", path: "/feed-providers", body: () => reply(503, { error: { code: "unavailable", message: "Busy" } }) }]);
+    expect(await source("Ads")).toHaveTextContent(/^gh-lists$/);
+  });
+});
+
+it("names the provider of a bundle's feeds, in its rows and where one is added", async () => {
+  open("/bundles/b1/settings");
+  const ads = (await screen.findByText("Ads", { selector: "strong" })).closest("div")!;
+  expect(await within(ads).findByText(/^GitHub lists · /)).toBeInTheDocument();
+  expect(within(screen.getByText("Trackers", { selector: "strong" }).closest("div")!).getByText(/^gone-lists · /)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("combobox", { name: "Find or add feeds…" }));
+  expect(await screen.findByRole("option", { name: /Ads.*GitHub lists · / })).toBeInTheDocument();
+  expect(screen.getByRole("option", { name: /Own rules.*Manual · / })).toBeInTheDocument();
+});
+
+it("names the gateway of each network and device that uses a profile", async () => {
+  const binding = { object: "lan", name: "Home", name_at_bind: "Home", additional: false, state: "active", profile: "kids", renamed: false, created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" };
+  open("/profiles/kids/assignments", [
+    { method: "GET", path: "/profiles", body: list({ id: "kids", name: "Kids", upstream_group: "g1" }) },
+    { method: "GET", path: "/edges", body: list({ id: "e1", name: "Attic gateway" }) },
+    {
+      method: "GET",
+      path: "/unifi/profile-usage",
+      body: [{
+        profile: "kids",
+        bindings: [{ ...binding, id: "b1", edge: "e1" }, { ...binding, id: "b2", edge: "e-gone" }],
+        members: [{ edge: "e1", kind: "client", id: "c1", mac: "02:00:00:00:00:01", name: "Tablet", role: "default" }],
+        objects: [{ edge: "e1", kind: "client_group", role: "default", state: "missing" }],
+      }],
+    },
+  ]);
+  expect(await screen.findByText("Attic gateway · Default")).toBeInTheDocument();
+  expect(screen.getByText("e-gone · Default")).toBeInTheDocument();
+  expect(screen.getByText("Attic gateway · default")).toBeInTheDocument();
+  expect(screen.getByText("Attic gateway · Client group")).toBeInTheDocument();
+});
+
+it("names the group that manages an upstream", async () => {
+  open("/upstreams/u1", [
+    { method: "GET", path: "/upstreams", body: list({ id: "u1", name: "Server 1", protocol: "dot", ip: "192.0.2.53", port: 853, tls_host: "dns.example", owner: "g1" }) },
+    { method: "GET", path: "/upstream-groups", body: list({ id: "g1", name: "Family DNS", members: ["u1"] }) },
+  ]);
+  expect(await screen.findByText(/Managed by group Family DNS/)).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Family DNS" })).toHaveAttribute("href", "/upstream-groups/g1");
+  expect(screen.getByText("Group · Family DNS")).toBeInTheDocument();
+});

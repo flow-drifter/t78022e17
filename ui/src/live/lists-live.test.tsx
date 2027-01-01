@@ -1939,7 +1939,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     files();
     expect(await screen.findByText("lists/two.txt")).toBeInTheDocument();
     expect(screen.getByText("http-tar-lists-two")).toBeInTheDocument();
-    expect(screen.getByText("http-tar-lists-one")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open feed" })).toHaveAttribute("href", "/feeds/http-tar-lists-one");
     tarReloaded.unmount();
 
     // 2. Automatic discovery offers no pattern until Check now, in the same session, finds an archive.
@@ -1965,7 +1965,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     const autoReloaded = renderLive("/feed-providers/http-auto/files");
     expect(await screen.findByText("lists/new.txt")).toBeInTheDocument();
     expect(screen.getByText("http-auto-lists-new")).toBeInTheDocument();
-    expect(screen.getByText("http-auto-lists-existing")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open feed" })).toHaveAttribute("href", "/feeds/http-auto-lists-existing");
     autoReloaded.unmount();
 
     // 4. Back to a single file, a saved pattern stays reachable so that it can be cleared, then goes.

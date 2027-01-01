@@ -48,6 +48,7 @@ import {
 } from "../../console/primitives";
 import { fmt, names, type Go, type SelectCopy } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
+import { nameIn } from "./entity-name";
 import { Loading } from "./loading";
 import { DecodedDnsMessage } from "./dns-message";
 import { asRecord, numField, protocolLabel } from "./helpers";
@@ -685,17 +686,19 @@ function EvidenceCurrentFeedCheck({
 }
 
 function CaptureRuleSection({ rule }: Readonly<{ rule: EvidenceRule }>) {
+  const edges = useEdges().data;
+  const profiles = useEntities("profiles").data;
   const rows: FactRow[] = [
     // Never defang capture rules: show exact domain / IPs with control escaping only.
     { label: "Domain scope", value: <code className="rule">{escapeControl(rule.domain)}</code> },
   ];
-  if (rule.edge) rows.push({ label: "Gateway", value: escapeControl(rule.edge) });
+  if (rule.edge) rows.push({ label: "Gateway", value: escapeControl(nameIn(edges, rule.edge)) });
   if (rule.device) rows.push({ label: "Device key", value: escapeControl(rule.device) });
   if (rule.decisions && rule.decisions.length > 0) {
     rows.push({ label: "Decisions", value: rule.decisions.map((d) => escapeControl(d)).join(", ") });
   }
   if (rule.profiles && rule.profiles.length > 0) {
-    rows.push({ label: "Profiles", value: rule.profiles.map((p) => escapeControl(p)).join(", ") });
+    rows.push({ label: "Profiles", value: rule.profiles.map((p) => escapeControl(nameIn(profiles, p))).join(", ") });
   }
   if (rule.ips && rule.ips.length > 0) {
     rows.push({ label: "Matched IPs", value: rule.ips.map((ip) => escapeControl(ip)).join(", ") });
@@ -907,7 +910,9 @@ function buildCopyFactRows(params: {
   const profilesLoaded = !catalog.profilesPending && !catalog.profilesError;
   const edgeName = catalog.edges.find((e) => e.id === item.edge)?.name || item.edge;
   const parsedReason = asReason(item.reason);
-  const words = reasonWords(item.decision, item.reason, item.profile, item.lookups);
+  const words = reasonWords(item.decision, item.reason, item.profile, item.lookups, (kind, id) =>
+    nameIn({ bundle: catalog.bundles, provider: catalog.providers, profile: catalog.profiles }[kind], id),
+  );
   const triggerCtx = extractTriggerAlertContext(alert, item);
   const recordedClient = item.device || item.source_addr;
   const verifiedDevice = resolveVerifiedDeviceTarget({

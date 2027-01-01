@@ -1,6 +1,7 @@
 import { useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Bell, ChartNoAxesCombined, Database, FileCheck, Globe, Network, Radar, ShieldCheck, type LucideIcon } from "lucide-react";
+import type { EntityKind } from "@/api/entities";
 import { errorMessage } from "@/api/errors";
 import { useAlertKinds, useOpenAlerts } from "@/api/queries/alerts";
 import {
@@ -10,6 +11,7 @@ import {
   useSaveSettings,
   useSettings,
 } from "@/api/queries/core";
+import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import type {
   CrosscheckConflict,
@@ -39,6 +41,7 @@ import { countLabel, fmt, type Go, type Page } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { SettingsConflictBanner, useSettingsConflictReload } from "./administration";
 import { classifyLiveDnsGroups } from "./dns-groups";
+import { nameIn } from "./entity-name";
 import { FieldError } from "./field-error";
 import { Loading, LoadingPageCards, type LoadingField, type LoadingPageCard } from "./loading";
 import { NestedCreateDialog } from "./nested-create";
@@ -1551,6 +1554,30 @@ const ISSUE_ENTITY_LABEL: Partial<Record<string, string>> = {
   settings: "Settings",
 };
 
+/** What an issue is about, by its name: its ID stands in while no name is known. */
+function IssueTarget({ issue, go }: Readonly<{ issue: Issue; go: Go }>) {
+  const kind = ISSUE_ENTITY_KIND[issue.entity];
+  const entities = useEntities(kind ?? "profiles", { enabled: kind !== undefined }).data;
+  const edges = useEdges(undefined, issue.entity === "edge").data;
+  const name = nameIn(issue.entity === "edge" ? edges : kind && entities, issue.id);
+  const label = [ISSUE_ENTITY_LABEL[issue.entity] ?? issue.entity, name].filter(Boolean).map(escapeControl).join(" ");
+  const dest = issueDestination(issue);
+  return dest ? <HeaderLink link={go.link(dest.page, dest.id)} label={label} /> : <strong>{label}</strong>;
+}
+
+const ISSUE_ENTITY_KIND: Partial<Record<string, EntityKind>> = {
+  profile: "profiles",
+  upstream: "upstreams",
+  upstream_group: "upstream-groups",
+  proxy: "proxies",
+  sqs_queue: "sqs-queues",
+  trust_store: "trust-stores",
+  feed_provider: "feed-providers",
+  feed: "feeds",
+  bundle: "bundles",
+  lookup_provider: "lookup-providers",
+};
+
 const MAX_CONFIG_ISSUES = 25;
 
 function settingsIssueDestination(id: string): { page: Page; id?: string } | null {
@@ -1627,20 +1654,12 @@ function ConfigIssuesBanner({
       {refreshError && <p>Could not refresh configuration issues: {errorMessage(refreshError)}</p>}
       <ul className="plain-list">
         {sorted.slice(0, MAX_CONFIG_ISSUES).map((issue, idx) => {
-          const dest = issueDestination(issue);
-          const entityLabel = ISSUE_ENTITY_LABEL[issue.entity] ?? escapeControl(issue.entity);
-          const idText = issue.id ? escapeControl(issue.id) : "";
-          const targetLabel = idText ? `${entityLabel} ${idText}` : entityLabel;
           const fieldText = issue.field ? escapeControl(issue.field) : "";
           const isError = issue.severity === "error";
           return (
             <li key={`${issue.severity}:${issue.entity}:${issue.id}:${issue.field ?? ""}:${issue.code}:${idx}`}>
               <State tone={isError ? "red" : "amber"}>{isError ? "Error" : "Warning"}</State>{" "}
-              {dest ? (
-                <HeaderLink link={go.link(dest.page, dest.id)} label={targetLabel} />
-              ) : (
-                <strong>{targetLabel}</strong>
-              )}
+              <IssueTarget issue={issue} go={go} />
               {fieldText && <span> · {fieldText}</span>}
               {" — "}
               {escapeControl(issue.message)}

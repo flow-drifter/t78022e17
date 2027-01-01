@@ -69,17 +69,20 @@ export function withoutSystem(v: unknown): unknown {
   return Object.fromEntries(Object.entries(v).filter(([k]) => k !== "system"));
 }
 
+/** The name of an object that a profile's values name by its ID. */
+export type NameOf = (kind: "bundle" | "provider" | "group", id: string) => string;
+
 /** A setting both sides changed, in words: what saving the draft's value replaces. */
-export function replacedLine(path: string, mine: ProfileValues, theirs: ProfileValues): string {
+export function replacedLine(path: string, mine: ProfileValues, theirs: ProfileValues, nameOf?: NameOf): string {
   const leaf = Object.hasOwn(LEAF, path) ? LEAF[path as keyof typeof LEAF] : undefined;
   const f = fieldOf(path);
   const label = leaf?.label ?? (f ? FIELDS[f].label : path);
   // Their side as core stores it: a value set there, or (a Reset made there) the value it inherits.
   const inherited = overrideKey(path) !== null && !isSet(path, theirs);
-  const there = `${valueWords(path, theirs)}, ${inherited ? "which it inherits since a reset elsewhere" : "set elsewhere"}`;
+  const there = `${valueWords(path, theirs, nameOf)}, ${inherited ? "which it inherits since a reset elsewhere" : "set elsewhere"}`;
   // Mine reset here: saving it takes away what is set there, and the profile follows the default.
-  if (overrideKey(path) !== null && !isSet(path, mine)) return `${label}: yours follows the default again (${valueWords(path, mine)}), replacing ${there}.`;
-  return `${label}: yours, ${valueWords(path, mine)}, replaces ${there}.`;
+  if (overrideKey(path) !== null && !isSet(path, mine)) return `${label}: yours follows the default again (${valueWords(path, mine, nameOf)}), replacing ${there}.`;
+  return `${label}: yours, ${valueWords(path, mine, nameOf)}, replaces ${there}.`;
 }
 
 /** The objects a profile sets or inherits whole. */
@@ -356,25 +359,28 @@ function formatListWords(items: readonly string[], empty = "none"): string {
 
 const BUNDLE_LIST_PATHS = new Set(["block", "allow", "trial_bundles"]);
 
-function formatSpecialPathWords(path: string, value: unknown): string | null {
+function formatSpecialPathWords(path: string, value: unknown, nameOf: NameOf): string | null {
+  const bundles = (ids: readonly string[]) => formatListWords(ids.map((id) => nameOf("bundle", id)));
+  const providers = (ids: readonly string[]) => formatListWords(ids.map((id) => nameOf("provider", id)));
   if (path === "traffic_alerts.lookup_providers") {
-    return value === null ? "every security lookup provider" : formatListWords(value as string[]);
+    return value === null ? "every security lookup provider" : providers(value as string[]);
   }
   if (path === "forward_zones") return formatListWords(value as string[], "no forward zone");
-  if (BUNDLE_LIST_PATHS.has(path)) return formatListWords(value as string[]);
+  if (path === "upstream_group") return nameOf("group", value as string);
+  if (BUNDLE_LIST_PATHS.has(path)) return bundles(value as string[]);
   if (path === "lookup_providers") {
-    return formatListWords((value as ProfileValues["lookup_providers"]).map((a) => a.provider));
+    return providers((value as ProfileValues["lookup_providers"]).map((a) => a.provider));
   }
   return null;
 }
 
 /** A setting's value in words, for a collapsed section's "Changed from default" list. */
-export function valueWords(path: string, v: ProfileValues): string {
+export function valueWords(path: string, v: ProfileValues, nameOf: NameOf = (_, id) => id): string {
   if (Object.hasOwn(LEAF, path)) {
     return LEAF[path as keyof typeof LEAF].say(v);
   }
   const value = valueAt(v, path);
-  const special = formatSpecialPathWords(path, value);
+  const special = formatSpecialPathWords(path, value, nameOf);
   if (special !== null) return special;
   if (value === null || value === undefined) return "—";
   const say = SAY[path];

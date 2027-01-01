@@ -3,6 +3,8 @@ import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, FileText, Layers, MonitorSmartphone, Router, ShieldAlert } from "lucide-react";
 import { client, unwrap } from "@/api/http";
 import type { useAllAlerts } from "@/api/queries/alerts";
+import { useEdges } from "@/api/queries/edges";
+import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
 import type {
   Alert,
@@ -15,6 +17,7 @@ import type {
   LogDetail,
   ProfileDef,
   UnifiClientView,
+  UpstreamGroupDef,
 } from "@/api/types";
 import { asReason, blockedByUpstream, failedUpstream } from "@/features/queries/reason";
 import { displayText } from "@/lib/defang";
@@ -23,6 +26,7 @@ import { escapeControl } from "@/lib/text";
 import { FactList, LinkRow, Note, Section, type FactRow } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
+import { nameIn } from "./entity-name";
 import { numField } from "./helpers";
 import { Loading } from "./loading";
 import { ReadErrorNote } from "./read-note";
@@ -123,7 +127,11 @@ function formatUpstreamTarget(u: ParsedUpstreamInfo): string | null {
   return parts.length > 0 ? parts.join(" ") : null;
 }
 
-function buildUpstreamFactRows(detail: LogDetail, upstream: ParsedUpstreamInfo | null): FactRow[] {
+function buildUpstreamFactRows(
+  detail: LogDetail,
+  upstream: ParsedUpstreamInfo | null,
+  groups: readonly UpstreamGroupDef[] | undefined,
+): FactRow[] {
   if (!upstream) {
     const label =
       detail.decision === "block" || detail.decision === "refused"
@@ -132,7 +140,7 @@ function buildUpstreamFactRows(detail: LogDetail, upstream: ParsedUpstreamInfo |
     return [{ label: "Upstream outcome", value: label }];
   }
   const rows: FactRow[] = [];
-  if (upstream.group) rows.push({ label: "Upstream group", value: escapeControl(upstream.group) });
+  if (upstream.group) rows.push({ label: "Upstream group", value: escapeControl(nameIn(groups, upstream.group)) });
   const target = formatUpstreamTarget(upstream);
   if (target) rows.push({ label: "Answering upstream", value: target });
   if (upstream.ms !== undefined && (!upstream.cached || upstream.ms > 0)) {
@@ -169,9 +177,10 @@ function buildFirewallFactRows(detail: LogDetail, fw: ParsedFwInfo | null): Fact
 }
 
 export function QueryOutcomesSection({ detail }: Readonly<{ detail: LogDetail }>) {
+  const groups = useEntities("upstream-groups").data;
   const fw = parseFwInfo(detail.fw);
   const upstream = parseUpstreamInfo(detail.upstream);
-  const rows = [...buildUpstreamFactRows(detail, upstream), ...buildFirewallFactRows(detail, fw)];
+  const rows = [...buildUpstreamFactRows(detail, upstream, groups), ...buildFirewallFactRows(detail, fw)];
 
   return (
     <Section title="Upstream and firewall">
@@ -454,7 +463,9 @@ function formatDnssecKind(kind: string | null | undefined): string | null {
   return escapeControl(kind);
 }
 
-function buildDnssecResultRows(result: DnssecResult, flagged: ReadonlySet<string>): FactRow[] {
+function DnssecResultFacts({ result, flagged }: Readonly<{ result: DnssecResult; flagged: ReadonlySet<string> }>) {
+  const groups = useEntities("upstream-groups").data;
+  const edges = useEdges().data;
   const rows: FactRow[] = [
     { label: "Outcome", value: escapeControl(result.outcome) },
     { label: "Validated at", value: timestamp(result.at) },
@@ -471,17 +482,17 @@ function buildDnssecResultRows(result: DnssecResult, flagged: ReadonlySet<string
         : `EDE ${result.ede}`,
     });
   }
-  if (result.group) rows.push({ label: "Validator group", value: escapeControl(result.group) });
+  if (result.group) rows.push({ label: "Validator group", value: escapeControl(nameIn(groups, result.group)) });
   if (result.zone) rows.push({ label: "Zone", value: displayText(result.zone, flagged) });
   if (result.proof) rows.push({ label: "Proof error", value: displayText(result.proof, flagged) });
   if (result.edges.length > 0) {
-    rows.push({ label: "Gateways", value: result.edges.map((e) => escapeControl(e)).join(", ") });
+    rows.push({ label: "Gateways", value: result.edges.map((e) => escapeControl(nameIn(edges, e))).join(", ") });
   }
   if (result.groups.length > 0) {
-    rows.push({ label: "Upstream groups", value: result.groups.map((g) => escapeControl(g)).join(", ") });
+    rows.push({ label: "Upstream groups", value: result.groups.map((g) => escapeControl(nameIn(groups, g))).join(", ") });
   }
   rows.push({ label: "Validation record", value: `#${result.id}` });
-  return rows;
+  return <FactList rows={rows} />;
 }
 
 function isBeforeDnssecRetention(detail: LogDetail, coverage: Coverage | undefined): string | null {
@@ -556,7 +567,7 @@ function ExactDnssecBlock({
       />
     );
   }
-  if (evidence.exactResult) return <FactList rows={buildDnssecResultRows(evidence.exactResult, flagged)} />;
+  if (evidence.exactResult) return <DnssecResultFacts result={evidence.exactResult} flagged={flagged} />;
   if (detail.decision === "allow" && detail.rcode === "REFUSED") {
     return <p>The upstream refused the query, so the device got no answer that Core could validate.</p>;
   }
@@ -614,7 +625,7 @@ function LatestDnssecBlock({
         Separate validation context for {displayText(detail.qname, flagged)} ({escapeControl(detail.qtype)}); not
         tied to this query&apos;s exact answer ID.
       </p>
-      <FactList rows={buildDnssecResultRows(latest, flagged)} />
+      <DnssecResultFacts result={latest} flagged={flagged} />
     </>
   );
 }

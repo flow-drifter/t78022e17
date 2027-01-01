@@ -10,6 +10,7 @@ import type {
   UpstreamDef,
   UpstreamGroupDef,
 } from "@/api/types";
+import { nameIn } from "./entity-name";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { loadingFacts } from "./loading";
@@ -279,7 +280,7 @@ function trialDisableReason(
   if (values.block.includes(bid)) return "Blocks for this profile";
   const scopes = syncScopesNaming(bid, values, providers);
   if (scopes.length > 0) {
-    return `In scope of before-answering lookup ${scopes.map(escapeControl).join(", ")}`;
+    return `In scope of before-answering lookup ${scopes.map((id) => escapeControl(nameIn(providers, id))).join(", ")}`;
   }
   if (values.trial_bundles.length >= MAX_TRIAL_BUNDLES) {
     return `Trial limit reached (${MAX_TRIAL_BUNDLES})`;

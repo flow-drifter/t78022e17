@@ -52,6 +52,7 @@ import {
 } from "../../console/primitives";
 import { countLabel, fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { useView } from "../../console/view-state";
+import { nameIn } from "./entity-name";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import {
   classifyLiveDnsGroups,
@@ -1381,6 +1382,7 @@ export function LiveUpstreamsPage({
   go: Go;
 }>) {
   const upstreamsQuery = useEntities("upstreams");
+  const groups = useEntities("upstream-groups").data;
   const presetsQuery = useUpstreamPresets();
   const trustStoresQuery = useEntities("trust-stores");
   const create = useCreateRoute();
@@ -1413,7 +1415,7 @@ export function LiveUpstreamsPage({
           const id = u.id ?? "";
           const preset = parsePresetRef(u.preset);
           let sourceText = "Custom";
-          if (u.owner) sourceText = `Group · ${escapeControl(u.owner)}`;
+          if (u.owner) sourceText = `Group · ${escapeControl(nameIn(groups, u.owner))}`;
           else if (preset) sourceText = `Preset · ${escapeControl(preset.id)}`;
           return (
             <ListRow
@@ -1458,6 +1460,7 @@ export function LiveUpstreamInspector({
   const saveName = useRenameEntity("upstreams", upstreamId);
   const { notify } = useLiveSession();
   const upstreamsQuery = useEntities("upstreams");
+  const ownerGroups = useEntities("upstream-groups").data;
   const trustStoresQuery = useEntities("trust-stores");
   const presetsQuery = useUpstreamPresets();
   const edgesQuery = useEdges();
@@ -1495,14 +1498,14 @@ export function LiveUpstreamInspector({
       <>
         <Identity icon={<Server size={22} />} title={escapeControl(upstream.name || upstreamId)}>
           <span>{protocolLabel(upstream.protocol)}</span>
-          {upstream.owner && <> · Managed by group {escapeControl(upstream.owner)}</>}
+          {upstream.owner && <> · Managed by group {escapeControl(nameIn(ownerGroups, upstream.owner))}</>}
         </Identity>
         {upstream.owner && (
           <Note title="Preset member">
             <p>
               This endpoint is managed by group{" "}
               <a className="text-link" {...go.link("groups", upstream.owner)}>
-                {escapeControl(upstream.owner)}
+                {escapeControl(nameIn(ownerGroups, upstream.owner))}
               </a>
               . Exclude or edit it from the group.
             </p>

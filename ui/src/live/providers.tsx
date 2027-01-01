@@ -85,6 +85,7 @@ import { fmt, queryTime, type Go, type LinkProps, type LiveFilters, type SelectT
 import { CursorPagination, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { useView } from "../../console/view-state";
+import { nameIn } from "./entity-name";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { Loading, LoadingCards, loadingPanels } from "./loading";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
@@ -2720,7 +2721,8 @@ function ProviderFilesTab({
                 <code>{escapeControl(f.file)}</code>
                 {f.feed && (
                   <a className="text-link" {...go.link("feeds", f.feed)}>
-                    {escapeControl(f.feed)}
+                    {/* Many feeds are named after their file, which is said above. */}
+                    {nameIn(feeds, f.feed) === f.file ? "Open feed" : escapeControl(nameIn(feeds, f.feed))}
                   </a>
                 )}
                 <div className="under">

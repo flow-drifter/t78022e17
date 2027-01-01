@@ -414,7 +414,7 @@ const NO_SELF_TEST = "Set a test domain in Settings first.";
 const NO_PLUGIN_SELF_TEST = "The plugin names no test domain for these settings.";
 
 function SelfTestSection({
-  providerId,
+  providerName,
   isPlugin,
   status,
   lastResult,
@@ -423,7 +423,7 @@ function SelfTestSection({
   testing,
   onTest,
 }: Readonly<{
-  providerId: string;
+  providerName: string;
   isPlugin: boolean;
   status: LookupProviderStatus;
   lastResult: SelfTestView | null;
@@ -444,7 +444,7 @@ function SelfTestSection({
         <p>
           {isPlugin
             ? NO_PLUGIN_SELF_TEST
-            : `No self-test configured for ${escapeControl(providerId)}. Set a test domain in Settings to use one.`}
+            : `No self-test configured for ${escapeControl(providerName)}. Set a test domain in Settings to use one.`}
         </p>
       )}
       {testError && (
@@ -1744,7 +1744,7 @@ export function LiveLookupInspector({
               </Action>
             </QuickActions>
             <SelfTestSection
-              providerId={providerId}
+              providerName={provider.name || providerId}
               isPlugin={isPlugin}
               status={status}
               lastResult={lastTest}
