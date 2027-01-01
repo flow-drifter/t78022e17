@@ -1,4 +1,5 @@
 import type { MouseEventHandler } from "react";
+import { hrefOf, pageAddress } from "../src/lib/address";
 import { DEFAULT_PRESET_HOURS, parseRangeSearchOptional, writeRangeSearch, type TimeSpan } from "./time-span";
 
 export { queryTime, windowTime } from "./time-span";
@@ -303,7 +304,7 @@ export function memory(b: number): string {
 // Let the browser handle new tabs, new windows and the link context menu.
 export function link(href: string, activate: MouseEventHandler<HTMLAnchorElement>): LinkProps {
   return {
-    href,
+    href: hrefOf(href),
     onClick(event) {
       if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
       event.preventDefault();
@@ -575,7 +576,7 @@ export function currentAddress({ pathname, search }: Pick<Location, "pathname" |
   return { pathname: "/" + path.join("/"), search: queryOf(params) };
 }
 
-export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = window.location): LiveRoute {
+export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = pageAddress()): LiveRoute {
   const address = currentAddress(loc);
   const rawPath = trimSlashes(address.pathname);
   const params = new URLSearchParams(address.search);

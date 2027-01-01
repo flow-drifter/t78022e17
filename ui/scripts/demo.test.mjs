@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { after, before, test } from "node:test";
 import { chromium } from "playwright-core";
 import { build, preview } from "vite";
@@ -279,4 +280,63 @@ test("signing out asks for a password, and any but a wrong one signs in", async 
   await page.keyboard.press("Enter");
   await loaded(page);
   assert.equal(await page.getByLabel("Password").count(), 0);
+});
+
+test("the offline file works from disk: pages, history, a new tab, a reload, the account menu and a download, without a request", async (t) => {
+  const folder = `${outDir}-offline`;
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  await build({ configFile: "simulator/offline.config.ts", logLevel: "silent", build: { outDir: folder } });
+  const file = pathToFileURL(path.join(folder, "Picket.html")).href;
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  t.after(() => context.close());
+  const problems = [];
+  const inside = (address) => /^(?:data|blob):/.test(address) || address.split("#", 1)[0] === file;
+  context.on("request", (request) => !inside(request.url()) && problems.push(`asked for ${request.url()}`));
+  context.on("console", (message) => message.type() === "error" && problems.push(message.text()));
+  context.on("weberror", (error) => problems.push(error.error().message));
+  const page = await context.newPage();
+  page.setDefaultTimeout(15_000);
+  const address = (tab = page) => tab.url().slice(file.length);
+  const heading = (tab = page) => tab.locator("main.workspace h1").innerText();
+
+  await page.goto(file);
+  await loaded(page);
+  assert.equal(await heading(), "Overview");
+  const titles = new Set();
+  for (const slug of PAGES) {
+    await go(page, `#/${slug}`);
+    titles.add(await heading());
+    problems.push(...(await unreadable(page)).map((p) => `/${slug}: ${p}`));
+  }
+  assert.equal(titles.size, PAGES.length, "each address opens its own page");
+
+  await go(page, "#/feeds");
+  const feed = page.locator("main.workspace tbody a.row-link").first();
+  const href = await feed.getAttribute("href");
+  assert.match(href, /^#\/feeds\/./);
+  const [tab] = await Promise.all([context.waitForEvent("page"), feed.click({ modifiers: ["ControlOrMeta"] })]);
+  await tab.locator("aside.inspector").waitFor();
+  assert.equal(address(tab), href);
+  await tab.close();
+
+  await feed.click();
+  const panel = page.locator("aside.inspector");
+  await panel.waitFor();
+  assert.equal(address(), href);
+  await page.goBack();
+  await panel.waitFor({ state: "detached" });
+  assert.equal(address(), "#/feeds");
+  await page.goForward();
+  await panel.waitFor();
+  await page.reload();
+  await panel.waitFor();
+  assert.equal(address(), href);
+
+  const before = await page.locator("main.workspace tbody tr").count();
+  await chooseSample(page, "Full");
+  await page.waitForFunction((n) => document.querySelectorAll("main.workspace tbody tr").length > n + 20, before);
+  await go(page, "#/browser-integration");
+  const [saved] = await Promise.all([page.waitForEvent("download"), page.locator("main.workspace a[download]").first().click()]);
+  assert.match(saved.url(), /^blob:/);
+  assert.deepEqual(problems, []);
 });

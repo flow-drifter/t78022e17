@@ -1,5 +1,6 @@
 // The demo: the live console in front of the simulated Core.
 import { createRoot } from "react-dom/client";
+import { hrefOf, pageAddress } from "@/lib/address";
 import { required } from "@/lib/required";
 import "../console/styles.css";
 import { LiveApp } from "@/live/app";
@@ -20,9 +21,10 @@ function browserStorage(): Storage | undefined {
 }
 
 const storage = browserStorage();
-const choice = readChoice(location.search, storage, pageClock.now());
+const address = pageAddress();
+const choice = readChoice(address.search, storage, pageClock.now());
 keepChoice(choice, storage);
-if (/[?&](sample|faults)=/.test(location.search)) history.replaceState(history.state, "", withoutChoice(location));
+if (/[?&](sample|faults)=/.test(address.search)) history.replaceState(history.state, "", hrefOf(withoutChoice(address)));
 const core = createCore({ ...choice, clock: pageClock });
 installNetwork(globalThis, {
   core,
