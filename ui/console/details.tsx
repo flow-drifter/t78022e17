@@ -18,6 +18,8 @@ import { Action, PanelAction, ActionHint, Manage, HeldActions, heldFacts, QuickA
 import { AlertInspector } from "./alerts";
 import { StandaloneGateway } from "./edges";
 import { useRef, useState, useLayoutEffect } from "react";
+import { upstreamBlockText } from "../src/features/queries/reason";
+import { QueryResult } from "../src/live/query-result";
 import { answersWithRecords, outcomeName, validateDomainInput } from "../src/features/check/preview";
 import { checkName as askCheck, type DemoCheck } from "./check-name";
 import { ArrowUpRight, FlaskConical, ListFilter, Earth, RefreshCw, Search } from "lucide-react";
@@ -828,12 +830,13 @@ function Record({ l, ctx }: Readonly<{ l: Log; ctx: DetailProps }>) {
   const bundle = (l.reason as { bundle?: string } | null)?.bundle;
   const overview = (
     <>
-      <Identity icon={<div className="emblem"><Earth /></div>} title={<Outcome l={l} />}>
+      <Identity icon={<div className="emblem"><Earth /></div>} title={l.answer?.blocked ? <QueryResult record={l} /> : <Outcome l={l} />}>
         {timestamp(l.ts)} · {l.qtype}
       </Identity>
       {l.refusal && !isPolicyRefusal(l.refusal) && <Note severity="warning">{reason(l.refusal)} at the time of this query.</Note>}
       <QueryActions log={l} ctx={ctx} />
       <Section title="Recorded decision" action={<AlertLink alert={alert} go={go} />}>
+        {l.answer?.blocked && <p>{upstreamBlockText(l.answer.errors)}</p>}
         <FactList
           rows={[
             ...(temporary ? [{ label: "Reason", value: "Temporary allow" }] : []),

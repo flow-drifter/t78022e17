@@ -27,7 +27,7 @@ import type {
   UnifiClientView,
 } from "@/api/types";
 import { PARTIAL_EXPLANATION, REWRITE_ORDER_UNKNOWN } from "@/features/check/preview";
-import { asReason, failedUpstream, reasonWords, uncheckedWords, upstreamFailureText } from "@/features/queries/reason";
+import { asReason, blockedByUpstream, failedUpstream, reasonWords, uncheckedWords, upstreamBlockText, upstreamFailureText } from "@/features/queries/reason";
 import { comparisonCause, comparisonOutcome } from "@/features/queries/comparison";
 import { resolverRaces, rowOutcome, words, type Span } from "@/features/queries/waterfall-outcomes";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
@@ -1285,7 +1285,8 @@ function QueryOverviewContent({
           <HeaderLink link={go.link("queries", undefined, undefined, undefined, undefined, sameNameFilters)} label="Same name" />
         }
       >
-        {failedUpstream(detail) && <p>{displayText(upstreamFailureText(detail.answer?.errors), flagged)}</p>}
+        {failedUpstream(detail) && !blockedByUpstream(detail) && <p>{displayText(upstreamFailureText(detail.answer?.errors), flagged)}</p>}
+        {blockedByUpstream(detail) && <p>{displayText(upstreamBlockText(detail.answer?.errors ?? []), flagged)}</p>}
         <p>{displayText(reason.sentence, flagged)}</p>
         <FactList
           rows={[

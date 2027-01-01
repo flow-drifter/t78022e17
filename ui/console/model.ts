@@ -56,6 +56,7 @@ import type {
   AlertDetail,
   BundleStatus,
   FeedStatus,
+  LogDetail,
   LogRecord,
   ProfileDef,
 } from "../src/api/types";
@@ -91,7 +92,7 @@ const clock = Math.floor(Date.now() / 1000) * 1000;
 const now = sample && Number.isSafeInteger(sample) && sample <= clock && sample >= clock - 72 * 3600000 ? sample : clock;
 export const sampleTime = now;
 export const MAX_ALLOW_HOURS = 72;
-export type Log = LogRecord & { returnedRecords?: string[]; async_waterfall?: AsyncWaterfall; traceTruncated?: boolean; trials?: ReturnType<typeof wouldBlocks> };
+export type Log = LogRecord & { answer?: Pick<NonNullable<LogDetail["answer"]>, "blocked" | "errors">; returnedRecords?: string[]; async_waterfall?: AsyncWaterfall; traceTruncated?: boolean; trials?: ReturnType<typeof wouldBlocks> };
 // Keep the shared demo's Quad9 references aligned with the standalone fixture across reloads.
 export const lookupId = (id: string) => (id === "q9" ? QUAD9_ID : id);
 export const lookupsOf = (log: Log) => sampleLookups(log).map((l) => ({ ...l, provider: lookupId(l.provider) }));
@@ -538,7 +539,15 @@ function buildSeededQueries(state: SeedState, replies: Map<string, string[]>) {
     // The edge asks for the name that the rule gives instead.
     upstream: { ...ANSWERED_BY, cached: false, group: "cloudflare", ms: 18, stale: false }, us: { filter: 20, total: 18_065 },
   }));
-  const queries: (Log & { name: string })[] = [...state.logs, ...earlier, ...rewrites]
+  // A name that no list has, but that a filtering upstream blocks.
+  const blocked: Log = {
+    ...source, id: recordId(now - 31 * 60000, source.edge, 30100), seq: 30100, ts: new Date(now - 31 * 60000).toISOString(),
+    qname: "login.phishing-kit.example", qtype: "A", decision: "allow", rcode: "NOERROR", reason: null,
+    answers: ["0.0.0.0"], cname: [], targets: [], answer: { blocked: true, errors: [{ code: 16, name: "Censored", text: "" }] },
+    upstream: { group: "cloudflare-security", upstream: "cloudflare-security--dot-v4a", ip: "1.1.1.2", tls_host: "security.cloudflare-dns.com", operator: "cloudflare", cached: false, ms: 18, stale: false },
+    us: { filter: 20, total: 18_065 },
+  };
+  const queries: (Log & { name: string })[] = [...state.logs, ...earlier, ...rewrites, blocked]
     .sort((a, b) => b.ts.localeCompare(a.ts))
     .map((l) => ({ ...l, name: l.qname, returnedRecords: replies.get(l.id), trials: wouldBlocks(state, l) }));
   // Replay live Follow samples from the union of unfiltered 24h traffic, seeded investigation logs,

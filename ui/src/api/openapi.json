@@ -1349,6 +1349,10 @@
               "null"
             ]
           },
+          "blocked": {
+            "description": "The upstream blocked the name: one of `errors` says so (code 15, 16 or 17), or the answer's addresses\nare only `0.0.0.0` or `::`, unsigned.",
+            "type": "boolean"
+          },
           "decoded": {
             "anyOf": [
               {
@@ -1392,7 +1396,8 @@
           "id",
           "wire",
           "records",
-          "errors"
+          "errors",
+          "blocked"
         ],
         "type": "object"
       },

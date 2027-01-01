@@ -1137,6 +1137,9 @@ pub struct AnswerView {
     /// The Extended DNS Errors (RFC 8914) the upstream gave with it, at most eight: what the upstream says,
     /// which Picket hasn't checked.
     pub errors: Vec<UpstreamError>,
+    /// The upstream blocked the name: one of `errors` says so (code 15, 16 or 17), or the answer's addresses
+    /// are only `0.0.0.0` or `::`, unsigned.
+    pub blocked: bool,
 }
 
 /// An Extended DNS Error an upstream gave with its answer.
@@ -1857,6 +1860,7 @@ pub fn detail(
             records: records_text(w),
             decoded: decode_message(w),
             errors: upstream_errors(w),
+            blocked: super::record::upstream_blocked(w),
         }),
         _ => None,
     };

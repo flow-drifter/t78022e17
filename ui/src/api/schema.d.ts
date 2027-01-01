@@ -736,6 +736,11 @@ export type AnswerValue = {
 export type AnswerView = {
     age_s?: number | null;
     /**
+     * The upstream blocked the name: one of `errors` says so (code 15, 16 or 17), or the answer's addresses
+     * are only `0.0.0.0` or `::`, unsigned.
+     */
+    blocked: boolean;
+    /**
      * The answer decoded (A-30).
      */
     decoded?: DecodedMessage | null;
