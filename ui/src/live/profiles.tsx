@@ -68,6 +68,7 @@ import {
   Section,
   SettingInput,
   State,
+  UnavailableAction,
   type Dependency,
 } from "../../console/primitives";
 import { CREATE_ID, fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
@@ -1613,6 +1614,11 @@ function ProfileEditorForm({
         </div>
       )}
 
+      {!isNew && profile?.system && (
+        <div className="delete-row">
+          <UnavailableAction reason="System profiles cannot be deleted.">Delete profile</UnavailableAction>
+        </div>
+      )}
       {!isNew && profile && !profile.system && (
         <ProfileDeleteAction
           profileId={initialValues.id}

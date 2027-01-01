@@ -329,6 +329,20 @@ describe("profile draft protection, conflicts, delete guard, and hosts check (#1
     expect(deletedIds).toEqual(["guest"]);
   });
 
+  it("keeps Delete on a system profile, unavailable and with the reason", async () => {
+    const profile = makeProfile("default", "Default", { system: true });
+    mockApi([
+      { method: "GET", path: "/profiles", body: { items: [profile], next_cursor: null } },
+      { method: "GET", path: "/profiles/default/resolved", body: makeResolved(profile) },
+    ]);
+    renderLive("/profiles/default/settings");
+    const remove = await screen.findByRole("button", { name: "Delete profile" });
+    expect(remove).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(remove);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("System profiles cannot be deleted.");
+    expect(screen.queryByRole("dialog", { name: /Delete/ })).not.toBeInTheDocument();
+  });
+
   it("uses saved block_response in Check a name, invalidates when block_response changes, and preserves routing/cached caveats (#1309)", async () => {
     let blockResponseType: "nxdomain" | "null_ip" = "nxdomain";
     let rev = "rev-1";
