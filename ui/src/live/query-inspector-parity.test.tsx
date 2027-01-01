@@ -953,6 +953,28 @@ describe("an upstream's SERVFAIL", () => {
   });
 });
 
+describe("an upstream's block", () => {
+  it.each([
+    [[{ code: 16, name: "Censored", text: "" }], "The upstream blocked this name. It said with its answer: Censored (EDE 16). Picket has not checked this."],
+    [[], "The upstream gave only the address 0.0.0.0 or ::, as it does for a name that it blocks. It gave no reason."],
+  ])("gives the upstream's reason (%#)", async (errors, sentence) => {
+    const id = "2026112401_e-home_boot1_208";
+    const answer = { id: "ans-2", received_at: "2026-11-24T01:30:00Z", age_s: 0, wire: "", records: [], decoded: null, errors, blocked: true };
+    mockApi(
+      inspectorRoutes(
+        makeDetail({ id, qname: "phishing.example", decision: "allow", rcode: "NOERROR", answer_id: "ans-2", answer }),
+        [{ path: "/dnssec/results", body: { items: [], next_cursor: null } }],
+      ),
+    );
+    renderLive("/queries/" + id);
+    const decision = (await screen.findByRole("heading", { name: "Recorded decision" })).closest("section")!;
+    expect(within(decision).getByText(sentence)).toBeInTheDocument();
+    expect(within(decision).getByText("Allowed, blocked upstream")).toBeInTheDocument();
+    const dnssec = screen.getByRole("heading", { name: "DNSSEC validation" }).closest("section")!;
+    expect(within(dnssec).getByText(/Core does not check such an answer/)).toBeInTheDocument();
+  });
+});
+
 describe("bounded related-alert verification", () => {
   const detail = makeDetail({
     id: "2026112401_e-home_boot1_206", qname: "broken.example", decision: "allow", rcode: "NOERROR", answer_id: null,

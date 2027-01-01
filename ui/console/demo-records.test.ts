@@ -82,6 +82,11 @@ describe.each(["basic", "full"] as const)("the ids of the %s demo data", (set) =
   });
 });
 
+it("the demo has a query that a filtering upstream blocked", () => {
+  const blocked = session().read().queries.filter((q) => q.answer?.blocked);
+  expect(blocked).toMatchObject([{ decision: "allow", answers: ["0.0.0.0"], answer: { errors: [{ code: 16, name: "Censored" }] } }]);
+});
+
 describe("the demo as it is changed", () => {
   afterEach(() => vi.useRealTimers());
   const live = (demo: ReturnType<typeof session>) => {

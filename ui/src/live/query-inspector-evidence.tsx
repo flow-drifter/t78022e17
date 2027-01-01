@@ -16,7 +16,7 @@ import type {
   ProfileDef,
   UnifiClientView,
 } from "@/api/types";
-import { asReason, failedUpstream } from "@/features/queries/reason";
+import { asReason, blockedByUpstream, failedUpstream } from "@/features/queries/reason";
 import { displayText } from "@/lib/defang";
 import { FW_SERVFAIL } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -557,6 +557,7 @@ function ExactDnssecBlock({
     );
   }
   if (evidence.exactResult) return <FactList rows={buildDnssecResultRows(evidence.exactResult, flagged)} />;
+  if (blockedByUpstream(detail)) return <p>The upstream blocked this name. Core does not check such an answer.</p>;
 
   if (evidence.exactTruncatedAt !== null) {
     return <p>No exact match in the newest {fmt(evidence.exactTruncatedAt)} validations for this answer ID.</p>;

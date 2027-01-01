@@ -294,6 +294,25 @@ pub fn answer_wire(qname: &str, chain: &[&str], addrs: &[[u8; 4]]) -> Vec<u8> {
     m
 }
 
+/// An upstream's reply for `qname` without records: `rcode`, and an OPT that holds these Extended DNS
+/// Errors (code, text).
+pub fn error_wire(qname: &str, rcode: u8, errors: &[(u16, &[u8])]) -> Vec<u8> {
+    let mut w = answer_wire(qname, &[], &[]);
+    w[3] = (w[3] & 0xf0) | rcode;
+    let options: Vec<u8> = errors
+        .iter()
+        .flat_map(|(code, text)| {
+            let len = u16::try_from(text.len() + 2).unwrap().to_be_bytes();
+            [&[0, 15][..], &len, &code.to_be_bytes(), text].concat()
+        })
+        .collect();
+    w[11] = 1;
+    w.extend([0, 0, 41, 4, 208, 0, 0, 0, 0]);
+    w.extend(u16::try_from(options.len()).unwrap().to_be_bytes());
+    w.extend(options);
+    w
+}
+
 /// The `response` of a record: a reply with one HTTPS or SVCB record, encoded as a rewrite's.
 pub fn service_response(
     qname: &str,

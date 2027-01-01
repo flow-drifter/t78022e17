@@ -62,15 +62,32 @@ export function failedUpstream(record: { decision: string; rcode: string }): boo
   return record.decision === "allow" && record.rcode === "SERVFAIL";
 }
 
-/** What the upstream said of its SERVFAIL, as its own statement. `errors`: undefined when its reply isn't kept. */
-export function upstreamFailureText(errors: readonly { code: number; name?: string | null; text: string }[] | undefined): string {
-  if (!errors) return "The upstream answered SERVFAIL. Its reply is not kept, so any reason it gave is not known.";
-  if (errors.length === 0) return "The upstream answered SERVFAIL and gave no reason.";
+/** Whether the upstream blocked an allowed query, as far as its kept reply tells. */
+export function blockedByUpstream(record: { decision: string; answer?: { blocked: boolean } | null }): boolean {
+  return record.decision === "allow" && record.answer?.blocked === true;
+}
+
+type UpstreamErrors = readonly { code: number; name?: string | null; text: string }[];
+
+function upstreamReasons(errors: UpstreamErrors): string {
   const reasons = errors.map(({ code, name, text }) => {
     const label = name ? `${name} (EDE ${code})` : `EDE ${code}`;
     return text ? `${label}, “${text}”` : label;
   });
-  return `The upstream answered SERVFAIL and gave as its reason: ${reasons.join("; ")}. Picket has not checked this.`;
+  return `${reasons.join("; ")}. Picket has not checked this.`;
+}
+
+/** What the upstream said of its SERVFAIL, as its own statement. `errors`: undefined when its reply isn't kept. */
+export function upstreamFailureText(errors: UpstreamErrors | undefined): string {
+  if (!errors) return "The upstream answered SERVFAIL. Its reply is not kept, so any reason it gave is not known.";
+  if (errors.length === 0) return "The upstream answered SERVFAIL and gave no reason.";
+  return `The upstream answered SERVFAIL and gave as its reason: ${upstreamReasons(errors)}`;
+}
+
+/** Why an answer counts as the upstream's block (`blockedByUpstream`). */
+export function upstreamBlockText(errors: UpstreamErrors): string {
+  if (errors.length === 0) return "The upstream gave only the address 0.0.0.0 or ::, as it does for a name that it blocks. It gave no reason.";
+  return `The upstream blocked this name. It said with its answer: ${upstreamReasons(errors)}`;
 }
 
 /** What a lookup gave instead of a verdict, by the record's `lookups[].verdict`. */

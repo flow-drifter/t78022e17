@@ -7,7 +7,7 @@ use crate::common;
 use std::time::Duration;
 
 use common::bundles::{build_row, get, put_entity, save, settle, ui, wait};
-use common::logs::{Setup, answer_record, answer_wire, short, ts};
+use common::logs::{Setup, answer_record, answer_wire, error_wire, short, ts};
 use common::unifi::list_clients;
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -942,46 +942,39 @@ async fn bundle_cold_share_waits_for_its_threshold_both_ways() {
 
 /// The details give what the upstream said of its failure (RFC 8914): each code with its name, and its own
 /// text, cut and with spaces for control characters. Nothing when it said nothing, or when the reply isn't kept.
+/// They also say whether one of the codes means that it blocked the name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn details_give_the_upstreams_extended_errors() {
     let time = picket_core::clock::ManualTime::new();
     let s = Setup::new_at(None, &time).await;
     let now = time.now() - jiff::SignedDuration::from_secs(30);
-    // A SERVFAIL without records, with an OPT that holds these errors.
-    let servfail = |errors: &[(u16, &[u8])]| {
-        let mut w = answer_wire("broken.example", &[], &[]);
-        w[3] = (w[3] & 0xf0) | 2;
-        let options: Vec<u8> = errors
-            .iter()
-            .flat_map(|(code, text)| {
-                let len = u16::try_from(text.len() + 2).unwrap().to_be_bytes();
-                [&[0, 15][..], &len, &code.to_be_bytes(), text].concat()
-            })
-            .collect();
-        w[11] = 1;
-        w.extend([0, 0, 41, 4, 208, 0, 0, 0, 0]);
-        w.extend(u16::try_from(options.len()).unwrap().to_be_bytes());
-        w.extend(options);
-        w
-    };
+    let servfail = |errors: &[(u16, &[u8])]| error_wire("broken.example", 2, errors);
     let long = "x".repeat(300);
     let no_sep = "no SEP matching the DS found for broken.example.";
     let cases = [
         (
             Some(servfail(&[(9, no_sep.as_bytes())])),
             json!([{"code": 9, "name": "DNSKEY Missing", "text": no_sep}]),
+            Some(false),
         ),
         (
             Some(servfail(&[(22, b""), (49152, b"a\nb\xff"), (0, long.as_bytes())])),
             json!([{"code": 22, "name": "No Reachable Authority", "text": ""},
                 {"code": 49152, "name": null, "text": "a b\u{fffd}"},
                 {"code": 0, "name": "Other Error", "text": &long[..256]}]),
+            Some(false),
         ),
-        (Some(servfail(&[])), json!([])),
-        (None, Value::Null),
+        (
+            Some(servfail(&[(22, b""), (15, b"")])),
+            json!([{"code": 22, "name": "No Reachable Authority", "text": ""},
+                {"code": 15, "name": "Blocked", "text": ""}]),
+            Some(true),
+        ),
+        (Some(servfail(&[])), json!([]), Some(false)),
+        (None, Value::Null, None),
     ];
     let mut lines = Vec::new();
-    for (i, (wire, _)) in (0u64..).zip(&cases) {
+    for (i, (wire, ..)) in (0u64..).zip(&cases) {
         let mut r = s.q("b-ede", 2 * i + 2, now, "broken.example", "allow", Value::Null);
         r["rcode"] = json!("SERVFAIL");
         r["upstream"] =
@@ -996,10 +989,11 @@ async fn details_give_the_upstreams_extended_errors() {
         lines.push(r);
     }
     s.post(lines).await;
-    for (i, (_, want)) in (0i64..).zip(&cases) {
+    for (i, (_, want, blocked)) in (0i64..).zip(&cases) {
         let id = picket_core::logs::record::record_id(&ts(now), &s.edge.id, "b-ede", 2 * i + 2);
         let (st, d) = get(&s.c, &format!("/logs/{id}")).await;
         assert_eq!(st, 200, "{d}");
         assert_eq!(&d["answer"]["errors"], want, "{i}: {d}");
+        assert_eq!(d["answer"]["blocked"], json!(blocked), "{i}: {d}");
     }
 }
