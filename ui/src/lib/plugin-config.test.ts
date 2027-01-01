@@ -97,6 +97,7 @@ describe("the settings form of a plugin", () => {
     expect(refuses("days", "1.5")).toBe("Days: enter a whole number.");
     expect(refuses("days", "0")).toBe("Days: enter 1 or more.");
     expect(refuses("days", "31")).toBe("Days: enter 30 or less.");
+    expect([stores("days", "1"), stores("days", "30")]).toEqual([1, 30]);
     // JSON would round it.
     expect(editOf({ ...field("days"), max: undefined }, "9007199254740993").error).toBe("Days: this number is too large.");
     expect(refuses("ratio", "much")).toBe("Ratio: enter a number.");
@@ -106,12 +107,13 @@ describe("the settings form of a plugin", () => {
   });
 
   it("edits a stored value that its control can't show as JSON, so that nothing is lost", () => {
-    for (const [key, value] of [["tags", ["two\nlines"]], ["tags", [1]], ["mode", "gone"], ["days", "12"], ["headers", { a: 1 }], ["headers", { " a": "1" }], ["headers", { a: "1\n2" }], ["api_url", 5], ["api_url", "two\nlines"]] as const) {
+    for (const [key, value] of [["tags", ["two\nlines"]], ["tags", [1]], ["tags", ["a", " b"]], ["tags", ["a", ""]], ["mode", "gone"], ["kinds", ["fast", "gone"]], ["kinds", "fast"], ["days", "12"], ["headers", { a: 1 }], ["headers", { " a": "1" }], ["headers", { a: "1\n2" }], ["api_url", 5], ["api_url", "two\nlines"]] as const) {
       const shown = fieldFor(field(key), value);
       expect(shown.kind, key).toBe("json");
       expect(editOf(shown, rawOf(shown, value)).value).toEqual(value);
     }
     expect(fieldFor(field("days"), null).kind).toBe("number");
+    expect(fieldFor(field("kinds"), ["full", "fast"]).kind).toBe("choices");
   });
 
   it("keeps an edit as JSON when another build has another control for the setting", () => {

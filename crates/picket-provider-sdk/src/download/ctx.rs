@@ -1361,6 +1361,65 @@ mod tests {
         assert_eq!(left_out.total(), secs(46));
     }
 
+    /// What a module in another process says of its list isn't trusted: only a file in the check's own folder,
+    /// with hashes that can be names in the blob store and within the limit, is taken.
+    #[cfg(all(feature = "testkit", feature = "plugin"))]
+    #[tokio::test]
+    async fn a_list_is_only_taken_over_from_the_scratch_folder_with_hashes_and_within_the_limit() {
+        use crate::testkit::{Reply, TestServer};
+
+        const LIMIT: u64 = 100;
+        let srv = TestServer::start(&["lists.example"], |_| Reply::status(404)).await;
+        let d = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(srv.client(), "p", d.path(), LIMIT, Default::default());
+        let scratch = ctx.scratch_dir().await.unwrap().path().to_owned();
+        let outside = d.path().join("outside");
+        std::fs::write(&outside, "secret").unwrap();
+        std::fs::create_dir(scratch.join("sub")).unwrap();
+        std::fs::write(scratch.join("sub/list"), "a list").unwrap();
+        std::fs::write(scratch.join("list"), "a list").unwrap();
+
+        let hash = "0123456789abcdef".repeat(4);
+        let take = async |name: &str, blake3: &str, sha256: &str, size| {
+            let list = StagedFile {
+                inner: Inner::Blob(name.into()),
+                gz: None,
+                room: Space::default(),
+                blake3: blake3.into(),
+                sha256: sha256.into(),
+                size,
+            };
+            list.take_over(&ctx).await
+        };
+        for name in ["../outside", outside.to_str().unwrap(), "sub/list", "..", ""] {
+            let refused = take(name, &hash, &hash, 6).await.err();
+            assert_eq!(
+                refused.as_deref(),
+                Some("a list without a proper name or hash"),
+                "{name:?}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret");
+        for bad in ["", &hash[1..], &hash.to_uppercase(), &"../".repeat(22)[..64]] {
+            for (blake3, sha256) in [(bad, &*hash), (&*hash, bad)] {
+                let refused = take("list", blake3, sha256, 6).await.err();
+                assert_eq!(
+                    refused.as_deref(),
+                    Some("a list without a proper name or hash"),
+                    "{bad:?}"
+                );
+            }
+        }
+
+        for (size, taken) in [(LIMIT, true), (LIMIT + 1, false)] {
+            let list = "x".repeat(usize::try_from(size).unwrap());
+            std::fs::write(scratch.join("large"), list).unwrap();
+            let refused = take("large", &hash, &hash, size).await.err();
+            let why = (!taken).then_some("a list over the limit for one list");
+            assert_eq!(refused.as_deref(), why, "{size}");
+        }
+    }
+
     /// A cooldown starts and ends on the host's clock, however far the system's is from it.
     #[cfg(feature = "testkit")]
     #[tokio::test]
