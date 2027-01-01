@@ -375,10 +375,10 @@ const LOOKUP_COMMON_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "lookups", field: "Name", aliases: "lookup provider name" },
   { page: "lookups", field: "Category", aliases: "lookup provider category security privacy mixed" },
   { page: "lookups", field: "Background timeout (ms)", aliases: "lookup timeout async after answer background" },
-  { page: "lookups", field: "Block verdict lifetime (seconds)", aliases: "lookup cache ttl block" },
-  { page: "lookups", field: "Clean verdict lifetime (seconds)", aliases: "lookup cache ttl clean" },
-  { page: "lookups", field: "Unknown verdict lifetime (seconds)", aliases: "lookup cache ttl unknown" },
-  { page: "lookups", field: "Error cache lifetime (seconds)", aliases: "lookup cache ttl error" },
+  { page: "lookups", field: "Block verdict lifetime", aliases: "lookup cache ttl block" },
+  { page: "lookups", field: "Clean verdict lifetime", aliases: "lookup cache ttl clean" },
+  { page: "lookups", field: "Unknown verdict lifetime", aliases: "lookup cache ttl unknown" },
+  { page: "lookups", field: "Error cache lifetime", aliases: "lookup cache ttl error" },
   { page: "lookups", field: "Query types", aliases: "lookup scope qtypes query types" },
 ];
 
