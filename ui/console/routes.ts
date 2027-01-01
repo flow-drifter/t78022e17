@@ -418,6 +418,9 @@ function trimSlashes(value: string): string {
   return value.slice(start, end);
 }
 
+/** The pages whose records can be duplicated. */
+const LIVE_DUPLICATE_PAGES: ReadonlySet<Page> = new Set<Page>(["profiles", "groups"]);
+
 export const LIVE_CREATE_PAGES: ReadonlySet<Page> = new Set<Page>([
   "unifi",
   "profiles",
@@ -569,8 +572,7 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
   }
 
   const path = readPath(rawPath, params);
-  // Only a profile can be copied.
-  if (!path || (path.tab === "Duplicate" && path.page !== "profiles")) {
+  if (!path || (path.tab === "Duplicate" && !LIVE_DUPLICATE_PAGES.has(path.page))) {
     const range = parseRangeSearchOptional(params);
     return { page: "overview", search: "", ...(range ? { range } : {}), notFound: "/" + rawPath };
   }

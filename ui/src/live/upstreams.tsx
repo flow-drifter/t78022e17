@@ -66,6 +66,7 @@ import {
   type ProxyReachRequirement,
 } from "./dns-groups";
 import { CreatePanel } from "./create-panel";
+import { CopyPanel, copyName, copyNameProblem, copySource, DuplicateSection, freeId, useCopySeed } from "./duplicate";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { ListPage, ListRow } from "./list-page";
@@ -1746,6 +1747,34 @@ function buildGroupPayload(id: string, draft: GroupDraftState): Record<string, u
   return body;
 }
 
+/** What the group itself sets, without what it inherits. */
+function storedGroupDraft(group: UpstreamGroupDef, intent: unknown): GroupDraftState {
+  const stored = asRecord(intent);
+  const ownedSet = new Set(group.members ?? []);
+  const storedOwn = Array.isArray(stored.upstreams)
+    ? stored.upstreams.filter((x): x is string => typeof x === "string")
+    : (group.upstreams ?? []).filter((id) => !ownedSet.has(id));
+  const storedExclude = Array.isArray(stored.exclude)
+    ? stored.exclude.filter((x): x is string => typeof x === "string")
+    : (group.exclude ?? []);
+  const strategy =
+    stored.strategy === "fastest" || stored.strategy === "failover" ? stored.strategy : undefined;
+  const optimistic = typeof stored.optimistic === "boolean" ? stored.optimistic : undefined;
+  let proxy: string | null | undefined;
+  if (Object.hasOwn(stored, "proxy")) {
+    proxy = typeof stored.proxy === "string" ? stored.proxy : null;
+  }
+  return {
+    name: group.name || group.id || "",
+    preset: parsePresetRef(stored.preset ?? group.preset),
+    exclude: storedExclude,
+    upstreams: storedOwn,
+    strategy,
+    optimistic,
+    proxy,
+  };
+}
+
 function pruneExcludedSlots(
   exclude: string[],
   effective: Record<string, unknown>,
@@ -2211,6 +2240,8 @@ function GroupSettingsForm({
   coreRequired = false,
   edgesRequired = false,
   maxMembers,
+  duplicateProblem,
+  onDuplicate,
   onReload,
 }: Readonly<{
   group: UpstreamGroupDef;
@@ -2225,38 +2256,15 @@ function GroupSettingsForm({
   coreRequired?: boolean;
   edgesRequired?: boolean;
   maxMembers?: number;
+  duplicateProblem: string | undefined;
+  onDuplicate: () => void;
   onReload: () => void;
 }>) {
   const { notify } = useLiveSession();
   const saveGroup = useSaveEntity("upstream-groups");
   const previewTask = useLatestAsync();
   const groupId = group.id ?? "";
-  const initialDraft = useMemo<GroupDraftState>(() => {
-    const stored = asRecord(resolved.stored);
-    const ownedSet = new Set(group.members ?? []);
-    const storedOwn = Array.isArray(stored.upstreams)
-      ? stored.upstreams.filter((x): x is string => typeof x === "string")
-      : (group.upstreams ?? []).filter((id) => !ownedSet.has(id));
-    const storedExclude = Array.isArray(stored.exclude)
-      ? stored.exclude.filter((x): x is string => typeof x === "string")
-      : (group.exclude ?? []);
-    const strategy =
-      stored.strategy === "fastest" || stored.strategy === "failover" ? stored.strategy : undefined;
-    const optimistic = typeof stored.optimistic === "boolean" ? stored.optimistic : undefined;
-    let proxy: string | null | undefined;
-    if (Object.hasOwn(stored, "proxy")) {
-      proxy = typeof stored.proxy === "string" ? stored.proxy : null;
-    }
-    return {
-      name: group.name || groupId,
-      preset: parsePresetRef(stored.preset ?? group.preset),
-      exclude: storedExclude,
-      upstreams: storedOwn,
-      strategy,
-      optimistic,
-      proxy,
-    };
-  }, [group, groupId, resolved.stored]);
+  const initialDraft = useMemo(() => storedGroupDraft(group, resolved.stored), [group, resolved.stored]);
 
   const initialPresetKey = JSON.stringify(initialDraft.preset);
   const [draftOverride, setDraftOverride] = useState<GroupDraftState | null>(null);
@@ -2513,6 +2521,7 @@ function GroupSettingsForm({
           onPresetChange={handlePresetChange}
         />
       </Section>
+      <DuplicateSection noun="upstream group" dirty={dirty} problem={duplicateProblem} onDuplicate={onDuplicate} />
     </InlineEdit>
   );
 }
@@ -2555,12 +2564,22 @@ function validateGroupFormIdentity(name: string, computedId: string): { nameErro
   return {};
 }
 
+interface GroupCopy {
+  draft: GroupDraftState;
+  resolved: ResolvedView;
+}
+
+const NEW_GROUP: GroupDraftState = { name: "", preset: null, exclude: [], upstreams: [] };
+
 export function UpstreamGroupCreateForm({
+  copy,
   requirements,
   isActive,
   onCreated,
   onCancel,
 }: Readonly<{
+  /** The group that the form starts as a copy of. */
+  copy?: GroupCopy;
   requirements?: ProposedGroupRequirements;
   isActive?: () => boolean;
   onCreated: (id: string) => void;
@@ -2576,7 +2595,7 @@ export function UpstreamGroupCreateForm({
   const upstreamsQuery = useEntities("upstreams");
   const proxiesQuery = useEntities("proxies");
   const edgesQuery = useEdges();
-  const groupsQuery = useEntities("upstream-groups", { enabled: needsIndependence });
+  const groupsQuery = useEntities("upstream-groups", { enabled: needsIndependence || copy !== undefined });
   const profilesQuery = useEntities("profiles", { enabled: needsIndependence });
   const zonesQuery = useEntities("forward-zones", { enabled: needsIndependence });
   const presetsQuery = useUpstreamGroupPresets();
@@ -2584,15 +2603,13 @@ export function UpstreamGroupCreateForm({
   const previewTask = useLatestAsync();
 
   const [idOverride, setIdOverride] = useState("");
-  const [draft, setDraft] = useState<GroupDraftState>({
-    name: "",
-    preset: null,
-    exclude: [],
-    upstreams: [],
-  });
-  const [effective, setEffective] = useState<Record<string, unknown>>({ strategy: "fastest", optimistic: true });
-  const [resolvedPresetKey, setResolvedPresetKey] = useState<string>("null");
-  const [presetProblem, setPresetProblem] = useState<string | null>(null);
+  const start = copy?.draft ?? NEW_GROUP;
+  const [draft, setDraft] = useState(start);
+  const [effective, setEffective] = useState<Record<string, unknown>>(
+    copy ? groupFallback(copy.resolved) : { strategy: "fastest", optimistic: true },
+  );
+  const [resolvedPresetKey, setResolvedPresetKey] = useState(JSON.stringify(start.preset));
+  const [presetProblem, setPresetProblem] = useState(copy?.resolved.preset_problem ?? null);
   const [previewError, setPreviewError] = useState("");
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
@@ -2601,7 +2618,8 @@ export function UpstreamGroupCreateForm({
   const proxies = useMemo(() => proxiesQuery.data ?? [], [proxiesQuery.data]);
   const edges = useMemo(() => edgesQuery.data ?? [], [edgesQuery.data]);
   const standaloneUpstreams = useMemo(() => allUpstreams.filter((u) => !u.owner), [allUpstreams]);
-  const computedId = idOverride.trim() || slugify(draft.name);
+  const copyPeers = copy && (groupsQuery.data ?? []);
+  const computedId = idOverride.trim() || freeId(slugify(draft.name), copyPeers ?? []);
   const presetMembers = extractPresetMembers(effective);
   const baseDataLoaded =
     upstreamsQuery.data !== undefined &&
@@ -2703,6 +2721,11 @@ export function UpstreamGroupCreateForm({
     if (submittingRef.current || saveGroup.isPending || !dataReady) return;
     setError("");
     setFieldErrors({});
+    const nameProblem = copyPeers && copyNameProblem("upstream group", draft.name, copyPeers);
+    if (nameProblem) {
+      setFieldErrors({ name: nameProblem });
+      return;
+    }
     const identity = validateGroupFormIdentity(draft.name, computedId);
     if (identity.nameError) {
       setFieldErrors({ name: identity.nameError });
@@ -2743,7 +2766,7 @@ export function UpstreamGroupCreateForm({
       const body = buildGroupPayload(computedId, finalDraft) as unknown as UpstreamGroupDef;
       await saveGroup.mutateAsync({ body });
       if (!stillActive()) return;
-      notify("Upstream group created");
+      notify(copy ? "Upstream group duplicated" : "Upstream group created");
       onCreated(computedId);
     } catch (err) {
       if (!stillActive()) return;
@@ -2756,15 +2779,7 @@ export function UpstreamGroupCreateForm({
     }
   }
 
-  const dirty =
-    idOverride !== "" ||
-    draft.name !== "" ||
-    draft.preset !== null ||
-    draft.exclude.length > 0 ||
-    draft.upstreams.length > 0 ||
-    draft.strategy !== undefined ||
-    draft.optimistic !== undefined ||
-    draft.proxy !== undefined;
+  const dirty = idOverride !== "" || !sameJson(draft, start);
 
   return (
     <InlineEdit
@@ -2964,7 +2979,7 @@ export function LiveUpstreamGroupsPage({
 
 export function LiveUpstreamGroupInspector({
   groupId,
-  tab,
+  tab: routeTab,
   setTab,
   go,
   dismiss,
@@ -2975,6 +2990,8 @@ export function LiveUpstreamGroupInspector({
   go: Go;
   dismiss: () => void;
 }>) {
+  // Until a copy can start, its settings say what is missing.
+  const tab = routeTab === "Duplicate" ? "Settings" : routeTab;
   const saveName = useRenameEntity("upstream-groups", groupId);
   const { notify } = useLiveSession();
   const groupsQuery = useEntities("upstream-groups");
@@ -3007,6 +3024,23 @@ export function LiveUpstreamGroupInspector({
       }),
     [groupId, profilesQuery.data, zonesQuery.data, lookupsQuery.data, settingsQuery.data?.settings, edges],
   );
+
+  const { view: copyView, problem: duplicateProblem } = copySource(resolvedQuery);
+  // Until the members and proxies are read, a saved one would look missing.
+  const choicesPending = upstreamsQuery.isPending || proxiesQuery.isPending;
+  const copy = useCopySeed<GroupCopy>(
+    routeTab === "Duplicate",
+    group && copyView && !choicesPending
+      ? () => ({ draft: { ...storedGroupDraft(group, copyView.stored), name: copyName(group, groups) }, resolved: copyView })
+      : undefined,
+  );
+  if (copy) {
+    return (
+      <CopyPanel title="Duplicate upstream group" onClose={() => setTab("Settings")}>
+        {(close) => <UpstreamGroupCreateForm copy={copy} onCreated={(id) => go("groups", id)} onCancel={close} />}
+      </CopyPanel>
+    );
+  }
 
   function renderBody() {
     if (groupsQuery.isPending) return <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Settings"], tab, "Loading upstream group…")} />;
@@ -3049,8 +3083,7 @@ export function LiveUpstreamGroupInspector({
     );
 
     let settings: ReactNode;
-    // Until the members and proxies are read, a saved one would look missing.
-    if (resolvedQuery.data && !upstreamsQuery.isPending && !proxiesQuery.isPending) {
+    if (resolvedQuery.data && !choicesPending) {
       settings = (
         <GroupSettingsForm
           key={groupId}
@@ -3066,6 +3099,8 @@ export function LiveUpstreamGroupInspector({
           coreRequired={consumerReqs.requiresCore}
           edgesRequired={consumerReqs.requiresEdges}
           maxMembers={consumerReqs.maxMembers}
+          duplicateProblem={duplicateProblem}
+          onDuplicate={() => setTab("Duplicate")}
           onReload={() => void resolvedQuery.refetch()}
         />
       );
