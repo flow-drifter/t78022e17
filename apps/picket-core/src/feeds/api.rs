@@ -755,6 +755,9 @@ pub struct EntryView {
     pub expires_at: Option<String>,
     /// Effective rule action: `block`, `allow`, `rewrite`, `badfilter`, or Suricata signature action.
     pub effect: String,
+    /// In a feed that an ignore bundle holds: whether the entry takes rules out of the block bundles. Null in
+    /// any other feed.
+    pub ignores: Option<bool>,
     /// A Suricata signature its publisher ships commented out. It blocks nothing; a sensor gets it
     /// as a comment, which `suricata-update` enables when another rule needs its flowbits.
     pub disabled: bool,
@@ -827,6 +830,7 @@ async fn entries(
         let src = source.to_string();
         let page =
             s.db.read(move |c| {
+                let in_ignore_bundle = in_ignore_bundle(c, &id)?;
                 let (sigs, next) =
                     super::suricata_sigs::browse_signatures(c, &id, search_q.as_deref(), after, lim)?;
                 let items = sigs
@@ -847,6 +851,7 @@ async fn entries(
                             dropped_at: sig.dropped_at,
                             expires_at,
                             effect: sig.action,
+                            ignores: in_ignore_bundle.then_some(false),
                             disabled: sig.disabled,
                             source: src.clone(),
                             permanent_allow_eligible: false,
@@ -903,6 +908,7 @@ async fn entries(
                     next_cursor: None,
                 });
             };
+            let in_ignore_bundle = in_ignore_bundle(c, &id)?;
             let (recs, next) = if filtered {
                 let (recs, next) = super::browse::filtered(&v, &filter, from.as_ref(), lim)
                     .map_err(|e| super::browse::failed(&reg, &v, e))?;
@@ -921,7 +927,14 @@ async fn entries(
             Ok(Page {
                 items: recs
                     .into_iter()
-                    .map(|r| entry_view(&v, &def, source, r))
+                    .map(|r| {
+                        // As in a build, which takes a provider's rules for no entries (`compiler::spec`).
+                        let ignores = in_ignore_bundle.then(|| def.is_manual() && ignores(&r));
+                        EntryView {
+                            ignores,
+                            ..entry_view(&v, &def, source, r)
+                        }
+                    })
                     .collect(),
                 next_cursor: next,
             })
@@ -958,6 +971,22 @@ fn entry_effect(r: &crate::store::record::Rec) -> &'static str {
         return "rewrite";
     }
     "block"
+}
+
+fn in_ignore_bundle(c: &rusqlite::Connection, feed: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM bundle_feeds f JOIN bundles b ON b.id = f.bundle_id
+                        WHERE f.feed_id = ?1 AND b.purpose = 'ignore')",
+        [feed],
+        |r| r.get(0),
+    )
+}
+
+/// Whether the entry takes rules out, in a feed of an ignore bundle.
+fn ignores(r: &crate::store::record::Rec) -> bool {
+    let (kind, rule_type) = (r.kind.as_str(), r.rule_type.as_str());
+    let rule = picket_rules::Rule::from_stored(rule_type, kind, &r.key, r.flags, &r.value_json);
+    rule.is_ok_and(|rule| crate::compiler::ignore::Target::of_entry(&rule).is_some())
 }
 
 fn permanent_allow_target(r: &crate::store::record::Rec, effect: &str) -> Option<String> {
@@ -1002,6 +1031,7 @@ fn entry_view(
         dropped_at,
         expires_at,
         effect: effect.into(),
+        ignores: None,
         disabled: false,
         source: source.into(),
         permanent_allow_eligible,

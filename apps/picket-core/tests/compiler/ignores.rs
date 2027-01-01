@@ -430,6 +430,50 @@ async fn an_empty_ignore_bundle_changes_nothing() {
     assert!(head.feed_runs.contains_key("manual-ignore"));
 }
 
+/// The records of an ignore bundle's feed say which of them ignore anything. Those of other feeds don't say.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_says_whether_it_ignores() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    lists.set(&c, "ads", "||one.example^\n").await;
+    let entries = [
+        ("one.example", true),
+        ("192.0.2.0/24", true),
+        ("||two.example^$dnstype=A", false),
+        ("@@||three.example^", false),
+        ("/ads[0-9]/", false),
+    ];
+    save(
+        &c,
+        "manual-ignore",
+        &entries.map(|(line, _)| format!("{line}\n")).concat(),
+    )
+    .await;
+    let said = async |path: &str| {
+        let (_, page) = get(&c, path).await;
+        let items = page["items"].as_array().unwrap().iter();
+        let said = items.map(|e| (e["raw"].as_str().unwrap().to_owned(), e["ignores"].clone()));
+        said.collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let want = entries.map(|(line, ignores)| (line.to_owned(), json!(ignores)));
+    assert_eq!(said("/feeds/manual-ignore/entries").await, want.clone().into());
+    let dns = said("/feeds/manual-ignore/entries?rule_type=dns").await;
+    assert!(!dns.is_empty() && dns.iter().all(|e| want.contains(&(e.0.clone(), e.1.clone()))));
+    assert_eq!(
+        said("/feeds/ads/entries").await,
+        [("||one.example^".to_owned(), Value::Null)].into()
+    );
+
+    manual_feed(&c, "sigs", json!({"format": "suricata"})).await;
+    let feeds = json!([{"feed": "manual-ignore"}, {"feed": "sigs"}]);
+    let def = json!({"id": "ignore-common", "name": "Ignores", "purpose": "ignore", "feeds": feeds});
+    put_entity(&c, "bundles", "ignore-common", def).await;
+    let signature = r#"alert dns any any -> any any (msg:"m"; sid:1000001; rev:1;)"#;
+    save(&c, "sigs", &format!("{signature}\n")).await;
+    let want = [(signature.to_owned(), json!(false))].into();
+    assert_eq!(said("/feeds/sigs/entries?rule_type=suricata").await, want);
+}
+
 /// What an ignore bundle can hold, and who can use one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_a_save_refuses() {

@@ -7440,6 +7440,13 @@
             "format": "int64",
             "type": "integer"
           },
+          "ignores": {
+            "description": "In a feed that an ignore bundle holds: whether the entry takes rules out of the block bundles. Null in\nany other feed.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "key": {
             "type": "string"
           },
