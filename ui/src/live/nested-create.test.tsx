@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { describe, expect, it } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
 import { typeChoice } from "@/test/choices";
-import { GENERATED_ID } from "@/test/generated-id";
+import { createdId, GENERATED_ID } from "@/test/generated-id";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { LiveApp } from "./app";
 
@@ -163,7 +163,8 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "New trust store" })).not.toBeInTheDocument());
     // The hidden ID is that of the first attempt, so a lost answer can't leave two stores.
     const attempts = api.calls.filter((c) => c.method === "POST" && c.path === "/trust-stores");
-    expect(attempts.map((c) => (c.body as { id: string }).id)).toEqual([GENERATED_ID, trustStores[0]?.id]);
+    const sent = createdId(api.calls, "/trust-stores");
+    expect(attempts.map((c) => (c.body as { id: string }).id)).toEqual([sent, sent]);
     expect(api.calls.filter((c) => c.method === "POST" && c.path === "/upstreams")).toHaveLength(0);
     expect(within(parentDialog).queryByText("Could not create upstream")).not.toBeInTheDocument();
     expect(within(parentDialog).getByRole("combobox", { name: "Trust store" })).toHaveTextContent("Internal CA");
@@ -580,7 +581,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     expect(savedUpstreams[0]).toMatchObject({
       id: "u-dot",
       name: "Corp DoT Updated",
-      trust_store: GENERATED_ID,
+      trust_store: createdId(api.calls, "/trust-stores"),
     });
   });
 
@@ -1095,7 +1096,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
       address: "192.0.2.50:8443",
       reachable_from: { core: true, edges: "all" },
       tls_server_name: "relay.corp.example",
-      trust_store: GENERATED_ID,
+      trust_store: createdId(api.calls, "/trust-stores"),
       authentication: {
         client_certificate: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
         client_key_secret: "${secret:relay-key}",
@@ -1626,7 +1627,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     expect(createdUpstreams[0]).toMatchObject({
       id: GENERATED_ID,
       name: "Branch DoT",
-      trust_store: GENERATED_ID,
+      trust_store: createdId(api.calls, "/trust-stores"),
     });
   });
 
