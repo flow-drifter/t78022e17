@@ -181,6 +181,16 @@ test("a list keeps its columns over a reload, and the arrow keys open the next r
   await loaded(page);
   assert.equal(await heading("Category").isVisible(), false);
   assert.ok(await heading("Source").isVisible());
+  // At phone width the list chooses its columns, as there is no menu to bring one back.
+  await page.getByRole("button", { name: "Columns" }).click();
+  await page.getByRole("switch", { name: "Status" }).press("Space");
+  await heading("Status").waitFor({ state: "hidden" });
+  await page.keyboard.press("Escape");
+  await page.setViewportSize({ width: 390, height: 800 });
+  await heading("Status").waitFor();
+  assert.equal(await page.getByRole("button", { name: "Columns" }).isVisible(), false);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await heading("Status").waitFor({ state: "hidden" });
   await page.getByRole("button", { name: "Columns" }).click();
   await page.getByRole("dialog", { name: "Columns" }).getByRole("button", { name: "Reset" }).click();
   await heading("Category").waitFor();
@@ -199,6 +209,47 @@ test("a list keeps its columns over a reload, and the arrow keys open the next r
   const [seen, pane] = [await row.boundingBox(), await page.locator("main.workspace .grid-scroll").boundingBox()];
   assert.ok(seen.y >= pane.y && seen.y + seen.height <= pane.y + pane.height + 1, "the selected row is in sight");
   await page.waitForFunction(() => document.querySelector("aside.inspector .tab-body:not([inert]):not([hidden])").scrollTop === 200);
+  assert.deepEqual(errors, []);
+});
+
+test("short lists can be filtered, the search opens the exact name, and the disk warning says when it was raised", async (t) => {
+  const { page, errors } = await open(t);
+  await page.goto(url + "/proxies?sample=full");
+  await loaded(page);
+  const rows = page.locator("main.workspace tbody tr");
+  const all = await rows.count();
+  const filter = page.getByRole("button", { name: "Filter", exact: true });
+  await filter.click();
+  await page.getByRole("group", { name: "Filter by protocol" }).getByRole("button", { name: "SOCKS5" }).click();
+  await page.waitForFunction((n) => document.querySelectorAll("main.workspace tbody tr").length < n, all);
+  await page.reload();
+  await loaded(page);
+  const filtered = await rows.allInnerTexts();
+  assert.ok(filtered.length > 0 && filtered.every((text) => text.includes("SOCKS5")), filtered.join("\n"));
+  await page.getByRole("button", { name: "Clear protocol filter SOCKS5" }).click();
+  await page.waitForFunction((n) => document.querySelectorAll("main.workspace tbody tr").length === n, all);
+
+  await page.keyboard.press("Control+k");
+  await page.getByLabel("Search everywhere").fill("default");
+  await page.locator(".finder .matches a", { hasText: "Profile" }).first().waitFor();
+  await page.keyboard.press("Enter");
+  await page.waitForURL("**/profiles/default");
+  await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Close details");
+
+  // A draft that would be lost is asked about, and has the focus again when it is kept.
+  await page.locator("aside.inspector").getByRole("tab", { name: "Settings" }).click();
+  const name = page.locator("aside.inspector").getByLabel("Profile name");
+  await name.fill("Unfinished");
+  await page.keyboard.press("Control+k");
+  await page.getByLabel("Search everywhere").fill("feeds");
+  await page.keyboard.press("Enter");
+  await page.getByRole("button", { name: "Keep editing" }).click();
+  await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Profile name");
+  await page.locator("aside.inspector").getByRole("button", { name: "Cancel" }).click();
+
+  await go(page, "/status");
+  await page.locator("summary", { hasText: "Storage" }).click();
+  await page.getByText(/This was last raised .+ ago\. The numbers below are the latest reading\./).waitFor();
   assert.deepEqual(errors, []);
 });
 

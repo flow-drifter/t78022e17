@@ -360,7 +360,11 @@ function LiveStorageRow({
             title={escapeControl(diskAlert.openAlert.title ?? diskAlert.openAlert.name ?? "Core disk space low")}
             action={<LiveAlertLink id={diskAlert.openAlert.id} title={diskAlert.openAlert.title} go={go} />}
           >
-            <p>Free space on Core’s data filesystem crossed the low-disk alert threshold.</p>
+            <p>
+              Free space for Core’s data or logs crossed the low-disk alert threshold. This was last raised{" "}
+              {relativeTime(diskAlert.openAlert.last_seen)}.
+              {coreResources && !historical && " The numbers below are the latest reading."}
+            </p>
           </Note>
         </div>
       )}

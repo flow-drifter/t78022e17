@@ -9,6 +9,7 @@ export interface AlertSummaryRef {
   severity: components["schemas"]["Severity"];
   title?: string;
   name?: string;
+  last_seen?: string;
 }
 
 export interface CatalogueDelayRow {

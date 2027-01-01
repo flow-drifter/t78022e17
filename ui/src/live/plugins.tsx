@@ -38,11 +38,12 @@ import { CreatePanel } from "./create-panel";
 import { useCreateRoute } from "./create-route";
 import { InspectorShell } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
+import { filteredRows } from "./row-filters";
 import { sortedList, stateValue, timeValue, type ListRoute } from "./sorting";
 import { loadingPanels } from "./loading";
 import { useLiveSession } from "./provider";
 import { PageReadNote, useLastRead } from "./read-note";
-import { InspectorErrorState, liveCountText } from "./references";
+import { InspectorErrorState } from "./references";
 import { PartialResultsNote, RangeErrorNote } from "./time-range";
 import { mapWriteError } from "./write-feedback";
 
@@ -125,8 +126,12 @@ export function LivePluginsPage({
 } & ListRoute>) {
   const query = usePlugins();
   const plugins = query.data?.items ?? [];
+  const shown = filteredRows(query, plugins, ["plugin", "plugins"], [
+    { kind: "status", param: "state", of: (p) => ({ label: pluginBadge(p).label }) },
+    { kind: "type", param: "type", of: (p) => ({ value: p.kind, label: p.kind === "lookup" ? "Lookup provider" : "Feed provider" }) },
+  ], route);
   const list = sortedList(
-    plugins,
+    shown.rows,
     [
       { column: "name", name: "Plugin", value: (p) => p.name ?? p.module },
       { column: "version", name: "Version", className: "col-secondary", value: (p) => p.version },
@@ -145,14 +150,17 @@ export function LivePluginsPage({
       notes={
         <PageReadNote query={query} severity="critical" title="Could not load plugins" />
       }
+      tools={shown.tools}
       columns={list.columns}
       query={query}
       loading="Loading plugins…"
       empty={
-        plugins.length === 0 &&
-        "No plugins yet. A plugin adds a source of feeds or a lookup service that Picket doesn't have by itself."
+        list.rows.length === 0 &&
+        (plugins.length === 0
+          ? "No plugins yet. A plugin adds a source of feeds or a lookup service that Picket doesn't have by itself."
+          : shown.noMatch)
       }
-      count={liveCountText(plugins.length, "plugin", "plugins")}
+      count={shown.count}
     >
       {list.rows.map((p) => (
         <ListRow

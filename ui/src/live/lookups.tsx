@@ -80,6 +80,7 @@ import {
 import { presetTitleIn } from "./entity-name";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";
+import { filteredRows } from "./row-filters";
 import { sortedList, stateValue, type ListRoute } from "./sorting";
 import { Loading, LoadingCards, loadingPanels } from "./loading";
 import { isLookupProviderSync } from "./dns-groups";
@@ -87,7 +88,6 @@ import {
   asRecord,
   asString,
   generateRuleUuidHex,
-  liveCountText,
   lookupStateLabel,
   lookupStateTone,
   omitKey,
@@ -1482,14 +1482,19 @@ export function LiveLookupsPage({
     return preset ? presetTitleIn(presets, preset.id) : "Custom";
   };
   const statusOf = (p: LookupProviderDef) => statusByProvider.get(p.id ?? "");
+  const healthOf = (p: LookupProviderDef) => providerHealthBadge(statusOf(p), moduleOf(modulesQuery.data, p.module));
+  const shown = filteredRows(providersQuery, providers, ["provider", "providers"], [
+    { kind: "status", param: "state", of: (p) => ({ label: healthOf(p).label }), needs: [{ query: statusesQuery, noun: "lookup provider status" }, { query: modulesQuery, noun: "lookup modules" }] },
+    { kind: "category", param: "category", of: ({ category }) => (category ? { value: category, label: label(CATEGORY, category) } : []) },
+  ], route);
   const list = sortedList(
-    providers,
+    shown.rows,
     [
       { column: "name", name: "Provider", value: (p) => p.name || p.id },
       {
         column: "health",
         name: "Health",
-        value: (p) => stateValue(providerHealthBadge(statusOf(p), moduleOf(modulesQuery.data, p.module))),
+        value: (p) => stateValue(healthOf(p)),
       },
       {
         column: "selftest",
@@ -1541,13 +1546,15 @@ export function LiveLookupsPage({
             {!providersQuery.error && (
               <PageReadNote query={statusesQuery} title="Could not load lookup provider status" />
             )}
+            {!providersQuery.error && route.filters?.state && <PageReadNote query={modulesQuery} title="Could not load lookup modules" />}
           </>
         }
+        tools={shown.tools}
         columns={list.columns}
-        query={providersQuery}
+        query={shown.query}
         loading="Loading lookup providers…"
-        empty={providers.length === 0 && "No lookup providers configured."}
-        count={liveCountText(providers.length, "provider", "providers")}
+        empty={list.rows.length === 0 && (providers.length === 0 ? "No lookup providers configured." : shown.noMatch)}
+        count={shown.count}
       >
         {list.rows.map((p) => {
           const id = p.id ?? "";

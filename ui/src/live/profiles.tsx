@@ -81,6 +81,7 @@ import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
+import { filteredRows } from "./row-filters";
 import { sortedList, type ListRoute } from "./sorting";
 import { Loading, LoadingCards, loadingPanels } from "./loading";
 import { DecisionSection, LiveTopDomainsSection } from "./edge-telemetry";
@@ -387,6 +388,7 @@ export function LiveProfilesPage({
   const totalsQuery = useLogTotals({ ...rangeParams, most: true }, { keepPrevious: Boolean(range.hours) });
   const totals = useLastRead(totalsQuery, range).data;
   const profiles = useMemo(() => profilesQuery.data ?? [], [profilesQuery.data]);
+  const bundles = useEntities("bundles").data;
   const groupNames = useMemo(
     () => new Map((groupsQuery.data ?? []).map((g) => [g.id ?? "", g.name || g.id || ""])),
     [groupsQuery.data],
@@ -406,8 +408,20 @@ export function LiveProfilesPage({
 
   const activeCount = profiles.filter((p) => (countsByProfile.get(p.id ?? "") ?? 0) > 0).length;
 
+  const shown = filteredRows(profilesQuery, profiles, ["profile", "profiles"], [
+    {
+      kind: "group",
+      param: "group",
+      of: ({ upstream_group: group }) => (group ? { value: group, label: escapeControl(groupNames.get(group) ?? group) } : []),
+    },
+    {
+      kind: "bundle",
+      param: "bundle",
+      of: (p) => [...(p.block ?? []), ...(p.allow ?? []), ...(p.trial_bundles ?? [])].map((id) => ({ value: id, label: escapeControl(nameIn(bundles, id)) })),
+    },
+  ], route);
   const list = sortedList(
-    profiles,
+    shown.rows,
     [
       { column: "name", name: "Profile", value: (p) => p.name || p.id },
       { column: "id", name: "ID", className: "col-secondary", value: (p) => p.id },
@@ -498,16 +512,16 @@ export function LiveProfilesPage({
           )}
         </>
       }
+      tools={shown.tools}
       columns={list.columns}
       query={profilesQuery}
       loading="Loading profiles…"
-      empty={profiles.length === 0 && "No profiles configured."}
-      count={formatProfilesFooter(
-        profiles.length,
-        activeCount,
-        truncatedTopProfiles || partialTotals,
-        range,
-      )}
+      empty={list.rows.length === 0 && (profiles.length === 0 ? "No profiles configured." : shown.noMatch)}
+      count={
+        list.rows.length < profiles.length
+          ? shown.count
+          : formatProfilesFooter(profiles.length, activeCount, truncatedTopProfiles || partialTotals, range)
+      }
       countPending={profilesQuery.isPending || (profiles.length > 0 && totalsQuery.isPending)}
     >
       {list.rows.map((p) => {

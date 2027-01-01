@@ -70,6 +70,7 @@ import { CopyPanel, copyName, copyNameProblem, copySource, DuplicateSection, use
 import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { ListPage, ListRow } from "./list-page";
+import { filteredRows, proxyRoute } from "./row-filters";
 import { sortedList, type ListRoute } from "./sorting";
 import { Loading, LoadingCards, loadingPanels } from "./loading";
 import { NestedCreateDialog } from "./nested-create";
@@ -81,7 +82,6 @@ import {
   formatEndpoint,
   healthLabel,
   healthTone,
-  liveCountText,
   normalizeOperator,
   omitKey,
   parsePresetRef,
@@ -1375,6 +1375,11 @@ function NewUpstreamDialog({
   );
 }
 
+function upstreamOrigin({ owner, preset }: UpstreamDef): string {
+  if (owner) return "Group";
+  return parsePresetRef(preset) ? "Preset" : "Custom";
+}
+
 export function LiveUpstreamsPage({
   selectedId,
   rowLink,
@@ -1398,8 +1403,12 @@ export function LiveUpstreamsPage({
     if (u.owner) return `Group · ${escapeControl(nameIn(groups, u.owner))}`;
     return preset ? `Preset · ${escapeControl(presetTitleIn(presetsQuery.data, preset.id))}` : "Custom";
   };
+  const shown = filteredRows(upstreamsQuery, upstreams, ["upstream", "upstreams"], [
+    { kind: "protocol", param: "protocol", of: (u) => ({ value: u.protocol ?? "dot", label: protocolLabel(u.protocol ?? "dot") }) },
+    { kind: "source", param: "origin", of: (u) => ({ label: upstreamOrigin(u) }) },
+  ], route);
   const list = sortedList(
-    upstreams,
+    shown.rows,
     [
       { column: "name", name: "Upstream", value: (u) => u.name || u.id },
       { column: "endpoint", name: "Endpoint", value: (u) => formatEndpoint(u.protocol, u.ip, u.port) },
@@ -1420,11 +1429,12 @@ export function LiveUpstreamsPage({
           </a>
         }
         notes={<PageReadNote query={upstreamsQuery} severity="critical" title="Could not load upstreams" />}
+        tools={shown.tools}
         columns={list.columns}
         query={upstreamsQuery}
         loading="Loading upstreams…"
-        empty={upstreams.length === 0 && "No upstreams configured."}
-        count={liveCountText(upstreams.length, "upstream", "upstreams")}
+        empty={list.rows.length === 0 && (upstreams.length === 0 ? "No upstreams configured." : shown.noMatch)}
+        count={shown.count}
       >
         {list.rows.map((u) => {
           const id = u.id ?? "";
@@ -2932,8 +2942,12 @@ export function LiveUpstreamGroupsPage({
   const upstreams = upstreamsQuery.data ?? [];
   const proxies = proxiesQuery.data ?? [];
 
+  const shown = filteredRows(groupsQuery, groups, ["group", "groups"], [
+    { kind: "strategy", param: "strategy", of: (g) => ({ value: g.strategy ?? "fastest", label: strategyLabel(g.strategy) }) },
+    { kind: "route", param: "proxy", of: (g) => proxyRoute(g.proxy, proxies) },
+  ], route);
   const list = sortedList(
-    groups,
+    shown.rows,
     [
       { column: "name", name: "Group", value: (g) => g.name || g.id },
       { column: "members", name: "Members", value: (g) => g.upstreams?.length ?? 0, desc: true },
@@ -2954,11 +2968,12 @@ export function LiveUpstreamGroupsPage({
           </a>
         }
         notes={<PageReadNote query={groupsQuery} severity="critical" title="Could not load upstream groups" />}
+        tools={shown.tools}
         columns={list.columns}
         query={groupsQuery}
         loading="Loading upstream groups…"
-        empty={groups.length === 0 && "No upstream groups configured."}
-        count={liveCountText(groups.length, "group", "groups")}
+        empty={list.rows.length === 0 && (groups.length === 0 ? "No upstream groups configured." : shown.noMatch)}
+        count={shown.count}
       >
         {list.rows.map((g) => {
           const id = g.id ?? "";

@@ -25,6 +25,7 @@ import { timestamp } from "../../console/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";
+import { filteredRows } from "./row-filters";
 import { sortedList, stateValue, type ListRoute } from "./sorting";
 import { loadingPanels } from "./loading";
 import { useLiveSession } from "./provider";
@@ -36,7 +37,6 @@ import {
   ResourceAlertsSection,
   UniFiControllerImpactNote,
   alertDetailString,
-  liveCountText,
   useEntityConflictReload,
   type UniFiControllerImpact,
 } from "./references";
@@ -155,12 +155,24 @@ export function LiveTrustStoresPage({
   const stores = storesQuery.data ?? [];
   const openAlerts = openAlertsQuery.data ?? [];
 
+  const badgeOf = (s: TrustStoreDef) => storeSummaryBadge(s, alertsForTrustStore(openAlerts, s.id), nowMs);
+  const shown = filteredRows(storesQuery, stores, ["trust store", "trust stores"], [
+    {
+      kind: "status",
+      param: "state",
+      of: (s) => {
+        const { tone, label } = badgeOf(s);
+        // The list counts the certificates of these.
+        return { label: tone === "green" ? "Valid" : label };
+      },
+    },
+  ], route);
   const list = sortedList(
-    stores,
+    shown.rows,
     [
       { column: "name", name: "Trust store", value: (s) => s.name || s.id },
       { column: "roots", name: "Mozilla roots", value: (s) => (s.mozilla_roots !== false ? "Included" : "Custom only") },
-      { column: "certificates", name: "Certificates", value: (s) => stateValue(storeSummaryBadge(s, alertsForTrustStore(openAlerts, s.id), nowMs)) },
+      { column: "certificates", name: "Certificates", value: (s) => stateValue(badgeOf(s)) },
     ],
     route,
   );
@@ -175,15 +187,15 @@ export function LiveTrustStoresPage({
         </a>
       }
       notes={<PageReadNote query={storesQuery} severity="critical" title="Could not load trust stores" />}
+      tools={shown.tools}
       columns={list.columns}
-      query={storesQuery}
+      query={shown.query}
       loading="Loading trust stores…"
-      empty={stores.length === 0 && "No custom trust stores configured."}
-      count={liveCountText(stores.length, "trust store", "trust stores")}
+      empty={list.rows.length === 0 && (stores.length === 0 ? "No custom trust stores configured." : shown.noMatch)}
+      count={shown.count}
     >
       {list.rows.map((s) => {
-        const matchingAlerts = alertsForTrustStore(openAlerts, s.id);
-        const badge = storeSummaryBadge(s, matchingAlerts, nowMs);
+        const badge = badgeOf(s);
         return (
           <ListRow
             key={s.id}
