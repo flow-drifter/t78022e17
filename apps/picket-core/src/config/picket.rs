@@ -133,9 +133,13 @@ pub fn list_feed(l: &List) -> FeedDef {
 // ---------------------------------------------------------------------------------------------
 // The feeds of the system bundles
 
-/// The feeds that this release gives bundle `id`, less a list whose id a feed of the admin's has.
+/// The feeds that this release gives bundle `id`, less one whose id another feed has: one of the admin's that of a
+/// list, or a provider's that of a manual feed.
 fn entries(id: &str, m: &Model) -> Vec<&'static str> {
-    let ours = |f: &&&str| list(f).is_none() || m.feeds.get(**f).is_some_and(|d| d.picket);
+    let ours = |f: &&&str| match list(f) {
+        Some(_) => m.feeds.get(**f).is_some_and(|d| d.picket),
+        None => m.feeds.get(**f).is_none_or(FeedDef::is_manual),
+    };
     system::default_feeds(id).iter().filter(ours).copied().collect()
 }
 
@@ -978,6 +982,12 @@ mod tests {
         let m = i.model();
         assert_eq!(m.bundles[bundle], own);
         assert_eq!(m.ignore_bundle(&m.bundles["block-common"]), None);
+        // As an ignore bundle it would be the default of every block bundle.
+        let edit = json!({"id": bundle, "name": "Mine", "purpose": "ignore"});
+        assert!(
+            i.save(EntityKind::Bundle, Op::Update(bundle.into(), edit))
+                .is_err()
+        );
         let edit = json!({"id": bundle, "name": "Still mine"});
         i.save(EntityKind::Bundle, Op::Update(bundle.into(), edit))
             .unwrap();
@@ -996,6 +1006,10 @@ mod tests {
         .unwrap();
         i.start();
         assert_eq!(i.bundle(bundle), (vec![], vec![], vec![feed.to_string()]));
+        i.c.execute("DELETE FROM picket_off WHERE owner_id = ?1", [bundle])
+            .unwrap();
+        i.start();
+        assert_eq!(i.bundle(bundle), (vec![], vec![], vec![]));
         assert!(!i.model().feeds[feed].system);
         let file = "SELECT count(*) FROM manual_files WHERE feed_id = 'manual-ignore'";
         assert_eq!(i.c.query_row(file, [], |r| r.get::<_, i64>(0)).unwrap(), 0);

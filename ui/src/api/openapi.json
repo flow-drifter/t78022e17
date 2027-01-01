@@ -10584,7 +10584,7 @@
             ]
           },
           "rules": {
-            "description": "The rules that it takes in them, and the feeds that have them.",
+            "description": "The rules that it takes in them, and the feeds that have them. A browser rule whose host is written in\nanother form (upper case, Unicode, a longer form of an IPv6 address) is taken too, but not counted.",
             "format": "uint",
             "minimum": 0,
             "type": "integer"
