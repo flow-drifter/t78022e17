@@ -114,6 +114,12 @@ pub fn parse(pem: &str) -> Result<Vec<Parsed>, String> {
                 .and_then(|l| l.strip_suffix("-----"))
             {
                 Some("CERTIFICATE") => open = Some((n, String::new())),
+                // All of it in one line: the rest may be a key, so nothing of it is quoted.
+                Some(label) if label.contains("-----") => {
+                    return Err(format!(
+                        "line {n}: a whole block on one line; paste only certificates, with their BEGIN and END lines on lines of their own (never a key)"
+                    ));
+                }
                 Some(label) => {
                     return Err(format!(
                         "line {n}: a {} block; a trust store holds CERTIFICATE blocks only (never a key)",
@@ -533,6 +539,12 @@ pub(crate) mod tests {
         // The key's body never appears in the error.
         let body_line = key.lines().nth(1).unwrap();
         assert!(!e.contains(body_line));
+        // Nor the start of it, where the key was pasted as one line.
+        let e = parse(&format!("{cert}{}", key.replace('\n', ""))).unwrap_err();
+        assert!(
+            e.contains("a whole block on one line") && !e.contains("PRIVATE"),
+            "{e}"
+        );
         let e = parse(&format!("{cert}trailing junk\n")).unwrap_err();
         assert!(e.contains("text outside a certificate block"), "{e}");
         let e = parse(&format!("Subject: x\n{cert}")).unwrap_err();

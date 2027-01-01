@@ -6,8 +6,8 @@ import { useReferences } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
 import type { Alert, CertificateSummary, TrustStoreDef } from "@/api/types";
 import { idFromName, isSlug } from "@/lib/ids";
-import { merge3 } from "@/lib/merge";
-import { pemProblem } from "@/lib/pem";
+import { merge3, omitKey } from "@/lib/merge";
+import { holdsPrivateKey, pemProblem, PRIVATE_KEY_DISCARDED } from "@/lib/pem";
 import { escapeControl } from "@/lib/text";
 import {
   FactList,
@@ -240,7 +240,10 @@ export function PemFileImportButton({
 function validateTrustStoreBody(
   draft: TrustStoreDraft,
   existingId: string | undefined,
+  keyDiscarded: boolean,
 ): { ok: true; body: TrustStoreDef } | { ok: false; message: string; fieldErrors?: Record<string, string> } {
+  // Said once more, so that nobody saves without the certificate that was pasted with the key.
+  if (keyDiscarded) return { ok: false, message: PRIVATE_KEY_DISCARDED };
   const trimmedName = draft.name.trim();
   const trimmedId = (existingId ?? draft.id).trim();
   if (!trimmedName) return { ok: false, message: "Enter a trust store name." };
@@ -312,6 +315,11 @@ export function TrustStoreForm({
   };
 
   function patchDraft(patch: Partial<TrustStoreDraft>) {
+    if (holdsPrivateKey(patch.pem ?? "")) {
+      setFieldErrors((prev) => ({ ...prev, pem: PRIVATE_KEY_DISCARDED }));
+      return;
+    }
+    if (patch.pem !== undefined) setFieldErrors((prev) => omitKey(prev, "pem"));
     setSaveError("");
     setStaleEntity(null);
     conflictReload.clearReloadError();
@@ -332,7 +340,7 @@ export function TrustStoreForm({
     setFieldErrors({});
     setStaleEntity(null);
     conflictReload.clearReloadError();
-    const validated = validateTrustStoreBody(draft, existing?.id);
+    const validated = validateTrustStoreBody(draft, existing?.id, fieldErrors.pem === PRIVATE_KEY_DISCARDED);
     if (!validated.ok) {
       if (validated.fieldErrors) setFieldErrors(validated.fieldErrors);
       throw new Error(validated.message);
