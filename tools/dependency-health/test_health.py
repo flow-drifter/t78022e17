@@ -344,7 +344,8 @@ exclude (
         self.assertEqual(len(drift), 1, drift)
         self.assertIn("serde", drift[0])
 
-    def _run_health_publisher(self, *, gh_list_exit="0", result="success", inv_result="success", security="false"):
+    def _run_health_publisher(self, *, gh_list_exit="0", result="success", inv_result="success", roots_result="success",
+                              security="false"):
         import stat
         from pathlib import Path
         from tempfile import TemporaryDirectory
@@ -391,6 +392,7 @@ esac
                 "GH_REPO": "owner/repo",
                 "RUN_URL": "https://example.invalid/run/1",
                 "RESULT": result,
+                "ROOTS_RESULT": roots_result,
                 "COUNT": "2",
                 "INVENTORY_RESULT": inv_result,
                 "INVENTORY_COUNT": "1",
@@ -416,8 +418,10 @@ esac
         self.assertNotIn("issue close", calls)
 
     def test_incomplete_scan_comments_without_closing_duplicates(self):
-        res, calls = self._run_health_publisher(result="failure", security="false")
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("issue comment 25", calls)
-        self.assertNotIn("issue close 10", calls)
-        self.assertNotIn("api -X PATCH", calls)
+        for failed in ({"result": "failure"}, {"roots_result": "failure"}):
+            with self.subTest(failed):
+                res, calls = self._run_health_publisher(**failed)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("issue comment 25", calls)
+                self.assertNotIn("issue close 10", calls)
+                self.assertNotIn("api -X PATCH", calls)

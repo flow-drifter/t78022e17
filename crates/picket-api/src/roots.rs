@@ -9,8 +9,9 @@
 //! Picket drops those roots itself, which is stricter than Firefox: certificates issued before
 //! the date are rejected too. An admin who still needs such a root adds it to a trust store.
 //!
-//! Entries are added by hand when Mozilla sets a date. A test fails once `webpki-roots` no
-//! longer holds a listed root, so the entry goes in the bump that drops it.
+//! Entries are added by hand when Mozilla sets a date: a daily check opens an issue then
+//! (`tools/dependency-health/roots.py`, which reads this list as text). A test fails once
+//! `webpki-roots` no longer holds a listed root, so the entry goes in the bump that drops it.
 
 use rustls::RootCertStore;
 use rustls_pki_types::{CertificateDer, TrustAnchor, pem::PemObject};
