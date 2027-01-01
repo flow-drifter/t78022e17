@@ -1,7 +1,7 @@
 import type { BundleDef, LookupProviderDef, ProfileDef, ResolvedView } from "@/api/types";
 import { parseCoreDuration } from "@/lib/duration";
 import { formatNumber } from "@/lib/format";
-import { isDnsLabel, isProfileId, profileIdFromName } from "@/lib/ids";
+import { isDnsLabel, isProfileId } from "@/lib/ids";
 import { deepEqual, isPlainObject } from "@/lib/merge";
 import { schemaDefault } from "@/lib/provenance";
 import { BLOCK_RESPONSE, CATEGORY, LOOKUP_TIMING, PRIVATE_REVERSE, PROFILE_COLOUR, QUERY_LOG, RESPONSE_CHECKS, label } from "@/lib/terms";
@@ -218,19 +218,18 @@ export function nextColour(profiles: readonly ProfileDef[]): ProfileColour {
   return COLOURS.reduce((best, c) => (used(c) < used(best) ? c : best));
 }
 
-/** A copy to start a new profile from: everything but what identifies the original. Its intent comes with it (`overridesOf` the original's `stored`): what the original inherits, the copy inherits. */
+/** What a new profile takes over from `p`: everything but what identifies it. Its intent comes with it (`overridesOf` the original's `stored`): what the original inherits, the copy inherits. */
 export function copyOf(p: ProfileDef): Partial<ProfileDef> {
   const {
     id: _id,
+    name: _name,
     dns_name: _dnsName,
     system: _system,
     colour: _colour,
     trial_bundles: _trialBundles,
     ...rest
   } = p;
-  const name = p.name ? `${p.name} copy` : "";
-  const id = profileIdFromName(name);
-  return { ...rest, name, id, dns_name: id };
+  return rest;
 }
 
 // ---------------------------------------------------------------------------------------------

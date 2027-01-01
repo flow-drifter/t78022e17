@@ -77,7 +77,7 @@ import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
 import { useDecisions } from "../../console/view-state";
 import { nameIn } from "./entity-name";
-import { DuplicateSection, useCopySeed } from "./duplicate";
+import { copyName, DuplicateSection, useCopySeed } from "./duplicate";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
@@ -851,11 +851,13 @@ function buildInitialValues(params: {
   const { isNew, duplicateFrom, effectiveSource, loadedStored, existingProfiles } = params;
   if (duplicateFrom) {
     const copied = copyOf(duplicateFrom.source);
-    const freshId = uniqueProfileId(copied.id || profileIdFromName(copied.name ?? ""), existingProfiles);
+    const name = copyName(duplicateFrom.source, existingProfiles);
+    const freshId = uniqueProfileId(profileIdFromName(name), existingProfiles);
     const overrides = overridesOf(withoutSystem(duplicateFrom.stored));
     return valuesOf(
       {
         ...copied,
+        name,
         id: freshId,
         dns_name: freshId,
         colour: nextColour(existingProfiles),

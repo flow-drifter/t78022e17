@@ -387,3 +387,15 @@ describe("duplicating a feed provider", () => {
     expect(JSON.stringify(api.posts)).not.toContain("redacted");
   });
 });
+
+describe("duplicating a profile", () => {
+  it("suggests a name and an ID that are free", async () => {
+    const kids = { id: "kids", name: "Kids", upstream_group: "cloudflare" };
+    open("/profiles/kids/duplicate", "profiles", [
+      list("/profiles", [kids, { id: "other", name: "Kids copy" }, { id: "kids-copy-2", name: "Guests" }]),
+      { method: "GET", path: "/profiles/kids/resolved", body: { revision: "r1", stored: kids, inherited: {}, effective: kids } },
+    ]);
+    expect(await screen.findByLabelText("Profile name")).toHaveValue("Kids copy 2");
+    expect(screen.getByLabelText("Profile ID")).toHaveValue("kids-copy-2-2");
+  });
+});
