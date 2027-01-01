@@ -2218,6 +2218,18 @@ pub struct ListingSummary {
     pub whole: bool,
 }
 
+/// The backup that a provider's checks read while its preset's first source can't be read.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct BackupInUse {
+    /// The module that reads it, and where.
+    pub module: String,
+    pub location: String,
+    pub since: String,
+    /// Why the first source isn't read, and when it was tried last.
+    pub first_error: Option<String>,
+    pub first_tried: Option<String>,
+}
+
 /// A feed provider's status.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ProviderStatus {
@@ -2261,6 +2273,9 @@ pub struct ProviderStatus {
     pub listing: Option<ListingSummary>,
     /// An open `feed_provider_listing_incomplete`.
     pub listing_incomplete: bool,
+    /// Left out while its checks read its own source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<BackupInUse>,
     /// An `sqs` trigger: its queue, its last nudge, and the queue's state.
     pub sqs: Option<SqsSubscription>,
     pub nudged_at: Option<String>,
@@ -2337,6 +2352,16 @@ async fn provider_status_of(s: &SharedState, p: &FeedProviderDef) -> ApiResult<P
             whole: l.whole,
         }),
         listing_incomplete: incomplete,
+        backup: st.backup_since.filter(|_| p.enabled).and_then(|since| {
+            let b = super::source::backup_of(s.feeds.registry(), p)?;
+            Some(BackupInUse {
+                module: b.module.clone(),
+                location: s.feeds.registry().get(&b.module)?.location(&b.config),
+                since: crate::util::ts(&since),
+                first_error: st.first_error.clone(),
+                first_tried: st.first_tried_at.map(|t| crate::util::ts(&t)),
+            })
+        }),
         sqs: match p.sqs_queue() {
             Some(q) => Some(SqsSubscription {
                 queue: q.to_owned(),

@@ -532,7 +532,7 @@ async fn a_token_and_a_server_of_ones_own() {
 /// What Core adds to the config of a preset's project.
 fn known(cfg: &Value) -> Value {
     let mut cfg = cfg.clone();
-    cfg["known"] = json!({"account": ACCOUNT});
+    cfg["known"] = json!({"account": ACCOUNT, "no_older": true});
     cfg
 }
 
@@ -572,7 +572,11 @@ async fn a_project_of_another_account_is_not_read() {
             .is_err()
     );
 
-    c.gitlab.lock().unwrap().account = ACCOUNT;
+    {
+        let mut g = c.gitlab.lock().unwrap();
+        g.account = ACCOUNT;
+        g.commits = vec![("2026-12-31T09:00:00Z".into(), true)];
+    }
     let pc = c.check(&state, &feeds).await.unwrap();
     assert_eq!(kept(&pc.files[0].1, Some(&tif)).1, "changed");
     let by_number = format!("/api/v4/projects/{NUMBER}/repository/");
@@ -618,6 +622,48 @@ async fn a_renamed_project_of_the_account() {
     assert!(seen[1].header("authorization").is_some());
     let to: Vec<&Seen> = seen.iter().filter(|s| s.path.ends_with("/projects/77")).collect();
     assert!(to.len() == 1 && to[0].header("authorization").is_none());
+}
+
+/// Of a preset with two sources, the same content under an older commit is unchanged. Other content with an
+/// older commit is left alone, without a download.
+#[tokio::test]
+async fn older_content_is_left_alone() {
+    let mut c = Case::mirror().await;
+    c.cfg = known(&c.cfg);
+    let (tif, other) = ("||tif.example^\n", "||older.example^\n");
+    let last = |body: &str| LastRun {
+        updated_at: at(PUSHED) + jiff::SignedDuration::from_mins(4),
+        version: blob_id(body),
+        state: json!({"head": head(9), "blob": blob_id(body)}),
+    };
+    let pc = c
+        .check(&Value::Null, &[("adblock/tif.txt", Some(last(tif)))])
+        .await
+        .unwrap();
+    assert_eq!(kept(&pc.files[0].1, Some(&last(tif))).1, "tree");
+
+    // With and without a history.
+    for commits in [1, 2, 0] {
+        c.gitlab.lock().unwrap().commits = vec![("2026-12-31T08:17:17Z".into(), false); commits];
+        let pc = c
+            .check(&Value::Null, &[("adblock/tif.txt", Some(last(other)))])
+            .await
+            .unwrap();
+        let (run, how) = kept(&pc.files[0].1, Some(&last(other)));
+        assert_eq!((how, &run.version), (picket_git::OLDER, &blob_id(other)));
+        assert_eq!(c.dir.files(), 0);
+    }
+
+    c.cfg["known"]["no_older"] = json!(false);
+    let pc = c
+        .check(&Value::Null, &[("adblock/tif.txt", Some(last(other)))])
+        .await
+        .unwrap();
+    assert_eq!(
+        kept(&pc.files[0].1, None).1,
+        "changed",
+        "a preset with one source"
+    );
 }
 
 /// The project is there, the folder isn't: the check says so, and asks for the head once more at most.

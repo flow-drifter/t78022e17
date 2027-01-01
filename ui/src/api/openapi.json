@@ -1938,6 +1938,40 @@
         "format": "binary",
         "type": "string"
       },
+      "BackupInUse": {
+        "description": "The backup that a provider's checks read while its preset's first source can't be read.",
+        "properties": {
+          "first_error": {
+            "description": "Why the first source isn't read, and when it was tried last.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "first_tried": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "location": {
+            "type": "string"
+          },
+          "module": {
+            "description": "The module that reads it, and where.",
+            "type": "string"
+          },
+          "since": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "module",
+          "location",
+          "since"
+        ],
+        "type": "object"
+      },
       "BackupInfo": {
         "description": "What a recovered instance was made from: its backup's manifest, in short.",
         "properties": {
@@ -19295,6 +19329,17 @@
       "ProviderStatus": {
         "description": "A feed provider's status.",
         "properties": {
+          "backup": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BackupInUse"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Left out while its checks read its own source."
+          },
           "checking": {
             "description": "A check is in progress.",
             "type": "boolean"
@@ -28732,6 +28777,7 @@
                 "proxy_unreachable",
                 "release_invalid",
                 "feed_provider_down",
+                "feed_provider_on_backup",
                 "feed_provider_other_account",
                 "built_in_module",
                 "plugin_missing",

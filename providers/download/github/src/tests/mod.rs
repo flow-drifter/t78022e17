@@ -290,7 +290,7 @@ fn kind(o: &Result<CheckOutcome, CheckError>) -> &'static str {
 
 /// The config as Core gives it for a preset's repository.
 fn known() -> serde_json::Value {
-    json!({"owner": "hagezi", "repo": "dns-blocklists", "known": {"account": ACCOUNT}})
+    json!({"owner": "hagezi", "repo": "dns-blocklists", "known": {"account": ACCOUNT, "no_older": true}})
 }
 
 const TIF: &str = "adblock/tif.txt";
@@ -362,6 +362,30 @@ async fn a_renamed_repository_of_the_account() {
     assert!(seen[1].header("authorization").is_some());
     assert_eq!(seen[2].path, format!("/repositories/{NUMBER}"));
     assert!(seen[2].header("authorization").is_none());
+}
+
+/// Of a preset with two sources, the same content under an older commit is unchanged, and other content
+/// with an older commit is left alone, without a download.
+#[tokio::test]
+async fn older_content_is_left_alone() {
+    let (srv, repo) = fake().await;
+    set(&repo, H1, &[(TIF, "||a.example^\n")]);
+    repo.lock().unwrap().account = ACCOUNT;
+    let last = |body: &str| LastRun {
+        updated_at: "2026-12-31T08:16:50Z".parse().unwrap(),
+        version: blob_sha(body),
+        state: json!({"head": H3, "blob": blob_sha(body)}),
+    };
+    for commits in [vec![commit(H1, "2026-12-31T08:12:29Z", true)], vec![]] {
+        repo.lock().unwrap().commits = commits;
+        let same = last("||a.example^\n");
+        let pc = check(&srv, &known(), Some(&same)).await.unwrap();
+        assert_eq!(kind(&pc.files[0].1), "tree");
+        let other = last("||newer.example^\n");
+        let pc = check(&srv, &known(), Some(&other)).await.unwrap();
+        assert_eq!(kind(&pc.files[0].1), picket_git::OLDER);
+        assert!(srv.seen().iter().all(|s| s.host != "raw.githubusercontent.com"));
+    }
 }
 
 #[test]

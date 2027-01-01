@@ -63,6 +63,10 @@ pub struct Preset {
     #[serde(default, skip_serializing)]
     #[schemars(skip)]
     pub account: Option<u64>,
+    /// Where the same files are too, for when the first source can't be read.
+    #[serde(default, skip_serializing)]
+    #[schemars(skip)]
+    pub backup: Option<Backup>,
     /// A manual preset's feed definition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed: Option<Value>,
@@ -72,6 +76,16 @@ pub struct Preset {
     /// The bundle the feeds go in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle: Option<String>,
+}
+
+/// A preset's other source. What a module keeps of its provider and files has to mean the same to the other's
+/// module: `github` and `gitlab` both keep git's ids (`picket_git`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Backup {
+    pub module: String,
+    pub config: Value,
+    pub account: u64,
 }
 
 /// Every preset.
@@ -1359,6 +1373,10 @@ mod tests {
             let module = x.provider.as_ref().and_then(|p| p["module"].as_str());
             let on_git_host = matches!(module, Some("github" | "gitlab"));
             assert_eq!(x.account.is_some(), on_git_host, "{}", x.id);
+            if let Some(b) = &x.backup {
+                assert!(on_git_host && ["github", "gitlab"].contains(&b.module.as_str()));
+                assert!(reg.normalize(&b.module, &b.config).is_ok(), "{}", x.id);
+            }
             match (&x.provider, &x.feed) {
                 (Some(pv), None) => {
                     // A provider inherits its preset's trigger (#70): never an SQS one, so an

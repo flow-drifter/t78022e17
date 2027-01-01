@@ -5,6 +5,11 @@
     "description": "Two feeds of one GitLab provider: threat domains (malware, phishing, scam), and ads, tracking, telemetry, phishing and malware (adblock syntax).",
     "bundle": "block-common",
     "account": 53554079,
+    "backup": {
+      "module": "github",
+      "config": {"owner": "hagezi", "repo": "dns-blocklists"},
+      "account": 104343908
+    },
     "provider": {
       "id": "hagezi",
       "name": "HaGeZi DNS blocklists",
