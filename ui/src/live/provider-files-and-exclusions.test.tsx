@@ -780,6 +780,9 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search files" }), { target: { value: "nowhere" } });
+    expect(await screen.findByText("No matching files.")).toBeVisible();
+
     // Filtering out dir/keep.txt with a non-matching query must NOT mark it missing.
     fireEvent.change(screen.getByRole("searchbox", { name: "Search files" }), { target: { value: "vanish" } });
     await waitFor(() => {
