@@ -156,6 +156,16 @@ pub fn is_owned_live(live: &FirewallPolicy, marker: &str) -> bool {
     ManagedOwner::Edge.matches_name(&live.name) && live.description.contains(&format!("[{marker}]"))
 }
 
+/// The policies in `live` that [`is_owned_live`] says are Picket's with `marker`.
+pub(super) fn with_marker<'a>(
+    live: impl IntoIterator<Item = &'a FirewallPolicy>,
+    marker: &str,
+) -> Vec<&'a FirewallPolicy> {
+    live.into_iter()
+        .filter(|p| !p.metadata.is_system_defined() && is_owned_live(p, marker))
+        .collect()
+}
+
 /// Whether `entry` is a policy that lets redirected DNS through.
 pub fn is_redirect_policy(entry: &TrackedResource) -> bool {
     entry.logical_key.starts_with("dns_fw:redirect_dns_")
@@ -1289,11 +1299,7 @@ impl<'a> ReconcileCtx<'a> {
         {
             return Ok(Some(idx));
         }
-        let matches: Vec<&FirewallPolicy> = self
-            .live_by_id
-            .values()
-            .filter(|p| !p.metadata.is_system_defined() && is_owned_live(p, &want.marker))
-            .collect();
+        let matches = with_marker(self.live_by_id.values(), &want.marker);
         match matches.as_slice() {
             [one] => {
                 self.tracked.push(TrackedResource {

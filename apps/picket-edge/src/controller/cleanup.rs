@@ -333,17 +333,29 @@ async fn fetch_ids(client: &ControllerClient, site: &WSite) -> Result<(Ids, Opti
     Ok((ids, console))
 }
 
-/// Gives each tracked NAT rule in `ledger` that UniFi lists under a new id that id.
-fn follow_new_ids(ledger: &mut StateLedger, live: &[nat::Rule]) {
-    let known: BTreeSet<String> = ledger.resources.iter().map(|r| r.unifi_id.clone()).collect();
-    for r in ledger
-        .resources
-        .iter_mut()
-        .filter(|r| r.kind == ResourceKind::NatRule)
-    {
-        let new = nat_identity(r).filter(|_| !live.iter().any(|l| l.id == r.unifi_id));
-        if let Some(rule) = new.and_then(|(n, f, t)| nat::renumbered(live, &r.unifi_id, &known, n, f, t)) {
-            r.unifi_id.clone_from(&rule.id);
+/// Gives each tracked NAT rule and firewall policy in `ledger` that UniFi lists under a new id that id.
+fn follow_new_ids(ledger: &mut StateLedger, nat: &[nat::Rule], policies: &[FirewallPolicy]) {
+    let mut known: BTreeSet<String> = ledger.resources.iter().map(|r| r.unifi_id.clone()).collect();
+    for r in &mut ledger.resources {
+        let new = match r.kind {
+            ResourceKind::NatRule if !nat.iter().any(|l| l.id == r.unifi_id) => nat_identity(r)
+                .and_then(|(n, f, t)| nat::renumbered(nat, &r.unifi_id, &known, n, f, t))
+                .map(|rule| &rule.id),
+            ResourceKind::FirewallPolicy if !policies.iter().any(|p| p.id == r.unifi_id) => {
+                let marked = r
+                    .marker
+                    .as_deref()
+                    .map(|m| dns_firewall::with_marker(policies, m));
+                match marked.as_deref() {
+                    Some([one]) if !known.contains(&one.id) => Some(&one.id),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(id) = new {
+            r.unifi_id.clone_from(id);
+            known.insert(id.clone());
         }
     }
 }
@@ -869,7 +881,12 @@ pub async fn run_cleanup(
     // The edge may not have run since UniFi gave its rules new ids. A copy of the site on another console has
     // the same rules.
     if console.is_some() && console == ledger.console {
-        follow_new_ids(&mut ledger, live_nat.as_deref().unwrap_or_default());
+        let policies = live_firewall.as_ref().map(|(_, p)| p.as_slice());
+        follow_new_ids(
+            &mut ledger,
+            live_nat.as_deref().unwrap_or_default(),
+            policies.unwrap_or_default(),
+        );
     }
 
     let mut report = CleanupReport {
@@ -1442,6 +1459,26 @@ mod tests {
         let id = |p: &serde_json::Value| p["id"].as_str().unwrap().to_owned();
         let left = server.with(|s| s.sites[0].firewall_policies.iter().map(id).collect());
         (left, report)
+    }
+
+    /// UniFi gave the policies new ids while the edge didn't run. Only the one policy with a recorded mark is the
+    /// edge's, and only on the console it was recorded on.
+    #[tokio::test]
+    async fn cleanup_unifi_finds_its_policies_under_new_ids() {
+        let new_ids = [("new-gw", "gw:z"), ("new-ext", "ext:z")];
+        let with_a_copy = [("new-gw", "gw:z"), ("copy", "gw:z"), ("new-ext", "ext:z")];
+        let (renamed, copied, elsewhere) = tokio::join!(
+            clean_policies(&new_ids, true, &[]),
+            clean_policies(&with_a_copy, true, &[]),
+            clean_policies(&new_ids, false, &[]),
+        );
+        assert_eq!(renamed.0, [""; 0]);
+        assert_eq!(renamed.1.deleted_tracked_firewall, 2);
+        assert!(renamed.1.untracked_firewall.is_empty());
+        assert_eq!(copied.0, ["new-gw", "copy"]);
+        assert_eq!(copied.1.untracked_firewall.len(), 2);
+        assert_eq!(elsewhere.0, ["new-gw", "new-ext"]);
+        assert_eq!(elsewhere.1.deleted_tracked_firewall, 0);
     }
 
     /// One list that lacks a policy or a NAT rule doesn't say that it's gone: neither the first, nor the one read
