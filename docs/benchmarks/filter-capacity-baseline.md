@@ -71,7 +71,9 @@ to their publishers, so they are kept outside the repository.
   (224) 35, EasyList China 35, Ultimate Ad Filter 19, Ultimate Privacy Filter 14, pwn 11 and ph00lt0 4.
 - **Cancellations:** 784 `$badfilter` rules in four feeds.
 - **Gaps:** the source list had 115 addresses, one of them a repeat. Ten feeds had parse errors, 600
-  lines in total. None passed the 1% limit.
+  lines in total. None passed the 1% limit. 556 of the lines are names with an `xn--` label that is no valid
+  Punycode, 549 of them in one list. New downloaded lists now block such names as written
+  (`docs/hostname-policy.md`).
 
 For the old and new parser comparison, each feed's parsed rules are saved, along with its decision on
 59,475 probe names. That is 178,560 blocks and 332 exceptions across all feeds. A second run gave
