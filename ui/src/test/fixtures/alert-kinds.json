@@ -1791,6 +1791,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "feed_provider_on_backup",
+  "title": "Feed provider reads its backup source",
+  "description": "A bundled feed preset's first source can't be read. Picket reads the same lists from the preset's other source.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised once the first source has failed for a day, or for an hour if it isn't there or has another owner, and the backup works."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved once the first source works again, or when the provider is disabled, deleted or has another source."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "feed_provider_other_account",
   "title": "Feed provider's source has another owner",
   "description": "The account behind a bundled feed preset's source isn't the one that Picket knows. Picket takes no list from it, and the lists in place stay.",

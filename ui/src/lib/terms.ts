@@ -638,6 +638,7 @@ export const ALERT_KIND: Record<string, string> = {
   feed_files_failing: "Selected feed files cannot be read",
   plugin_missing: "A plugin cannot run",
   built_in_module: "Built-in module or plugin",
+  feed_provider_on_backup: "A feed provider reads its backup source",
   feed_provider_other_account: "A feed provider's source has another owner",
   feed_provider_listing_incomplete: "Provider's file listing incomplete",
   sqs_queue_down: "Reading or deleting an SQS queue's messages keeps failing",
