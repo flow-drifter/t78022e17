@@ -105,6 +105,7 @@ import {
 import { ProfileLabel, resolveProfileColour } from "./profile-label";
 import { useLiveSession } from "./provider";
 import { PageReadGap, PageReadNote, ReadErrorNote, useLastRead } from "./read-note";
+import { type ReloadEntity, useEntityConflictReload } from "./references";
 import {
   MAX_ALLOW_S,
   MIN_ALLOW_S,
@@ -1086,11 +1087,15 @@ function ProfileDeleteAction({
 function ProfileConflictBanner({
   conflict,
   overwriting,
+  reloading,
+  reloadError,
   onReload,
   onOverwrite,
 }: Readonly<{
   conflict: ProfileConflictState;
   overwriting: boolean;
+  reloading: boolean;
+  reloadError: string;
   onReload?: () => void;
   onOverwrite: () => void;
 }>) {
@@ -1110,21 +1115,22 @@ function ProfileConflictBanner({
       {conflict.hasCurrent && conflict.overlapLines.length === 0 && (
         <p>Your edits do not overlap with what changed elsewhere; saving yours over it will keep the unrelated changes.</p>
       )}
+      {reloadError && <p className="field-error">Could not reload: {reloadError}</p>}
       <div className="live-banner-actions">
         {onReload && (
           <button
             type="button"
             className="action secondary"
-            disabled={overwriting}
+            disabled={overwriting || reloading}
             onClick={onReload}
           >
-            Reload
+            {reloading ? "Reloading…" : "Reload"}
           </button>
         )}
         <button
           type="button"
           className="action primary"
-          disabled={overwriting}
+          disabled={overwriting || reloading}
           onClick={onOverwrite}
         >
           {overwriting ? "Saving…" : "Save mine over it"}
@@ -1157,7 +1163,7 @@ function ProfileEditorForm({
 }: Readonly<{
   profile: ProfileDef | undefined;
   resolved: ResolvedView | undefined;
-  onReloadResolved?: () => void;
+  onReloadResolved?: ReloadEntity;
   isNew: boolean;
   duplicateFrom?: DuplicateSeed;
   existingProfiles: readonly ProfileDef[];
@@ -1218,6 +1224,7 @@ function ProfileEditorForm({
   const [conflict, setConflict] = useState<ProfileConflictState | null>(null);
   const [saveError, setSaveError] = useState("");
   const [overwriting, setOverwriting] = useState(false);
+  const conflictReload = useEntityConflictReload(onReloadResolved, () => resetDraft(), conflict);
   const overwritePendingRef = useRef(false);
 
   const activeValues = draft?.values ?? initialValues;
@@ -1290,6 +1297,13 @@ function ProfileEditorForm({
       );
       return next;
     }, errorKeysForPolicy("temporary_allows"));
+  }
+
+  function resetDraft() {
+    setDraft(null);
+    setFieldErrors({});
+    setConflict(null);
+    setSaveError("");
   }
 
   function finishSave(message: string) {
@@ -1411,34 +1425,23 @@ function ProfileEditorForm({
         <ProfileConflictBanner
           conflict={conflict}
           overwriting={overwriting}
-          onReload={
-            onReloadResolved
-              ? () => {
-                  onReloadResolved();
-                  setDraft(null);
-                  setFieldErrors({});
-                  setConflict(null);
-                  setSaveError("");
-                }
-              : undefined
-          }
+          reloading={conflictReload.reloading}
+          reloadError={conflictReload.reloadError}
+          onReload={onReloadResolved && conflictReload.reload}
           onOverwrite={() => void handleOverwrite()}
         />
       )}
       <InlineEdit
         dirty={dirty}
         unsaved={hasChanges}
-        saving={overwriting}
+        saving={overwriting || conflictReload.reloading}
         error={saveError}
         cancel={() => {
           if (isNew) {
             dismiss();
             return;
           }
-          setDraft(null);
-          setFieldErrors({});
-          setConflict(null);
-          setSaveError("");
+          resetDraft();
         }}
         apply={() => submit(false)}
         submit={isNew ? "Create profile" : "Apply Changes"}
@@ -1894,7 +1897,7 @@ function ProfileSettingsTabContent({
         key={profile.id ?? profileId}
         profile={profile}
         resolved={resolvedQuery.data}
-        onReloadResolved={() => void resolvedQuery.refetch()}
+        onReloadResolved={resolvedQuery.refetch}
         isNew={false}
         existingProfiles={existingProfiles}
         groups={groups}

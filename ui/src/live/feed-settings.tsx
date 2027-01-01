@@ -56,7 +56,7 @@ import {
 import { FieldError } from "./field-error";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
-import { EntityConflictBanner } from "./references";
+import { EntityConflictBanner, type ReloadEntity, useEntityConflictReload } from "./references";
 import { mapWriteError } from "./write-feedback";
 
 export const RESET_FIELD = Symbol("reset-feed-field");
@@ -1200,7 +1200,7 @@ function FeedSettingsForm({
   feed: FeedDef & { id: string };
   status: FeedStatus | undefined;
   resolved: ResolvedView;
-  onReload: () => Promise<unknown>;
+  onReload: ReloadEntity;
 }>) {
   const idPrefix = useId();
   const qc = useQueryClient();
@@ -1220,9 +1220,19 @@ function FeedSettingsForm({
   const [saveError, setSaveError] = useState("");
   const [focusedGate, setFocusedGate] = useState<GateKey | null>(null);
   const [conflict, setConflict] = useState<IntentConflict<FeedDef> | null>(null);
+  const conflictReload = useEntityConflictReload(
+    onReload,
+    () => {
+      resetForm();
+      void qc.invalidateQueries({ queryKey: qk.config("feeds") });
+    },
+    conflict,
+  );
 
   const layers = editSnapshot?.layers ?? liveLayers;
-  const activeFeed = editSnapshot?.feed ?? feed;
+  // What was read again last, also when the list of feeds couldn't be.
+  const liveFeed = useMemo(() => ({ ...feed, ...liveLayers.effective, id: feed.id }), [feed, liveLayers]);
+  const activeFeed = editSnapshot?.feed ?? liveFeed;
   const isManual = !activeFeed.provider;
   const activeFormat = draft.format ?? activeFeed.format;
   const activeFormatInfo = useMemo(
@@ -1342,7 +1352,7 @@ function FeedSettingsForm({
       setEditSnapshot({
         base: { stored: liveLayers.stored, revision: resolved.revision ?? null },
         layers: liveLayers,
-        feed,
+        feed: liveFeed,
       });
     }
     setDraft(next);
@@ -1397,12 +1407,6 @@ function FeedSettingsForm({
     setConflict(null);
     setServerErrors({});
     setSaveError("");
-  }
-
-  function handleReload() {
-    resetForm();
-    void onReload();
-    void qc.invalidateQueries({ queryKey: qk.config("feeds") });
   }
 
   async function handleSave(reviewed: IntentConflict<FeedDef> | null) {
@@ -1461,7 +1465,7 @@ function FeedSettingsForm({
       error={saveError}
       submitDisabled={hasClientErrors}
       cancel={resetForm}
-      saving={saveFeed.isPending}
+      saving={saveFeed.isPending || conflictReload.reloading}
       apply={() => handleSave(null)}
       footerNote={
         conflict && (
@@ -1469,7 +1473,9 @@ function FeedSettingsForm({
             title={conflict.count > 1 ? "Feed changed again elsewhere" : "Feed changed elsewhere"}
             message={formatConflictMessage("feed", conflict.fields, conflict.count)}
             busy={saveFeed.isPending}
-            onReload={handleReload}
+            reloading={conflictReload.reloading}
+            reloadError={conflictReload.reloadError}
+            onReload={conflictReload.reload}
             onOverwrite={() => void handleSave(conflict).catch((err: unknown) => setSaveError(errorMessage(err)))}
           />
         )
@@ -1875,7 +1881,7 @@ export function FeedSettingsTab({
           feed={feed}
           status={status}
           resolved={resolvedQuery.data}
-          onReload={() => resolvedQuery.refetch()}
+          onReload={resolvedQuery.refetch}
         />
       )}
       <FeedDeleteSection feed={feed} active={active} go={go} />

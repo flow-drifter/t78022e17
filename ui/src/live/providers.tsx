@@ -156,7 +156,7 @@ import { ListPage, ListRow } from "./list-page";
 import { sortedList, stateValue, timeValue } from "./sorting";
 import { describeQueueActivity } from "./queue-activity";
 import { PageReadNote, ReadErrorNote } from "./read-note";
-import { EntityConflictBanner, LiveDeleteSection } from "./references";
+import { EntityConflictBanner, LiveDeleteSection, type ReloadEntity, useEntityConflictReload } from "./references";
 import { RecordRow, RecordTable } from "./record-table";
 import { mapWriteError } from "./write-feedback";
 
@@ -3204,7 +3204,8 @@ function ProviderSettingsForm({
   resolved: ResolvedView;
   settingsState: ProviderSettingsState;
   onSettingsStateChange: Dispatch<SetStateAction<ProviderSettingsState>>;
-  onReload: () => Promise<unknown>;
+  /** Absent for a copy. */
+  onReload?: ReloadEntity;
   onSourceEdited: (sourceConfigChanged: boolean) => void;
   /** The provider is a copy that isn't saved yet. */
   copy?: { providers: readonly FeedProviderDef[]; missing: string[][]; note: ReactNode; cancel: () => void };
@@ -3227,6 +3228,14 @@ function ProviderSettingsForm({
   const liveInherited = useMemo(() => asProviderDef(resolved.inherited, {}), [resolved.inherited]);
 
   const { editSnapshot, draft, saveError, serverErrors, conflict } = settingsState;
+  const conflictReload = useEntityConflictReload(
+    onReload,
+    () => {
+      resetForm();
+      void qc.invalidateQueries({ queryKey: qk.config("feed-providers") });
+    },
+    conflict,
+  );
 
   const activeProvider = editSnapshot?.effective ?? liveEffective;
   const activeStored = editSnapshot?.base.stored ?? liveStored;
@@ -3280,12 +3289,6 @@ function ProviderSettingsForm({
 
   function resetForm() {
     onSettingsStateChange(initialProviderSettingsState());
-  }
-
-  function handleReload() {
-    resetForm();
-    void onReload();
-    void qc.invalidateQueries({ queryKey: qk.config("feed-providers") });
   }
 
   async function handleSaveFailure(e: unknown, base: IntentBaseline<FeedProviderDef>, mine: FeedProviderDef) {
@@ -3393,7 +3396,7 @@ function ProviderSettingsForm({
         submit={copy && "Create provider"}
         error={saveError}
         cancel={copy ? copy.cancel : resetForm}
-        saving={saveProvider.isPending}
+        saving={saveProvider.isPending || conflictReload.reloading}
         apply={() => handleSave(null)}
         footerNote={
           conflict && (
@@ -3401,7 +3404,9 @@ function ProviderSettingsForm({
               title={conflict.count > 1 ? "Feed provider changed again elsewhere" : "Feed provider changed elsewhere"}
               message={formatConflictMessage("provider", conflict.fields, conflict.count)}
               busy={saveProvider.isPending}
-              onReload={handleReload}
+              reloading={conflictReload.reloading}
+              reloadError={conflictReload.reloadError}
+              onReload={conflictReload.reload}
               onOverwrite={() =>
                 void handleSave(conflict).catch((err: unknown) => patchSettings({ saveError: errorMessage(err) }))
               }
@@ -3532,7 +3537,7 @@ function ProviderSettingsTab({
           resolved={resolvedQuery.data}
           settingsState={settingsState}
           onSettingsStateChange={onSettingsStateChange}
-          onReload={() => resolvedQuery.refetch()}
+          onReload={resolvedQuery.refetch}
           onSourceEdited={onSourceEdited}
         />
       )}
@@ -3613,7 +3618,6 @@ function DuplicateProviderPanel({
           resolved={copy.resolved}
           settingsState={settingsState}
           onSettingsStateChange={setSettingsState}
-          onReload={() => Promise.resolve()}
           onSourceEdited={() => {}}
           copy={{ providers, missing: copy.missing, note, cancel: close }}
         />
