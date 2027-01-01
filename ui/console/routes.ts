@@ -126,6 +126,7 @@ const VIEW_KEYS = {
   profiles: { Overview: ["decision"] },
   feeds: { Records: ["find", "kind"], History: ["update"] },
   providers: { Files: ["find", "status"] },
+  lookups: { Overview: ["decision"] },
   bundles: { Feeds: ["order"], Duplicate: ["order"], Safety: ["finding"] },
   upstreams: { Overview: ["source"] },
   groups: { Overview: ["source"] },

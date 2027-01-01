@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { Chart } from "@/api/types";
 import { buildLookupHealth, lookupHealthSeries } from "@/features/status/metrics";
@@ -159,6 +159,15 @@ describe("the Overview of a lookup provider", () => {
     expect(Date.parse(url.searchParams.get("to") ?? "")).toBe(RANGE.to);
   });
 
+  it("keeps the chosen result in its address, also over a reload", async () => {
+    open();
+    fireEvent.click(await within(await card("Checked queries")).findByRole("button", { name: /Blocked/ }));
+    await waitFor(() => expect(new URLSearchParams(window.location.search).get("decision")).toBe("block"));
+    cleanup();
+    renderLive(window.location.pathname + window.location.search);
+    expect(await within(await card("Checked queries")).findByRole("button", { name: /Blocked/ })).toHaveAttribute("aria-pressed", "true");
+  });
+
   it("names the profiles whose allowed queries aren't logged", async () => {
     const profiles = [
       makeTestProfile("kids", "Kids", { query_log: "blocked_and_problems", lookup_providers: attached("before_answer") }),
@@ -200,6 +209,15 @@ describe("the Overview of a lookup provider", () => {
     const chart = within(health).getByRole("slider");
     fireEvent.focus(chart);
     expect(chart).toHaveAttribute("aria-valuetext", expect.stringMatching(/Calls 4$/));
+  });
+
+  it("shows no count of calls where nothing was recorded, and a measured 0", async () => {
+    const answered = async () => within(await card("Provider health")).findByRole("button", { name: /Answered/ });
+    open([], { readings: { core_rss: [null] } });
+    expect(await answered()).toHaveTextContent(/^Answered—$/);
+    cleanup();
+    open([], { readings: { core_rss: [null, null, 1] } });
+    expect(await answered()).toHaveTextContent(/^Answered0$/);
   });
 
   it("labels the time before the first reading, without a notice", async () => {
