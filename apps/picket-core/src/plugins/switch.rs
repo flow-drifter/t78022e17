@@ -3,7 +3,7 @@
 //! 1. **Plan**, outside any transaction: the new build is asked about each provider's configuration as it
 //!    is stored. One that it refuses ends the change. Where it has other defaults than the build before,
 //!    it is asked about the configuration that the provider gets with them too; if it refuses that, the
-//!    provider keeps the one it has.
+//!    provider keeps the one it has, and the values that differ become its own.
 //! 2. **Commit**, in one transaction: the plugin's row, its answers, and the configurations that change,
 //!    as edits of their source. If the configuration changed since the plan, the plan is made again.
 //! 3. The registry changes on the database's writer right after the commit, so that no save comes between
@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::alerts::Changes;
 use crate::config::model::{FeedProviderDef, Model, secret_refs_in};
-use crate::config::{Actor, EntityKind, Issue, feed_live, validate};
+use crate::config::{Actor, EntityKind, Issue, feed_live, layers, validate};
 use crate::error::{CoreError, CoreResult};
 use crate::modules::Catalogues;
 use crate::modules::built_in;
@@ -126,9 +126,9 @@ pub struct Plan {
     plugin: Arc<Plugin>,
     /// Every provider of the module.
     pub providers: Vec<Named>,
+    /// Those that change, as they are stored then.
+    edited: Vec<FeedProviderDef>,
     /// Those that get other settings with this build's defaults, and these.
-    configs: Vec<(Named, Value)>,
-    /// The same, for people.
     pub changed: Vec<Changed>,
     pub moved: Vec<Moved>,
     /// Those that keep their settings, as the build refuses its own defaults for them.
@@ -148,6 +148,63 @@ async fn answer(plugin: &Plugin, config: &Value) -> Result<ConfigDescription, St
         .described(config)
         .ok_or("the plugin didn't keep its answer")?;
     Ok(said.as_ref().clone())
+}
+
+/// What a provider with `config` can store, beside what it has `stored`, so that it keeps its settings where `next`
+/// has others: in the order in which a build is to be asked about them. A setting that it doesn't have is null
+/// then, but for one that the build doesn't take that way. The last form does without any null.
+pub fn its_own(config: &Value, mut stored: Value, next: &Value) -> impl Iterator<Item = Value> {
+    let mut missing = Vec::new();
+    if let Some(stored) = stored.as_object_mut() {
+        let own = stored.entry("config").or_insert_with(|| json!({}));
+        for path in layers::leaf_paths(config)
+            .into_iter()
+            .chain(layers::leaf_paths(next))
+        {
+            match layers::at(config, &path) {
+                has if has == layers::at(next, &path) => {}
+                Some(value) => layers::put(own, &path, Some(value.clone())),
+                // Without the setting, but for one below a value that stays.
+                None if layers::covers(config, &path) => {}
+                None => missing.push(path),
+            }
+        }
+    }
+    // With a null for each, for each but one, and for none.
+    let n = missing.len();
+    let forms = (0..=n + 1).filter(move |form| *form == 0 || n > 1 || n == 1 && *form == 2);
+    forms.map(move |form| {
+        let mut stored = stored.clone();
+        for (i, path) in missing.iter().enumerate() {
+            if form <= n && form != i + 1 {
+                layers::put(&mut stored["config"], path, Some(Value::Null));
+            }
+        }
+        stored
+    })
+}
+
+/// `p` with the values that it runs with set by itself where the build's defaults, in `next`, are others. Otherwise
+/// its next save would take the defaults that the build refuses, whatever it changes. `None` if the build takes no
+/// form that stays on `host`: nobody is asked before its next save sends its secrets where that leads.
+async fn with_its_own(
+    plugin: &Plugin,
+    modules: &Catalogues,
+    p: &FeedProviderDef,
+    next: &Value,
+    host: &str,
+) -> Option<FeedProviderDef> {
+    let mut edited = p.clone();
+    for stored in its_own(&p.config, feed_live::stored_of_provider(p), next) {
+        edited.stored = Some(stored);
+        if let Ok(resolved) = feed_live::resolve_provider_definition(modules, &edited)
+            && let Ok(said) = answer(plugin, &resolved.config).await
+            && feed_live::host_of(said.location) == host
+        {
+            return Some(edited);
+        }
+    }
+    None
 }
 
 /// What the configuration's own rules have against `after`, by provider, that they didn't have before: a
@@ -201,7 +258,7 @@ pub async fn plan(
         kept_secrets: HashMap::new(),
         plugin: asked.clone(),
         providers: vec![],
-        configs: vec![],
+        edited: vec![],
         changed: vec![],
         moved: vec![],
         kept: vec![],
@@ -264,6 +321,9 @@ pub async fn plan(
                 match said {
                     Ok(said) => Some(said).filter(|said| said.config != p.config),
                     Err(reason) => {
+                        let host = feed_live::host_of(stays.location.clone());
+                        plan.edited
+                            .extend(with_its_own(&asked, &new, p, &next, &host).await);
                         plan.kept.push(Said {
                             provider: named.clone(),
                             reason,
@@ -282,10 +342,13 @@ pub async fn plan(
         answers.push(stays);
         if let Some(said) = next {
             plan.changed.push(Changed {
-                provider: named.clone(),
+                provider: named,
                 settings: settings(&p.config, &said.config),
             });
-            plan.configs.push((named, said.config.clone()));
+            plan.edited.push(FeedProviderDef {
+                config: said.config.clone(),
+                ..p.clone()
+            });
             answers.push(said);
         }
     }
@@ -425,7 +488,7 @@ pub fn refused(said: &Said) -> CoreError {
 /// Stores the plan and changes the registry; `false`, with nothing changed, if the configuration did since.
 async fn commit(state: &SharedState, plan: &Plan, upload: &Upload, by: &By) -> CoreResult<bool> {
     let now = state.clock.now();
-    let (revision, plugin, changed) = (plan.revision, plan.plugin.clone(), plan.configs.clone());
+    let (revision, plugin, edited) = (plan.revision, plan.plugin.clone(), plan.edited.clone());
     let kept = plan.kept_secrets.clone();
     let (upload, by, alerts) = (upload.clone(), by.clone(), state.alerts.clone());
     let old = state.config.modules.as_of_now();
@@ -482,8 +545,7 @@ async fn commit(state: &SharedState, plan: &Plan, upload: &Upload, by: &By) -> C
                 // wait for this build from now on, with the settings that it gives them.
                 let follows = !stays_off || has_place;
                 if follows {
-                    store(tx, now, &actor, &before, &mut after, &plugin, changed)
-                        .map_err(CoreError::Other)?;
+                    store(tx, now, &actor, &before, &mut after, &plugin, edited).map_err(CoreError::Other)?;
                 }
                 if !stays_off {
                     built_in::decided(tx, &alerts, module, &mut changes).map_err(CoreError::Other)?;
@@ -582,7 +644,7 @@ fn write_row(tx: &Transaction<'_>, u: &Upload, now: jiff::Timestamp) -> CoreResu
     Ok(before)
 }
 
-/// The build's answers, and the configurations that change with it.
+/// The build's answers, and the providers that change with it.
 fn store(
     tx: &Transaction<'_>,
     now: jiff::Timestamp,
@@ -590,7 +652,7 @@ fn store(
     before: &Model,
     after: &mut Model,
     plugin: &Plugin,
-    changed: Vec<(Named, Value)>,
+    edited: Vec<FeedProviderDef>,
 ) -> anyhow::Result<()> {
     for p in before.feed_providers.values().filter(|p| p.module == plugin.id()) {
         let (identity, answer) = crate::modules::plugins::row_of(&after.modules, p)?;
@@ -599,13 +661,11 @@ fn store(
             params![p.id, identity, answer],
         )?;
     }
-    for (p, config) in changed {
-        if let Some(def) = after.feed_providers.get_mut(&p.id) {
-            def.config = config;
-            crate::config::change::persist_feed_provider(tx, now, before, after, &p.id)?;
-            let kind = EntityKind::FeedProvider;
-            crate::config::change::journal_diff(tx, now, actor, before, after, kind, &p.id)?;
-        }
+    for p in edited {
+        let id = p.id.clone();
+        after.feed_providers.insert(id.clone(), p);
+        crate::config::change::persist_feed_provider(tx, now, before, after, &id)?;
+        crate::config::change::journal_diff(tx, now, actor, before, after, EntityKind::FeedProvider, &id)?;
     }
     Ok(())
 }
@@ -739,7 +799,7 @@ async fn follow_presets(state: &SharedState) {
 async fn follow(state: &SharedState, plugin: &Arc<Plugin>) -> CoreResult<bool> {
     let (model, revision) = state.config.model_at_revision().await?;
     let mut after = model.clone();
-    let mut changed = Vec::new();
+    let mut edited = Vec::new();
     let id = plugin.id().to_owned();
     let kept = state.db.read(move |c| built_in::kept_secrets(c, &id));
     let mut kept = kept.await.map_err(CoreError::Other)?;
@@ -766,12 +826,15 @@ async fn follow(state: &SharedState, plugin: &Arc<Plugin>) -> CoreResult<bool> {
                 if untold(move_.as_slice(), &Told::new()).is_some() {
                     Some(feed_live::MOVED_CREDENTIALS.to_owned())
                 } else {
-                    changed.push((Named::of(p), next.config.clone()));
+                    edited.push(FeedProviderDef {
+                        config: next.config.clone(),
+                        ..p.clone()
+                    });
                     after.feed_providers.insert(p.id.clone(), next);
                     let why = broken(&model, &after, plugin.id(), state.clock.now()).pop();
                     if why.is_some() {
                         after.feed_providers.insert(p.id.clone(), p.clone());
-                        changed.pop();
+                        edited.pop();
                     }
                     why.map(|w| w.reason)
                 }
@@ -781,7 +844,7 @@ async fn follow(state: &SharedState, plugin: &Arc<Plugin>) -> CoreResult<bool> {
             tracing::warn!(provider = %p.id, reason, "a feed provider keeps its last definition");
         }
     }
-    if changed.is_empty() {
+    if edited.is_empty() {
         return Ok(true);
     }
     let (now, plugin) = (state.clock.now(), plugin.clone());
@@ -790,7 +853,7 @@ async fn follow(state: &SharedState, plugin: &Arc<Plugin>) -> CoreResult<bool> {
             && built_in::kept_secrets(tx, plugin.id()).map_err(CoreError::Other)? == kept_before;
         if current {
             let mut after = model.clone();
-            store(tx, now, &Actor::system(), &model, &mut after, &plugin, changed)
+            store(tx, now, &Actor::system(), &model, &mut after, &plugin, edited)
                 .map_err(CoreError::Other)?;
             crate::config::change::bump_revision(tx)?;
         }
@@ -934,6 +997,108 @@ pub async fn forget_removed(state: &SharedState) -> CoreResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a provider runs with becomes its own, member by member, and nothing else does.
+    #[test]
+    fn a_provider_keeps_its_own_members() {
+        let forms = |config: Value, stored: Value, next: Value| {
+            its_own(&config, json!({"config": stored}), &next)
+                .map(|form| form["config"].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            forms(
+                json!({"options": {"strict": true}, "part": "old", "same": 1}),
+                json!({"options": {"strict": true}}),
+                json!({"options": {"strict": true, "mode": "new"}, "part": "new", "same": 1}),
+            ),
+            [
+                json!({"options": {"strict": true, "mode": null}, "part": "old"}),
+                json!({"options": {"strict": true}, "part": "old"}),
+            ]
+        );
+        assert_eq!(
+            forms(json!({}), json!({}), json!({"a": 1, "b": 2})),
+            [
+                json!({"a": null, "b": null}),
+                json!({"b": null}),
+                json!({"a": null}),
+                json!({})
+            ]
+        );
+        assert_eq!(
+            forms(json!({"a": 1}), json!({}), json!({"a": {"b": 2}})),
+            [json!({"a": 1})]
+        );
+    }
+
+    /// Takes no null, and reads from another host with the new `region`.
+    struct Moves;
+
+    #[async_trait::async_trait]
+    impl Runner for Moves {
+        async fn describe(&self, c: &Value) -> Result<ConfigDescription, String> {
+            if c.as_object().is_some_and(|c| c.values().any(Value::is_null)) {
+                return Err("no null".into());
+            }
+            let host = if c["region"] == "new" { "other" } else { "lists" };
+            Ok(serde_json::from_value(json!({
+                "config": c, "location": format!("https://{host}.example/"), "epoch_key": "k", "pause_scope": "p",
+                "can_list": false, "default_files": []
+            }))
+            .unwrap())
+        }
+        async fn check(
+            &self,
+            _: &picket_download::Ctx,
+            _: &Value,
+            _: Option<&Value>,
+            _: &[picket_download::FileCheck],
+            _: &[String],
+        ) -> Result<picket_download::ProviderCheck, picket_download::CheckError> {
+            Err(picket_download::CheckError::Missing)
+        }
+        async fn history(
+            &self,
+            _: &picket_download::Ctx,
+            _: &Value,
+            _: &str,
+        ) -> anyhow::Result<Vec<picket_download::ChangeTime>> {
+            Ok(vec![])
+        }
+        async fn maintain(&self, _: &picket_download::Ctx, _: &Value, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The only form that the build takes reads from another host: it isn't stored.
+    #[tokio::test]
+    async fn no_form_that_moves_a_provider_is_stored() {
+        for (region, stays) in [("new", false), ("old", true)] {
+            let module = serde_json::from_value(json!({
+                "id": "moves", "config_schema": {"type": "object", "properties": {
+                    "part": {"default": "new"}, "region": {"default": region}}},
+                "receives_sqs_messages": false, "lists_files": false, "fixed_file": null, "default_files": [],
+                "formats": ["plain"], "default_feed": {"format": "plain"}, "max_concurrent": 1,
+                "keeps_slot_while_downloading": false
+            }))
+            .unwrap();
+            let plugin = Arc::new(Plugin::new("x".into(), module, [], Ok(Arc::new(Moves))));
+            let modules = Catalogues::default().as_of_now();
+            modules.downloads.set_plugin(plugin.clone()).unwrap();
+            let p = FeedProviderDef {
+                id: "p".into(),
+                module: "moves".into(),
+                config: json!({"part": "old"}),
+                stored: Some(json!({})),
+                ..Default::default()
+            };
+            let next = json!({"part": "new", "region": region});
+            let kept = with_its_own(&plugin, &modules, &p, &next, "lists.example").await;
+            let own = kept.map(|p| p.stored.unwrap()["config"].clone());
+            assert_eq!(own, stays.then(|| json!({"part": "old"})), "{region}");
+        }
+    }
 
     #[test]
     fn a_move_names_every_secret_and_a_host_that_isnt_known() {

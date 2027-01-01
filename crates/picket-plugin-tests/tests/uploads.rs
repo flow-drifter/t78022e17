@@ -394,6 +394,15 @@ async fn another_build_brings_its_defaults_and_refusals() {
     assert_eq!(now[0].1, r#"{"part":"new"}"#);
     assert_ne!(now[0].3, one[0].3, "a new source");
     assert_eq!(now[1..], one[1..], "the others keep all");
+    // What it keeps is its own now, so that a save isn't refused for the default that isn't for it.
+    let own = c.get("/feed-providers/b/resolved").await["stored"]["config"].clone();
+    assert_eq!(own, json!({"strict": true, "part": "old"}));
+    let mut renamed = c.get("/feed-providers/b").await;
+    renamed["name"] = "The list, renamed".into();
+    renamed["config"] = own;
+    let (status, body) = c.send(Method::PUT, "/feed-providers/b", renamed).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(stored(&c).await, now, "the same source");
 
     // A restart asks nothing and changes nothing.
     let c = killed_and_started(c, options(&srv)).await;
