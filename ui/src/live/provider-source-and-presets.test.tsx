@@ -520,6 +520,33 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
     expect(await screen.findByText("Installed preset Starter Allowlist")).toBeInTheDocument();
   });
 
+  it("says that the feed of a restored preset is disabled, instead of ready", async () => {
+    const preset: PresetView = {
+      id: "local-allow", title: "Starter Allowlist", description: "Manual starter allowlist feed.",
+      feed: { id: "starter-allow", format: "plain" }, bundle: "allow-common", installed: true, pending: null,
+    };
+    mockApi([
+      { path: "/feed-providers", body: { items: [] } },
+      { path: "/feeds", body: { items: [{ id: "starter-allow", name: "Starter allowlist", format: "plain", enabled: false }] } },
+      { path: "/feed-status", body: { items: [] } },
+      { path: "/bundles", body: { items: [] } },
+      { path: "/feed-presets", body: [preset] },
+      {
+        method: "POST",
+        path: "/feed-presets/local-allow",
+        body: { provider: null, feeds: ["starter-allow"], created: false, bundle_added: false, file_restored: true, pending: null },
+      },
+    ]);
+    renderLive("/feeds/new");
+    const dialog = await screen.findByRole("dialog", { name: "New manual feed" });
+    await pickPreset(dialog, "Starter Allowlist (installed)");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Restore preset" }));
+    const note = (await screen.findByText("Restored preset Starter Allowlist", { selector: "strong" })).closest(".note");
+    await waitFor(() => expect(note).toHaveTextContent("Manual preset feed is disabled. Its file is read once it is enabled."));
+    expect(within(note as HTMLElement).getByRole("link", { name: "Open feed Starter allowlist Disabled" })).toBeInTheDocument();
+    expect(note).not.toHaveTextContent("ready");
+  });
+
   it("shows resolved overrides, resets overridden fields without pinning defaults, surfaces preset_problem, and detaches cleanly across save and reload", async () => {
     const mock = mockPresetProvider({
       stored: {

@@ -29,11 +29,18 @@ export type FeedState =
   | "change_held"
   | "retry"
   | "busy"
+  | "provider_off"
   | "empty"
   | "ok";
 
+type Providers = readonly Pick<FeedProviderDef, "id" | "enabled">[] | undefined;
+
+/** Nothing checks its feeds then. Unknown, and so false, while the providers aren't read. */
+const hasDisabledProvider = (feed: Pick<FeedDef, "provider">, providers: Providers) =>
+  Boolean(feed.provider && providers?.some((p) => p.id === feed.provider && p.enabled === false));
+
 /** One word for where a feed stands, worst first. A provider feed is checked; a manual list is not. */
-export function feedState(feed: Pick<FeedDef, "enabled">, st: FeedStatus | undefined): FeedState | null {
+export function feedState(feed: Pick<FeedDef, "enabled" | "provider">, st: FeedStatus | undefined, providers?: Providers): FeedState | null {
   if (feed.enabled === false) return "off";
   if (!st) return null;
   if (st.failures > 0) return "failing";
@@ -43,6 +50,7 @@ export function feedState(feed: Pick<FeedDef, "enabled">, st: FeedStatus | undef
   if (st.parser?.state === "held") return "change_held";
   if (st.manual_retry_at) return "retry";
   if (st.busy) return "busy";
+  if (hasDisabledProvider(feed, providers)) return "provider_off";
   if (sum(st.totals) + st.original_signatures === 0) return "empty";
   return "ok";
 }
@@ -57,9 +65,16 @@ export const FEED_STATE = {
   change_held: { label: "Change needs approval", tone: "attention" },
   retry: { label: "Update waiting to run", tone: "attention" },
   busy: { label: "Updating now", tone: "info" },
+  provider_off: { label: "Provider disabled", tone: "neutral" },
   empty: { label: "No entries", tone: "neutral" },
   ok: { label: "Up to date", tone: "ok" },
 } as const satisfies Record<FeedState, { label: string; tone: string }>;
+
+/** The mark of something disabled, or of a feed whose provider is. Undefined for anything else. */
+export function disabledLabel(item: Pick<FeedDef, "enabled" | "provider"> | undefined, providers?: Providers): string | undefined {
+  if (item?.enabled === false) return FEED_STATE.off.label;
+  return item && hasDisabledProvider(item, providers) ? FEED_STATE.provider_off.label : undefined;
+}
 
 /** Something of the feed waits for approval or was refused: a download, or a change of how its file is read. */
 export function hasHeldOrRejected(st: FeedStatus | undefined): boolean {

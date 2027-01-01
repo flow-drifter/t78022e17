@@ -610,6 +610,7 @@ describe("Feeds collection status labels", () => {
     const augmentedData: Data = {
       ...data,
       feeds: [...data.feeds, updatingFeed, rejectedFeed],
+      providers: data.providers.map((p) => (p.id === "hagezi" ? { ...p, values: { ...p.values, enabled: "No" } } : p)),
     };
 
     render(
@@ -661,6 +662,11 @@ describe("Feeds collection status labels", () => {
     const disabledBadge = statusBadge("Disabled empty list");
     expect(disabledBadge).toHaveTextContent("Disabled");
     expect(disabledBadge).toHaveClass("gray");
+
+    // Nothing checks the feeds of a disabled provider, which are up to date otherwise.
+    const ofDisabledProvider = statusBadge("HaGeZi Light");
+    expect(ofDisabledProvider).toHaveTextContent("Provider disabled");
+    expect(ofDisabledProvider).toHaveClass("gray");
 
     // Suricata feed with original signatures only is "Up to date"; an empty Suricata feed is "No entries".
     const httpIdsBadge = statusBadge("HTTP IDS only");

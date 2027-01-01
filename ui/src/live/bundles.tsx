@@ -30,6 +30,7 @@ import type {
   ProfileDef,
 } from "@/api/types";
 import { PARTIAL_EXPLANATION, REWRITE_ORDER_UNKNOWN, validateBundleCheckInput } from "@/features/check/preview";
+import { disabledLabel } from "@/features/feeds/state";
 import { formatBytes, formatSeconds } from "@/lib/format";
 import { generateEntityId } from "@/lib/ids";
 import { BUILD_STATE, BUNDLE_PURPOSE, BUNDLE_RECORDS_HELP, failedBuildEffect, label, matchRoleLabel, TIER } from "@/lib/terms";
@@ -37,6 +38,7 @@ import { escapeControl } from "@/lib/text";
 import {
   ActionHint,
   Choice,
+  DisabledMark,
   FactList,
   type FactRow,
   HeaderLink,
@@ -1361,6 +1363,7 @@ function BundleOverviewTab({
     Boolean(p.id && (p.trial_bundles ?? []).includes(bundle.id)),
   );
   const refSummary = isReference ? (refFindingsQuery.data ?? []).find((r) => r.bundle === bundle.id) : undefined;
+  const feedProviders = useEntities("feed-providers").data;
   const checkedPage = useListPage(refSummary?.checked_feeds ?? [], "feeds");
   const showLastBuildError = Boolean(effectiveStatus?.error) && build.progress?.state !== "failed";
   const showSuricataLink = bundle.purpose === "ids" || Boolean(effectiveStatus?.rules_file);
@@ -1436,14 +1439,18 @@ function BundleOverviewTab({
       {earlierParserFeeds.length > 0 && (
         <Note title="Some feeds are as an earlier Picket version read them">
           <p>
-            {earlierParserFeeds.map((id, i) => (
-              <span key={id}>
-                {i > 0 && ", "}
-                <a className="text-link" {...go.link("feeds", id)}>
-                  {escapeControl(nameIn(feeds, id))}
-                </a>
-              </span>
-            ))}
+            {earlierParserFeeds.map((id, i) => {
+              const disabled = disabledLabel(feeds.find((f) => f.id === id), feedProviders);
+              return (
+                <span key={id}>
+                  {i > 0 && ", "}
+                  <a className="text-link" {...go.link("feeds", id)}>
+                    {escapeControl(nameIn(feeds, id))}
+                  </a>
+                  {disabled && <DisabledMark>{disabled}</DisabledMark>}
+                </span>
+              );
+            })}
             . Each feed&apos;s page says what it waits for.
           </p>
         </Note>
@@ -1522,7 +1529,7 @@ function BundleOverviewTab({
                 id={fid}
                 label={escapeControl(f?.name || fid)}
                 meta={refSummary.unassigned_feeds?.includes(fid) ? "Unassigned" : "Block bundle"}
-                disabled={f?.enabled === false}
+                disabled={disabledLabel(f, feedProviders)}
               />
             );
           })}

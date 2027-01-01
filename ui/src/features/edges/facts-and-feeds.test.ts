@@ -27,7 +27,7 @@ import {
   validateEdgeIntField,
   verdictTotal,
 } from "./facts";
-import { bundlesOf, declaredOption, feedState, FEED_STATE, importMismatch, sum } from "@/features/feeds/state";
+import { bundlesOf, declaredOption, disabledLabel, feedState, FEED_STATE, importMismatch, sum } from "@/features/feeds/state";
 import { MAX_TTL_S, scopeRefusal } from "@/features/lookup-providers/policy";
 import { withValueAt } from "@/features/lists/value";
 import type { BundleDef, EdgeStatusView, FeedStatus, LookupProviderDef, PolicyRow, ProfileDef, UnifiDeviceView, UnifiEdgeStatus } from "@/api/types";
@@ -350,6 +350,18 @@ describe("feed state precedence, import mismatches, lookup scope refusals, and n
       feedState({ enabled: true }, { ...baseStatus, totals: { dns: 0, ip: 0, browser: 0 }, original_signatures: 5 }),
     ).toBe("ok");
     expect(feedState({ enabled: true }, baseStatus)).toBe("ok");
+    // Nothing checks the feed of a disabled provider. What waits for somebody, or runs, comes before that.
+    const of = { enabled: true, provider: "p" };
+    const providers = [{ id: "other", enabled: false }, { id: "p", enabled: false }];
+    expect(feedState(of, baseStatus, providers)).toBe("provider_off");
+    expect(feedState(of, { ...baseStatus, totals: { dns: 0, ip: 0, browser: 0 } }, providers)).toBe("provider_off");
+    expect(feedState(of, { ...baseStatus, failures: 1 }, providers)).toBe("failing");
+    expect(feedState(of, { ...baseStatus, busy: true }, providers)).toBe("busy");
+    expect(feedState({ ...of, enabled: false }, baseStatus, providers)).toBe("off");
+    expect(feedState(of, undefined, providers)).toBeNull();
+    for (const read of [undefined, [], [{ id: "p" }], [{ id: "p", enabled: true }]]) expect(feedState(of, baseStatus, read)).toBe("ok");
+    expect([disabledLabel(of, providers), disabledLabel({ ...of, enabled: false }, providers), disabledLabel(of), disabledLabel(undefined, providers)])
+      .toEqual(["Provider disabled", "Disabled", undefined, undefined]);
     expect(FEED_STATE.failing.tone).toBe("critical");
 
     // A change of how the file is read is told from a download, and comes after one in the same state.

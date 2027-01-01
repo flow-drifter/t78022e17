@@ -70,6 +70,7 @@ import {
   ProfileList,
   Outcome,
   Activity,
+  providerStates,
 } from "./shared";
 import { GuardStatus } from "./edges";
 import { deviceKind } from "./art";
@@ -451,13 +452,14 @@ function feedStatusCell(state: ReturnType<typeof feedState>) {
   if (state === "busy") {
     return cell(label, <State tone="blue">{label}</State>);
   }
-  if (state === "off" || state === "empty") {
+  if (state === "off" || state === "provider_off" || state === "empty") {
     return cell(label, <State tone="gray">{label}</State>);
   }
   return cell(label, <State tone="green">{label}</State>);
 }
 
 function feedsTable(data: Data): Table {
+  const providers = providerStates(data);
   return {
     headers: [
       ["Feed", 223],
@@ -482,7 +484,7 @@ function feedsTable(data: Data): Table {
       },
     ],
     rows: data.feeds.map((f) => {
-      const state = feedState(f, f.status);
+      const state = feedState(f, f.status, providers);
       const held = state === "held";
       const status = [];
       if (!bundlesOf(f.id, data.bundles).length) status.push("Unused");

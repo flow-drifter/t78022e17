@@ -480,7 +480,7 @@ export function FeedDetails({ f, ctx }: Readonly<{ f: Feed; ctx: DetailProps }>)
           {
             label: "Overview",
             content: <>
-              <FeedIdentity feed={f} total={feedCount(f)} go={go} />
+              <FeedIdentity feed={f} total={feedCount(f)} data={data} go={go} />
               {f.enabled && (rejected || f.failedCheck) && (
                 <Note
                   severity="critical"

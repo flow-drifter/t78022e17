@@ -9,6 +9,7 @@ export {
   interval,
   type ChartPart,
 } from "./charts";
+import { disabledLabel } from "../src/features/feeds/state";
 import { required } from "../src/lib/required";
 import { timestamp } from "./time";
 import { useState, type ReactNode } from "react";
@@ -359,11 +360,15 @@ export function FeedIcon({ feed, large = false }: Readonly<{ feed: Feed; large?:
   );
 }
 
-export function FeedIdentity({ feed, total, go }: Readonly<{ feed: Feed; total: number; go: Go }>) {
+/** The feed providers in the words of Core. */
+export const providerStates = (data: Pick<Data, "providers">) => data.providers.map(({ id, values }) => ({ id, enabled: values.enabled !== "No" }));
+
+export function FeedIdentity({ feed, total, data, go }: Readonly<{ feed: Feed; total: number; data: Data; go: Go }>) {
   const { provider } = feed;
+  const disabled = disabledLabel(feed, providerStates(data));
   return (
     <Identity icon={<FeedIcon feed={feed} large />} title={`${fmt(total)} active ${total === 1 ? "record" : "records"}`}>
-      {feed.enabled === false && <><DisabledMark /> · </>}
+      {disabled && <><DisabledMark>{disabled}</DisabledMark> · </>}
       {provider ? (
         <a className="text-link" title="View feed provider" {...go.link("providers", provider)}>
           {feedSource(feed)} <ArrowUpRight aria-hidden />
