@@ -736,8 +736,11 @@ async fn a_provider_that_keeps_its_settings_can_be_saved() {
         c.create("a", json!({"strict": true})).await;
         let runner = Scripted { refuses, held: None };
         c.scripted(&format!("2.0.{n}"), now, runner).await;
-        let stored = c.get("/lookup-providers/a/resolved").await["stored"]["config"].clone();
+        let resolved = c.get("/lookup-providers/a/resolved").await;
+        let stored = resolved["stored"]["config"].clone();
         assert_eq!(stored, kept);
+        let running = c.get("/lookup-providers/a").await["config"].clone();
+        assert_eq!(resolved["effective"]["config"], running, "what it runs with");
         let mut renamed = provider("a", stored);
         renamed["name"] = "Another name".into();
         let (status, body) = c.send(Method::PUT, "/lookup-providers/a", renamed).await;

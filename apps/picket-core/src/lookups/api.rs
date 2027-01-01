@@ -1487,8 +1487,12 @@ async fn resolved(
     let mut v = crate::config::live::view(&m.modules, &crate::config::live::managed_of(p), &stored);
     // A preset that no longer builds, or an intent this release can't resolve (a setting it
     // dropped), leaves core running the last definition it resolved: that is what `effective`
-    // shows.
-    if v.preset_problem.is_some() || crate::config::live::resolve_definition(&m.modules, p).is_err() {
+    // shows. So does a plugin's provider, which runs with the settings that its row has an answer for
+    // (`config::live::refreshed`).
+    if v.preset_problem.is_some()
+        || m.modules.lookups.plugin(&p.module).is_some()
+        || crate::config::live::resolve_definition(&m.modules, p).is_err()
+    {
         let def = crate::config::store::for_ui(
             crate::config::EntityKind::LookupProvider,
             serde_json::to_value(p).unwrap_or_default(),
