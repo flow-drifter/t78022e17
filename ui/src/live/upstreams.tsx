@@ -52,7 +52,7 @@ import {
 } from "../../console/primitives";
 import { countLabel, fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { useView } from "../../console/view-state";
-import { nameIn } from "./entity-name";
+import { nameIn, presetTitleIn } from "./entity-name";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import {
   classifyLiveDnsGroups,
@@ -1417,7 +1417,7 @@ export function LiveUpstreamsPage({
   const sourceOf = (u: (typeof upstreams)[number]) => {
     const preset = parsePresetRef(u.preset);
     if (u.owner) return `Group · ${escapeControl(nameIn(groups, u.owner))}`;
-    return preset ? `Preset · ${escapeControl(preset.id)}` : "Custom";
+    return preset ? `Preset · ${escapeControl(presetTitleIn(presetsQuery.data, preset.id))}` : "Custom";
   };
   const list = sortedList(
     upstreams,
