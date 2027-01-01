@@ -218,7 +218,7 @@ function promote(core: Core, call: Ended, into: string): Schemas["TrialOutcome"]
   const { bundle } = call.path;
   const target = bundles.get(into);
   if (!target || (target.purpose ?? "block") !== "block" || target.trial_profile || into === bundle) {
-    throw new Refusal(422, "invalid", `into: "${into}" is not another block bundle, or is one a trial created`);
+    throw new Refusal(422, "invalid", `into: "${target?.name ?? into}" is not another block bundle, or is one a trial created`);
   }
   const missing = (bundles.get(bundle)?.feeds ?? []).filter((f) => !target.feeds?.some((t) => t.feed === f.feed));
   if (missing.length > 0) bundles.save({ ...target, feeds: [...(target.feeds ?? []), ...missing] });

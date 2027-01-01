@@ -20,6 +20,13 @@ use crate::error::{CoreError, CoreResult};
 
 pub(crate) struct Upstream;
 
+/// The names of the upstream and of the group, if `id` is a member that a group's preset gives it.
+fn preset_member<'a>(m: &'a Model, id: &str) -> Option<(&'a str, &'a str)> {
+    let u = m.upstreams.get(id)?;
+    let owner = u.owner.as_ref()?;
+    Some((&u.name, m.upstream_groups.get(owner).map_or(owner, |g| &g.name)))
+}
+
 impl Handler for Upstream {
     const KIND: EntityKind = EntityKind::Upstream;
     type Def = UpstreamDef;
@@ -42,9 +49,9 @@ impl Handler for Upstream {
     }
 
     fn store(m: &mut Model, id: &str, u: UpstreamDef, _cx: &mut Decode) -> CoreResult<()> {
-        if let Some(owner) = m.upstreams.get(id).and_then(|o| o.owner.clone()) {
+        if let Some((upstream, group)) = preset_member(m, id) {
             return Err(invalid(format!(
-                "upstream {id} is a member of group {owner}'s preset: change the group (leave the member out, or add your own upstreams)"
+                "upstream {upstream:?} is a member of group {group:?}'s preset: change the group (leave the member out, or add your own upstreams)"
             )));
         }
         m.upstreams.insert(id.into(), u);
@@ -52,9 +59,9 @@ impl Handler for Upstream {
     }
 
     fn refuse_delete(before: &Model, id: &str) -> CoreResult<()> {
-        match before.upstreams.get(id).and_then(|u| u.owner.as_deref()) {
-            Some(owner) => Err(CoreError::Conflict(format!(
-                "upstream {id:?} is a member of group {owner:?}'s preset: leave it out of that group instead (exclude its slot)"
+        match preset_member(before, id) {
+            Some((upstream, group)) => Err(CoreError::Conflict(format!(
+                "upstream {upstream:?} is a member of group {group:?}'s preset: leave it out of that group instead (exclude its slot)"
             ))),
             None => Ok(()),
         }

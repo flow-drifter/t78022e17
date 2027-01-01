@@ -151,9 +151,9 @@ fn profile_body(p: &ProfileDef, block: &[String], trial: &[String]) -> Value {
     Value::Object(body)
 }
 
-/// The feeds of `trial` that `into` holds already, but without a rule type the trial takes and the
+/// The names of the feeds of `trial` that `into` holds already, but without a rule type the trial takes and the
 /// feed keeps.
-fn narrower_in<'a>(m: &Model, trial: &'a BundleDef, into: &BundleDef) -> Vec<&'a str> {
+fn narrower_in<'a>(m: &'a Model, trial: &'a BundleDef, into: &BundleDef) -> Vec<&'a str> {
     let takes = |f: &BundleFeed, t: RuleType| f.rule_types.as_ref().is_none_or(|types| types.contains(&t));
     let kept = |feed: &str, t: RuleType| {
         m.feeds.get(feed).is_some_and(|f| {
@@ -176,7 +176,7 @@ fn narrower_in<'a>(m: &Model, trial: &'a BundleDef, into: &BundleDef) -> Vec<&'a
         .feeds
         .iter()
         .filter(narrower)
-        .map(|f| f.feed.as_str())
+        .map(|f| m.feeds.get(&f.feed).map_or(f.feed.as_str(), |feed| &feed.name))
         .collect()
 }
 
@@ -279,14 +279,16 @@ async fn run(
                         .cloned()
                         .ok_or_else(|| {
                             CoreError::Invalid(format!(
-                                "into: {into:?} is not another block bundle, or is one a trial created"
+                                "into: {:?} is not another block bundle, or is one a trial created",
+                                before.bundles.get(into).map_or(into, |b| &b.name)
                             ))
                         })?;
                     let ended = before.bundles.get(&bundle);
                     let narrower = ended.map_or(Vec::new(), |b| narrower_in(&before, b, &target));
                     if !narrower.is_empty() {
                         return Err(CoreError::Invalid(format!(
-                            "into: {into:?} holds {} for fewer rule types than the trial: change that bundle's rule types first",
+                            "into: {:?} holds {} for fewer rule types than the trial: change that bundle's rule types first",
+                            target.name,
                             narrower.join(", ")
                         )));
                     }

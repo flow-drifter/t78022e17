@@ -65,8 +65,8 @@ const entity = entityRoutes("feed-providers", {
   saved: savedProvider,
   outcome: (core, next) => ({ feeds_added: fixedFile(next.module) ? feedsOf(stateOf(core), next.id ?? "").map((f) => f.id ?? "") : [] }),
   deleting: (core, gone) => {
-    const feeds = feedsOf(stateOf(core), gone.id ?? "").map((f) => f.id);
-    if (feeds.length > 0) throw new Refusal(409, "conflict", `feed provider "${gone.id}" still has feeds (${feeds.join(", ")}); delete them first (Export keeps a feed's entries and dates)`);
+    const feeds = feedsOf(stateOf(core), gone.id ?? "").map((f) => f.name);
+    if (feeds.length > 0) throw new Refusal(409, "conflict", `feed provider "${gone.name}" still has feeds (${feeds.join(", ")}); delete them first (Export keeps a feed's entries and dates)`);
   },
   deleted: (core, gone) => {
     stateOf(core).providers.delete(gone.id ?? "");
