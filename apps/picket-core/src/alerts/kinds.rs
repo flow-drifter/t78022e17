@@ -1121,6 +1121,21 @@ pub const KINDS: &[KindDef] = &[
         NotRaised,
     ),
     k(
+        "feed_provider_on_backup",
+        O,
+        H,
+        "Feed provider reads its backup source",
+        "A bundled feed preset's first source can't be read. Picket reads the same lists from the preset's other source.",
+        Now(
+            "Raised once the first source has failed for a day, or for an hour if it isn't there or has another owner, and the backup works.",
+        ),
+        Condition(
+            None,
+            "Resolved once the first source works again, or when the provider is disabled, deleted or has another source.",
+        ),
+        NotRaised,
+    ),
+    k(
         "feed_provider_other_account",
         O,
         H,

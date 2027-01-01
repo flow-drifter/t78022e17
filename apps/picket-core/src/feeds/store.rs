@@ -463,6 +463,11 @@ pub struct ProviderState {
     pub sqs_overflow_seq: i64,
     pub sqs_failures: u32,
     pub sqs_retry_at: Option<Timestamp>,
+    /// Since when its checks read the preset's backup ([`super::source`]); then why they don't read the first
+    /// source, and when that was asked last.
+    pub backup_since: Option<Timestamp>,
+    pub first_error: Option<String>,
+    pub first_tried_at: Option<Timestamp>,
 }
 
 impl ProviderState {
@@ -563,7 +568,8 @@ pub fn load_provider_state(c: &Connection, provider: &str) -> rusqlite::Result<P
     Ok(c.query_row(
         "SELECT state_json, listing_json, next_check_at, due_cause, nudged_at, k, last_nudge_at, source_gen,
                 last_check_at, last_ok_at, failing_since, check_started_at, schedule_dirty, last_nudge_message,
-                nudge_seq, sqs_overflow_seq, sqs_failures, sqs_retry_at, creation_gen, coalesce(proxy_gen, 0), failures, cut_offs
+                nudge_seq, sqs_overflow_seq, sqs_failures, sqs_retry_at, creation_gen, coalesce(proxy_gen, 0), failures, cut_offs,
+                backup_since, first_error, first_tried_at
          FROM feed_provider_state WHERE provider_id = ?1",
         [provider],
         |r| {
@@ -592,11 +598,46 @@ pub fn load_provider_state(c: &Connection, provider: &str) -> rusqlite::Result<P
                 sqs_overflow_seq: r.get(15)?,
                 sqs_failures: u32::try_from(r.get::<_, i64>(16)?.max(0)).unwrap_or(u32::MAX),
                 sqs_retry_at: t(r.get(17)?),
+                backup_since: t(r.get(22)?),
+                first_error: r.get(23)?,
+                first_tried_at: t(r.get(24)?),
             })
         },
     )
     .optional()?
     .unwrap_or_default())
+}
+
+/// Stores which source a check at `now` read, and why not the first one if it asked that. Gives why that
+/// one isn't read, as now stored.
+pub fn set_source(
+    c: &Connection,
+    provider: &str,
+    backup: bool,
+    first_error: Option<&str>,
+    now: Timestamp,
+) -> rusqlite::Result<Option<String>> {
+    if !backup {
+        end_backup(c, provider)?;
+        return Ok(None);
+    }
+    c.query_row(
+        "UPDATE feed_provider_state SET backup_since = coalesce(backup_since, ?2),
+            first_tried_at = iif(?3 IS NULL, first_tried_at, ?2), first_error = coalesce(?3, first_error)
+         WHERE provider_id = ?1 RETURNING first_error",
+        params![provider, ts(&now), first_error],
+        |r| r.get(0),
+    )
+}
+
+/// The provider's checks read its own source again.
+pub fn end_backup(c: &Connection, provider: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "UPDATE feed_provider_state SET backup_since = NULL, first_error = NULL, first_tried_at = NULL
+         WHERE provider_id = ?1 AND backup_since IS NOT NULL",
+        [provider],
+    )?;
+    Ok(())
 }
 
 /// A provider's last weekly `k` choice ([`super::schedule::KChoiceRecord`]).

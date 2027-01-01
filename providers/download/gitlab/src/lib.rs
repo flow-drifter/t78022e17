@@ -52,7 +52,7 @@ use url::Url;
 
 use picket_git::{
     FileState, Known, MAX_PATH, MissingAt, ProviderState, Remote, WALK_RETRY, WalkFailed, check_branch,
-    check_path, git_blob_sha1, sha_ok,
+    check_path, git_blob_sha1, not_there, sha_ok,
 };
 use picket_provider_sdk::download::http::{Req, Resp, check_url, cooldown_of, origin_scope, url_key};
 use picket_provider_sdk::download::{
@@ -333,7 +333,7 @@ impl<'a> Api<'a> {
             return Ok(());
         };
         let resp = self.send(ctx, self.project.clone()).await?.ok_or_else(|| {
-            failed(format!(
+            not_there(format!(
                 "{} not found: it doesn't exist, was moved or is private",
                 self.what
             ))
@@ -710,6 +710,11 @@ impl Module {
     ) -> Result<CheckOutcome, CheckError> {
         let last = f.last.as_ref().map(|l| l.updated_at);
         let commits = self.commits_of(ctx, api, head, f, last, only).await?;
+        let newest = commits.iter().map(|c| c.time).max();
+        if let Some(older) = Known::older(api.c.known.as_ref(), f, &blob, newest) {
+            resp.discard();
+            return Ok(older);
+        }
         let file = verified(ctx, resp, &blob).await?;
         let mut change_times: Vec<ChangeTime> = commits
             .iter()
@@ -723,7 +728,7 @@ impl Module {
             change_times.push(ChangeTime::Interval { lo, hi: ctx.now });
         }
         Ok(CheckOutcome::Changed {
-            updated_at: commits.iter().map(|c| c.time).max().unwrap_or(ctx.now),
+            updated_at: newest.unwrap_or(ctx.now),
             state: serde_json::to_value(FileState {
                 head: head.to_owned(),
                 blob: blob.clone(),

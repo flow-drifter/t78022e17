@@ -152,6 +152,10 @@ impl Handler for FeedProvider {
                 set_off,
             )?;
         }
+        if elsewhere {
+            // The backup stood in for the old source.
+            crate::feeds::store::end_backup(tx, id)?;
+        }
         let selection_changed = old.is_some_and(|o| o.files != p.files || o.exclude != p.exclude);
         if created || source_changed || selection_changed {
             // A check listing for the old selection or source stores no provider state or

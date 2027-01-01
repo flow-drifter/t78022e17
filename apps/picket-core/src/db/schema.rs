@@ -288,6 +288,8 @@ pub struct Schema {
 /// Version 122: what Picket gives by default is kept apart from the admin's own (`config::picket`): its lists
 /// (`feeds.picket`), its entries of bundles (`bundle_feeds.picket`) and what is switched off of them
 /// (`picket_off`). A profile's upstream group is set in its intent or inherited.
+/// Also a provider whose checks read its preset's backup (`feed_provider_state.backup_since`, `first_error`,
+/// `first_tried_at`).
 pub const CORE: Schema = Schema {
     name: "core.db",
     version: 122,
@@ -314,7 +316,15 @@ pub const CORE: Schema = Schema {
         Step {
             version: 121,
             sql: include_str!("upgrades/core-121.sql"),
-            tables: &[],
+            tables: &[Table {
+                name: "feed_provider_state",
+                set: &[
+                    ("backup_since", "NULL"),
+                    ("first_error", "NULL"),
+                    ("first_tried_at", "NULL"),
+                ],
+                dropped: &[],
+            }],
             dropped: &[],
             data: super::upgrades::core_121::defaults_stay_as_they_are,
         },
@@ -2166,7 +2176,12 @@ CREATE TABLE feed_provider_state (
     sqs_retry_at TEXT,
     -- What replaces state_json at an edit of `files` or `exclude`, if anything does
     -- (the SDK's `ProviderCheck::state_after_edit`).
-    state_after_edit_json TEXT
+    state_after_edit_json TEXT,
+    -- While the checks read the preset's backup (`feeds::source`): since when, why not the first source, and when
+    -- that one was asked last.
+    backup_since TEXT,
+    first_error TEXT,
+    first_tried_at TEXT
 ) STRICT;
 
 -- Pending matched SQS messages persisted atomically before SQS deletion for providers whose

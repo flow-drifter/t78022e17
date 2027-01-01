@@ -29,6 +29,8 @@ pub struct Repo {
     pub refs_release: Option<tokio_util::sync::CancellationToken>,
     /// Every answer is a 503 (GitHub down).
     pub down: bool,
+    /// The repository's account, if it isn't that of the preset that reads it.
+    pub account: Option<u64>,
 }
 
 pub fn blob_sha(body: &str) -> String {
@@ -75,14 +77,14 @@ fn past(path: &str, n: usize) -> &str {
 }
 
 /// Whose the repository is, for the presets'.
-fn account(owner: &str) -> Reply {
+fn account(r: &Repo, owner: &str) -> Reply {
     let known = match owner {
         "hagezi" => 104343908,
         "sjhgvr" => 51121527,
         "AdguardTeam" => 8361145,
         _ => 1,
     };
-    Reply::ok(json!({"id": 1, "owner": {"id": known}}).to_string())
+    Reply::ok(json!({"id": 1, "owner": {"id": r.account.unwrap_or(known)}}).to_string())
 }
 
 fn ls_refs(repo: &Repo) -> Reply {
@@ -110,7 +112,7 @@ fn api(r: &Repo, s: &Seen) -> Reply {
     let by_number = s.path.starts_with("/repositories/");
     let rest = past(&s.path, if by_number { 2 } else { 3 });
     if rest.is_empty() {
-        return account(past(&s.path, 1).split('/').next().unwrap());
+        return account(r, past(&s.path, 1).split('/').next().unwrap());
     }
     if rest == "commits" {
         return Reply::ok(serde_json::to_string(&r.commits).unwrap())

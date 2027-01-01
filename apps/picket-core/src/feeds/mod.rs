@@ -3023,9 +3023,11 @@ impl Feeds {
                 "feed_files_failing",
                 "feed_provider_listing_incomplete",
                 "feed_provider_other_account",
+                "feed_provider_on_backup",
             ] {
                 resolve.push((format!("{kind}:{p}"), by));
             }
+            resolve.push((format!("feed_provider_other_account:{p}:backup"), by));
             for f in model
                 .feeds
                 .values()
@@ -3036,7 +3038,13 @@ impl Feeds {
             }
         }
         for p in &retargeted {
-            resolve.push((format!("feed_provider_other_account:{p}"), "source edited"));
+            for key in [
+                format!("feed_provider_other_account:{p}"),
+                format!("feed_provider_other_account:{p}:backup"),
+                format!("feed_provider_on_backup:{p}"),
+            ] {
+                resolve.push((key, "source edited"));
+            }
             for f in model
                 .feeds
                 .values()

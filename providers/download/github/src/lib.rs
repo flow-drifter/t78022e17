@@ -58,7 +58,7 @@ pub use picket_git::{
     FileState, MAX_PATH, MissingAt, ProviderState, WALK_RETRY, WalkFailed, check_branch, check_path,
     git_blob_sha1, pktline,
 };
-use picket_git::{Known, Remote, sha_ok};
+use picket_git::{Known, Remote, not_there, sha_ok};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -659,7 +659,7 @@ impl Module {
             .rest(ctx, url, token_of(c), MAX_COMMITS)
             .await?
             .ok_or_else(|| {
-                failed(format!(
+                not_there(format!(
                     "{what} not found: it doesn't exist, was moved or is private"
                 ))
             })?;
@@ -1025,9 +1025,12 @@ impl Module {
             page: 1,
         };
         let commits = self.commits(ctx, c, q, token).await?;
+        let newest = commits.iter().map(|x| x.time).max();
+        if let Some(older) = Known::older(c.known.as_ref(), f, blob, newest) {
+            return Ok(older);
+        }
         let file = self.download(ctx, c, head, &f.file, blob, token).await?;
         let bytes = file.size() + 4096;
-        let newest = commits.iter().map(|x| x.time).max();
         let mut change_times: Vec<ChangeTime> = match &f.last {
             Some(l) => commits
                 .iter()

@@ -89,6 +89,7 @@ fn owned() -> Vec<RaiseSpec> {
         "feed_files_failing",
         "feed_provider_listing_incomplete",
         "feed_provider_other_account",
+        "feed_provider_on_backup",
         "feed_limit_reached",
     ] {
         out.push(raise(kind, format!("{kind}:{PROVIDER}")).feed_provider(PROVIDER));

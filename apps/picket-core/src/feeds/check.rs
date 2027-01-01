@@ -71,10 +71,9 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use picket_git::OtherAccount;
-
 use super::ingest::{DownloadInput, Work};
 use super::schedule::{self, learner::Obs};
+use super::source::{self, ReadFrom, Source, Sources};
 use super::store::{self, CheckRecord, FeedState, RunRow};
 use super::types::RunStatus;
 use super::{Cause, metrics, stale};
@@ -465,17 +464,150 @@ enum LaneOut {
     Paused(Timestamp),
     /// Core is stopping, or the start couldn't be stored.
     NotBegun(Result<()>),
-    Done {
-        /// The warm starts read: feed id → its file's change times (or why not).
-        history: Vec<(String, Result<Vec<ChangeTime>, CheckError>)>,
-        outcome: Box<Result<ProviderCheck, CheckError>>,
-        /// What the module reported through `Ctx::listing_incomplete`.
-        incomplete: Option<String>,
-        /// A server cooldown the module noted through `Ctx::note_cooldown`.
-        cooldown: Option<Timestamp>,
-        /// [`new_history`] of the files no feed reads yet.
-        new_history: HashMap<String, Vec<ChangeTime>>,
-    },
+    Done(Box<Reading>, ReadFrom),
+}
+
+/// What a check read of one source.
+struct Reading {
+    /// The warm starts read: feed id → its file's change times (or why not).
+    history: Vec<(String, Result<Vec<ChangeTime>, CheckError>)>,
+    outcome: Result<ProviderCheck, CheckError>,
+    /// What the module reported through `Ctx::listing_incomplete`.
+    incomplete: Option<String>,
+    /// A server cooldown the module noted through `Ctx::note_cooldown`.
+    cooldown: Option<Timestamp>,
+    /// [`new_history`] of the files no feed reads yet.
+    new_history: HashMap<String, Vec<ChangeTime>>,
+}
+
+/// A source with what its requests need.
+struct Reader {
+    module: std::sync::Arc<dyn DownloadModule>,
+    ctx: Ctx,
+    cfg: Value,
+    scope: String,
+}
+
+/// What a check asks a source for.
+#[derive(Clone)]
+struct Asked {
+    /// Warm starts to read (feed-scheduling.md §6): each feed without one in its epoch, and its file.
+    warm: Vec<(String, String)>,
+    checks: Vec<FileCheck>,
+    state: Option<Value>,
+    select: Vec<String>,
+}
+
+impl Reader {
+    async fn read(
+        self,
+        asked: &Asked,
+        slot: crate::scheduler::LightSlot,
+        room: Room,
+        limits: &Limits,
+    ) -> Reading {
+        let Self { module, ctx, cfg, .. } = self;
+        let m = module.as_ref();
+        // The module's work on blocking threads hears of the check's end, however it ends.
+        let _ended = ctx.cancel.clone().drop_guard();
+        let ctx = with_slot(ctx, slot, m);
+        let (warm, files): (Vec<String>, Vec<String>) = asked.warm.iter().cloned().unzip();
+        let read = read_history(m, &ctx, &cfg, &files).await;
+        let mut reading = Reading {
+            history: warm.into_iter().zip(read).collect(),
+            outcome: Ok(ProviderCheck::default()),
+            incomplete: None,
+            cooldown: None,
+            new_history: HashMap::new(),
+        };
+        // Where the history hit a rate limit or no route, the check would too. The module is paused like after
+        // a rate-limited check.
+        let stopped = match reading.history.last() {
+            Some((_, Err(CheckError::RateLimited { until }))) => {
+                Some(CheckError::RateLimited { until: *until })
+            }
+            Some((_, Err(CheckError::RouteUnavailable(why)))) => {
+                Some(CheckError::RouteUnavailable(why.clone()))
+            }
+            _ => None,
+        };
+        if let Some(e) = stopped {
+            reading.outcome = Err(e);
+            return reading;
+        }
+        let check = m.check(&ctx, &cfg, asked.state.as_ref(), &asked.checks, &asked.select);
+        reading.outcome = within(&ctx, room, limits, check).await;
+        if let Ok(pc) = &reading.outcome {
+            let asked = asked.checks.iter().map(|c| c.file.clone()).collect();
+            let read = new_history(m, &ctx, &cfg, &pc.files, &asked);
+            reading.new_history = tokio::time::timeout_at(limits.ends, read)
+                .await
+                .unwrap_or_default();
+        }
+        reading.incomplete = ctx.take_listing_incomplete();
+        reading.cooldown = ctx.take_cooldown();
+        reading
+    }
+}
+
+/// The sources of one check ([`Sources`]), ready for their requests.
+struct Readers {
+    in_use: Reader,
+    other: Option<Reader>,
+}
+
+impl Readers {
+    /// Reads the source in use, and the other one where `sources` says so. What is `asked` of the two differs.
+    ///
+    /// Where both may have to be read, the first one that is has half of the time that is left. A server whose
+    /// downloads trickle in would use all of it, at every check.
+    async fn read(
+        mut self,
+        sources: &Sources,
+        asked: [&Asked; 2],
+        slot: &crate::scheduler::LightSlot,
+        room: &Room,
+        limits: &Limits,
+    ) -> (Reading, ReadFrom) {
+        let (on_backup, now) = (sources.on_backup, tokio::time::Instant::now());
+        let half = now + limits.ends.saturating_duration_since(now) / 2;
+        let both = self.other.is_some() && (on_backup || sources.long);
+        let first_limits = Limits {
+            own: limits.own,
+            ends: if both { half } else { limits.ends },
+        };
+        let mut from = ReadFrom {
+            backup: on_backup,
+            ..ReadFrom::default()
+        };
+        if let Some(first) = self.other.take_if(|_| on_backup) {
+            let first = first
+                .read(asked[1], slot.clone(), room.clone(), &first_limits)
+                .await;
+            if source::takes_over(&first.outcome) {
+                return (first, ReadFrom::default());
+            }
+            from.first_error = Some(source::problem(&first.outcome));
+            from.first_read = first.outcome.is_ok();
+            from.strangers[0] = source::stranger(&first.outcome);
+        }
+        let in_use = if on_backup { limits } else { &first_limits };
+        let reading = self
+            .in_use
+            .read(asked[0], slot.clone(), room.clone(), in_use)
+            .await;
+        from.strangers[usize::from(on_backup)] = source::stranger(&reading.outcome);
+        if let Some(backup) = self.other.filter(|_| sources.fails(&reading.outcome)) {
+            let backup = backup.read(asked[1], slot.clone(), room.clone(), limits).await;
+            from.strangers[1] = source::stranger(&backup.outcome);
+            if source::takes_over(&backup.outcome) {
+                from.backup = true;
+                from.first_error = Some(source::problem(&reading.outcome));
+                return (backup, from);
+            }
+        }
+        (reading, from)
+    }
 }
 
 /// Reads the change times of `files` in turn, up to a rate limit or a missing route.
@@ -774,7 +906,6 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             return Ok(());
         }
     };
-    let pdef = super::source::first(&modules.downloads, &pdef);
     // Each feed's stored source must be the one the runtime loaded.
     feeds.retain(|f| {
         befores
@@ -782,6 +913,9 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             .and_then(|b| b.source.as_ref())
             .is_some_and(|s| s.provider == f.provider && s.file == f.file)
     });
+    let whole = feeds.len() == enabled.len();
+    let sources = Sources::of(&modules.downloads, &pdef, module, &pstate, cause, now, whole);
+    let Source { def: pdef, module } = sources.in_use.clone();
     let started = tokio::time::Instant::now();
     let provider_store = super::provider_store::DbStore::bound(
         state,
@@ -791,28 +925,37 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             source_gen: provider_gen,
         },
     );
-    let prepared = prepare(
-        state,
-        &pdef,
-        pstate.last_ok_at,
-        generations.route,
-        provider_store.clone(),
-        Some(module.pause_scope(&pdef.config)),
-    )
-    .await;
-    let (ctx, cfg, redactor) = match prepared {
-        Ok((ctx, cfg, redactor)) => {
-            let ctx = match sqs_delivery {
-                Some(delivery) => ctx.with_sqs(delivery),
-                None => ctx,
-            };
-            let ctx = if can_list {
-                ctx.with_new_files(new_files(state, &pdef, module.clone(), formats))
-            } else {
-                ctx
-            };
-            (ctx, cfg, redactor)
+    let ready = async |s: &Source, sqs_delivery: Option<_>| {
+        let scope = s.module.pause_scope(&s.def.config);
+        let (store, route) = (provider_store.clone(), generations.route);
+        let (mut ctx, cfg, redactor) = prepare(
+            state,
+            &s.def,
+            pstate.last_ok_at,
+            route,
+            store,
+            Some(scope.clone()),
+        )
+        .await?;
+        if let Some(delivery) = sqs_delivery {
+            ctx = ctx.with_sqs(delivery);
         }
+        if can_list {
+            ctx = ctx.with_new_files(new_files(state, &s.def, s.module.clone(), formats.clone()));
+        }
+        let module = s.module.clone();
+        anyhow::Ok((
+            Reader {
+                module,
+                ctx,
+                cfg,
+                scope,
+            },
+            redactor,
+        ))
+    };
+    let (reader, redactor) = match ready(&sources.in_use, sqs_delivery).await {
+        Ok(ready) => ready,
         Err(e) => {
             // A failure before the module is called (the resolver's client, the secrets) is a
             // failed check like any other.
@@ -842,10 +985,19 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                     cooldown: None,
                     new_history: HashMap::new(),
                     bounds,
+                    from: ReadFrom {
+                        backup: sources.on_backup,
+                        ..ReadFrom::default()
+                    },
                 },
             )
             .await;
         }
+    };
+    // One that can't be asked now isn't.
+    let (other, other_redactor) = match &sources.other {
+        Some(s) => ready(s, None).await.ok().unzip(),
+        None => (None, None),
     };
     let mut checks: Vec<FileCheck> = feeds
         .iter()
@@ -870,80 +1022,67 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
         .take(WARM_PER_CHECK)
         .map(|f| (f.id.clone(), f.file.clone().unwrap_or_default()))
         .collect();
-    let select = pdef.select();
-    let state_in = pstate.state.clone();
-    let m = module.clone();
     let key = format!("feed:{}", pdef.module);
-    let (s2, scope) = (state.clone(), module.pause_scope(&pdef.config));
+    let s2 = state.clone();
     let p2 = provider.to_owned();
     let own = check_deadline(checks.len());
     let room_left = room(state);
     let of_check = bounds.clone();
+    let scopes: Vec<String> = [Some(&reader), other.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(|r| r.scope.clone())
+        .collect();
+    let asked = Asked {
+        warm,
+        checks,
+        state: pstate.state.clone(),
+        select: pdef.select(),
+    };
+    // The source that isn't in use is compared with the newest download, also after an edit that cleared `last`.
+    let mut asked_other = asked.clone();
+    for (f, check) in feeds.iter().zip(&mut asked_other.checks) {
+        let newest = || {
+            befores
+                .get(&f.id)
+                .filter(|b| b.has_download())?
+                .newest_download
+                .as_ref()
+        };
+        if check.last.is_none() {
+            check.last = newest().and_then(|r| {
+                Some(LastRun {
+                    updated_at: crate::util::parse_ts(r.updated_at.as_deref()?)?,
+                    version: r.version.clone()?,
+                    state: Value::Null,
+                })
+            });
+        }
+    }
+    let choice = sources.clone();
     let job = move |slot: crate::scheduler::LightSlot| async move {
-        // The module's work on blocking threads hears of the check's end, however it ends.
-        let _ended = ctx.cancel.clone().drop_guard();
         let limits = Limits {
             own,
             ends: of_check.ends(),
         };
         // A rate limit that started while this check waited: no request (providers.md §2).
-        if let Some(u) = s2.feeds.paused_until(&scope) {
+        if let Some(u) = s2.feeds.paused_until(&reader.scope) {
             return LaneOut::Paused(u);
         }
+        let other = other.filter(|r| s2.feeds.paused_until(&r.scope).is_none());
         // Not before: a check that waits for its slot can't be what ends core.
         match store::check_begins(&s2, p2, cause, list_gen).await {
             Ok(true) => {}
             Ok(false) => return LaneOut::NotBegun(Ok(())),
             Err(e) => return LaneOut::NotBegun(Err(e)),
         }
-        let ctx = with_slot(ctx, slot, m.as_ref());
-        let (warm, files): (Vec<String>, Vec<String>) = warm.into_iter().unzip();
-        let read = read_history(m.as_ref(), &ctx, &cfg, &files).await;
-        let history: Vec<_> = warm.into_iter().zip(read).collect();
-        if let Some((_, Err(CheckError::RateLimited { until }))) = history.last() {
-            // The history hit the rate limit: the check would too. The module is paused like
-            // after a rate-limited check.
-            let until = *until;
-            return LaneOut::Done {
-                history,
-                outcome: Box::new(Err(CheckError::RateLimited { until })),
-                incomplete: None,
-                cooldown: None,
-                new_history: HashMap::new(),
-            };
+        let (reading, from) = Readers {
+            in_use: reader,
+            other,
         }
-        if let Some((_, Err(CheckError::RouteUnavailable(why)))) = history.last() {
-            let why = why.clone();
-            return LaneOut::Done {
-                history,
-                outcome: Box::new(Err(CheckError::RouteUnavailable(why))),
-                incomplete: None,
-                cooldown: None,
-                new_history: HashMap::new(),
-            };
-        }
-        let check = m.check(&ctx, &cfg, state_in.as_ref(), &checks, &select);
-        let r = within(&ctx, room_left, &limits, check).await;
-        let new_history = match &r {
-            Ok(pc) => {
-                let asked = checks.into_iter().map(|c| c.file).collect();
-                let read = new_history(m.as_ref(), &ctx, &cfg, &pc.files, &asked);
-                tokio::time::timeout_at(limits.ends, read)
-                    .await
-                    .unwrap_or_default()
-            }
-            Err(_) => HashMap::new(),
-        };
-        let incomplete = ctx.take_listing_incomplete();
-        let cooldown = ctx.take_cooldown();
-        drop(ctx);
-        LaneOut::Done {
-            history,
-            outcome: Box::new(r),
-            incomplete,
-            cooldown,
-            new_history,
-        }
+        .read(&choice, [&asked, &asked_other], &slot, &room_left, &limits)
+        .await;
+        LaneOut::Done(Box::new(reading), from)
     };
     let keys = [key.as_str(), crate::modules::download::FEED_SHARE_KEY];
     // The job's output goes through a channel, so `release` can hold its handle: a cancelled
@@ -979,8 +1118,9 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
     release.lane_done();
     let Some(joined) = joined else {
         tracing::info!(provider = %provider, "the feed provider was edited, disabled or deleted during the check; the check ended");
-        let scope = module.pause_scope(&pdef.config);
-        keep_pause(state, &scope).await;
+        for scope in &scopes {
+            keep_pause(state, scope).await;
+        }
         return Ok(());
     };
     let h = async move {
@@ -993,62 +1133,69 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
     };
     // The config's secrets, then the provider's own ones the check read or wrote.
     let own = provider_store.redactor();
-    let redact_text = |t: &str| own.redact(&redactor.redact(t));
+    let redact_text = |t: &str| {
+        let t = own.redact(&redactor.redact(t));
+        other_redactor
+            .as_ref()
+            .map_or_else(|| t.clone(), |r| r.redact(&t))
+    };
     let redact = |e: CheckError| match e {
-        // Its text has no secret, and its type is asked for later.
-        CheckError::Failed(err) if err.is::<OtherAccount>() => CheckError::Failed(err),
         CheckError::Failed(err) => CheckError::Failed(anyhow!(redact_text(&format!("{err:#}")))),
         other => other,
     };
-    let (history, outcome, incomplete, cooldown, new_history) = match h.await {
+    let (reading, mut from) = match h.await {
         Ok(LaneOut::Paused(u)) => {
             state.feeds.defer(provider, cause, u);
             return Ok(());
         }
         Ok(LaneOut::NotBegun(r)) => return r,
-        Ok(LaneOut::Done {
-            history,
-            outcome,
-            incomplete,
-            cooldown,
-            new_history,
-        }) => {
-            let outcome = (*outcome).map_err(redact).map(|mut pc| {
-                pc.files = std::mem::take(&mut pc.files)
-                    .into_iter()
-                    .map(|(f, r)| (f, r.map_err(redact)))
-                    .collect();
-                pc
-            });
-            let history = history.into_iter().map(|(f, r)| (f, r.map_err(redact))).collect();
-            (
-                history,
-                outcome,
-                incomplete.map(|i| redact_text(&i)),
-                cooldown,
-                new_history,
-            )
+        Ok(LaneOut::Done(reading, from)) => {
+            for scope in scopes.iter().skip(1) {
+                keep_pause(state, scope).await;
+            }
+            (*reading, from)
         }
-        Err(e) => (
-            vec![],
-            Err(redact(CheckError::Failed(anyhow!("the check panicked: {e}")))),
-            None,
-            None,
-            HashMap::new(),
-        ),
+        Err(e) => {
+            let reading = Reading {
+                history: vec![],
+                outcome: Err(CheckError::Failed(anyhow!("the check panicked: {e}"))),
+                incomplete: None,
+                cooldown: None,
+                new_history: HashMap::new(),
+            };
+            let from = ReadFrom {
+                backup: sources.on_backup,
+                ..ReadFrom::default()
+            };
+            (reading, from)
+        }
+    };
+    let outcome = reading.outcome.map_err(redact).map(|mut pc| {
+        pc.files = std::mem::take(&mut pc.files)
+            .into_iter()
+            .map(|(f, r)| (f, r.map_err(redact)))
+            .collect();
+        pc
+    });
+    from.first_error = from
+        .first_error
+        .map(|e| crate::util::sanitize_for_message(&redact_text(&e), MAX_ERROR));
+    let Source { def: pdef, module } = match sources.other {
+        Some(other) if from.backup != sources.on_backup => other,
+        _ => sources.in_use,
     };
     // A check that a stop of core cuts off didn't fail: nothing of it is recorded, and it starts again with core.
     if state.shutdown.is_cancelled() {
         return Ok(());
     }
     // Warm starts first, so the first check's outcome trains a warm model.
-    for (feed, r) in history {
+    for (feed, r) in reading.history {
         let Some(def) = feeds.iter().find(|f| f.id == feed) else {
             continue;
         };
         let Some(b) = befores.get(&feed) else { continue };
         let sgen = b.source.as_ref().and_then(|s| s.source_gen);
-        match r {
+        match r.map_err(redact) {
             Ok(times) => warm_start(state, &pdef, def, sgen, now, &times).await,
             Err(CheckError::RateLimited { .. } | CheckError::RouteUnavailable(_)) => {}
             Err(e) => {
@@ -1077,10 +1224,11 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             duration_ms: picket_api::duration::as_millis_u64(started.elapsed()),
             outcome,
             unread,
-            incomplete,
-            cooldown,
-            new_history,
+            incomplete: reading.incomplete.map(|i| redact_text(&i)),
+            cooldown: reading.cooldown,
+            new_history: reading.new_history,
             bounds,
+            from,
         },
     )
     .await
@@ -1170,6 +1318,7 @@ struct Finish {
     cooldown: Option<Timestamp>,
     new_history: HashMap<String, Vec<ChangeTime>>,
     bounds: Bounds,
+    from: ReadFrom,
 }
 
 /// Stores a check's outcome: the provider's record, state, listing and alerts, then each feed's.
@@ -1199,6 +1348,7 @@ async fn finish(
         cooldown,
         mut new_history,
         bounds,
+        from,
     } = fin;
     let (outcome, fetched) = match unread {
         Some(file) => match outcome.and_then(|pc| take_unread(pc, &file)) {
@@ -1232,6 +1382,7 @@ async fn finish(
         seen_nudge_seq,
         cooldown,
         bounds,
+        from,
     };
     // Per-file results, in the order of `feeds`.
     let (pstate_new, listing, results): (
@@ -1270,7 +1421,6 @@ async fn finish(
                 msg,
                 rate_limited: rl,
                 over_limit: matches!(e, CheckError::OverDownloadLimit(_)),
-                other_account: matches!(&e, CheckError::Failed(e) if e.is::<OtherAccount>()),
             };
             return finish_feeds(
                 state,
@@ -1396,6 +1546,7 @@ struct Gens {
     /// ([`Ctx::note_cooldown`]): it pauses the scope like a `RateLimited` result.
     cooldown: Option<Timestamp>,
     bounds: Bounds,
+    from: ReadFrom,
 }
 
 /// A check that failed as a whole.
@@ -1404,45 +1555,6 @@ struct WholeFailure {
     rate_limited: Option<Timestamp>,
     /// The file it asked for is over the download limit.
     over_limit: bool,
-    /// Its source belongs to another account than its preset's.
-    other_account: bool,
-}
-
-/// The alert for a source that belongs to another account now, until the source is `read` again. An
-/// edit of the source ends it too ([`super::Feeds::reload`]).
-fn other_account_alert(
-    alerts: &crate::alerts::Alerts,
-    tx: &rusqlite::Transaction<'_>,
-    pdef: &FeedProviderDef,
-    stranger: Option<&str>,
-    read: bool,
-    ch: &mut AlertChanges,
-) -> rusqlite::Result<()> {
-    let key = format!("feed_provider_other_account:{}", pdef.id);
-    let Some(error) = stranger else {
-        if read {
-            alerts.resolve_in(tx, &key, Some(&json!({"by": "a check read the source"})), ch)?;
-        }
-        return Ok(());
-    };
-    let spec = RaiseSpec::new(
-        "feed_provider_other_account",
-        Severity::Warning,
-        key,
-        format!("Feed provider {}: its source belongs to somebody else now", pdef.name),
-        json!({"last_error": error, "steps": [
-            "Don't trust this source, nor set it up again by hand: whoever has its name now can publish any list there.",
-            "Picket takes nothing from it. The lists in place stay, without updates.",
-            "An update of Picket will bring a new source. Until then there is nothing to do.",
-        ]}),
-    )
-    .feed_provider(pdef.id.clone());
-    if crate::alerts::Alerts::is_open_in(tx, &spec.dedupe_key)? {
-        alerts.refresh_open_in(tx, &spec, ch)?;
-    } else {
-        alerts.raise_in(tx, &spec, ch)?;
-    }
-    Ok(())
 }
 
 #[expect(
@@ -1481,6 +1593,7 @@ async fn finish_feeds(
         seen_nudge_seq,
         cooldown,
         bounds,
+        from,
     } = gens;
     let keep_nudges = just_checked || !left_out.is_empty();
     let any_route_skipped = results
@@ -1531,7 +1644,6 @@ async fn finish_feeds(
         _ => None,
     };
     let down_error = error_text.clone();
-    let stranger = whole.as_ref().filter(|w| w.other_account).map(|w| w.msg.clone());
     // The same head says nothing of whose the source is now.
     let new = |o: &CheckOutcome| !matches!(o, CheckOutcome::Unchanged { method, .. } if *method == "ls-refs");
     let read = listing.is_some() || results.iter().flatten().any(new);
@@ -1780,6 +1892,8 @@ async fn finish_feeds(
                     ],
                 )?;
                 let mut ch = AlertChanges::default();
+                let first_error = store::set_source(tx, &p, from.backup, from.first_error.as_deref(), now)?;
+                source::alerts_in(&alerts, tx, &pdef2, &from, first_error.as_deref(), read, !all_failed, &mut ch)?;
                 let spec = RaiseSpec::new(
                     "feed_provider_down",
                     Severity::Warning,
@@ -1797,7 +1911,6 @@ async fn finish_feeds(
                 if provider_down {
                     alerts.refresh_open_in(tx, &spec, &mut ch)?;
                 }
-                other_account_alert(&alerts, tx, &pdef2, stranger.as_deref(), read, &mut ch)?;
                 if selection_ok {
                     let spec = files_failing_spec(tx, &pdef2, module2.as_ref(), files_delay)?;
                     let key = format!("feed_files_failing:{p}");
@@ -2402,12 +2515,16 @@ pub async fn probe_files(
     expected_source_gen: Option<i64>,
 ) -> Result<Vec<FileFormatProbe>> {
     let modules = state.config.modules.as_of_now();
-    let module = modules
-        .downloads
+    let reg = &modules.downloads;
+    let module = reg
         .runnable(&pdef.module)
         .ok_or_else(|| anyhow!("{:?} is not a download module", pdef.module))?
         .map_err(anyhow::Error::msg)?;
-    let pdef = super::source::first(&modules.downloads, pdef);
+    let pid = pdef.id.clone();
+    let read = move |c: &rusqlite::Connection| anyhow::Ok(store::load_provider_state(c, &pid)?);
+    let (st, now) = (state.db.read(read).await?, state.clock.now());
+    let Source { def: pdef, module } =
+        Sources::of(reg, pdef, module, &st, Cause::CheckNow, now, false).in_use;
     let probes = probe(state, &pdef, &module, files, expected_source_gen, None).await?;
     Ok(probes.into_iter().map(|(p, _)| p).collect())
 }
@@ -3992,6 +4109,92 @@ mod tests {
         let (r, took) = timed(4, 50, MIN).await;
         assert_eq!(r, timed_out);
         within_a_second(took, 180 * MIN);
+    }
+
+    /// Downloads so many files, each in an hour less ten minutes.
+    struct Downloads(u32);
+
+    #[async_trait::async_trait]
+    impl DownloadModule for Downloads {
+        fn id(&self) -> &str {
+            "downloads"
+        }
+        fn config_schema(&self) -> schemars::Schema {
+            schemars::Schema::default()
+        }
+        fn location(&self, _: &Value) -> String {
+            String::new()
+        }
+        fn normalize_config(&self, _: &Value) -> Result<picket_download::Normalized, String> {
+            Err("not asked".into())
+        }
+        async fn check(
+            &self,
+            ctx: &Ctx,
+            _: &Value,
+            _: Option<&Value>,
+            _: &[FileCheck],
+            _: &[String],
+        ) -> Result<ProviderCheck, CheckError> {
+            for _ in 0..self.0 {
+                let req = crate::modules::download::Req::get("https://lists.example/a".parse().unwrap());
+                ctx.stage(ctx.send(req).await?).await?;
+            }
+            Ok(ProviderCheck::default())
+        }
+    }
+
+    /// A first source whose downloads trickle in leaves the backup its half of the check, whether the backup is in
+    /// use or may be from now on.
+    #[tokio::test(start_paused = true)]
+    async fn a_source_that_trickles_leaves_the_other_its_time() {
+        for on_backup in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let reader = |files| Reader {
+                module: std::sync::Arc::new(Downloads(files)),
+                ctx: Ctx::new(
+                    std::sync::Arc::new(Trickle(50 * 3)),
+                    "p",
+                    dir.path(),
+                    1 << 20,
+                    Default::default(),
+                ),
+                cfg: Value::Null,
+                scope: String::new(),
+            };
+            let (first, backup) = (reader(9), reader(1));
+            let (in_use, other) = if on_backup {
+                (backup, first)
+            } else {
+                (first, backup)
+            };
+            let readers = Readers {
+                in_use,
+                other: Some(other),
+            };
+            let sources = Sources::failing_long(on_backup);
+            let asked = Asked {
+                warm: vec![],
+                checks: vec![],
+                state: None,
+                select: vec![],
+            };
+            let lane = crate::scheduler::LightLane::new(1, 10);
+            let job = lane.spawn_slotted(&[], move |slot| async move {
+                let limits = Limits {
+                    own: FILE_DEADLINE,
+                    ends: tokio::time::Instant::now() + LONGEST_CHECK,
+                };
+                let room: Room = std::sync::Arc::new(|_| Ok(()));
+                readers
+                    .read(&sources, [&asked, &asked], &slot, &room, &limits)
+                    .await
+            });
+            let (reading, from) = job.unwrap().await.unwrap();
+            assert!(reading.outcome.is_ok(), "{:?}", reading.outcome);
+            assert!(from.backup, "in use before: {on_backup}");
+            assert_eq!(from.first_error.as_deref(), Some("the check timed out"));
+        }
     }
 
     /// What a module writes into its scratch folder itself ends the check too once the disk runs short. A

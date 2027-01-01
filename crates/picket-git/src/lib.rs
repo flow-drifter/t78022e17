@@ -15,7 +15,7 @@ use sha1::Digest;
 use url::Url;
 
 use picket_provider_sdk::download::http::{Req, Resp};
-use picket_provider_sdk::download::{CheckError, Ctx};
+use picket_provider_sdk::download::{CheckError, CheckOutcome, Ctx, FileCheck};
 use picket_provider_sdk::time;
 
 /// The longest one `ls-refs` exchange may take (a small answer).
@@ -39,6 +39,10 @@ fn failed(msg: impl std::fmt::Display) -> CheckError {
 pub struct Known {
     /// The number of the account that the repository has to belong to.
     pub account: u64,
+    /// Whether other content with an older commit than the last one's is left alone ([`OLDER`]). For the one of a
+    /// preset's two sources that isn't in use: they can be a build apart.
+    #[serde(default)]
+    pub no_older: bool,
 }
 
 impl Known {
@@ -47,6 +51,19 @@ impl Known {
         config
             .get("known")
             .map_or(Ok(()), |_| Err("unknown field `known`".into()))
+    }
+
+    /// The outcome for a file with the content `blob`, if its `newest` commit is older than that of the other
+    /// content last taken, or as old: it is left alone. So is one without a commit since then.
+    pub fn older(
+        known: Option<&Self>,
+        f: &FileCheck,
+        blob: &str,
+        newest: Option<Timestamp>,
+    ) -> Option<CheckOutcome> {
+        let last = f.last.as_ref().filter(|_| known.is_some_and(|k| k.no_older))?;
+        let older = last.version != blob && newest.is_none_or(|n| n <= last.updated_at);
+        older.then(|| CheckOutcome::unchanged(4096, OLDER))
     }
 
     /// [`OtherAccount`] unless `found`, which the host gives for the repository `what`, is the account.
@@ -62,6 +79,19 @@ impl Known {
             .into(),
         ))
     }
+}
+
+/// The method of an unchanged file whose source has other content that is older ([`Known::no_older`]).
+pub const OLDER: &str = "older";
+
+/// In a check's error: the repository isn't there.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct NotThere(pub String);
+
+/// The error with [`NotThere`].
+pub fn not_there(why: String) -> CheckError {
+    CheckError::Failed(NotThere(why).into())
 }
 
 /// In a check's error: the repository belongs to another account than the preset's ([`Known`]).
@@ -119,9 +149,11 @@ impl Remote {
             (403, _) => format!("not read: {server} refused access to it"),
             _ => return Err(failed(format!("git ls-refs answered HTTP {status}"))),
         };
-        Err(failed(format!(
-            "{what} {why} (git ls-refs answered HTTP {status})"
-        )))
+        let error = format!("{what} {why} (git ls-refs answered HTTP {status})");
+        Err(match (status, &self.login) {
+            (401, None) | (404, _) => not_there(error),
+            _ => failed(error),
+        })
     }
 
     /// The head of `branch` (`None`: the default branch): one `ls-refs`. `cooldown` reads the host's
