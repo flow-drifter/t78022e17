@@ -1,5 +1,5 @@
 import type { BundlePurpose, Tier } from "@/api/schema";
-import type { BundleDef, BundleDetail, BundleFeed, BundleStatus, DryRun } from "@/api/types";
+import type { BundleDef, BundleDetail, BundleFeed, BundleStatus, DryRun, ProfileDef } from "@/api/types";
 import { picketOff, sameIgnore } from "@/features/bundles/picket";
 import { answersWithRecords, outcomeName } from "@/features/check/preview";
 import { formatBytes, formatSeconds } from "@/lib/format";
@@ -7,6 +7,12 @@ import { escapeControl } from "@/lib/text";
 import { fmt } from "../../console/routes";
 
 export type BundleTier = Tier;
+
+/** The profiles that use one of the bundles, on trial too. */
+export function profilesWithBundles(profiles: readonly ProfileDef[], bundles: readonly { id?: string }[]): ProfileDef[] {
+  const ids = new Set(bundles.map((b) => b.id));
+  return profiles.filter((p) => [...(p.block ?? []), ...(p.allow ?? []), ...(p.trial_bundles ?? [])].some((id) => ids.has(id)));
+}
 
 export function memberTier(member: Pick<BundleFeed, "tier">): BundleTier {
   if (member.tier === "cold" || member.tier === "auto" || member.tier === "hot") return member.tier;

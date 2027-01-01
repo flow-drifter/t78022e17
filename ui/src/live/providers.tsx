@@ -87,6 +87,7 @@ import { countLabel, fmt, queryTime, type Go, type LinkProps, type LiveFilters, 
 import { CursorPagination, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { useView } from "../../console/view-state";
+import { profilesWithBundles } from "./bundle-helpers";
 import { nameIn } from "./entity-name";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { Loading, LoadingCards, loadingPanels } from "./loading";
@@ -1715,11 +1716,7 @@ function RemoveFeedsNote({
   affectedBundles: readonly BundleDef[];
 }>) {
   const profilesQuery = useEntities("profiles", { enabled: affectedBundles.length > 0 });
-  const affectedBundleIds = new Set(affectedBundles.map((b) => b.id).filter((id): id is string => Boolean(id)));
-  const affectedProfiles = (profilesQuery.data ?? []).filter((p) => {
-    const ids = [...(p.block ?? []), ...(p.allow ?? [])];
-    return ids.some((bid) => affectedBundleIds.has(bid));
-  });
+  const affectedProfiles = profilesWithBundles(profilesQuery.data ?? [], affectedBundles);
   const names = removable
     .map((f) => {
       const found = feeds.find((item) => item.id === f.feed);
@@ -1727,10 +1724,9 @@ function RemoveFeedsNote({
     })
     .join(", ");
   const profileNoun = affectedProfiles.length === 1 ? "profile" : "profiles";
-  const profileSuffix =
-    affectedBundles.length > 0 && profilesQuery.data
-      ? ` Affects ${fmt(affectedProfiles.length)} ${profileNoun}.`
-      : "";
+  let profileSuffix = "";
+  if (profilesQuery.isError) profileSuffix = " Could not check affected profiles.";
+  else if (profilesQuery.data) profileSuffix = ` Affects ${fmt(affectedProfiles.length)} ${profileNoun}.`;
   const bundleSuffix =
     affectedBundles.length > 0
       ? ` Affected bundles: ${affectedBundles.map((b) => escapeControl(b.name || b.id || "")).join(", ")}.${profileSuffix}`
