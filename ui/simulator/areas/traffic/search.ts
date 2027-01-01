@@ -73,18 +73,25 @@ function matching(core: Core, filters: Filters, range: Range): Query[] {
   return core.areas.traffic.log.logged(range.from, range.to).filter((q) => tests.every((test) => test(q)));
 }
 
+/** A query as a list shows it: with the results of the providers that the filter names. */
+function rowOf(core: Core, query: Filters) {
+  const providers = ids(query.lookup_provider);
+  return (q: Query) => {
+    const asked = q.checks.filter((c) => c.waited && providers.includes(c.provider));
+    return { ...recordOf(core, q), ...(asked.length > 0 ? { provider_lookups: asked.map(checkView) } : {}) };
+  };
+}
+
 export function search(core: Core, { query, now }: Call<"GET /logs">): Schemas["LogPage"] {
   const found = matching(core, query, logRange(core, query, now)).reverse();
   const page = pageOf(found, query, idOf);
-  const providers = ids(query.lookup_provider);
-  if (providers.length === 0) return { ...page, items: page.items.map((q) => recordOf(core, q)) };
-  return {
-    ...page,
-    items: page.items.map((q) => {
-      const asked = q.checks.filter((c) => c.waited && providers.includes(c.provider));
-      return { ...recordOf(core, q), ...(asked.length > 0 ? { provider_lookups: asked.map(checkView) } : {}) };
-    }),
-  };
+  return { ...page, items: page.items.map(rowOf(core, query)) };
+}
+
+export function exportLogs(core: Core, call: Call<"GET /logs/export">): Schemas["LogExport"] {
+  const { query, now } = call;
+  const found = matching(core, query, logRange(core, query, now)).reverse();
+  return { exported_at: iso(now), filter: query, totals: totals(core, { ...call, query }), truncated: false, items: found.map(rowOf(core, query)) };
 }
 
 const TOP = 10;

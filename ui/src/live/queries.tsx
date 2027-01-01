@@ -2,14 +2,13 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { hashKey, useInfiniteQuery, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Download, Globe } from "lucide-react";
 import { errorMessage, isRangeNotRetained, isUnreachable, retainedFromOf } from "@/api/errors";
-import { client, saveBlob, unwrap } from "@/api/http";
+import { client, saveUrl, unwrap } from "@/api/http";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { useCoverage } from "@/api/queries/metrics";
 import { qk } from "@/api/queries/keys";
 import { useKnownDevices, useUnifiNetworks } from "@/api/queries/unifi";
-import { session, type SessionMark } from "@/api/session";
 import type {
   EdgeView,
   BundleDef,
@@ -58,7 +57,6 @@ type MatchMode = "suffix" | "exact" | "substring";
 const DECISION_IDS: readonly DecisionValue[] = DECISIONS.map((item) => item.id);
 const MATCHES: ReadonlySet<string> = new Set<MatchMode>(["suffix", "exact", "substring"]);
 const CHART_TICK_SLOTS = [0, 1, 2, 3] as const;
-const MAX_EXPORT_PAGES = 10;
 const RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 
 export const FOLLOW_TICK_MS = 3_000;
@@ -96,11 +94,6 @@ interface FollowFailure {
   totalsError: unknown;
   /** A read paused before sending because the browser is offline. */
   offline: boolean;
-}
-
-interface PartialExportNotice {
-  exportedCount: number;
-  nextCursor: string;
 }
 
 /** Core reads at most this many values of one filter. */
@@ -1029,8 +1022,6 @@ function QueriesNotices({
   totalsError,
   onRetryTotals,
   exportError,
-  exportNotice,
-  onDismissExportNotice,
   staleFollow,
   lookupProvider,
 }: Readonly<{
@@ -1039,8 +1030,6 @@ function QueriesNotices({
   totalsError: unknown;
   onRetryTotals: () => void;
   exportError: string;
-  exportNotice: PartialExportNotice | null;
-  onDismissExportNotice: () => void;
   staleFollow: {
     from: string;
     to: string;
@@ -1112,28 +1101,6 @@ function QueriesNotices({
             <p>{exportError}</p>
           </Note>
         </div>
-      )}
-
-      {exportNotice && (
-        <output className="log-gap">
-          <Note
-            severity="warning"
-            title="Partial query export"
-            action={
-              <button type="button" className="text-link" onClick={onDismissExportNotice}>
-                Dismiss
-              </button>
-            }
-          >
-            <p>
-              Exported {fmt(exportNotice.exportedCount)}{" "}
-              {exportNotice.exportedCount === 1 ? "query" : "queries"}. More matching queries remain past the{" "}
-              {MAX_EXPORT_PAGES}-page export limit (next cursor:{" "}
-              <code>{escapeControl(exportNotice.nextCursor)}</code>). Narrow the time range or filters to download
-              the rest.
-            </p>
-          </Note>
-        </output>
       )}
     </>
   );
@@ -1350,47 +1317,6 @@ function buildStaleFollowNotice(params: {
       if (params.totalsError) params.onRefetchTotals();
     },
   };
-}
-
-interface ExportSnapshotResult {
-  exportTotals: LogTotals;
-  collected: LogRecord[];
-  cursor: string | null;
-}
-
-async function fetchExportSnapshot(
-  exportFilter: LiveQueryFilters,
-  signal: AbortSignal,
-  isActive: () => boolean,
-): Promise<ExportSnapshotResult | null> {
-  const fetchPage = (cursor?: string) =>
-    unwrap(
-      client.GET("/api/ui/v1/logs", {
-        params: { query: { ...buildLogApiQuery(exportFilter, cursor), limit: 500 } },
-        signal,
-      }),
-    );
-  // Use the same click-time filter and window for both requests even as Follow advances.
-  const [exportTotals, firstPage] = await Promise.all([
-    unwrap(
-      client.GET("/api/ui/v1/logs/totals", {
-        params: { query: buildLogApiQuery(exportFilter) },
-        signal,
-      }),
-    ),
-    fetchPage(),
-  ]);
-  if (!isActive()) return null;
-  const collected = [...firstPage.items];
-  let cursor = firstPage.next_cursor ?? null;
-  for (let page = 1; cursor && page < MAX_EXPORT_PAGES; page++) {
-    if (!isActive()) return null;
-    const res = await fetchPage(cursor);
-    if (!isActive()) return null;
-    collected.push(...res.items);
-    cursor = res.next_cursor ?? null;
-  }
-  return isActive() ? { exportTotals, collected, cursor } : null;
 }
 
 function namedLabelMap(items: readonly { id?: string; name?: string }[] | undefined): Map<string, string> {
@@ -1709,98 +1635,6 @@ function buildNextQueryFilters(
   });
 }
 
-function buildExportPayload(exportFilter: LiveQueryFilters, result: ExportSnapshotResult) {
-  return {
-    exported_at: new Date().toISOString(),
-    filter: exportFilter,
-    totals: result.exportTotals,
-    truncated: Boolean(result.cursor),
-    ...(result.cursor ? { next_cursor: result.cursor } : {}),
-    items: result.collected,
-  };
-}
-
-function finalizeExportFile(
-  exportFilter: LiveQueryFilters,
-  result: ExportSnapshotResult,
-  notify: (message: string) => void,
-  setExportNotice: (notice: PartialExportNotice | null) => void,
-) {
-  const blob = new Blob([JSON.stringify(buildExportPayload(exportFilter, result), null, 2)], {
-    type: "application/json",
-  });
-  saveBlob(blob, "picket-queries.json");
-  if (result.cursor) {
-    setExportNotice({ exportedCount: result.collected.length, nextCursor: result.cursor });
-    return;
-  }
-  setExportNotice(null);
-  notify(`Exported ${fmt(result.collected.length)} ${result.collected.length === 1 ? "query" : "queries"}`);
-}
-
-async function runQueryExport(params: {
-  controller: AbortController;
-  reqId: number;
-  clickMark: SessionMark;
-  clickSessionKey: string;
-  exportFilter: LiveQueryFilters;
-  mountedRef: { current: boolean };
-  exportAbortRef: { current: AbortController | null };
-  exportSeqRef: { current: number };
-  sessionKeyRef: { current: string };
-  notify: (message: string) => void;
-  setExportError: (message: string) => void;
-  setExportNotice: (notice: PartialExportNotice | null) => void;
-  setExporting: (exporting: boolean) => void;
-}) {
-  const {
-    controller,
-    reqId,
-    clickMark,
-    clickSessionKey,
-    exportFilter,
-    mountedRef,
-    exportAbortRef,
-    exportSeqRef,
-    sessionKeyRef,
-    notify,
-    setExportError,
-    setExportNotice,
-    setExporting,
-  } = params;
-
-  const isActive = () =>
-    mountedRef.current &&
-    !controller.signal.aborted &&
-    exportSeqRef.current === reqId &&
-    session.get() === "ok" &&
-    session.stillSignedIn(clickMark) &&
-    sessionKeyRef.current === clickSessionKey;
-
-  const unsubSession = session.subscribe(() => {
-    if (session.get() !== "ok" || !session.stillSignedIn(clickMark)) {
-      controller.abort();
-    }
-  });
-
-  setExportError("");
-  setExportNotice(null);
-  setExporting(true);
-  try {
-    const result = await fetchExportSnapshot(exportFilter, controller.signal, isActive);
-    if (!result || !isActive()) return;
-    finalizeExportFile(exportFilter, result, notify, setExportNotice);
-  } catch (e) {
-    const stillCurrent = isActive();
-    controller.abort();
-    if (stillCurrent) setExportError(errorMessage(e));
-  } finally {
-    unsubSession();
-    if (exportAbortRef.current === controller) exportAbortRef.current = null;
-    if (mountedRef.current && exportSeqRef.current === reqId) setExporting(false);
-  }
-}
-
 function useQueryExport(params: {
   validBounds: boolean;
   sessionKey: string;
@@ -1808,72 +1642,43 @@ function useQueryExport(params: {
   notify: (message: string) => void;
 }) {
   const { validBounds, sessionKey, listFilter, notify } = params;
-  const [exporting, setExporting] = useState(false);
+  const [starting, setStarting] = useState(false);
   const [exportError, setExportError] = useState("");
-  const [exportNotice, setExportNotice] = useState<PartialExportNotice | null>(null);
-  const [prevSessionKey, setPrevSessionKey] = useState(sessionKey);
-  if (sessionKey !== prevSessionKey) {
-    setPrevSessionKey(sessionKey);
-    setExporting(false);
-    setExportError("");
-    setExportNotice(null);
-  }
+  const abortRef = useRef<AbortController | null>(null);
 
-  const mountedRef = useRef(true);
-  const exportAbortRef = useRef<AbortController | null>(null);
-  const exportSeqRef = useRef(0);
-  const sessionKeyRef = useRef(sessionKey);
+  // An export that hasn't started yet ends with the page or the session.
+  useEffect(
+    () => () => {
+      abortRef.current?.abort();
+      setStarting(false);
+      setExportError("");
+    },
+    [sessionKey],
+  );
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      exportSeqRef.current += 1;
-      exportAbortRef.current?.abort();
-      exportAbortRef.current = null;
-    };
-  }, []);
-
-  useEffect(() => {
-    const changed = sessionKeyRef.current !== sessionKey;
-    sessionKeyRef.current = sessionKey;
-    if (!sessionKey || changed) {
-      exportSeqRef.current += 1;
-      exportAbortRef.current?.abort();
-      exportAbortRef.current = null;
-    }
-  }, [sessionKey]);
-
-  function startExport() {
+  async function startExport() {
     if (!validBounds || !sessionKey) return;
-    exportAbortRef.current?.abort();
     const controller = new AbortController();
-    exportAbortRef.current = controller;
-    const reqId = ++exportSeqRef.current;
-    void runQueryExport({
-      controller,
-      reqId,
-      clickMark: session.mark(),
-      clickSessionKey: sessionKey,
-      exportFilter: listFilter,
-      mountedRef,
-      exportAbortRef,
-      exportSeqRef,
-      sessionKeyRef,
-      notify,
-      setExportError,
-      setExportNotice,
-      setExporting,
-    });
+    abortRef.current = controller;
+    setExportError("");
+    setStarting(true);
+    try {
+      // The browser doesn't tell the page why a download failed, so what Core refuses of the filter shows here.
+      const query = buildLogApiQuery(listFilter);
+      const { signal } = controller;
+      const totals = await unwrap(client.GET("/api/ui/v1/logs/totals", { params: { query }, signal }));
+      if (signal.aborted) return;
+      saveUrl("/logs/export", query, "picket-queries.json");
+      const count = `${totals.complete ? "" : "at least "}${fmt(totals.total)} ${totals.total === 1 ? "query" : "queries"}`;
+      notify(`Exporting ${count}. Your browser shows the download. Two can run at once.`);
+    } catch (e) {
+      if (!controller.signal.aborted) setExportError(errorMessage(e));
+    } finally {
+      if (!controller.signal.aborted) setStarting(false);
+    }
   }
 
-  return {
-    exporting,
-    exportError: sessionKey ? exportError : "",
-    exportNotice: sessionKey ? exportNotice : null,
-    dismissExportNotice: () => setExportNotice(null),
-    startExport,
-  };
+  return { starting, exportError, startExport };
 }
 
 function followPlaceholderValue<T>(
@@ -2343,7 +2148,7 @@ export function LiveQueriesPage({
     onRefetchTotals: () => void totalsQuery.refetch({ cancelRefetch: false }),
   });
 
-  const { exporting, exportError, exportNotice, dismissExportNotice, startExport } = useQueryExport({
+  const { starting: exporting, exportError, startExport } = useQueryExport({
     validBounds,
     sessionKey,
     listFilter,
@@ -2525,7 +2330,7 @@ export function LiveQueriesPage({
         }}
         columnMenu={columns.menu}
         exportDisabled={exporting || !validBounds}
-        onExport={startExport}
+        onExport={() => void startExport()}
       />
 
       <FilterChips chips={allChips} />
@@ -2536,8 +2341,6 @@ export function LiveQueriesPage({
         totalsError={explained && isRangeNotRetained(totalsQuery.error) ? null : totalsQuery.error}
         onRetryTotals={() => void totalsQuery.refetch()}
         exportError={exportError}
-        exportNotice={exportNotice}
-        onDismissExportNotice={dismissExportNotice}
         staleFollow={staleFollowNotice}
         lookupProvider={lookupProvider}
       />

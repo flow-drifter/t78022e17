@@ -25,7 +25,7 @@ function requestsInSource(): Set<string> {
     const text = readFileSync(file, "utf8");
     for (const [, method, url] of text.matchAll(/client\.(GET|POST|PUT|DELETE)\(\s*["`]\/api\/ui\/v1([^"`]+)["`]/g)) found.add(`${method} ${url}`);
     for (const [, method, url] of text.matchAll(/(?:request|sendFile)(?:<[^(]*>)?\(\s*"(GET|POST|PUT|DELETE)",\s*["`]([^"`]+)["`]/g)) found.add(`${method} ${url}`);
-    for (const [, url] of text.matchAll(/\bdownload\(\s*["`]([^"`]+)["`]/g)) found.add(`GET ${url}`);
+    for (const [, url] of text.matchAll(/\b(?:download|saveUrl)\(\s*["`]([^"`]+)["`]/g)) found.add(`GET ${url}`);
   }
   return found;
 }
@@ -72,6 +72,8 @@ const QUERY: Record<string, string> = {
   "/bundles/{id}/explain": "name=ads.example.net",
   // The JSON export of a long list takes seconds to check.
   "/feeds/{id}/export": "as=file",
+  // So does that of every query.
+  "/logs/export": "qname=telemetry.vendor.example",
   "/ignore-preview": `bundle=block-common&feed=${FEED.manualBlock}&rule=${encodeURIComponent("||telemetry.vendor.example^")}`,
   "/bundles/{id}/public-suffixes/rules": `suffix=pages.example&feed=${FEED.oisd}`,
   "/trial-results": "profile=default&bundle=block-common",

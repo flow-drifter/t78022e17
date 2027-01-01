@@ -83,6 +83,9 @@ use std::sync::PoisonError;
 pub const SLOTS: usize = 4;
 /// Alert evidence exports streaming at once.
 pub const EVIDENCE_EXPORT_SLOTS: usize = 4;
+/// Exports of queries streaming at once. One can take many minutes, so they never hold a place that the
+/// evidence of an alert needs.
+pub const QUERY_EXPORT_SLOTS: usize = 2;
 /// How long a batch waits for its edge's slot and a shared slot before `503`.
 pub const ADMIT_WAIT: Duration = Duration::from_secs(10);
 /// Unknown boots (no `hello` heard) one edge may hold in `edge_boots` (README §2, Bounded).
@@ -144,6 +147,7 @@ pub struct Ingest {
     per_edge: std::sync::Mutex<HashMap<String, Arc<Semaphore>>>,
     slots: Arc<Semaphore>,
     evidence_exports: Arc<Semaphore>,
+    query_exports: Arc<Semaphore>,
     /// What tests set in place of [`ADMIT_WAIT`].
     #[cfg(feature = "testkit")]
     admit_wait: std::sync::Mutex<Option<Duration>>,
@@ -181,6 +185,7 @@ impl Ingest {
             per_edge: Default::default(),
             slots: Arc::new(Semaphore::new(SLOTS)),
             evidence_exports: Arc::new(Semaphore::new(EVIDENCE_EXPORT_SLOTS)),
+            query_exports: Arc::new(Semaphore::new(QUERY_EXPORT_SLOTS)),
             #[cfg(feature = "testkit")]
             admit_wait: std::sync::Mutex::default(),
             #[cfg(feature = "testkit")]
@@ -244,6 +249,11 @@ impl Ingest {
     /// Acquires one concurrent alert evidence export slot without waiting.
     pub fn try_evidence_export_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.evidence_exports.clone().try_acquire_owned().ok()
+    }
+
+    /// Takes one of the [`QUERY_EXPORT_SLOTS`], if one is free.
+    pub fn try_query_export_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.query_exports.clone().try_acquire_owned().ok()
     }
 
     fn edge_slot(&self, edge: &str) -> Arc<Semaphore> {

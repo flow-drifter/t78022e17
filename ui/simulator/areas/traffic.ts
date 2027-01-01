@@ -11,7 +11,7 @@ import { QueryLog, type Query } from "./traffic/queries";
 import { queues } from "./traffic/queues";
 import { isCached, parseId, recordOf } from "./traffic/record";
 import { coverage } from "./traffic/retention";
-import { devices, protection, reach, search, totals, trialResults } from "./traffic/search";
+import { devices, exportLogs, protection, reach, search, totals, trialResults } from "./traffic/search";
 
 export interface TrafficArea {
   /** The queries kept in `[from, to)`, newest first. */
@@ -55,6 +55,7 @@ export const trafficRoutes = {
   "GET /diagnostics/edges/{id}/export": exportGateway,
   "GET /diagnostics/sources": sources,
   "GET /logs": search,
+  "GET /logs/export": exportLogs,
   "GET /logs/totals": totals,
   "GET /logs/{id}": (core, { path }) => {
     if (!parseId(path.id)) throw new Refusal(400, "bad_request", "id: a record id from the log search");

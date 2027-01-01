@@ -1,6 +1,6 @@
 // Puts the simulated Core in the place of the network: the console's `fetch`, its event socket and its uploads.
 // Nothing leaves the page.
-import { saveBlob } from "../src/api/http";
+import { API_BASE, saveBlob } from "../src/api/http";
 import type { Core } from "./core";
 import { bodyOf, type Dispatcher } from "./http";
 
@@ -146,10 +146,23 @@ function keepLinksHere(event: MouseEvent) {
   saveBlob(new Blob([`This stands for ${name}. Only a real Picket Core has the file.\n`], { type: "text/plain" }), name);
 }
 
+/** A file that the browser downloads by itself (src/api/http.ts `saveUrl`). */
+function downloadOf(network: Network) {
+  return (event: MouseEvent) => {
+    const link = event.target instanceof Element ? event.target.closest("a") : null;
+    if (!link?.download || !link.pathname.startsWith(`${API_BASE}/`)) return;
+    event.preventDefault();
+    void send(network, new Request(link.href)).then(async (answer) => {
+      if (answer.ok) saveBlob(await answer.blob(), link.download);
+    });
+  };
+}
+
 /** Puts the simulated Core behind everything by which the page reaches the network. */
 export function installNetwork(page: typeof globalThis, network: Network) {
   page.fetch = (input, init) => send(network, new Request(input, init));
   page.WebSocket = socketOf(network) as unknown as typeof WebSocket;
   page.XMLHttpRequest = uploadOf(network) as unknown as typeof XMLHttpRequest;
+  page.addEventListener("click", downloadOf(network), { capture: true });
   for (const kind of ["click", "auxclick"] as const) page.addEventListener(kind, keepLinksHere, { capture: true });
 }

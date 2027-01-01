@@ -3,6 +3,7 @@
 //! | Route | |
 //! |---|---|
 //! | `GET logs` | search: time range, edge, client, device, qname (exact, suffix, substring), decision, profile, bundle; newest partition first, cursor pagination |
+//! | `GET logs/export` | every record the search finds, as one JSON file, streamed |
 //! | `GET logs/{id}` | one record: the reply the client got, the upstream answer, attribution with roles, lookups, would-blocks, versions |
 //! | `GET top?kind=blocked\|allowed\|clients&window&edge&limit` | the dashboard's top panels (api.md §7) |
 //! | `GET devices` | the devices in the logged records (Clients page) |
@@ -176,71 +177,195 @@ async fn resolve_device_filters(s: &SharedState, q: &mut query::LogFilters) -> A
     Ok(())
 }
 
+/// One reading of the log: its filters, with the devices they name, and the instant that sets what the log
+/// keeps. Every page of an export shares one.
+struct Reading {
+    filters: query::LogFilters,
+    providers: Vec<String>,
+    retention: std::time::Duration,
+    now: jiff::Timestamp,
+    bg: Option<Arc<query::BgTraceIndex>>,
+}
+
+impl Reading {
+    async fn start(s: &SharedState, mut filters: query::LogFilters) -> ApiResult<Self> {
+        resolve_device_filters(s, &mut filters).await?;
+        let retention = s.settings().retention.short_term.as_duration();
+        let now = s.clock.now();
+        let bg = if filters.lookup_provider.is_some() {
+            let f = filters.clone();
+            s.db.read(move |c| query::load_bg_traces(c, &f, retention, now))
+                .await
+                .map_err(map_err)?
+                .map(Arc::new)
+        } else {
+            None
+        };
+        Ok(Self {
+            providers: filters.lookup_providers().map_err(map_err)?,
+            filters,
+            retention,
+            now,
+            bg,
+        })
+    }
+
+    async fn page(
+        &self,
+        s: &SharedState,
+        cursor: Option<String>,
+        limit: Option<usize>,
+    ) -> ApiResult<query::LogPage> {
+        let store = s.logs.writer().store().clone();
+        let q = query::LogQuery {
+            filters: self.filters.clone(),
+            cursor,
+            limit,
+        };
+        let (retention, now, bg) = (self.retention, self.now, self.bg.clone());
+        let mut page = tokio::task::spawn_blocking(move || {
+            query::search_with_bg(&store, &q, retention, now, bg.as_deref())
+        })
+        .await
+        .map_err(|e| ApiError::from(anyhow::anyhow!("search task: {e}")))?
+        .map_err(|e| read_err(s, e))?;
+        if page.items.iter().any(|r| r.has_trace) {
+            let mut items = std::mem::take(&mut page.items);
+            let providers = self.providers.clone();
+            page.items =
+                s.db.read(move |c| {
+                    query::enrich_page_async_lookups(c, &mut items, &providers)?;
+                    Ok::<_, anyhow::Error>(items)
+                })
+                .await
+                .map_err(map_err)?;
+        }
+        Ok(page)
+    }
+
+    async fn totals(&self, s: &SharedState, most: bool) -> ApiResult<query::LogTotals> {
+        let store = s.logs.writer().store().clone();
+        let (q, retention, now, bg) = (self.filters.clone(), self.retention, self.now, self.bg.clone());
+        tokio::task::spawn_blocking(move || {
+            query::totals_with_bg(&store, &q, most, retention, now, bg.as_deref())
+        })
+        .await
+        .map_err(|e| ApiError::from(anyhow::anyhow!("totals task: {e}")))?
+        .map_err(|e| read_err(s, e))
+    }
+
+    /// The hours of the range that the log holds now.
+    async fn hours(&self, s: &SharedState) -> ApiResult<Vec<jiff::Timestamp>> {
+        let store = s.logs.writer().store().clone();
+        let (q, retention, now) = (self.filters.clone(), self.retention, self.now);
+        tokio::task::spawn_blocking(move || query::hours(&store, &q, retention, now))
+            .await
+            .map_err(|e| ApiError::from(anyhow::anyhow!("hours task: {e}")))?
+            .map_err(map_err)
+    }
+}
+
 async fn search(
     State(s): State<SharedState>,
-    ApiQuery(mut q): ApiQuery<query::LogQuery>,
+    ApiQuery(q): ApiQuery<query::LogQuery>,
 ) -> ApiResult<Json<query::LogPage>> {
-    resolve_device_filters(&s, &mut q.filters).await?;
-    let store = s.logs.writer().store().clone();
-    let retention = s.settings().retention.short_term.as_duration();
-    let now = s.clock.now();
-    let bg = if q.filters.lookup_provider.is_some() {
-        let q_bg = q.filters.clone();
-        s.db.read(move |c| query::load_bg_traces(c, &q_bg, retention, now))
-            .await
-            .map_err(map_err)?
-    } else {
-        None
-    };
-    let providers = q.filters.lookup_providers().map_err(map_err)?;
-    let mut page =
-        tokio::task::spawn_blocking(move || query::search_with_bg(&store, &q, retention, now, bg.as_ref()))
-            .await
-            .map_err(|e| ApiError::from(anyhow::anyhow!("search task: {e}")))?
-            .map_err(|e| read_err(&s, e))?;
-    if page.items.iter().any(|r| r.has_trace) {
-        let mut items = std::mem::take(&mut page.items);
-        items =
-            s.db.read(move |c| {
-                query::enrich_page_async_lookups(c, &mut items, &providers)?;
-                Ok::<_, anyhow::Error>(items)
-            })
-            .await
-            .map_err(map_err)?;
-        page.items = items;
-    }
-    Ok(Json(page))
+    let reading = Reading::start(&s, q.filters).await?;
+    Ok(Json(reading.page(&s, q.cursor, q.limit).await?))
 }
 
 async fn totals(
     State(s): State<SharedState>,
     ApiQuery(q): ApiQuery<query::LogTotalsQuery>,
 ) -> ApiResult<Json<query::LogTotals>> {
-    let store = s.logs.writer().store().clone();
-    let retention = s.settings().retention.short_term.as_duration();
-    let most = q.most.unwrap_or(false);
-    let mut q = q.filters;
-    resolve_device_filters(&s, &mut q).await?;
-    let now = s.clock.now();
-    let bg = if q.lookup_provider.is_some() {
-        let q_bg = q.clone();
-        s.db.read(move |c| query::load_bg_traces(c, &q_bg, retention, now))
-            .await
-            .map_err(map_err)?
-    } else {
-        None
-    };
-    let edge = q.edge.clone();
-    let mut t = tokio::task::spawn_blocking(move || {
-        query::totals_with_bg(&store, &q, most, retention, now, bg.as_ref())
-    })
-    .await
-    .map_err(|e| ApiError::from(anyhow::anyhow!("totals task: {e}")))?
-    .map_err(|e| read_err(&s, e))?;
+    let edge = q.filters.edge.clone();
+    let reading = Reading::start(&s, q.filters).await?;
+    let mut t = reading.totals(&s, q.most.unwrap_or(false)).await?;
     if let Some(m) = &mut t.most {
         set_device_ids(&s, edge.as_deref(), &mut m.devices).await?;
     }
     Ok(Json(t))
+}
+
+/// `GET logs/export`: all records that the filters match, in one file sent while it is read. Each page is a
+/// read of its own, as in [`search`], and waits until the client has taken the ones before it. A file that
+/// can't be finished, also because records of its range expired meanwhile, ends as a failed download.
+async fn export(
+    State(s): State<SharedState>,
+    ApiQuery(filters): ApiQuery<query::LogFilters>,
+) -> ApiResult<Response> {
+    let slot = s.logs.try_query_export_slot().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy",
+            "two exports of queries are running; try again when one has ended",
+        )
+    })?;
+    let reading = Reading::start(&s, filters.clone()).await?;
+    let hours = reading.hours(&s).await?;
+    let file = query::LogExport {
+        exported_at: s.clock.now_ts(),
+        filter: filters,
+        totals: reading.totals(&s, false).await?,
+        truncated: false,
+        items: Vec::new(),
+    };
+    let first = reading.page(&s, None, Some(query::MAX_LIMIT)).await?;
+    let (mut out, body) = crate::web::download::body(2);
+    let idle = s.recovery.stream_idle();
+    tokio::spawn(async move {
+        let _slot = slot;
+        let sent = async {
+            let file = serde_json::to_string_pretty(&file)?;
+            let (head, end) = file.split_at(file.len() - "]\n}".len());
+            out.send(head.to_owned(), idle).await?;
+            let (mut page, mut separator) = (first, "\n    ");
+            loop {
+                let mut chunk = String::new();
+                for record in &page.items {
+                    chunk.push_str(separator);
+                    chunk.push_str(&serde_json::to_string_pretty(record)?.replace('\n', "\n    "));
+                    separator = ",\n    ";
+                }
+                out.send(chunk, idle).await?;
+                let Some(cursor) = page.next_cursor else { break };
+                page = tokio::select! {
+                    page = reading.page(&s, Some(cursor), Some(query::MAX_LIMIT)) => {
+                        page.map_err(|e| anyhow::anyhow!(e.message))?
+                    }
+                    // A filter that matches little can read for a while before there is something to send.
+                    () = out.gone() => return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into()),
+                };
+            }
+            let left = reading.hours(&s).await.map_err(|e| anyhow::anyhow!(e.message))?;
+            anyhow::ensure!(
+                hours.iter().all(|h| left.contains(h)),
+                "records expired meanwhile"
+            );
+            if separator.starts_with(',') {
+                out.send("\n  ", idle).await?;
+            }
+            out.send(end.to_owned(), idle).await?;
+            anyhow::Ok(())
+        }
+        .await;
+        match sent {
+            Ok(()) => out.finish(),
+            // The client went away or stalled.
+            Err(e) if e.is::<std::io::Error>() => {}
+            Err(e) => tracing::warn!(error = %format!("{e:#}"), "an export of queries ended early"),
+        }
+    });
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"picket-queries.json\"",
+            ),
+        ],
+        body,
+    )
+        .into_response())
 }
 
 async fn detail(
@@ -1023,6 +1148,17 @@ pub fn routes() -> Routes {
             .ok::<query::LogPage>()
             .uses(crate::web::openapi::schema::<query::LogDecision>),
             search,
+        )
+        .route(
+            Op::get(
+                "/logs/export",
+                "exportLogs",
+                "Every record the filters match, newest first, as one JSON file, streamed while it is read. It fails when records of the range expire meanwhile, so a complete file holds all of them; 503 busy while two others run",
+                "logs",
+            )
+            .query::<query::LogFilters>()
+            .ok::<query::LogExport>(),
+            export,
         )
         .route(
             Op::get(

@@ -19,6 +19,7 @@ afterEach(() => {
 
 describe("live query investigations, timelines, expired logs, and coverage (#1004)", () => {
   it("pins explicit UTC bounds, marks expired logs on the chart, applies would_block to totals/logs/export, and preserves exact trace & async_waterfall", async () => {
+    const savedUrl = vi.spyOn(http, "saveUrl").mockImplementation(() => undefined);
     const savedBlobs: { name: string; text: string }[] = [];
     vi.spyOn(http, "saveBlob").mockImplementation((blob, name) => {
       void blob.text().then((text) => savedBlobs.push({ name, text }));
@@ -380,14 +381,10 @@ describe("live query investigations, timelines, expired logs, and coverage (#100
     expect(logCall?.query.get("would_block")).toBe("trial-strict");
     expect(totalsCall?.query.get("would_block")).toBe("trial-strict");
 
-    // Export uses the exact same filter and preserves original un-defanged qname in exported JSON.
+    // Export uses the exact same filter.
     fireEvent.click(screen.getByRole("button", { name: "Export matching queries" }));
-    await waitFor(() => expect(savedBlobs.some((b) => b.name === "picket-queries.json")).toBe(true));
-    const exportedQueries: unknown = JSON.parse(savedBlobs.find((b) => b.name === "picket-queries.json")!.text);
-    expect(exportedQueries).toMatchObject({
-      filter: { would_block: "trial-strict" },
-      items: [{ qname: "bad.evil.example" }],
-    });
+    await waitFor(() => expect(savedUrl).toHaveBeenCalledOnce());
+    expect(savedUrl).toHaveBeenCalledWith("/logs/export", Object.fromEntries(sp), "picket-queries.json");
 
     // Open query inspector: verify recorded context, assignment, un-defanged rule, 410 head explain, DNSSEC, additional records, and window preservation.
     fireEvent.click(screen.getByRole("link", { name: /bad\[\.\]evil\[\.\]example/ }));

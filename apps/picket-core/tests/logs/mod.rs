@@ -8,6 +8,7 @@ mod closed_indexes;
 mod damaged_partition;
 mod evidence;
 mod evidence_capture;
+mod export;
 mod integrated_replay;
 mod killed;
 mod overblock;
