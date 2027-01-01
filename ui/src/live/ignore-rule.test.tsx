@@ -191,8 +191,12 @@ describe("a feed's records", () => {
     await waitFor(() => expect(asked(api.calls)).toEqual([{ feed: "ads", rule: "||github.com^" }]));
   });
 
-  it("show what an ignore bundle's feed holds as ignored, not blocked", async () => {
-    open("manual-ignore", [entry({ raw: "github.com  # Breaks git", source: "manual" })]);
+  it("show what an ignore bundle's feed holds as ignored, not blocked, and what has no effect", async () => {
+    open("manual-ignore", [
+      entry({ raw: "github.com  # Breaks git", source: "manual", ignores: true }),
+      entry({ id: 2, key: "com.example", raw: "||example.com^$dnstype=A", source: "manual", ignores: false }),
+    ]);
+    expect(await screen.findByRole("button", { name: /^\|\|example\.com\^\$dnstype=A\s*no effect/ })).toBeInTheDocument();
     fireEvent.click(await screen.findByRole("button", { name: /^github\.comignore/ }));
     expect(screen.getByText("Type · Effect").closest("div")).toHaveTextContent("dns · ignore");
     expect(screen.getByText("Breaks git")).toBeInTheDocument();

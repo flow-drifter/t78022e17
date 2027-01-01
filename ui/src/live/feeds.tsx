@@ -41,7 +41,7 @@ import type {
 } from "@/api/types";
 import { ruleReach, type RuleReach } from "@/features/bundles/rule";
 import { splitRecord } from "@/features/bundles/rule-comment";
-import { bundlesOf, feedSource, feedState, FEED_STATE, hasHeldOrRejected, importMismatch, isOwnList, sum } from "@/features/feeds/state";
+import { feedSource, feedState, FEED_STATE, hasHeldOrRejected, importMismatch, isOwnList, sum } from "@/features/feeds/state";
 import { FEED_FORMATS, formatOptionKeys } from "@/lib/feed-formats";
 import { formatBytes } from "@/lib/format";
 import { generateEntityId } from "@/lib/ids";
@@ -1503,38 +1503,37 @@ type EditRule = {
   onSaved: (saved: TrackedManualSave) => void;
 };
 
-function feedEffectTone(entry: EntryView, ignores: boolean) {
-  if (entry.disabled || entryEffect(entry, ignores) === "ignore") return "muted";
+function feedEffectTone(entry: EntryView) {
+  if (entry.disabled || entry.ignores != null) return "muted";
   return ["allow", "block", "rewrite"].includes(entry.effect) ? decisionTone(entry.effect) : "muted";
 }
 
-/** What an entry does. In a feed that only ignore bundles hold, a block rule is one that they ignore. */
-function entryEffect(entry: EntryView, ignores: boolean) {
-  return ignores && entry.effect === "block" ? "ignore" : entry.effect;
+/** What an entry does. In a feed of an ignore bundle it ignores rules, or has no effect at all. */
+function entryEffect({ effect, ignores }: EntryView) {
+  if (ignores == null) return effect;
+  return ignores ? "ignore" : "no effect";
 }
 
 function FeedEntryDetails({
   entry,
   comment,
   feed,
-  ignores,
   reach,
   edit,
 }: Readonly<{
   entry: EntryView;
   comment: string;
   feed: FeedDef & { id: string };
-  ignores: boolean;
   reach: RuleReach;
   edit?: EditRule;
 }>) {
   const allowName = entry.permanent_allow_eligible ? entry.permanent_allow_name : undefined;
-  const effect = entry.disabled ? "disabled by its publisher" : escapeControl(entryEffect(entry, ignores));
+  const effect = entry.disabled ? "disabled by its publisher" : escapeControl(entryEffect(entry));
   const rows: FactRow[] = [
     ...(comment ? [{ label: "Comment", value: escapeControl(comment) }] : []),
     {
       label: "Type · Effect",
-      value: <>{escapeControl(entry.rule_type)} · <span className={feedEffectTone(entry, ignores)}>{effect}</span></>,
+      value: <>{escapeControl(entry.rule_type)} · <span className={feedEffectTone(entry)}>{effect}</span></>,
     },
     { label: "Kind", value: escapeControl(entry.kind) },
     { label: "Source", value: escapeControl(entry.source) },
@@ -1571,15 +1570,12 @@ function FeedEntryDetails({
 
 function FeedEntryTable({
   feed,
-  ignores,
   items,
   dnsReach,
   ipReach,
   edit,
 }: Readonly<{
   feed: FeedDef & { id: string };
-  /** Only ignore bundles hold the feed. */
-  ignores: boolean;
   items: readonly EntryView[];
   dnsReach: RuleReach;
   ipReach: RuleReach;
@@ -1591,14 +1587,14 @@ function FeedEntryTable({
       {items.map((entry) => {
         const key = `${entry.rule_type}:${entry.id}:${entry.key}`;
         const open = expanded === key;
-        const effect = entry.disabled ? "disabled" : escapeControl(entryEffect(entry, ignores));
+        const effect = entry.disabled ? "disabled" : escapeControl(entryEffect(entry));
         const { rule, comment } = splitRecord(entry.raw, feed.format);
         return (
           <RecordEntry
             key={key}
             text={escapeControl(rule)}
             status={effect}
-            tone={feedEffectTone(entry, ignores)}
+            tone={feedEffectTone(entry)}
             open={open}
             onToggle={() => setExpanded(open ? null : key)}
           >
@@ -1606,7 +1602,6 @@ function FeedEntryTable({
               entry={entry}
               comment={comment}
               feed={feed}
-              ignores={ignores}
               reach={entry.rule_type === "ip" ? ipReach : dnsReach}
               edit={edit}
             />
@@ -1993,8 +1988,6 @@ function FeedRecordsTab({
 
   const dnsReach = useMemo(() => blockingReachForRuleType(feed, bundles, profiles, "dns"), [feed, bundles, profiles]);
   const ipReach = useMemo(() => blockingReachForRuleType(feed, bundles, profiles, "ip"), [feed, bundles, profiles]);
-  const holding = bundlesOf(feed.id, bundles);
-  const ignores = holding.length > 0 && holding.every((b) => b.purpose === "ignore");
   const items = entriesQuery.data?.items ?? [];
   const sizeWarning = exportSizeWarning(exportSizeQuery.data);
 
@@ -2093,7 +2086,6 @@ function FeedRecordsTab({
           <div className="grid-scroll" ref={grid}>
             <FeedEntryTable
               feed={feed}
-              ignores={ignores}
               items={items}
               dnsReach={dnsReach}
               ipReach={ipReach}

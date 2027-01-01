@@ -3712,6 +3712,11 @@ export type EntryView = {
     first_seen_at: string;
     flags: number;
     id: number;
+    /**
+     * In a feed that an ignore bundle holds: whether the entry takes rules out of the block bundles. Null in
+     * any other feed.
+     */
+    ignores?: boolean | null;
     key: string;
     kind: string;
     last_seen_at: string;
