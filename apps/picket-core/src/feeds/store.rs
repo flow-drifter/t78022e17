@@ -1447,7 +1447,7 @@ pub struct Resolution {
     /// `discarded`.
     pub how: String,
     /// What judged it: `check` (a check found the same content once `confirm_after` had passed),
-    /// `download` (a newer download), `replay` (a newer parser replay), `admin` (accepted or
+    /// `download` (a newer download), `replay` (a newer parser replay, or what it waited for was read and accepted), `admin` (accepted or
     /// discarded) or `settings_changed` (judged again after an edit of the feed's settings).
     pub by: String,
     /// `superseded`: the run that replaced it; otherwise the row's own id.
@@ -1586,7 +1586,8 @@ pub fn newest_download(c: &Connection, feed: &str) -> rusqlite::Result<Option<Ru
 }
 
 /// The newest download, when it is held or rejected and was judged with other settings than
-/// `want`: the run an edit judges again. Not:
+/// `want`: the run an edit judges again. So is one held for what a new parser or new settings let through,
+/// once entries read with these are accepted: its review was of them. Not:
 ///
 /// - one whose content isn't what the source was last seen to serve (a check, or a save, found an
 ///   earlier file again, or the feed points elsewhere now and has not been checked);
@@ -1611,10 +1612,14 @@ pub(super) fn run_to_regate(c: &Connection, feed: &str, want: &IngestParams) -> 
         && run.resolution.as_ref().is_some_and(|r| r.how == "discarded");
     let gates = params.update_gates != want.update_gates;
     let read = params.reads_differently(want) && !discarded;
+    let reviewed = run.status == Some(RunStatus::Held)
+        && run.gate.as_deref() == Some(super::ingest::PARSER_SCOPE)
+        && latest_applied(c, feed)?.is_some_and(|head| !super::replay::outdated(&head))
+        && !super::replay::settings_differ(c, feed, want)?;
     let again = match run.gate.as_deref() {
         Some("superseded") => false,
         Some("format_mismatch") => read && params.format != want.format,
-        _ => gates || read,
+        _ => gates || read || reviewed,
     };
     Ok((again && served.is_some() && served == run.blob).then_some(run.id))
 }

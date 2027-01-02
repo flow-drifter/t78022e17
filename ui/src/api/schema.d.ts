@@ -10235,7 +10235,7 @@ export type Resolution = {
     at: string;
     /**
      * What judged it: `check` (a check found the same content once `confirm_after` had passed),
-     * `download` (a newer download), `replay` (a newer parser replay), `admin` (accepted or
+     * `download` (a newer download), `replay` (a newer parser replay, or what it waited for was read and accepted), `admin` (accepted or
      * discarded) or `settings_changed` (judged again after an edit of the feed's settings).
      */
     by: string;

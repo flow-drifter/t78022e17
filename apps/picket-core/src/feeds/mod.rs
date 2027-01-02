@@ -1954,6 +1954,15 @@ impl Feeds {
         });
     }
 
+    /// Looks only at whether the feed's waiting update must be judged again, once its job in progress ends.
+    pub(crate) fn regate_when_free(&self, feed: &str) {
+        self.with(|i| {
+            if let Some(f) = i.feeds.get_mut(feed) {
+                f.pending_regate = true;
+            }
+        });
+    }
+
     /// The store of feed `feed` was rebuilt: its source is asked again when the rebuild's job
     /// frees the feed ([`Feeds::release`]). A run that met the damage, or that found the store
     /// waiting for its rebuild, failed and published nothing, and the rebuild read only the

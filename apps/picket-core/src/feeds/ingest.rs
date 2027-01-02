@@ -2446,6 +2446,16 @@ impl IngestJob {
         // How the waiting run ended, recorded on its row (#126).
         let judged_by = match self.work {
             Work::Confirm { .. } => Some("check"),
+            // Not for an edit: what it waited for is accepted now ([`store::run_to_regate`]).
+            Work::Regate { .. }
+                if run.existing.as_ref().is_some_and(|r| {
+                    r.params.as_ref().is_some_and(|p| {
+                        !p.reads_differently(&run.params) && p.update_gates == run.params.update_gates
+                    })
+                }) =>
+            {
+                Some("replay")
+            }
             Work::Regate { .. } => Some("settings_changed"),
             Work::Accept { .. } => Some("admin"),
             _ => None,
@@ -2970,6 +2980,9 @@ impl IngestJob {
         }
         if applied && !replaying && again {
             state.feeds.recheck_when_free(&self.feed);
+        } else if applied && replaying {
+            // An update that waited for the same review needs none any more.
+            state.feeds.regate_when_free(&self.feed);
         }
         if let Some(v) = state.entries.registry().view(dir).filter(|_| applied) {
             super::maintain::after_publish(&state, &v);
