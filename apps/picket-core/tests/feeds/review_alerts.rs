@@ -113,6 +113,14 @@ async fn alerts_about_skipped_files_wait_for_another_file() {
     for a in announced(&fewer).await {
         assert_eq!(a.state, AlertState::Open, "{a:?}");
     }
+    // A provider that can't list its files has them in another order. The alert sorts them, so the next to be
+    // named is nothing new here either.
+    let other: Vec<&str> = many.iter().rev().copied().collect();
+    let past_cap = announced(&other).await.remove(0);
+    assert_eq!(past_cap.details["skipped"], json!(many[..100]));
+    c.state.alerts.resolve_id(past_cap.id).await.unwrap();
+    let past_cap = announced(&other[1..]).await.remove(0);
+    assert!(past_cap.resolved_by_hand, "{past_cap:?}");
 }
 
 /// The alerts about a provider's files end when it reads another source, those resolved by hand too: the
