@@ -899,55 +899,63 @@ const MAX_DEDUP_LINE_BYTES: usize = 64 * 1024;
 /// The longest comment at the end of a line under which its rule is still recognised.
 const MAX_END_COMMENT: usize = 1024;
 
-/// The rule of a trimmed line, without a comment at its end: the same rule with another comment is the same.
+/// The rule of a trimmed line without the note at its end that the parser takes off: the same rule with
+/// another note is the same.
 fn rule_of_line(line: &[u8], blocks: Blocks) -> &[u8] {
-    // A first `#` right after rule text starts something else, such as `##` of a cosmetic rule.
-    let comment = line.iter().position(|b| *b == b'#');
-    let may_end = comment.and_then(|at| line.get(at.checked_sub(1)?));
-    // A signature has none, and its texts may hold a `#`.
-    if blocks == Blocks::Gives || !may_end.is_some_and(u8::is_ascii_whitespace) {
+    // Most lines have none, and a file can have millions of them.
+    let may_have_note = line.windows(2).any(
+        |w| matches!(w, [before, b'#' | b';' | b'!'] if before.is_ascii_whitespace() || !before.is_ascii()),
+    );
+    if !may_have_note {
         return line;
     }
-    std::str::from_utf8(line).map_or(line, |l| picket_rules::classify::strip_end_comment(l).as_bytes())
+    let format = blocks.format();
+    std::str::from_utf8(line).map_or(line, |l| {
+        picket_rules::formats::without_note(format, l).as_bytes()
+    })
 }
 
-/// Returns a deduplication digest and trimmed byte length for a non-empty, non-comment rule line.
-/// Blank lines, comments/directives (`!`, `#`), and oversized lines return `None` and are preserved.
-fn line_dedup_key(line: &[u8], blocks: Blocks) -> Option<(blake3::Hash, usize)> {
+/// What deduplication compares of a line: its rule. Blank lines, comments/directives (`!`, `#`), and
+/// oversized lines return `None` and are preserved.
+fn dedup_rule(line: &[u8], blocks: Blocks) -> Option<&[u8]> {
     let trimmed = line.trim_ascii();
-    if trimmed.is_empty()
-        || trimmed.starts_with(b"!")
-        || trimmed.starts_with(b"#")
-        || trimmed.len() > MAX_DEDUP_LINE_BYTES
-    {
-        return None;
+    let compared = !trimmed.is_empty()
+        && !trimmed.starts_with(b"!")
+        && !trimmed.starts_with(b"#")
+        && trimmed.len() <= MAX_DEDUP_LINE_BYTES;
+    compared.then(|| rule_of_line(trimmed, blocks))
+}
+
+/// Returns the digest and byte length of a line's [`dedup_rule`].
+fn line_dedup_key(line: &[u8], blocks: Blocks) -> Option<(blake3::Hash, usize)> {
+    dedup_rule(line, blocks).map(|rule| (dedup_hash(rule), rule.len()))
+}
+
+fn dedup_hash(rule: &[u8]) -> blake3::Hash {
+    let case_insensitive = !rule.contains(&b'$')
+        && !rule.contains(&b'#')
+        && !rule.starts_with(b"/")
+        && !rule.starts_with(b"@@/");
+    if !case_insensitive {
+        return blake3::hash(rule);
     }
-    let trimmed = rule_of_line(trimmed, blocks);
-    let case_insensitive = !trimmed.contains(&b'$')
-        && !trimmed.contains(&b'#')
-        && !trimmed.starts_with(b"/")
-        && !trimmed.starts_with(b"@@/");
-    let hash = if case_insensitive {
-        let mut hasher = blake3::Hasher::new();
-        let mut chunk = [0u8; 256];
-        for part in trimmed.chunks(chunk.len()) {
-            for (dst, &src) in chunk.iter_mut().zip(part) {
-                *dst = src.to_ascii_lowercase();
-            }
-            hasher.update(&chunk[..part.len()]);
+    let mut hasher = blake3::Hasher::new();
+    let mut chunk = [0u8; 256];
+    for part in rule.chunks(chunk.len()) {
+        for (dst, &src) in chunk.iter_mut().zip(part) {
+            *dst = src.to_ascii_lowercase();
         }
-        hasher.finalize()
-    } else {
-        blake3::hash(trimmed)
-    };
-    Some((hash, trimmed.len()))
+        hasher.update(&chunk[..part.len()]);
+    }
+    hasher.finalize()
 }
 
 /// The directives of a format's file under which a line gives less than by itself, so that it doesn't
 /// make another one superfluous.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Blocks {
-    None,
+    /// None, in a file of this format.
+    None(picket_rules::formats::Format),
     /// `!#if` and `!#endif`.
     Conditions,
     /// `# picket-gives` ([`Gives`]).
@@ -960,14 +968,23 @@ impl Blocks {
         match format {
             FeedFormat::Adblock => Blocks::Conditions,
             FeedFormat::Suricata => Blocks::Gives,
-            _ => Blocks::None,
+            _ => Blocks::None(super::types::to_rules_format(format)),
+        }
+    }
+
+    fn format(self) -> picket_rules::formats::Format {
+        use picket_rules::formats::Format;
+        match self {
+            Blocks::None(format) => format,
+            Blocks::Conditions => Format::Adblock,
+            Blocks::Gives => Format::Suricata,
         }
     }
 
     /// The first byte of a line that may hold a directive.
     fn marker(self) -> Option<u8> {
         match self {
-            Blocks::None => None,
+            Blocks::None(_) => None,
             Blocks::Conditions => Some(b'!'),
             Blocks::Gives => Some(b'#'),
         }
@@ -977,7 +994,7 @@ impl Blocks {
     /// given how many were.
     fn after(self, depth: usize, text: &[u8]) -> usize {
         match self {
-            Blocks::None => depth,
+            Blocks::None(_) => depth,
             Blocks::Conditions if text.starts_with(b"#if") => depth.saturating_add(1),
             Blocks::Conditions if text.starts_with(b"#endif") => depth.saturating_sub(1),
             Blocks::Conditions => depth,
@@ -1047,12 +1064,13 @@ impl<'a> ExistingLineScanner<'a> {
             self.depth = self.blocks.after(self.depth, head);
         } else if self.depth == 0
             && !self.overflowed
-            && !self.line_buf.is_empty()
-            && rule_of_line(&self.line_buf, self.blocks).len() <= self.max_candidate_len
-            && let Some((key, _)) = line_dedup_key(&self.line_buf, self.blocks)
-            && self.candidates.contains(&key)
+            && let Some(rule) = dedup_rule(&self.line_buf, self.blocks)
+            && rule.len() <= self.max_candidate_len
         {
-            self.hits.insert(key);
+            let key = dedup_hash(rule);
+            if self.candidates.contains(&key) {
+                self.hits.insert(key);
+            }
         }
         self.line_buf.clear();
         self.pending_ws.clear();
@@ -1955,6 +1973,7 @@ mod saved_at_tests {
             "||ads.example^  # why",
             "||ads.example^\t#",
             "||ADS.example^ # a # b",
+            "||ads.example^ !-- why",
         ] {
             assert_eq!(
                 line_dedup_key(line.as_bytes()).unwrap(),
@@ -1962,9 +1981,38 @@ mod saved_at_tests {
                 "{line}"
             );
         }
-        for line in ["example.org##div #id", "||ads.example^#y # z", "/[ #a]+x/"] {
-            let whole = blake3::hash(line.as_bytes());
+        for line in [
+            "example.org##div #id",
+            "example.org##.a ; b",
+            "example.org##.a !important",
+            "/[ #a]+x/",
+            "||ads.example^ ; why",
+        ] {
+            let whole = super::dedup_hash(line.as_bytes());
             assert_eq!(line_dedup_key(line.as_bytes()).unwrap().0, whole, "{line}");
+        }
+        // As the parser of the file's format reads it.
+        use crate::config::model::FeedFormat;
+        for (format, line, rule) in [
+            (FeedFormat::Adblock, "Ads.example ; why", "ads.example"),
+            (FeedFormat::Adblock, "192.0.2.1\t!why", "192.0.2.1"),
+            (FeedFormat::Adblock, "||ads.example^#y # z", "||ads.example^#y"),
+            (FeedFormat::Plain, "*.ads.example ;why # so", "*.ads.example"),
+            (FeedFormat::Plain, "ads.example why", "ads.example why"),
+            (
+                FeedFormat::Hosts,
+                "0.0.0.0 ads.example # why",
+                "0.0.0.0 ads.example",
+            ),
+            (
+                FeedFormat::Hosts,
+                "0.0.0.0 ads.example ; why",
+                "0.0.0.0 ads.example ; why",
+            ),
+        ] {
+            let key = |line: &str| super::line_dedup_key(line.as_bytes(), Blocks::of(format));
+            assert_eq!(key(line), key(rule), "{line}");
+            assert_eq!(key(line).unwrap().1, rule.len(), "{line}");
         }
 
         let signature = |sid| format!("alert http any any -> any any (msg:\"a # {sid}\"; sid:{sid};)");

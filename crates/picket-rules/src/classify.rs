@@ -362,7 +362,7 @@ pub(crate) fn strip_plain_note(line: &str) -> &str {
 /// A line of an Adblock list without the note that [`classify_adblock_with`] takes off: none in a cosmetic rule.
 pub(crate) fn without_note(line: &str) -> &str {
     let line = strip_note(strip_plain_note(line));
-    match browser::parse_cosmetic(line) {
+    match browser::find_cosmetic_marker(line) {
         Some(_) => line,
         None => strip_end_comment(line),
     }
