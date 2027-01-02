@@ -1088,8 +1088,9 @@ impl Alerts {
 
     /// Whether the alert of `spec` was resolved by hand and nothing in `spec` has to be new: its details have no
     /// higher `count`, and in `list` no entry (a text, or an object's `name`) that the alert didn't name. An
-    /// alert can count more than it names, in an order that hardly changes. Then an unknown entry may have moved
-    /// up, unless the count is higher than what was left once the named ones that are gone went. Such an alert
+    /// alert can count more than it names. Then an unknown entry may have moved up, unless the count is higher than
+    /// what was left once the named ones that are gone went, or the entries are `sorted` by name and this one
+    /// comes before the last that was named: those that weren't named come after it. Such an alert
     /// says from now on what is left, without opening or being announced: what comes later is compared with it.
     /// One that named them all stays as it is, so none of them is announced again when it comes back.
     pub fn stays_resolved_in(
@@ -1097,6 +1098,7 @@ impl Alerts {
         spec: &RaiseSpec,
         list: &str,
         count: &str,
+        sorted: bool,
     ) -> rusqlite::Result<bool> {
         let shown: Option<Option<String>> = tx
             .query_row(
@@ -1117,9 +1119,13 @@ impl Alerts {
         let (before, after) = (entries(&shown), entries(&spec.details));
         let (had, has) = (shown[count].as_u64(), spec.details[count].as_u64());
         let gone = before.iter().filter(|e| !after.contains(e)).count() as u64;
-        let stays = match after.iter().all(|e| before.contains(e)) {
+        let unknown: Vec<_> = after.iter().filter(|e| !before.contains(e)).collect();
+        let stays = match unknown.is_empty() {
             true => has <= had,
-            false => has.zip(had).is_some_and(|(n, had)| n.saturating_add(gone) <= had),
+            false => {
+                let between = sorted && unknown.iter().any(|e| Some(*e) < before.last());
+                !between && has.zip(had).is_some_and(|(n, had)| n.saturating_add(gone) <= had)
+            }
         };
         if stays && has < had && had > Some(before.len() as u64) {
             let details = spec.details.to_string();
@@ -3047,16 +3053,17 @@ mod tests {
             let details = serde_json::json!({"files": [{"name": "a", "line": line}], "count": 1});
             RaiseSpec::new("feed_files_failing", Severity::Warning, "sites", "t", details)
         };
-        let stays = async |spec: RaiseSpec| {
+        let stays_of = async |spec: RaiseSpec, sorted: bool| {
             a.db.write(move |c| {
                 let tx = c.transaction()?;
-                let stays = Alerts::stays_resolved_in(&tx, &spec, "files", "count")?;
+                let stays = Alerts::stays_resolved_in(&tx, &spec, "files", "count", sorted)?;
                 tx.commit()?;
                 Ok::<_, CoreError>(stays)
             })
             .await
             .unwrap()
         };
+        let stays = async |spec: RaiseSpec| stays_of(spec, false).await;
         assert!(!stays(spec(&["a"], 1)).await, "never raised");
         let id = a.raise(spec(&["a", "b"], 3)).await.unwrap().id;
         assert!(!stays(spec(&["a"], 1)).await, "open");
@@ -3075,6 +3082,16 @@ mod tests {
         ] {
             raised_then_resolved_by_hand(&a, &spec(&["a", "b"], count)).await;
             assert_eq!(stays(spec(files, now)).await, want, "{count}: {files:?} {now}");
+        }
+        // By name, one that comes before the last named one wasn't among the others.
+        for (files, sorted, want) in [
+            (&["a", "b"][..], true, false),
+            (&["a", "b"], false, true),
+            (&["b", "e"], true, true),
+        ] {
+            raised_then_resolved_by_hand(&a, &spec(&["b", "d"], 12)).await;
+            let now = stays_of(spec(files, 11), sorted).await;
+            assert_eq!(now, want, "{files:?}, by name: {sorted}");
         }
         // With less to say it says that, still resolved. So two others are new then.
         let id = raised_then_resolved_by_hand(&a, &spec(&["a", "b"], 12)).await;

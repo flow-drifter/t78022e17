@@ -1986,7 +1986,8 @@ async fn finish_feeds(
                         }
                         // The provider's own alert covers this.
                         Some(_) if provider_down || whole_failed => {}
-                        Some(spec) if Alerts::stays_resolved_in(tx, &spec, "files", "count")? => {}
+                        // Those over the limit come first, so the files aren't in the order of their names.
+                        Some(spec) if Alerts::stays_resolved_in(tx, &spec, "files", "count", false)? => {}
                         Some(spec) => {
                             alerts.raise_in(tx, &spec, &mut ch)?;
                         }

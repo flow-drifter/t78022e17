@@ -107,6 +107,12 @@ async fn alerts_about_skipped_files_wait_for_another_file() {
         assert!(a.resolved_by_hand, "{a:?}");
         assert!(a.title.starts_with("Feed provider P: "), "{a:?}");
     }
+    // Two of those that weren't named go. One that comes between the named ones is new.
+    let mut fewer = many[1..118].to_vec();
+    fewer.insert(1, "001a.txt");
+    for a in announced(&fewer).await {
+        assert_eq!(a.state, AlertState::Open, "{a:?}");
+    }
 }
 
 /// The alerts about a provider's files end when it reads another source, those resolved by hand too: the

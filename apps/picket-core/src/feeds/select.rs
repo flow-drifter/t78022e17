@@ -924,7 +924,7 @@ pub async fn announce(state: &SharedState) {
                     detail,
                 )
                 .feed_provider(p.clone());
-                if !crate::alerts::Alerts::stays_resolved_in(&tx, &spec, "skipped", "count")? {
+                if !crate::alerts::Alerts::stays_resolved_in(&tx, &spec, "skipped", "count", true)? {
                     alerts.raise_in(&tx, &spec, &mut ch)?;
                 }
             }
@@ -1017,7 +1017,7 @@ fn capacity_alerts(
             None => {
                 let spec = RaiseSpec::new("feed_limit_reached", Severity::Warning, key, title, detail)
                     .feed_provider(p.clone());
-                if !crate::alerts::Alerts::stays_resolved_in(tx, &spec, "files", "skipped")? {
+                if !crate::alerts::Alerts::stays_resolved_in(tx, &spec, "files", "skipped", true)? {
                     alerts.raise_in(tx, &spec, ch)?;
                 }
             }
