@@ -277,6 +277,20 @@ fn invalidate_provider_source(
     set_off: &mut Vec<SetOff>,
 ) -> Result<()> {
     crate::feeds::store::new_provider_source_gen(tx, id)?;
+    if keep_state {
+        // until-floor: 1.0.7. Before, a module had only the states of its files to go by, which the edit clears.
+        // It gets them as `files` of its own state: a check doesn't see the feeds that are off.
+        tx.execute(
+            "UPDATE feed_provider_state SET state_json = json_patch(coalesce(state_json, '{}'), coalesce((
+                 SELECT json_object('files', json_group_object(f.file, json_extract(s.last_json, '$.state')))
+                 FROM feeds f JOIN feed_state s ON s.feed_id = f.id
+                 WHERE f.provider_id = ?1 AND f.file IS NOT NULL AND json_valid(s.last_json)
+                     AND json_type(s.last_json, '$.state') = 'object'
+                 HAVING count(*) > 0), '{}'))
+             WHERE provider_id = ?1",
+            [id],
+        )?;
+    }
     // Pending SQS payloads and maintenance tasks belonged to the previous source.
     crate::feeds::sqs::clear_provider_pending(tx, id)?;
     crate::feeds::provider_store::delete_tasks(tx, id)?;
