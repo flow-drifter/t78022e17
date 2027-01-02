@@ -2114,6 +2114,39 @@ async fn a_rule_with_a_note_is_not_added_twice() {
     }
 }
 
+/// The text that a signature looks for has a letter case that counts. The same signature isn't added twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn signatures_are_compared_as_written() {
+    let c = core_with(None, None).await;
+    create_feed(
+        &c,
+        json!({"id": "sigs", "name": "Sigs", "provider": "manual", "format": "suricata"}),
+    )
+    .await;
+    let signature =
+        |text: &str| format!("alert http any any -> any any (msg:\"x\"; content:\"{text}\"; sid:1000001;)");
+    let (upper, lower) = (signature("GET"), signature("get"));
+    assert_eq!(
+        put_file(&c, "sigs", &format!("{upper}\n"), None).await.status(),
+        StatusCode::OK
+    );
+    for (lines, changed) in [
+        (vec![&upper], false),
+        (vec![&lower, &lower, &upper], true),
+        (vec![&lower], false),
+    ] {
+        let r = ui(&c, Method::POST, "/feeds/sigs/file/lines")
+            .json(&json!({"lines": lines}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{lines:?}");
+        assert_eq!(r.json::<Value>().await.unwrap()["changed"], changed, "{lines:?}");
+    }
+    let file = get_json(&c, "/feeds/sigs/file").await;
+    assert_eq!(file["content"], format!("{upper}\n{lower}\n"));
+}
+
 /// The file of a manual feed comes with the lines its format reads as comments, so an editor need
 /// not tell a `//` note from a rule that starts so, and with the comments that hold a rule.
 #[tokio::test(flavor = "multi_thread")]

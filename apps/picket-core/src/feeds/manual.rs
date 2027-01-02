@@ -928,11 +928,14 @@ fn dedup_rule(line: &[u8], blocks: Blocks) -> Option<&[u8]> {
 
 /// Returns the digest and byte length of a line's [`dedup_rule`].
 fn line_dedup_key(line: &[u8], blocks: Blocks) -> Option<(blake3::Hash, usize)> {
-    dedup_rule(line, blocks).map(|rule| (dedup_hash(rule), rule.len()))
+    dedup_rule(line, blocks).map(|rule| (dedup_hash(rule, blocks), rule.len()))
 }
 
-fn dedup_hash(rule: &[u8]) -> blake3::Hash {
-    let case_insensitive = !rule.contains(&b'$')
+/// The digest of a rule, without letter case where that says nothing. The texts that a signature looks for have
+/// one that counts.
+fn dedup_hash(rule: &[u8], blocks: Blocks) -> blake3::Hash {
+    let case_insensitive = blocks != Blocks::Gives
+        && !rule.contains(&b'$')
         && !rule.contains(&b'#')
         && !rule.starts_with(b"/")
         && !rule.starts_with(b"@@/");
@@ -1067,7 +1070,7 @@ impl<'a> ExistingLineScanner<'a> {
             && let Some(rule) = dedup_rule(&self.line_buf, self.blocks)
             && rule.len() <= self.max_candidate_len
         {
-            let key = dedup_hash(rule);
+            let key = dedup_hash(rule, self.blocks);
             if self.candidates.contains(&key) {
                 self.hits.insert(key);
             }
@@ -1988,7 +1991,7 @@ mod saved_at_tests {
             "/[ #a]+x/",
             "||ads.example^ ; why",
         ] {
-            let whole = super::dedup_hash(line.as_bytes());
+            let whole = super::dedup_hash(line.as_bytes(), Blocks::Conditions);
             assert_eq!(line_dedup_key(line.as_bytes()).unwrap().0, whole, "{line}");
         }
         // As the parser of the file's format reads it.
