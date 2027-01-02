@@ -160,6 +160,7 @@
 14	[2001:db8::1]	bare address 2001:db8::1
 14	||[::ffff:b2a2:ecde]^	ip 178.162.236.222
 14	||[2001:db8::1]	ip 2001:db8::1
+14	@@||[::ffff:b2a2:ecde]^	ip 178.162.236.222
 14 keep	[Adblock Plus 2.0]	skipped
 15	|http://r.i.ua^	name r.i.ua, exact
 15	http://example.com/	name example.com, exact

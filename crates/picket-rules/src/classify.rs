@@ -1335,9 +1335,18 @@ fn read_by_match(form: Form, pattern: &str, exception: bool, read: ReadOptions) 
         .strip_prefix("||")
         .map(|h| h.strip_suffix('^').unwrap_or(h));
     if let Some(range) = host.and_then(bracketed_ip) {
-        return as_written(Form::IpAddress {
-            range,
-            extension: false,
+        // `@@||[::ffff:192.0.2.1]^` is `@@|192.0.2.1^`, which lifts a block by the address's key too.
+        return as_written(if exception && range.v4 {
+            Form::IpLiteral {
+                range,
+                flags: Flags::B_EXACT,
+                extension: false,
+            }
+        } else {
+            Form::IpAddress {
+                range,
+                extension: false,
+            }
         });
     }
     let text = reading::host_start_as_label_start(pattern);
