@@ -145,6 +145,21 @@ describe("a manual feed's file", () => {
     expect(t.core.areas.lists.decide(PROFILE.default, "new.tracker.example")?.does).toBe("block");
   });
 
+  test("reads notes and exceptions of ranges as Core does", async () => {
+    const t = testCore();
+    const { version, content } = await read(t);
+    await t.ask("PUT", `${path}?base_version=${version}`, content + "noted.example ; why\n! off.example  # Breaks it\n@@192.0.2.0/24\n");
+    t.clock.advance(WAIT);
+    expect((await t.get<Status>(`/feeds/${FEED.manualBlock}/status`)).body.pending_update ?? null).toBeNull();
+    const { items } = (await t.get<Page<Schemas["EntryView"]>>(`/feeds/${FEED.manualBlock}/entries?limit=200`)).body;
+    expect(items.find((e) => e.raw === "noted.example ; why")).toMatchObject({ rule: "noted.example", rule_type: "dns", effect: "block" });
+    expect(items.find((e) => e.raw === "@@192.0.2.0/24")).toMatchObject({ range_exception: true, rule_type: "browser", effect: "allow" });
+    expect((await read(t)).disabled_lines).toContain(content.split("\n").length + 1);
+    expect((await t.ask<Schemas["SaveResult"]>("POST", `${path}/lines`, { lines: ["noted.example"] })).body.changed).toBe(false);
+    const range = await t.ask("POST", `${path}/lines?expect_action=allow`, { lines: ["@@198.51.100.0/24"] });
+    expect(refused(range.body).message).toContain("exempts no addresses");
+  });
+
   test("isn't there for a downloaded feed, and Picket's own lists are changed by rule", async () => {
     const t = testCore();
     expect((await t.get(`/feeds/${FEED.pro}/file`)).status).toBe(422);

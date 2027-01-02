@@ -2,7 +2,6 @@
 import { sorted } from "../../ids";
 import type { FeedDef } from "../../../src/api/types";
 import { ignoringBundles } from "../../../src/features/bundles/picket";
-import { splitRecord } from "../../../src/features/bundles/rule-comment";
 import type { Core } from "../../core";
 import { entityRoutes } from "../../entities";
 import { pageOf } from "../../paging";
@@ -13,7 +12,7 @@ import { appendLines, exportFeed, exportSize, feedOf, fileOf, importInto, import
 import { glob, literal } from "./glob";
 import { picketRules, switchPicketRule } from "./picket";
 import { acceptedSubdomains } from "./review";
-import { blockedTarget, type Rule, type RuleType } from "./rules";
+import { blockedTarget, isRangeException, withoutNote, type Rule, type RuleType } from "./rules";
 import { allStatuses, formats, statusOf } from "./status";
 import { keepsRule, stateOf, type FeedState, type ListsState, type RunRow } from "./state";
 
@@ -23,10 +22,10 @@ const LEFT = 10 ** 9;
 
 function entryView(def: FeedDef, r: Rule, at: { first: RunRow | undefined; last: string; ignoring: boolean }): Schemas["EntryView"] {
   const named = r.effect === "block" && !r.conditional && ["dns_exact", "dns_subdomains", "ip_literal"].includes(r.kind) && !r.target.includes(":");
-  const { rule } = splitRecord(r.raw, def.format);
+  const rule = withoutNote(r.raw, def.format ?? "adblock");
   return {
     ...(rule === r.raw ? {} : { rule }),
-    ...(/^@@\|{0,2}[\d.]+\/\d+\^?$/.test(rule) ? { range_exception: true } : {}),
+    ...(isRangeException(rule) ? { range_exception: true } : {}),
     id: r.line * 10, rule_type: r.type, key: r.type === "dns" && !r.matches ? reversed(r.target) : r.target, kind: kindOf(r), flags: 3, raw: r.raw, line_no: r.line,
     effect: r.effect, ignores: at.ignoring ? takesOut(def, r) : null, source: def.provider ? "provider" : "manual", disabled: false,
     first_run: at.first?.id ?? 0, first_seen_at: at.first?.confirmed_at ?? at.last, last_seen_at: at.last, dropped_at: null, expires_at: null,
