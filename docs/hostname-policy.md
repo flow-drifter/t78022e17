@@ -140,7 +140,8 @@ An export writes a row that blocks with one of the other addresses as `0.0.0.0 n
 a manual feed too.
 
 One slash after a name says nothing more than the name: `0.0.0.0 millida.net/`, `millida.net/` in a
-Plain or Hosts list, and `||millida.net/` block `millida.net`. `@@||millida.net/` exempts it, in DNS and
+Plain or Hosts list, and `||millida.net/` block `millida.net`, and `*.millida.net/` in a Plain list is
+`*.millida.net`. `@@||millida.net/` exempts it, in DNS and
 in browsers. `||host/ads` and URLs keep their meaning.
 
 ## Names that are not valid Punycode
