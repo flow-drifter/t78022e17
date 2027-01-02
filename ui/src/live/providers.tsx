@@ -55,7 +55,7 @@ import { at, keysOf, put } from "@/features/lists/inherit";
 import { FEED_FORMATS, formatOptionKeys, moduleFormats } from "@/lib/feed-formats";
 import { parseTime, timeOrder } from "@/lib/format";
 import { changingEdits, untouchedSwitches } from "@/lib/plugin-config";
-import { WaitsForPlugin } from "../../console/plugins";
+import { WaitsForPlugin } from "@/shared/plugins";
 import { formSchema, moduleChoices, moduleLabel, startConfig } from "@/lib/plugins";
 import { generateEntityId } from "@/lib/ids";
 import { BARE_IPS, CHECK_TRIGGER, DOMAINS_AS } from "@/lib/terms";
@@ -81,12 +81,12 @@ import {
   UnavailableAction,
   type Dependency,
   type PanelItem,
-} from "../../console/primitives";
-import { useShellOverlay } from "../../console/overlay-context";
-import { countLabel, fmt, queryTime, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
-import { CursorPagination, useListPage } from "../../console/table";
-import { relativeTime, timestamp } from "../../console/time";
-import { useView } from "../../console/view-state";
+} from "@/shared/primitives";
+import { useShellOverlay } from "@/shared/overlay-context";
+import { countLabel, fmt, queryTime, type Go, type LinkProps, type LiveFilters, type SelectTab } from "@/shared/routes";
+import { CursorPagination, useListPage } from "@/shared/table";
+import { relativeTime, timestamp } from "@/shared/time";
+import { useView } from "@/shared/view-state";
 import { profilesWithBundles } from "./bundle-helpers";
 import { nameIn } from "./entity-name";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";

@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { PROFILE_COLOUR } from "../src/lib/terms";
+import { PROFILE_COLOUR } from "../lib/terms";
 import { DECISIONS } from "./decisions";
 
 const css = readFileSync(path.resolve(import.meta.dirname, "styles.css"), "utf8");
@@ -92,7 +92,7 @@ function parseColorMixBackground(expr: string): { toneVar: string; pct: number; 
 
 function tokens(selector: string): Record<string, string> {
   const start = css.indexOf(`${selector} {`);
-  if (start < 0) throw new Error(`Missing ${selector} block in console/styles.css`);
+  if (start < 0) throw new Error(`Missing ${selector} block in shared/styles.css`);
   const block = css.slice(start, css.indexOf("}", start));
   const out: Record<string, string> = {};
   for (const m of block.matchAll(/--([a-z0-9-]+):\s*(#[0-9a-fA-F]{3,8})\b/g)) {
@@ -121,7 +121,7 @@ function extractMediaBody(source: string, query: string): string {
 function declarationsFor(source: string, selector: string): Record<string, string> {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const match = new RegExp(`(?:^|[}\\n])\\s*${escaped}\\s*\\{([^{}]*)\\}`).exec(source);
-  if (!match) throw new Error(`Missing ${selector} rule in console/styles.css`);
+  if (!match) throw new Error(`Missing ${selector} rule in shared/styles.css`);
   const out: Record<string, string> = {};
   for (const raw of match[1]!.split(";")) {
     const trimmed = raw.trim();
@@ -352,7 +352,7 @@ describe("console theme palettes (styles.css)", () => {
     expect(strippedCss).toMatch(/\.log-lines\s+small\s*\{[^}]*white-space\s*:\s*normal/);
   });
 
-  it("maps every Core ProfileColour value to a colour class in console/styles.css", () => {
+  it("maps every Core ProfileColour value to a colour class in shared/styles.css", () => {
     for (const colour of Object.keys(PROFILE_COLOUR)) {
       expect(css, `missing .${colour} tone rule`).toMatch(new RegExp(`\\.${colour}\\b[^{]*\\{[^}]*--tone:`));
     }

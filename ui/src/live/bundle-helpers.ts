@@ -4,7 +4,7 @@ import { picketOff, sameIgnore } from "@/features/bundles/picket";
 import { answersWithRecords, outcomeName } from "@/features/check/preview";
 import { formatBytes, formatSeconds } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
-import { fmt } from "../../console/routes";
+import { fmt } from "@/shared/routes";
 
 export type BundleTier = Tier;
 

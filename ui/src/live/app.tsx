@@ -34,12 +34,12 @@ import {
 } from "@/api/queries/unifi";
 import { hrefOf, pageAddress } from "@/lib/address";
 import { escapeControl } from "@/lib/text";
-import { hasDraft, useDiscardPrompt } from "../../console/drafts";
-import { handleFinderInputKey, showFirstResult } from "../../console/finder-input";
-import { isComposingKey } from "../../console/keyboard";
-import { icons } from "../../console/icons";
-import { HeadingActions, HeadingTools, SaveDock, ShellOverlayContext, UnreachableShown, useShellOverlay } from "../../console/overlay-context";
-import { AlertIcon, DisabledMark, LinkRow, Note, Panels, Section, Toggle } from "../../console/primitives";
+import { hasDraft, useDiscardPrompt } from "@/shared/drafts";
+import { handleFinderInputKey, showFirstResult } from "@/shared/finder-input";
+import { isComposingKey } from "@/shared/keyboard";
+import { icons } from "@/shared/icons";
+import { HeadingActions, HeadingTools, SaveDock, ShellOverlayContext, UnreachableShown, useShellOverlay } from "@/shared/overlay-context";
+import { AlertIcon, DisabledMark, LinkRow, Note, Panels, Section, Toggle } from "@/shared/primitives";
 import {
   cleanLiveFilters,
   CREATE_ID,
@@ -62,10 +62,10 @@ import {
   type SelectCopy,
   type SelectTab,
   type ViewState,
-} from "../../console/routes";
-import { ViewContext } from "../../console/view-state";
-import { revealSetting } from "../../console/setting-focus";
-import { ConsoleShell, overlayBlocksShortcut, SignedOutFrame } from "../../console/shell";
+} from "@/shared/routes";
+import { ViewContext } from "@/shared/view-state";
+import { revealSetting } from "@/shared/setting-focus";
+import { ConsoleShell, overlayBlocksShortcut, SignedOutFrame } from "@/shared/shell";
 import { LiveAdministration } from "./administration";
 import { LiveAlertInspector, LiveAlertsPage } from "./alerts";
 import { BackupTransferBanner, hasVisibleBackupBanner, useLiveBackupTransferLifecycle } from "./backup";
@@ -124,7 +124,7 @@ import { LiveSystemStatus } from "./status";
 import { SubdomainsReviewDialog } from "./subdomains-review";
 import { LiveTimePicker } from "./time-range";
 import { LiveTrustStoreInspector, LiveTrustStoresPage } from "./trust-stores";
-import { DEFAULT_PRESET_HOURS, presetRange, type TimeSpan } from "../../console/time-span";
+import { DEFAULT_PRESET_HOURS, presetRange, type TimeSpan } from "@/shared/time-span";
 import {
   LiveUpstreamGroupInspector,
   LiveUpstreamGroupsPage,

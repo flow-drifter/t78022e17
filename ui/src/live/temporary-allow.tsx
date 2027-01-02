@@ -19,9 +19,9 @@ import {
   State,
   UnavailableAction,
   type FactRow,
-} from "../../console/primitives";
-import type { Go } from "../../console/routes";
-import { timestamp } from "../../console/time";
+} from "@/shared/primitives";
+import type { Go } from "@/shared/routes";
+import { timestamp } from "@/shared/time";
 import { Field } from "./field";
 import { useLiveSession, type Notify } from "./provider";
 import { ReadErrorNote } from "./read-note";

@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { ControllerView, ProfileDef, UnifiDeviceView, UnifiEdgeStatus } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
-import { revealSetting } from "../../console/setting-focus";
+import { revealSetting } from "@/shared/setting-focus";
 import { LiveApp } from "./app";
 import { buildFinderResults, resolveLiveSettingTarget } from "./finder-index";
 

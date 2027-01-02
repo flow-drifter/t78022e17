@@ -69,7 +69,7 @@ export default defineConfig(({ command, mode, isPreview }) => {
       env: { TZ: "UTC" },
       css: false,
       restoreMocks: true,
-      include: ["src/**/*.test.{ts,tsx}", "console/**/*.test.{ts,tsx}", "simulator/**/*.test.ts", "dev/**/*.test.ts"],
+      include: ["src/**/*.test.{ts,tsx}", "simulator/**/*.test.ts", "dev/**/*.test.ts"],
       // Whole-app tests wait up to 8 s per step under a loaded machine; CI's shared runner (the Rust
       // job runs beside this one) took over 15 s for the longest flows.
       testTimeout: 45_000,
@@ -77,8 +77,8 @@ export default defineConfig(({ command, mode, isPreview }) => {
       // uploads. Its paths are relative to the repository root, as GitHub shows them.
       coverage: {
         provider: "v8",
-        include: ["src/**/*.{ts,tsx}", "console/**/*.{ts,tsx}"],
-        exclude: ["src/**/*.test.{ts,tsx}", "console/**/*.test.{ts,tsx}", "src/**/testing.ts", "src/test/**"],
+        include: ["src/**/*.{ts,tsx}"],
+        exclude: ["src/**/*.test.{ts,tsx}", "src/**/testing.ts", "src/test/**"],
         reporter: [["cobertura", { projectRoot: path.resolve(import.meta.dirname, "..") }], "text-summary"],
       },
     },

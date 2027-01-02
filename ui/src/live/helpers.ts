@@ -7,9 +7,9 @@ import type {
   UpstreamHealthState,
 } from "@/api/types";
 import { escapeControl } from "@/lib/text";
-import type { AlertSeverity } from "../../console/primitives";
-import { DECISIONS } from "../../console/decisions";
-import { fmt } from "../../console/routes";
+import type { AlertSeverity } from "@/shared/primitives";
+import { DECISIONS } from "@/shared/decisions";
+import { fmt } from "@/shared/routes";
 
 export function normalizeOperator(raw: string): string {
   return raw.trim().toLowerCase();

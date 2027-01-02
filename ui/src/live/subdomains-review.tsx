@@ -4,7 +4,7 @@ import { onSubdomainsReview, type WideFeeds, type WidePlace } from "@/api/subdom
 import { allRulesOf } from "@/lib/feed-formats";
 import { escapeControl } from "@/lib/text";
 import { useEntities } from "@/api/queries/entities";
-import { fmt } from "../../console/routes";
+import { fmt } from "@/shared/routes";
 import { useLiveSession } from "./provider";
 
 function placeText(place: WidePlace, name: (kind: "bundles" | "providers" | "profiles", id: string) => string): string {

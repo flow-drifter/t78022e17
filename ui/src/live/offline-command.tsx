@@ -1,4 +1,4 @@
-import { CopyValue } from "../../console/copy";
+import { CopyValue } from "@/shared/copy";
 
 export function CommandBlock({ label, value, caption }: Readonly<{ label: string; value: string; caption?: string }>) {
   return (

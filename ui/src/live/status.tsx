@@ -29,10 +29,10 @@ import {
 import { summarizeBackgroundQueues, type BackgroundQueuesSummary } from "@/features/status/queues";
 import { formatBytes } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
-import { ChartBars } from "../../console/charts";
-import { HeaderLink, FactList, Note, SettingLabel, State, type FactRow } from "../../console/primitives";
-import { CorePerformance } from "../../console/resource-charts";
-import { fmt, type Go } from "../../console/routes";
+import { ChartBars } from "@/shared/charts";
+import { HeaderLink, FactList, Note, SettingLabel, State, type FactRow } from "@/shared/primitives";
+import { CorePerformance } from "@/shared/resource-charts";
+import { fmt, type Go } from "@/shared/routes";
 import {
   buildQueueFacts,
   buildStorageFacts,
@@ -44,9 +44,9 @@ import {
   QueueRowsList,
   rangeSpanSuffix,
   StatusRow,
-} from "../../console/status-parts";
-import { relativeTime, timestamp } from "../../console/time";
-import { isHistoricalRange, rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
+} from "@/shared/status-parts";
+import { relativeTime, timestamp } from "@/shared/time";
+import { isHistoricalRange, rangeLabel, tickTime, type TimeSpan } from "@/shared/time-span";
 import { ChartFilterLoading, ChartLoading, ResourceChartsLoading } from "./chart-loading";
 import { DnssecAuditRow } from "./dnssec-results";
 import { Loading, loadingFacts } from "./loading";

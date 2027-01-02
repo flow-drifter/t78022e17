@@ -27,8 +27,8 @@ import {
 import { isIpAddress } from "@/lib/ip";
 import { DECISION, label, matchRoleLabel } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { Note, Section, State } from "../../console/primitives";
-import { fmt } from "../../console/routes";
+import { Note, Section, State } from "@/shared/primitives";
+import { fmt } from "@/shared/routes";
 import { keyedEntries } from "./dns-message";
 import { nameIn } from "./entity-name";
 

@@ -1,5 +1,5 @@
-import type { IgnorePreview } from "../src/api/schema";
-import { escapeControl } from "../src/lib/text";
+import type { IgnorePreview } from "../api/schema";
+import { escapeControl } from "../lib/text";
 import { FactList, Note } from "./primitives";
 import { countLabel, fmt } from "./routes";
 import { RuleComment } from "./rule-comment";

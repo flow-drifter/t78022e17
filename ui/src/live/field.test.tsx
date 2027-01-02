@@ -2,8 +2,8 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { SettingInput, SettingLabel } from "../../console/primitives";
-import { revealSetting } from "../../console/setting-focus";
+import { SettingInput, SettingLabel } from "@/shared/primitives";
+import { revealSetting } from "@/shared/setting-focus";
 import { Field } from "./field";
 
 afterEach(cleanup);
@@ -49,18 +49,16 @@ describe("the mark of an optional field", () => {
   });
 
   it("is written in no label, help or placeholder", () => {
-    const sources = ["src", "console"].flatMap((dir) =>
-      readdirSync(path.join(UI, dir), { recursive: true, encoding: "utf8" })
-        .filter((file) => /\.tsx?$/.test(file) && !/\.(test|d)\.tsx?$/.test(file))
-        .map((file) => path.join(dir, file)),
-    );
+    const sources = readdirSync(path.join(UI, "src"), { recursive: true, encoding: "utf8" })
+      .filter((file) => /\.tsx?$/.test(file) && !/\.(test|d)\.tsx?$/.test(file))
+      .map((file) => path.join("src", file));
     const typed = sources.flatMap((file) =>
       readFileSync(path.join(UI, file), "utf8")
         .split("\n")
         .flatMap((line, i) => (/\(optional\b|(?:["'`>]|^\s*)Optional /.test(line) ? [`${file}:${i + 1} ${line.trim()}`] : [])),
     );
     // The mark itself, and setting search, which finds a field by its name without it.
-    const own = ["console/primitives.tsx", "console/setting-focus.ts"];
+    const own = ["src/shared/primitives.tsx", "src/shared/setting-focus.ts"];
     expect(typed.filter((line) => !own.some((file) => line.startsWith(file)))).toEqual([]);
   });
 });

@@ -31,10 +31,10 @@ import { isIpAddress } from "@/lib/ip";
 import { hasOwnLookupForm } from "@/lib/plugins";
 import { secretNameOf } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
-import { pageMatchesFinder } from "../../console/finder-input";
-import { deviceKind } from "../../console/art";
-import { fmt, pages, SEARCH_PAGES, type LiveFilters, type Page } from "../../console/routes";
-import { fieldPath } from "../../console/setting-focus";
+import { pageMatchesFinder } from "@/shared/finder-input";
+import { deviceKind } from "@/shared/art";
+import { fmt, pages, SEARCH_PAGES, type LiveFilters, type Page } from "@/shared/routes";
+import { fieldPath } from "@/shared/setting-focus";
 import {
   ADMIN_ACCESS_FIELDS,
   ADMIN_CORE_BIND_FIELDS,

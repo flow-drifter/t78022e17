@@ -55,11 +55,11 @@ import {
   SettingLabel,
   SettingsGroup,
   State,
-} from "../../console/primitives";
-import { IgnoreBundleField } from "../../console/ignore-setting";
-import { bundlePurpose, countLabel, fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
-import { useListPage } from "../../console/table";
-import { relativeTime, timestamp } from "../../console/time";
+} from "@/shared/primitives";
+import { IgnoreBundleField } from "@/shared/ignore-setting";
+import { bundlePurpose, countLabel, fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "@/shared/routes";
+import { useListPage } from "@/shared/table";
+import { relativeTime, timestamp } from "@/shared/time";
 import { nameIn } from "./entity-name";
 import { CopyPanel, copyName, copyNameProblem, DuplicateSection, useCopySeed } from "./duplicate";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";

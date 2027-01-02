@@ -23,7 +23,7 @@ import { delayRowsFromCatalogue, type CatalogueDelayRow } from "@/features/statu
 import { formatExactDuration, parseCoreDuration, parseRetentionDuration } from "@/lib/duration";
 import { validateBindAddress } from "@/lib/ip";
 import { escapeControl } from "@/lib/text";
-import { CopyValue } from "../../console/copy";
+import { CopyValue } from "@/shared/copy";
 import { SETTING_DEFAULTS, corePortDefaults } from "./defaults";
 import {
   Choice,
@@ -36,9 +36,9 @@ import {
   SettingInput,
   State,
   Toggle,
-} from "../../console/primitives";
-import { countLabel, fmt, type Go, type Page } from "../../console/routes";
-import { useListPage } from "../../console/table";
+} from "@/shared/primitives";
+import { countLabel, fmt, type Go, type Page } from "@/shared/routes";
+import { useListPage } from "@/shared/table";
 import { SettingsConflictBanner, useSettingsConflictReload } from "./administration";
 import { classifyLiveDnsGroups } from "./dns-groups";
 import { nameIn } from "./entity-name";

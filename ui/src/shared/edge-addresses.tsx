@@ -1,4 +1,4 @@
-import { dohUrl, edgeOrigin, type EncryptedDns } from "../src/features/network/edge-dns";
+import { dohUrl, edgeOrigin, type EncryptedDns } from "../features/network/edge-dns";
 import type { ReactNode } from "react";
 import { CopyValue } from "./copy";
 

@@ -11,7 +11,7 @@ import type {
 } from "@/api/types";
 import { assignmentReason } from "@/features/unifi/reasons";
 import { escapeControl } from "@/lib/text";
-import { fmt, type LiveFilters } from "../../console/routes";
+import { fmt, type LiveFilters } from "@/shared/routes";
 import { encodeNetworkKey } from "./network-model";
 import type { SortableColumn } from "./sorting";
 import { describeGrantState } from "./temporary-allow";

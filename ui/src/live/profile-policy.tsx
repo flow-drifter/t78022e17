@@ -45,8 +45,8 @@ import {
   SettingLabel,
   Toggle,
   MultiChoice,
-} from "../../console/primitives";
-import type { Go } from "../../console/routes";
+} from "@/shared/primitives";
+import type { Go } from "@/shared/routes";
 import { ReadErrorNote } from "./read-note";
 import { formatAllowDurationCompact, longestAllowOptions, parseProfileTemporaryAllowPolicy } from "./temporary-allow";
 

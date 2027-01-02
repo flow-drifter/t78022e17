@@ -2,10 +2,10 @@ import { useContext, type ComponentProps, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Funnel, X } from "lucide-react";
 import { escapeControl } from "@/lib/text";
-import { HeadingTools } from "../../console/overlay-context";
-import { ListSearch, Pop, type ChoiceOption } from "../../console/primitives";
-import { cleanLiveFilters, type LiveFilterKey, type LiveFilters } from "../../console/routes";
-import { capitalise, FilterPanel, type FilterKind } from "../../console/table";
+import { HeadingTools } from "@/shared/overlay-context";
+import { ListSearch, Pop, type ChoiceOption } from "@/shared/primitives";
+import { cleanLiveFilters, type LiveFilterKey, type LiveFilters } from "@/shared/routes";
+import { capitalise, FilterPanel, type FilterKind } from "@/shared/table";
 
 /** One thing the list is narrowed to. A click clears it. */
 export interface FilterChip {

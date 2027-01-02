@@ -49,9 +49,9 @@ import {
   editMark,
   type Dependency,
   type FactRow,
-} from "../../console/primitives";
-import { countLabel, fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
-import { useView } from "../../console/view-state";
+} from "@/shared/primitives";
+import { countLabel, fmt, type Go, type LinkProps, type SelectTab } from "@/shared/routes";
+import { useView } from "@/shared/view-state";
 import { nameIn, presetTitleIn } from "./entity-name";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import {

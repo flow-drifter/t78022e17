@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { escapeControl } from "@/lib/text";
-import type { LiveFilterKey } from "../../console/routes";
-import { capitalise, type FilterKind } from "../../console/table";
+import type { LiveFilterKey } from "@/shared/routes";
+import { capitalise, type FilterKind } from "@/shared/table";
 import { ListFilters } from "./filter-menu";
 import { liveListCount } from "./helpers";
 import type { ListRoute } from "./sorting";

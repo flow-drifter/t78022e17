@@ -26,13 +26,13 @@ import {
   PluginState,
   PluginUploadForm,
   type PluginUploads,
-} from "../../console/plugins";
-import { NamesCell } from "../../console/more";
-import { Note, Panels, Section } from "../../console/primitives";
-import { PluginPerformanceView, PluginResourceTitle } from "../../console/resource-charts";
-import type { Go, LinkProps, SelectTab } from "../../console/routes";
-import { relativeTime } from "../../console/time";
-import { rangeLabel, type TimeSpan } from "../../console/time-span";
+} from "@/shared/plugins";
+import { NamesCell } from "@/shared/more";
+import { Note, Panels, Section } from "@/shared/primitives";
+import { PluginPerformanceView, PluginResourceTitle } from "@/shared/resource-charts";
+import type { Go, LinkProps, SelectTab } from "@/shared/routes";
+import { relativeTime } from "@/shared/time";
+import { rangeLabel, type TimeSpan } from "@/shared/time-span";
 import { MetricLoading } from "./chart-loading";
 import { CreatePanel } from "./create-panel";
 import { useCreateRoute } from "./create-route";

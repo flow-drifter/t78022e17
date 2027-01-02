@@ -5,7 +5,7 @@ import * as http from "@/api/http";
 import { session } from "@/api/session";
 import { shownFilters } from "@/test/address";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
-import { localTime, parseRangeSearchOptional, presetRange } from "../../console/time-span";
+import { localTime, parseRangeSearchOptional, presetRange } from "@/shared/time-span";
 import { readLiveQueryWindow } from "./queries";
 import { baseQueryRoutes, makeLog, makeTotals, renderLive } from "./queries-test-helpers";
 

@@ -35,7 +35,7 @@ import {
 import type { AccountPreferences, AccountView, IdentityInfo } from "@/api/types";
 import { hrefOf, pageAddress } from "@/lib/address";
 import { makeQueryClient } from "@/lib/query-client";
-import { useApplyTheme, useBrowserDark, type Theme } from "../../console/shell";
+import { useApplyTheme, useBrowserDark, type Theme } from "@/shared/shell";
 import { formatRetryAfter } from "./write-feedback";
 
 /** Deadline for DELETE /session before treating logout outcome as unconfirmed. */

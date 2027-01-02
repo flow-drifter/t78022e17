@@ -19,9 +19,9 @@ import {
   State,
   Toggle,
   editMark,
-} from "../../console/primitives";
-import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../console/routes";
-import { timestamp } from "../../console/time";
+} from "@/shared/primitives";
+import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "@/shared/routes";
+import { timestamp } from "@/shared/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";

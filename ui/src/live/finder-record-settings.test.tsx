@@ -3,8 +3,8 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { expect, it } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, type Call, type Route } from "@/test/mock-api";
-import { livePathOf, type Page } from "../../console/routes";
-import { revealSetting } from "../../console/setting-focus";
+import { livePathOf, type Page } from "@/shared/routes";
+import { revealSetting } from "@/shared/setting-focus";
 import { LiveApp } from "./app";
 import { buildFinderResults, collectChosenSettingTargets, LIVE_INDEXED_SETTINGS, type FinderData } from "./finder-index";
 import { makeProviderStatus, makeProxy, makeSecret } from "./provider-test-helpers";

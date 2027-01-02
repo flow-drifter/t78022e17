@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { applyEvent } from "@/api/events";
 import type { ProfileUsage } from "@/api/types";
 import { mockApi, reply, type Call } from "@/test/mock-api";
-import { presetRange } from "../../console/time-span";
+import { presetRange } from "@/shared/time-span";
 import {
   chooseComboboxOption,
   emptyProfileSupportRoutes,

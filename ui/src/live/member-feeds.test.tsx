@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { qk } from "@/api/queries/keys";
 import type { BundleDef, FeedDef } from "@/api/types";
 import { mockApi, reply, type Call } from "@/test/mock-api";
-import { hasDraft } from "../../console/drafts";
+import { hasDraft } from "@/shared/drafts";
 import { renderLive } from "./clients-test-fixtures";
 
 afterEach(cleanup);

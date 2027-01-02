@@ -5,8 +5,8 @@ import { makeQueryClient } from "@/lib/query-client";
 import { expirableSession } from "@/test/helpers";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { saveEnded } from "@/test/save-bar";
-import { hasDraft } from "../../console/drafts";
-import { revealSetting } from "../../console/setting-focus";
+import { hasDraft } from "@/shared/drafts";
+import { revealSetting } from "@/shared/setting-focus";
 import { LiveApp } from "./app";
 import { resolveLiveSettingTarget } from "./finder-index";
 

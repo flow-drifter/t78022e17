@@ -28,8 +28,8 @@ import {
   type ClassifiedUnifiWrite,
 } from "@/features/unifi/writes";
 import { escapeControl } from "@/lib/text";
-import { Action, Choice, type ChoiceOption, InheritedField, InlineEdit, Note, MultiChoice, PanelScope, Section, SettingInput, State } from "../../console/primitives";
-import { relativeTime } from "../../console/time";
+import { Action, Choice, type ChoiceOption, InheritedField, InlineEdit, Note, MultiChoice, PanelScope, Section, SettingInput, State } from "@/shared/primitives";
+import { relativeTime } from "@/shared/time";
 import { Field } from "./field";
 import type { Rename } from "./inspector-shell";
 import { sameStringList } from "./helpers";

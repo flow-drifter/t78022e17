@@ -13,10 +13,10 @@ import {
   startCoreCommand,
 } from "@/lib/recovery";
 import { escapeControl } from "@/lib/text";
-import { CopyValue } from "../../console/copy";
-import { FactList, HeaderLink, Note, State, type FactRow } from "../../console/primitives";
-import type { Go, Page } from "../../console/routes";
-import { timestamp } from "../../console/time";
+import { CopyValue } from "@/shared/copy";
+import { FactList, HeaderLink, Note, State, type FactRow } from "@/shared/primitives";
+import type { Go, Page } from "@/shared/routes";
+import { timestamp } from "@/shared/time";
 import {
   cancelBackupTransfer,
   dismissBackupBannerError,

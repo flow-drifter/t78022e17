@@ -94,11 +94,11 @@ import { deepEqual, isPlainObject } from "@/lib/merge";
 import { NEW_GATEWAY_NOTE, NO_CONTROLLER_NOTE } from "@/lib/terms";
 import { holdsPrivateKey, PRIVATE_KEY_DISCARDED } from "@/lib/pem";
 import { escapeControl } from "@/lib/text";
-import { DeviceArt, deviceKind } from "../../console/art";
-import { StateRow, StateRows } from "../../console/status-parts";
-import { CopyValue } from "../../console/copy";
-import { hasDraft } from "../../console/drafts";
-import { useShellOverlay } from "../../console/overlay-context";
+import { DeviceArt, deviceKind } from "@/shared/art";
+import { StateRow, StateRows } from "@/shared/status-parts";
+import { CopyValue } from "@/shared/copy";
+import { hasDraft } from "@/shared/drafts";
+import { useShellOverlay } from "@/shared/overlay-context";
 import {
   Action,
   Choice,
@@ -117,7 +117,7 @@ import {
   Toggle,
   type Dependency,
   type FactRow,
-} from "../../console/primitives";
+} from "@/shared/primitives";
 import {
   countLabel,
   CREATE_ID,
@@ -126,10 +126,10 @@ import {
   type Go,
   type LinkProps,
   type SelectTab,
-} from "../../console/routes";
-import { useListPage } from "../../console/table";
-import { relativeTime, timestamp } from "../../console/time";
-import type { TimeSpan } from "../../console/time-span";
+} from "@/shared/routes";
+import { useListPage } from "@/shared/table";
+import { relativeTime, timestamp } from "@/shared/time";
+import type { TimeSpan } from "@/shared/time-span";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { checkRename, InspectorShell } from "./inspector-shell";

@@ -16,7 +16,7 @@ import { asReason } from "@/features/queries/reason";
 import { assignmentReason } from "@/features/unifi/reasons";
 import { displayText } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
-import { ActionHint, Note, Section, State, UnavailableAction } from "../../console/primitives";
+import { ActionHint, Note, Section, State, UnavailableAction } from "@/shared/primitives";
 import { nameIn } from "./entity-name";
 import { Loading } from "./loading";
 import {

@@ -2,7 +2,7 @@ import type { EntityKind } from "@/api/entities";
 import { useEntities } from "@/api/queries/entities";
 import type { NameOf } from "@/features/edges/facts";
 import { escapeControl } from "@/lib/text";
-import type { LinkProps } from "../../console/routes";
+import type { LinkProps } from "@/shared/routes";
 import { Loading } from "./loading";
 
 /** What a text calls a resource: its name, or its ID while no name is known (deleted, or not read). Not escaped. */

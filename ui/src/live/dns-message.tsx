@@ -1,8 +1,8 @@
 import type { DecodedMessage } from "@/api/types";
 import { displayText } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
-import { FactList, Section } from "../../console/primitives";
-import { fmt } from "../../console/routes";
+import { FactList, Section } from "@/shared/primitives";
+import { fmt } from "@/shared/routes";
 
 export function keyedEntries<T>(items: readonly T[], baseKey: (item: T) => string): Array<{ key: string; item: T }> {
   const counts = new Map<string, number>();

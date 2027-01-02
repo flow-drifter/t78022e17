@@ -19,8 +19,8 @@ import {
   Section,
   editMark,
   type Dependency,
-} from "../../console/primitives";
-import { CREATE_ID, countLabel, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+} from "@/shared/primitives";
+import { CREATE_ID, countLabel, type Go, type LinkProps, type SelectTab } from "@/shared/routes";
 import { InspectorShell } from "./inspector-shell";
 import { copyableList, CopyPanel, DuplicateSection, useCopySeed } from "./duplicate";
 import { Field } from "./field";

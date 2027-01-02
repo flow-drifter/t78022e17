@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Check, Copy } from "lucide-react";
-import { escapeControlKeepLines } from "../src/lib/text";
+import { escapeControlKeepLines } from "../lib/text";
 
 export function CopyValue({ value, label }: Readonly<{ value: string; label: string }>) {
   const [feedback, setFeedback] = useState<{ value: string; message: string }>();

@@ -1,7 +1,7 @@
 import type { EdgeStatusView } from "@/api/types";
 import { nameReaderWords } from "@/features/edges/facts";
-import { FactList, Note, Section, State, type FactRow } from "../../console/primitives";
-import { fmt } from "../../console/routes";
+import { FactList, Note, Section, State, type FactRow } from "@/shared/primitives";
+import { fmt } from "@/shared/routes";
 
 const sum = (counts: Record<string, number> | undefined) => Object.values(counts ?? {}).reduce((a, b) => a + b, 0);
 

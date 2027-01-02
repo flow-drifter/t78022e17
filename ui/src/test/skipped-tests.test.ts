@@ -6,7 +6,7 @@ import { expect, it } from "vitest";
 const UI_ROOT = path.resolve(import.meta.dirname, "../..");
 
 it("contains no skipped, todo, or focused tests across UI test suites", () => {
-  const testFiles = globSync("{src,console,simulator,dev,scripts}/**/*.test.{ts,tsx,mjs}", { cwd: UI_ROOT }).filter(
+  const testFiles = globSync("{src,simulator,dev,scripts}/**/*.test.{ts,tsx,mjs}", { cwd: UI_ROOT }).filter(
     (file) => path.basename(file) !== path.basename(import.meta.filename),
   );
   expect(testFiles.length).toBeGreaterThan(20);

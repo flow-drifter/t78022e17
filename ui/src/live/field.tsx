@@ -1,5 +1,5 @@
 import { cloneElement, isValidElement, useId, type ComponentProps, type ReactElement, type ReactNode } from "react";
-import { SettingInput, SettingLabel, optionalName } from "../../console/primitives";
+import { SettingInput, SettingLabel, optionalName } from "@/shared/primitives";
 import { FieldError } from "./field-error";
 
 type NativeProps = Pick<ComponentProps<"input">, "id" | "aria-label" | "aria-invalid" | "aria-describedby">;

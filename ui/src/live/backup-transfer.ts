@@ -4,7 +4,7 @@ import { ApiError, errorMessage } from "@/api/errors";
 import { download } from "@/api/http";
 import { qk } from "@/api/queries/keys";
 import { session } from "@/api/session";
-import type { Page } from "../../console/routes";
+import type { Page } from "@/shared/routes";
 
 export type BackupTransferPhase = "idle" | "downloading" | "completed" | "cancelled" | "error";
 

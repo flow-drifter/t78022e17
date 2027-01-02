@@ -53,8 +53,8 @@ import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
 import { wholeFailures } from "@/lib/guard-failures";
 import { ALERT_AREA, ALERT_STATE, ALERT_TYPE, label, options, SELF_TEST_RESULT, SEVERITY } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { DeviceArt } from "../../console/art";
-import { firstNames } from "../../console/more";
+import { DeviceArt } from "@/shared/art";
+import { firstNames } from "@/shared/more";
 import {
   Action,
   ActionHint,
@@ -73,7 +73,7 @@ import {
   type AlertSeverity,
   type FactRow,
   type PanelItem,
-} from "../../console/primitives";
+} from "@/shared/primitives";
 import {
   cleanLiveFilters,
   diagEdgeRouteId,
@@ -83,10 +83,10 @@ import {
   type LiveFilters,
   type SelectCopy,
   type SelectTab,
-} from "../../console/routes";
-import { PluginInPlace } from "../../console/plugins";
-import { capitalise, useListPage } from "../../console/table";
-import { relativeTime, timestamp } from "../../console/time";
+} from "@/shared/routes";
+import { PluginInPlace } from "@/shared/plugins";
+import { capitalise, useListPage } from "@/shared/table";
+import { relativeTime, timestamp } from "@/shared/time";
 import { IgnoreRecordedRule } from "./ignore-rule";
 import { InspectorShell } from "./inspector-shell";
 import { Loading, loadingPanels } from "./loading";

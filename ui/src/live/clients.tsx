@@ -42,7 +42,7 @@ import type {
   WriteView,
   LogTotals,
 } from "@/api/types";
-import { MiniChart, type ChartPoint } from "../../console/charts";
+import { MiniChart, type ChartPoint } from "@/shared/charts";
 import { metricsRangeParams } from "@/features/status/metrics";
 import { assignmentReason } from "@/features/unifi/reasons";
 import { filterEdgeDeviceWrites } from "@/features/unifi/writes";
@@ -50,8 +50,8 @@ import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { ALLOW_STATE, label } from "@/lib/terms";
 import { isIpAddress } from "@/lib/ip";
 import { escapeControl } from "@/lib/text";
-import { DeviceArt } from "../../console/art";
-import { CopyValue } from "../../console/copy";
+import { DeviceArt } from "@/shared/art";
+import { CopyValue } from "@/shared/copy";
 import {
   Action,
   FactList,
@@ -63,12 +63,12 @@ import {
   Section,
   State,
   type FactRow,
-} from "../../console/primitives";
-import { fmt, lowerLabel, pages, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
-import { capitalise, useListPage } from "../../console/table";
-import { relativeTime, timestamp } from "../../console/time";
-import { rangeLabel, windowTime, type RangeAnswered, type TimeSpan } from "../../console/time-span";
-import { useDecisions } from "../../console/view-state";
+} from "@/shared/primitives";
+import { fmt, lowerLabel, pages, type Go, type LinkProps, type LiveFilters, type SelectTab } from "@/shared/routes";
+import { capitalise, useListPage } from "@/shared/table";
+import { relativeTime, timestamp } from "@/shared/time";
+import { rangeLabel, windowTime, type RangeAnswered, type TimeSpan } from "@/shared/time-span";
+import { useDecisions } from "@/shared/view-state";
 import { sortedList } from "./sorting";
 import { InspectorShell } from "./inspector-shell";
 import { ListFilters } from "./filter-menu";

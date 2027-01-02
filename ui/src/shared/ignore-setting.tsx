@@ -1,6 +1,6 @@
-import type { BundleDef } from "../src/api/schema";
-import { ignoreBundleOf } from "../src/features/bundles/picket";
-import { escapeControl } from "../src/lib/text";
+import type { BundleDef } from "../api/schema";
+import { ignoreBundleOf } from "../features/bundles/picket";
+import { escapeControl } from "../lib/text";
 import { Choice, InheritedField } from "./primitives";
 
 /** No bundle's ID begins like this. */

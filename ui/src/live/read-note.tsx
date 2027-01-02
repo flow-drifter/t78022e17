@@ -2,9 +2,9 @@ import { useContext, useEffect, useState, type ReactNode } from "react";
 import { notifyManager, useQueryClient, type QueryCacheNotifyEvent, type QueryClient } from "@tanstack/react-query";
 import { ApiError, errorMessage, isUnreachable } from "@/api/errors";
 import { escapeControl } from "@/lib/text";
-import { UnreachableShown } from "../../console/overlay-context";
-import { Note } from "../../console/primitives";
-import type { TimeSpan } from "../../console/time-span";
+import { UnreachableShown } from "@/shared/overlay-context";
+import { Note } from "@/shared/primitives";
+import type { TimeSpan } from "@/shared/time-span";
 
 const failedReads = { type: "active", predicate: (q: { state: { error: unknown } }) => isUnreachable(q.state.error) } as const;
 

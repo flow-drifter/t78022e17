@@ -12,7 +12,7 @@ import { assignmentReason } from "@/features/unifi/reasons";
 import { escapeControl } from "@/lib/text";
 import { derFingerprint, pemProblem, rootCertificate } from "@/lib/pem";
 import { DIAG_LOG_REASON, EDGE_CONDITION, EDGE_EVENT, SECRETS_UNAVAILABLE_REASON, label, term } from "@/lib/terms";
-import { queryTime } from "../../../console/routes";
+import { queryTime } from "@/shared/routes";
 
 // What an edge's status says, as the pages word it. Pure, so the wording is tested by itself.
 

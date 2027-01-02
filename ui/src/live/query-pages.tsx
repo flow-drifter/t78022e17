@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { CursorPagination } from "../../console/table";
+import { CursorPagination } from "@/shared/table";
 
 type PagedQuery<T> = Readonly<{
   data: { pages: readonly Readonly<{ items: T[]; next_cursor?: string | null }>[] } | undefined;

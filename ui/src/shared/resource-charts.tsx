@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { formatBytes } from "../src/lib/format";
+import { formatBytes } from "../lib/format";
 import {
   CORE_RESOURCE_KEYS,
   EDGE_RESOURCE_KEYS,
@@ -8,8 +8,8 @@ import {
   type PluginPerformanceSummary,
   type ResourcePart,
   type ResourceSample,
-} from "../src/features/status/metrics";
-import type { DiskAlertSummary } from "../src/features/status/catalogue";
+} from "../features/status/metrics";
+import type { DiskAlertSummary } from "../features/status/catalogue";
 import { ChartBars, type ChartPoint, type ChartThreshold } from "./charts";
 import { ChartFilters } from "./chart-filters";
 import { Section, SettingLabel } from "./primitives";

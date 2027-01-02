@@ -13,10 +13,10 @@ import {
 import type { BundleDef, FeedDef, ProfileDef, TrialOutcome, TrialResults } from "@/api/types";
 import { QUERY_LOG } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { Action, Choice, FactList, HeaderLink, Note, PanelAction, Section, State } from "../../console/primitives";
-import { fmt, type Go, type LiveFilters } from "../../console/routes";
-import { timestamp } from "../../console/time";
-import { rangeLabel, type TimeSpan } from "../../console/time-span";
+import { Action, Choice, FactList, HeaderLink, Note, PanelAction, Section, State } from "@/shared/primitives";
+import { fmt, type Go, type LiveFilters } from "@/shared/routes";
+import { timestamp } from "@/shared/time";
+import { rangeLabel, type TimeSpan } from "@/shared/time-span";
 import { Loading } from "./loading";
 import { bundleAcceptsFormat } from "./download-url";
 import { Field } from "./field";

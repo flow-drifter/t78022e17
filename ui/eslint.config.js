@@ -42,7 +42,7 @@ const compositionBan = [
   {
     selector: "MemberExpression[property.name='isComposing']",
     message:
-      "Use isComposingKey (console/keyboard.ts): WebKit can send the Enter that ends a composition with isComposing false and key code 229.",
+      "Use isComposingKey (src/shared/keyboard.ts): WebKit can send the Enter that ends a composition with isComposing false and key code 229.",
   },
 ];
 
@@ -54,7 +54,7 @@ const sharedParts = [
   },
   {
     selector: "JSXAttribute[name.name='className'][value.value='live-pager']",
-    message: "Use ListPage (src/live/list-page.tsx), or CursorPagination (console/table.tsx) in an inspector.",
+    message: "Use ListPage (src/live/list-page.tsx), or CursorPagination (src/shared/table.tsx) in an inspector.",
   },
   {
     selector: "JSXOpeningElement[name.name='span'] > JSXAttribute[name.name='className'][value.value='field-error']",
@@ -62,7 +62,7 @@ const sharedParts = [
   },
   {
     selector: "ImportSpecifier[imported.name='ArrowUpRight']",
-    message: "Use HeaderLink (console/primitives.tsx) for a link to another page.",
+    message: "Use HeaderLink (src/shared/primitives.tsx) for a link to another page.",
   },
 ];
 
@@ -70,6 +70,8 @@ export default tseslint.config(
   { ignores: ["dist", "dist-demo", "node_modules", "src/api/schema.d.ts", "coverage"] },
   {
     files: ["src/**/*.{ts,tsx}"],
+    // These have their rules with the simulator, below.
+    ignores: ["src/shared/**"],
     extends: [
       js.configs.recommended,
       ...tseslint.configs.strictTypeChecked,
@@ -101,7 +103,7 @@ export default tseslint.config(
     rules: { "no-restricted-syntax": ["error", ...htmlSinks, ...safetyBans, ...compositionBan, ...sharedParts] },
   },
   {
-    files: ["*.config.{js,ts}", "build/**/*.ts", "dev/**/*.ts", "console/**/*.{ts,tsx}"],
+    files: ["*.config.{js,ts}", "build/**/*.ts", "dev/**/*.ts", "src/shared/**/*.{ts,tsx}"],
     extends: [js.configs.recommended, ...tseslint.configs.recommended],
     languageOptions: { ecmaVersion: 2023, globals: globals.node },
     rules: {
@@ -125,7 +127,7 @@ export default tseslint.config(
     languageOptions: { globals: { ...globals.nodeBuiltin, ...globals.browser } },
   },
   {
-    files: ["console/**/*.{ts,tsx}", "simulator/**/*.{ts,tsx}"],
+    files: ["src/shared/**/*.{ts,tsx}", "simulator/**/*.{ts,tsx}"],
     extends: [js.configs.recommended, ...tseslint.configs.strictTypeChecked],
     languageOptions: {
       globals: globals.browser,

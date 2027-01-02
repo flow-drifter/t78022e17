@@ -35,8 +35,8 @@ import {
   Toggle,
   UnavailableAction,
   editMark,
-} from "../../console/primitives";
-import { fmt, type Go } from "../../console/routes";
+} from "@/shared/primitives";
+import { fmt, type Go } from "@/shared/routes";
 import { LoadingCards } from "./loading";
 import { profilesWithBundles } from "./bundle-helpers";
 import { feedFormatLabel } from "./download-url";

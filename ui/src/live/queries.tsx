@@ -22,13 +22,13 @@ import type {
 import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
 import { isIpAddress } from "@/lib/ip";
 import { escapeControl } from "@/lib/text";
-import { ChartBars, expiredChartPoints, markBeforeLog, type ChartPart, type ChartPoint } from "../../console/charts";
-import { ChartFilters, ChartTotal } from "../../console/chart-filters";
-import { DECISIONS } from "../../console/decisions";
-import { ListSearch, Note } from "../../console/primitives";
-import { cleanLiveFilters, fmt, names, type LinkProps, type LiveFilters } from "../../console/routes";
-import { tablePane, type FilterGroup, type FilterKind, type Selections } from "../../console/table";
-import { relativeTime, timestamp } from "../../console/time";
+import { ChartBars, expiredChartPoints, markBeforeLog, type ChartPart, type ChartPoint } from "@/shared/charts";
+import { ChartFilters, ChartTotal } from "@/shared/chart-filters";
+import { DECISIONS } from "@/shared/decisions";
+import { ListSearch, Note } from "@/shared/primitives";
+import { cleanLiveFilters, fmt, names, type LinkProps, type LiveFilters } from "@/shared/routes";
+import { tablePane, type FilterGroup, type FilterKind, type Selections } from "@/shared/table";
+import { relativeTime, timestamp } from "@/shared/time";
 import {
   DEFAULT_PRESET_HOURS,
   SHORTEST_RANGE_MS,
@@ -37,7 +37,7 @@ import {
   rangeLabel,
   tickTime,
   type TimeSpan,
-} from "../../console/time-span";
+} from "@/shared/time-span";
 import { FilterChips, FilterMenu, type FilterChip } from "./filter-menu";
 import { followRead } from "./follow-read";
 import { ListCount, Loading } from "./loading";

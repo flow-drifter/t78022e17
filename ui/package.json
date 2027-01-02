@@ -19,7 +19,7 @@
     "test:watch": "vitest",
     "gen:api": "node scripts/generate-api.mjs",
     "preview": "vite preview",
-    "typecheck": "node node_modules/typescript-native/bin/tsc -b && node node_modules/typescript-native/bin/tsc -p console --noEmit && node node_modules/typescript-native/bin/tsc -p simulator --noEmit"
+    "typecheck": "node node_modules/typescript-native/bin/tsc -b && node node_modules/typescript-native/bin/tsc -p simulator --noEmit"
   },
   "dependencies": {
     "@base-ui/react": "1.10.0",

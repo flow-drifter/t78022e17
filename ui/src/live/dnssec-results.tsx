@@ -2,9 +2,9 @@ import { useState } from "react";
 import { FileCheck, Funnel } from "lucide-react";
 import { useRecentDnssecResults, type DnssecOutcomeFilter } from "@/api/queries/network";
 import { escapeControl } from "@/lib/text";
-import { Choice, Section, State } from "../../console/primitives";
-import { StatusRow } from "../../console/status-parts";
-import { relativeTime } from "../../console/time";
+import { Choice, Section, State } from "@/shared/primitives";
+import { StatusRow } from "@/shared/status-parts";
+import { relativeTime } from "@/shared/time";
 import { Loading } from "./loading";
 import { ReadErrorNote } from "./read-note";
 

@@ -1,5 +1,5 @@
-import { Note } from "../../console/primitives";
-import { fmt } from "../../console/routes";
+import { Note } from "@/shared/primitives";
+import { fmt } from "@/shared/routes";
 
 /** Says that Picket lists fewer clients than UniFi has (`site.clients_left_out`), which is no fault. */
 export function ClientsLeftOutNote({ count }: Readonly<{ count: number }>) {

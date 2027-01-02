@@ -1,6 +1,6 @@
 import { Fragment, useState, type ReactNode } from "react";
 import { timestamp } from "./time";
-import { nextRuns } from "../src/lib/cron";
+import { nextRuns } from "../lib/cron";
 import { Choice, type ChoiceOption } from "./primitives";
 
 const intervals: ChoiceOption[] = [

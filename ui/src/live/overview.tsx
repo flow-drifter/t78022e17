@@ -20,11 +20,11 @@ import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { humanize } from "@/lib/format";
 import { label, SEVERITY } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { ChartFilters, ChartTotal } from "../../console/chart-filters";
-import { ChangeChart, ChartBars, type ChangeSeriesPoint, type ChartPart, type ChartPoint } from "../../console/charts";
-import { DeviceArt } from "../../console/art";
-import { DECISIONS } from "../../console/decisions";
-import { useDecisions } from "../../console/view-state";
+import { ChartFilters, ChartTotal } from "@/shared/chart-filters";
+import { ChangeChart, ChartBars, type ChangeSeriesPoint, type ChartPart, type ChartPoint } from "@/shared/charts";
+import { DeviceArt } from "@/shared/art";
+import { DECISIONS } from "@/shared/decisions";
+import { useDecisions } from "@/shared/view-state";
 import { combineClients } from "./client-model";
 import { ProfileLabel } from "./profile-label";
 import { normalizedMac } from "./unifi-identity";
@@ -37,10 +37,10 @@ import {
   Note,
   Section,
   type AlertSeverity,
-} from "../../console/primitives";
-import { CREATE_ID, fmt, windowTime, type Go, type LinkProps } from "../../console/routes";
-import { relativeTime, timestamp } from "../../console/time";
-import { DEFAULT_PRESET_HOURS, presetRange, rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
+} from "@/shared/primitives";
+import { CREATE_ID, fmt, windowTime, type Go, type LinkProps } from "@/shared/routes";
+import { relativeTime, timestamp } from "@/shared/time";
+import { DEFAULT_PRESET_HOURS, presetRange, rangeLabel, tickTime, type TimeSpan } from "@/shared/time-span";
 import { edgeName } from "./alerts";
 import { ChartLoading } from "./chart-loading";
 import { asSeverity } from "./helpers";

@@ -1,16 +1,16 @@
 import { createContext, useContext, useMemo, useState, type ReactNode } from "react";
 import { ChevronDown, type LucideIcon } from "lucide-react";
-import type { Chart, ChartLine } from "../src/api/types";
-import { formatBytes, formatSeconds } from "../src/lib/format";
-import { escapeControl } from "../src/lib/text";
+import type { Chart, ChartLine } from "../api/types";
+import { formatBytes, formatSeconds } from "../lib/format";
+import { escapeControl } from "../lib/text";
 import {
   buildQueueDepthHistory,
   type BackgroundQueuesSummary,
   type QueueDepthPoint,
   type QueueHealthRow,
-} from "../src/features/status/queues";
-import { latestLineValueInIntervals, type CoreResourceSummary, type StepInterval } from "../src/features/status/metrics";
-import { describeDelayTiming, type DiskAlertSummary } from "../src/features/status/catalogue";
+} from "../features/status/queues";
+import { latestLineValueInIntervals, type CoreResourceSummary, type StepInterval } from "../features/status/metrics";
+import { describeDelayTiming, type DiskAlertSummary } from "../features/status/catalogue";
 import { ChartFilters } from "./chart-filters";
 import { ChartBars, type ChartPart, type ChartPoint } from "./charts";
 import { State, type FactRow } from "./primitives";
