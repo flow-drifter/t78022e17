@@ -630,6 +630,8 @@ async fn restart_mid_activation_then_an_offline_start_from_disk() {
     wait_head(&r, "b", &id2).await;
     assert!(blocked(&r, "new.example").await);
     assert!(blocked(&r, "colder.example").await);
+    // Else its last write of the record could replace the one that is changed below.
+    activation_ended(&r).await;
     r.shutdown().await;
 
     // Core down for good: the edge starts from what is on disk (active.json and the files).
@@ -2388,6 +2390,8 @@ async fn stored_on_the_ssd(core: &MockCore, up: &FakeUpstream, d: &Dirs, s: &Ssd
         wait_until(T, || stored() == Some(core.config_id())).await,
         "the config is stored"
     );
+    // Its last write of the record can go on after a stop, and change what a test finds on the SSD.
+    activation_ended(&r).await;
     r.shutdown().await;
     assert!(
         s.root.join("bundles/active.json").exists(),
