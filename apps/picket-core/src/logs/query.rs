@@ -256,11 +256,11 @@ pub struct LogExport {
     pub late: Option<u64>,
 }
 
-/// `filters` without those left out.
+/// `filters` without those left out. One of blanks only counts as left out.
 fn set_filters<S: serde::Serializer>(filters: &LogFilters, out: S) -> Result<S::Ok, S::Error> {
     let mut all = serde_json::to_value(filters).map_err(serde::ser::Error::custom)?;
     if let Some(all) = all.as_object_mut() {
-        all.retain(|_, v| !v.is_null());
+        all.retain(|_, v| v.as_str().is_some_and(|v| !v.trim().is_empty()));
     }
     all.serialize(out)
 }

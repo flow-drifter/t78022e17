@@ -90,6 +90,11 @@ async fn an_export_holds_every_match() {
     assert_eq!(file["totals"]["total"], json!(pages.len()));
     assert_eq!(file["truncated"], json!(false));
 
+    // A filter of blanks only is one left out.
+    let query = "from=&to=&edge=%20&qname=other.example";
+    let (_, file) = get(&c, &format!("/logs/export?{query}")).await;
+    assert_eq!(file["filter"], json!({"qname": "other.example"}));
+
     let (status, none) = get(&c, "/logs/export?qname=other.example").await;
     assert_eq!((status, &none["items"]), (StatusCode::OK, &json!([])));
     let (status, refused) = get(&c, "/logs/export?decision=maybe").await;
