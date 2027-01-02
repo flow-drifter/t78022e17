@@ -138,16 +138,23 @@ pub struct ProviderState {
     /// one from the others.
     #[serde(default)]
     pub followed: BTreeMap<String, String>,
+    /// until-floor: 1.0.7. The last [`State`] of each file, which Core adds at an edit: releases before kept
+    /// `followed` nowhere, and a check doesn't see the feeds that are off. Never written here.
+    #[serde(default, skip_serializing)]
+    pub files: BTreeMap<String, Value>,
 }
 
 /// The names that feeds know ([`ProviderState::followed`]), for a check of `feeds`.
 fn followed(state: Option<&Value>, feeds: &[FileCheck]) -> BTreeMap<String, String> {
     let stored = state.and_then(|s| ProviderState::deserialize(s).ok());
-    let mut names = stored.unwrap_or_default().followed;
+    let stored = stored.unwrap_or_default();
+    let uuid = |state: &Value| Some(State::deserialize(state).ok()?.uuid);
+    let of_files = stored.files.into_iter();
+    let mut names: BTreeMap<_, _> = of_files.filter_map(|(f, s)| Some((f, uuid(&s)?))).collect();
+    names.extend(stored.followed);
     for f in feeds {
-        let state = f.last.as_ref().and_then(|l| State::deserialize(&l.state).ok());
-        if let Some(state) = state {
-            names.insert(f.file.clone(), state.uuid);
+        if let Some(uuid) = f.last.as_ref().and_then(|l| uuid(&l.state)) {
+            names.insert(f.file.clone(), uuid);
         }
     }
     names.retain(|name, uuid| event::is_uuid(uuid) && !event::names_another(name, uuid));
@@ -514,7 +521,11 @@ impl DownloadModule for Module {
             followed.extend(added);
         }
         Ok(ProviderCheck {
-            state: serde_json::to_value(ProviderState { followed }).unwrap_or_default(),
+            state: serde_json::to_value(ProviderState {
+                followed,
+                ..Default::default()
+            })
+            .unwrap_or_default(),
             files,
             listing: Some(listing),
             ..Default::default()

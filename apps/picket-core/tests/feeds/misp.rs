@@ -181,7 +181,7 @@ async fn an_edit_of_the_provider_keeps_feeds_with_renamed_events() {
         p["enabled"] = json!(false);
     })
     .await;
-    assert_eq!(state(&c, "misp").await, followed);
+    assert_eq!(state(&c, "misp").await["followed"], followed["followed"]);
     let none = [("one", "-"), (c_name.as_str(), "-"), ("two", "-")];
     wait_for(&c, &none).await;
     // The settings of the proxy itself.
@@ -192,7 +192,7 @@ async fn an_edit_of_the_provider_keeps_feeds_with_renamed_events() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
-    assert_eq!(state(&c, "misp").await, followed);
+    assert_eq!(state(&c, "misp").await["followed"], followed["followed"]);
 
     // Another server's events are others.
     edit(&c, "misp", |p| {
@@ -235,9 +235,6 @@ async fn an_edit_clears_the_state_of_other_modules() {
 async fn a_check_that_an_edit_overtakes_leaves_the_kept_state() {
     let (srv, server, c) = setup(&[(A, "one")], plain()).await;
     wait_for(&c, &[("one", "a")]).await;
-    let kept = state(&c, "misp").await;
-    assert_eq!(kept, json!({"followed": {"one": A}}));
-
     let release = CancellationToken::new();
     {
         let mut server = server.lock().unwrap();
@@ -255,7 +252,8 @@ async fn a_check_that_an_edit_overtakes_leaves_the_kept_state() {
         p["enabled"] = json!(false);
     })
     .await;
-    assert_eq!(state(&c, "misp").await, kept);
+    let kept = state(&c, "misp").await;
+    assert_eq!(kept["followed"], json!({"one": A}));
     release.cancel();
     wait_until("the check to end", || async { idle(&c) }).await;
     assert_eq!(state(&c, "misp").await, kept);
@@ -281,4 +279,36 @@ async fn a_new_file_is_probed_by_the_name_its_check_listed() {
     edit(&c, "misp", |p| p["enabled"] = json!(true)).await;
     check_provider(&c, "misp").await;
     wait_for(&c, &[("one", "a"), (&format!("one [{C}]"), "c")]).await;
+}
+
+/// An update from a release that kept the events only with the feeds, and edits of the provider, which was off. The
+/// one check before them didn't see every feed. Another event has the first one's title by then: each feed stays
+/// with its event.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_right_after_an_update_keeps_each_feeds_event() {
+    let (srv, server, c) = setup(&[(A, "one"), (B, "two")], plain()).await;
+    wait_for(&c, &[("one", "a"), ("two", "b")]).await;
+    edit(&c, "misp", |p| p["enabled"] = json!(false)).await;
+    common::feeds::config_seen(&c).await;
+    let seen = json!({"followed": {"two": B}}).to_string();
+    c.state
+        .db
+        .write(move |db| {
+            let forget = "UPDATE feed_provider_state SET state_json = ?1 WHERE provider_id = 'misp'";
+            Ok::<_, anyhow::Error>(db.execute(forget, [seen])?)
+        })
+        .await
+        .unwrap();
+    server.lock().unwrap().events = vec![(A, "two"), (B, "new"), (C, "one")];
+    // Twice: the second edit finds the feeds' states gone.
+    edit(&c, "misp", |p| p["config"]["to_ids_only"] = json!(false)).await;
+    edit(&c, "misp", |p| p["config"]["published_only"] = json!(true)).await;
+    wait_for(&c, &[("one", "-"), ("two", "-")]).await;
+    srv.clear();
+    edit(&c, "misp", |p| p["enabled"] = json!(true)).await;
+    let c_name = format!("one [{C}]");
+    wait_for(&c, &[("one", "a"), (c_name.as_str(), "c"), ("two", "b")]).await;
+    assert_eq!(read(&srv), "abc", "each is read again");
+    let followed = json!({"followed": {"one": A, &c_name: C, "two": B}});
+    assert_eq!(state(&c, "misp").await, followed);
 }
