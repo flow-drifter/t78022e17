@@ -1158,7 +1158,7 @@ function pinnedWindow({ page, filters }: LiveRoute): QueryWindow | undefined {
   return { window: filters.window, from: filters.from, to: filters.to };
 }
 
-/** Puts today's address in the place of one of 1.0.5. */
+/** Puts today's address in the place of the one that extensions open. */
 function replaceOldAddress() {
   const shown = pageAddress();
   const { pathname, search } = currentAddress(shown);

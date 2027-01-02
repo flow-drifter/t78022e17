@@ -27,7 +27,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::Connection;
 
 use super::evidence::{self, HEADER_LEN, SQLITE_HEADER, side_files};
-use super::upgrade::{Step, Table};
+use super::upgrade::Step;
 use super::{DbOptions, open_connection};
 use crate::error::ExitError;
 
@@ -295,48 +295,7 @@ pub const CORE: Schema = Schema {
     name: "core.db",
     version: 122,
     sql: CORE_SQL,
-    steps: &[
-        Step {
-            version: 120,
-            sql: include_str!("upgrades/core-120.sql"),
-            tables: &[
-                Table {
-                    name: "lookup_queue",
-                    set: &[],
-                    dropped: &["waiting_route"],
-                },
-                Table {
-                    name: "plugins",
-                    set: &[("off", "0")],
-                    dropped: &[],
-                },
-            ],
-            dropped: &[],
-            data: |_| Ok(()),
-        },
-        Step {
-            version: 121,
-            sql: include_str!("upgrades/core-121.sql"),
-            tables: &[
-                Table {
-                    name: "feed_provider_state",
-                    set: &[
-                        ("backup_since", "NULL"),
-                        ("first_error", "NULL"),
-                        ("first_tried_at", "NULL"),
-                    ],
-                    dropped: &[],
-                },
-                Table {
-                    name: "bundles",
-                    set: &[("ignore_bundle", "NULL")],
-                    dropped: &[],
-                },
-            ],
-            dropped: &[],
-            data: super::upgrades::core_121::defaults_stay_as_they_are,
-        },
-    ],
+    steps: &[],
 };
 
 /// `metrics.db`. Version 3 is the first baseline (1 and 2 were migration steps before it).

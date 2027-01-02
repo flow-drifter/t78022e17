@@ -79,7 +79,7 @@ export function parseCoreUrl(raw: string): UrlCheck | { ok: true; url: null } {
 
 /**
  * Browser integration lists Core's extension builds, SHA-256 sums and install steps. Its address is
- * `/browser-integration` since 1.0.6, but a Core of 1.0.5 has only this one, which still leads there.
+ * `/browser-integration`, but every extension opens this one, which leads there.
  */
 export function coreExtensionPage(coreUrl: string): string {
   return new URL('/browser', coreUrl).href;

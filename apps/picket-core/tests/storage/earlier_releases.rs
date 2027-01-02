@@ -3,7 +3,6 @@
 
 use std::path::{Path, PathBuf};
 
-use picket_api::edge_config::BEFORE_ANSWER_MAX_MS;
 use picket_core::clock::ManualTime;
 use picket_core::instance::InitOutcome;
 use picket_core::run::StartOptions;
@@ -14,27 +13,7 @@ use crate::common::{self, Core};
 
 /// Answers that a later release changed on purpose: the release it came from, the path of the value in
 /// `answers.json` up to its first differing part, and why. An entry goes with the release's folder.
-const EXPECTED: &[(&str, &str, &str)] = &[
-    ("1.0.4", "/bundles.items[allow-common].feeds", PICKET_LISTS),
-    ("1.0.4", "/bundles.items[allow-common].revision", PICKET_LISTS),
-    ("1.0.4", "/bundles.items[block-common].feeds", PICKET_LISTS),
-    ("1.0.4", "/bundles.items[block-common].revision", PICKET_LISTS),
-    ("1.0.4", "/bundles.items[lookup-exclude].feeds", PICKET_LISTS),
-    ("1.0.4", "/bundles.items[lookup-exclude].revision", PICKET_LISTS),
-    ("1.0.4", "/bundles.items[warn-common].revision", PICKET_LISTS),
-    ("1.0.4", "/feeds.items[canaries].system", CANARIES),
-    ("1.0.5", "/bundles.items[allow-common].feeds", PICKET_LISTS),
-    ("1.0.5", "/bundles.items[allow-common].revision", PICKET_LISTS),
-    ("1.0.5", "/bundles.items[block-common].feeds", PICKET_LISTS),
-    ("1.0.5", "/bundles.items[block-common].revision", PICKET_LISTS),
-    ("1.0.5", "/bundles.items[lookup-exclude].feeds", PICKET_LISTS),
-    ("1.0.5", "/bundles.items[lookup-exclude].revision", PICKET_LISTS),
-    ("1.0.5", "/bundles.items[warn-common].revision", PICKET_LISTS),
-    ("1.0.5", "/feeds.items[canaries].system", CANARIES),
-];
-const PICKET_LISTS: &str =
-    "the system bundles got Picket's own lists, with every rule off, and say which entries are Picket's";
-const CANARIES: &str = "the list is the admin's from now on, and can be deleted; Picket has its own";
+const EXPECTED: &[(&str, &str, &str)] = &[];
 
 /// What follows from the test's own start: another release, without a signing key, on other ports and without
 /// TLS ([`plain_http`]).
@@ -56,29 +35,6 @@ fn without_version_alerts(mut answers: Value) -> Value {
         items.retain(|a| a["kind"] != "unifi_version_unsupported");
     }
     answers
-}
-
-/// With the browser rules that a manual list stores since 1.0.6 without being set to, which `EXPECTED` can't
-/// say for all lists at once. Goes with the folder of 1.0.5.
-fn manual_lists_store_browser_rules(mut feeds: Value) -> Value {
-    for f in feeds["items"].as_array_mut().unwrap() {
-        if f["provider"].is_null() {
-            f["modes"]["browser"]["mode"] = "replace".into();
-        }
-    }
-    feeds
-}
-
-/// With the default budget for lookups before the answer, which leaves each provider its own limit since 1.0.7.
-/// No recorded profile sets one, so each follows the new default.
-// until-floor: 1.0.7
-fn lookups_take_their_own_time(mut profiles: Value) -> Value {
-    for p in profiles["items"].as_array_mut().unwrap() {
-        if p["before_answer_budget_ms"] == 150 {
-            p["before_answer_budget_ms"] = BEFORE_ANSWER_MAX_MS.into();
-        }
-    }
-    profiles
 }
 
 struct Release {
@@ -160,12 +116,6 @@ async fn compare(c: &Core, r: &Release, skip: &[&str]) {
         if path.starts_with("/alerts?") {
             let (was, now) = (without_version_alerts(was.clone()), without_version_alerts(now));
             differences(&was, &now, path, &mut found);
-        } else if path == "/feeds" {
-            let was = manual_lists_store_browser_rules(was.clone());
-            differences(&was, &now, path, &mut found);
-        } else if path == "/profiles" {
-            let was = lookups_take_their_own_time(was.clone());
-            differences(&was, &now, path, &mut found);
         } else if path.ends_with("/resolved") {
             differences(was, &now, path, &mut found);
             // One that the profile sets only now doesn't follow its default any more.
@@ -193,105 +143,29 @@ async fn compare(c: &Core, r: &Release, skip: &[&str]) {
     }
 }
 
-/// Whether the release had no defaults of Picket's own apart from the admin's, which came with schema 122.
-// until-floor: 1.0.6
-fn before_picket_defaults(r: &Release) -> bool {
-    r.about["schema"]["core"].as_i64().unwrap() < 122
-}
-
-/// What the upgrade to schema 122 leaves as it was (`db::upgrades::core_121`): no profile follows a default
-/// upstream group, and no rule of Picket's own lists takes effect, without an alert about it. An instance that
-/// had these defaults already keeps them in effect.
-async fn defaults_stay_as_they_were(c: &Core, r: &Release) {
-    if !before_picket_defaults(r) {
-        return defaults_stay_in_effect(c, r).await;
-    }
-    for p in r.answers["/profiles"]["items"].as_array().unwrap() {
-        let id = p["id"].as_str().unwrap();
-        let (_, now) = get(c, &format!("/profiles/{id}/resolved")).await;
-        assert_eq!(
-            now["stored"]["upstream_group"], p["upstream_group"],
-            "{}: {id}",
-            r.version
-        );
-    }
-    for list in ["picket--allow", "picket--block", "picket--lookup-exclude"] {
-        let (_, rules) = get(c, &format!("/feeds/{list}/picket-rules")).await;
-        let rules = rules.as_array().unwrap();
-        assert!(
-            !rules.is_empty() && rules.iter().all(|r| r["on"] == false && r["why"] == "upgrade"),
-            "{rules:?}"
-        );
-    }
-    let (_, alerts) = get(c, "/alerts?kind=picket_rules_off").await;
-    assert_eq!(alerts["items"], serde_json::json!([]));
-}
-
-/// The default profile of the recordings still follows Picket's default upstream group, and each rule of
-/// Picket's own lists is on or off as it was: all on in a recording that doesn't say.
+/// The default profile of the recordings still follows Picket's default upstream group, and no rule of Picket's own
+/// lists was switched off with an alert about it. Which ones are on is in the answers.
 async fn defaults_stay_in_effect(c: &Core, r: &Release) {
     let (_, profile) = get(c, "/profiles/default/resolved").await;
     let stored = profile["stored"].as_object().unwrap();
     let group = stored.get("upstream_group").unwrap_or(&Value::Null);
     assert!(group.is_null(), "{}: {profile}", r.version);
-    for list in ["picket--allow", "picket--block", "picket--lookup-exclude"] {
-        let path = format!("/feeds/{list}/picket-rules");
-        // until-floor: 1.0.7
-        if r.answers.get(&path).is_some() {
-            continue; // compared with the others
-        }
-        let (_, rules) = get(c, &path).await;
-        let rules = rules.as_array().unwrap();
-        assert!(
-            !rules.is_empty() && rules.iter().all(|r| r["on"] == true),
-            "{}: {rules:?}",
-            r.version
-        );
-    }
     let (_, alerts) = get(c, "/alerts?kind=picket_rules_off").await;
     assert_eq!(alerts["items"], serde_json::json!([]), "{}", r.version);
 }
 
-/// An update ignores nothing by itself: each block bundle uses the common list, which is new and empty. One
-/// that the release had already is in its answers, with what the admin ignored and, from 1.0.7 on, where.
-async fn nothing_more_is_ignored(c: &Core, r: &Release) {
-    if before_picket_defaults(r) {
-        let (_, bundle) = get(c, "/bundles/ignore-common").await;
-        assert_eq!(bundle["purpose"], "ignore", "{}: {bundle}", r.version);
-        assert_eq!(bundle["feeds"], serde_json::json!([{"feed": "manual-ignore"}]));
-        let (_, entries) = get(c, "/feeds/manual-ignore/entries").await;
-        assert_eq!(entries["items"], serde_json::json!([]), "{entries}");
-    }
-    // One that follows the default says nothing, and still has to.
+/// A block bundle that follows the default for its ignored rules says nothing, and still has to. What is ignored
+/// is in the answers.
+async fn bundles_ignore_as_before(c: &Core, r: &Release) {
     for was in r.answers["/bundles"]["items"].as_array().unwrap() {
         let (_, now) = get(c, &format!("/bundles/{}", was["id"].as_str().unwrap())).await;
         assert_eq!(now["ignore"], was["ignore"], "{}: {now}", r.version);
     }
-    // until-floor: 1.0.7
-    if r.answers.get("/feeds/manual-ignore/uses").is_some() {
-        return;
-    }
-    let (_, uses) = get(c, "/feeds/manual-ignore/uses").await;
-    let model = c.state.config.model().await.unwrap();
-    let blocks = model.bundles.values().filter(|b| b.purpose.as_str() == "block");
-    let blocks: Vec<&String> = blocks.map(|b| &b.id).collect();
-    assert_eq!(uses["ignored_in"], serde_json::json!(blocks), "{}", r.version);
 }
 
-/// No recorded profile sets a budget for lookups, and the upgrade doesn't make the new default a choice of theirs.
-/// The config that the gateways of the recording are served has the budget in the form they read: a number of
-/// milliseconds, and no more than the minute that `dns::runtime` of each supported release takes as it is.
-async fn lookups_follow_the_new_budget(c: &Core, r: &Release) {
-    for p in r.answers["/profiles"]["items"].as_array().unwrap() {
-        let id = p["id"].as_str().unwrap();
-        let (_, now) = get(c, &format!("/profiles/{id}/resolved")).await;
-        let stored = now["stored"].as_object().unwrap();
-        assert!(
-            !stored.contains_key("before_answer_budget_ms"),
-            "{}: {id}: {now}",
-            r.version
-        );
-    }
+/// Core still has a config with the profiles for each gateway of the recording, with the time that each had for
+/// lookups before the answer.
+async fn gateways_get_their_config(c: &Core, r: &Release) {
     let edges = r.answers["/edges"]["items"].as_array().unwrap();
     assert!(!edges.is_empty());
     for edge in edges {
@@ -299,16 +173,12 @@ async fn lookups_follow_the_new_budget(c: &Core, r: &Release) {
         let (status, served) = get(c, &format!("/edges/{id}/config")).await;
         assert!(status.is_success(), "{}: {served}", r.version);
         let profiles = served["config"]["profiles"].as_object().unwrap();
-        assert!(!profiles.is_empty());
-        for (profile, p) in profiles {
-            let budget = p["before_answer_budget_ms"].as_u64();
-            assert_eq!(
-                budget,
-                Some(BEFORE_ANSWER_MAX_MS.into()),
-                "{}: {profile}",
-                r.version
-            );
-            assert!(budget <= Some(60_000));
+        assert!(!profiles.is_empty(), "{}: {served}", r.version);
+        let recorded = r.answers["/profiles"]["items"].as_array().unwrap();
+        for (id, served) in profiles {
+            let p = recorded.iter().find(|p| p["id"] == id.as_str()).unwrap();
+            let (was, now) = (&p["before_answer_budget_ms"], &served["before_answer_budget_ms"]);
+            assert!(was.is_u64() && was == now, "{}: {p}: {served}", r.version);
         }
     }
 }
@@ -371,9 +241,9 @@ async fn data_of_every_supported_release_is_upgraded() {
             "the recording has logs"
         );
         compare(&c, &r, &[]).await;
-        defaults_stay_as_they_were(&c, &r).await;
-        nothing_more_is_ignored(&c, &r).await;
-        lookups_follow_the_new_budget(&c, &r).await;
+        defaults_stay_in_effect(&c, &r).await;
+        bundles_ignore_as_before(&c, &r).await;
+        gateways_get_their_config(&c, &r).await;
         {
             // Core runs without foreign keys, so nothing else says that a step left a row without its parent.
             let db = rusqlite::Connection::open(c.dir.path().join("core.db")).unwrap();
@@ -429,7 +299,7 @@ async fn restored(r: &Release, archive: &Path) {
     let c = common::start_core_in(dir, init, options(r)).await;
     // A backup has no logs, and its dataset gets a new id.
     compare(&c, r, &["/logs/totals", "/identity", "/account"]).await;
-    defaults_stay_as_they_were(&c, r).await;
+    defaults_stay_in_effect(&c, r).await;
 }
 
 /// As if the next release had a new rule in the list that allows.

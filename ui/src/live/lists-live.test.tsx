@@ -896,7 +896,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     first.unmount();
 
     // 2. IDS integration: the original signatures' rules file.
-    renderLive("/ids/block-main");
+    renderLive("/ids-integration?bundle=block-main");
     expect(await screen.findByText("http://picket.home.arpa:8444/lists/block-main.rules")).toBeInTheDocument();
     expect(screen.getByText(/4 active/)).toBeInTheDocument();
   });

@@ -278,8 +278,9 @@ fn invalidate_provider_source(
 ) -> Result<()> {
     crate::feeds::store::new_provider_source_gen(tx, id)?;
     if keep_state {
-        // until-floor: 1.0.7. Before, a module had only the states of its files to go by, which the edit clears.
-        // It gets them as `files` of its own state: a check doesn't see the feeds that are off.
+        // Releases before 1.0.7 kept no `followed` (MISP's `ProviderState`), and only a check adds it, for the feeds it
+        // sees. So that of a feed that is off can still be only in the feed's own state, which the edit clears. The
+        // module gets those states as `files`. Goes once an upgrade step has put them into `followed`.
         tx.execute(
             "UPDATE feed_provider_state SET state_json = json_patch(coalesce(state_json, '{}'), coalesce((
                  SELECT json_object('files', json_group_object(f.file, json_extract(s.last_json, '$.state')))

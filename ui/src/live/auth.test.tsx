@@ -1852,7 +1852,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     const origLocation = window.location;
     Object.defineProperty(window, "location", {
       configurable: true,
-      value: new URL("http://198.51.100.20:8443/admin"),
+      value: new URL("http://198.51.100.20:8443/administration"),
     });
     try {
       renderLive("/administration");

@@ -13,7 +13,6 @@
 pub mod evidence;
 pub mod schema;
 pub mod upgrade;
-mod upgrades;
 
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};

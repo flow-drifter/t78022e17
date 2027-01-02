@@ -785,6 +785,32 @@ mod tests {
         }
     }
 
+    /// An install that is older than Picket's lists got their rules switched off by the update that brought them
+    /// (`Why::Upgrade`), and has those rows for good.
+    #[test]
+    fn rules_that_came_switched_off_stay_off() {
+        let mut i = install();
+        for l in LISTS {
+            for r in l.rules {
+                let row = "INSERT INTO picket_off(owner_kind, owner_id, entry_id, why) VALUES ('feed', ?1, ?2, 'upgrade')";
+                i.c.execute(row, [l.feed, r.id]).unwrap();
+            }
+        }
+        i.c.execute("DELETE FROM manual_files WHERE feed_id LIKE 'picket--%'", [])
+            .unwrap();
+        for _ in 0..2 {
+            i.start();
+            for l in LISTS {
+                let rules = rules(&i.c, l.feed).unwrap();
+                let off = |r: &RuleView| !r.on && matches!(r.why, Some(Why::Upgrade));
+                assert!(!rules.is_empty() && rules.iter().all(off), "{}", l.feed);
+                let text = i.file(l.feed, None);
+                assert!(l.rules.iter().all(|r| !text.contains(r.rule)), "{text}");
+            }
+            assert_eq!(i.open_alerts(), 0);
+        }
+    }
+
     #[test]
     fn a_second_start_changes_nothing() {
         let mut i = install();

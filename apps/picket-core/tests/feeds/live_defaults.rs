@@ -399,8 +399,9 @@ async fn a_release_update_reaches_inherited_values_with_an_edits_effects() {
     );
 }
 
-/// A manual list stores its browser rules. Up to 1.0.5 it did only if it was set to: with the update it reads its
-/// file again and has them, beside the DNS and IP rules it had. One that is set not to store them doesn't.
+/// A release that changes what lists store by default reaches those that are there: at the start a manual list reads
+/// its file again and has its browser rules, beside the DNS and IP rules it had. One that is set not to store them
+/// doesn't.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_manual_list_stores_its_browser_rules_from_an_earlier_release_too() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;

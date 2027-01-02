@@ -605,9 +605,10 @@ install follows at its next start.
   `picket_off` switches one off. A client that read the bundle before an update can't switch off what it brought.
 - **Ids:** an admin's feed that has the id of one of Picket's lists stays as it is, and that install goes without the
   list. New feeds can't take these ids.
-- **The upgrade from 1.0.4 and 1.0.5** changes no effect. A profile's upstream group is set there. The lists of the
-  admin keep their whole text, edited or not, and the same rules are off in Picket's lists. `canaries` stays as an
-  ordinary list. Rules that a later release adds do arrive.
+- **The upgrade from 1.0.4 and 1.0.5** changed no effect. (Its step went when 1.0.7 became the oldest release to
+  update from.) A profile's upstream group is set there. The lists of the admin kept their whole text, edited or not,
+  and the same rules are off in Picket's lists. `canaries` stayed as an ordinary list. Rules that a later release adds
+  do arrive.
 
 Left out on purpose: taking over the starter files that nobody edited (it needs a comparison with each release's
 text, and saves the admin eight switches), Picket's rules inside the admin's file (two versions of one file, and the
