@@ -215,7 +215,7 @@ describe("a feed's records", () => {
 
   it("show what an ignore bundle's feed holds as ignored, not blocked, and what has no effect", async () => {
     open("manual-ignore", [
-      entry({ raw: "github.com  # Breaks git", source: "manual", ignores: true }),
+      entry({ raw: "github.com  # Breaks git", rule: "github.com", source: "manual", ignores: true }),
       entry({ id: 2, key: "com.example", raw: "||example.com^$dnstype=A", source: "manual", ignores: false }),
     ]);
     expect(await screen.findByRole("button", { name: "||example.com^$dnstype=A" })).toBeInTheDocument();

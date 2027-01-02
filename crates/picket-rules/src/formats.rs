@@ -728,6 +728,16 @@ pub fn is_comment(format: Format, text: &str) -> bool {
     comment_body(format, text).is_some() || (format == Format::Adblock && in_adblock())
 }
 
+/// An entry's line without the note at its end that the parser takes off.
+pub fn without_note(format: Format, line: &str) -> &str {
+    match format {
+        Format::Adblock => classify::without_note(line),
+        Format::Hosts => classify::strip_end_comment(line),
+        Format::Plain => crate::detect::sole_token(line).unwrap_or(line),
+        Format::Suricata | Format::MispWarninglist => line,
+    }
+}
+
 /// The text of a `//` comment line of an `adblock`, `plain` or `hosts` list, a commented-out URL or
 /// name included. Network rules and regexes start so too (`//t100.ru^$third-party`,
 /// `//b.*/iframe/*`, `//cdn.example.com/ads.js`): they are rules of an Adblock list, and parse errors
@@ -2087,6 +2097,46 @@ mod tests {
         assert_eq!(s.includes.names, ["more.txt"]);
         for line in ["! note", "; note", ";0.0.0.0 ads.example"] {
             assert!(is_comment(Format::Hosts, line), "{line}");
+        }
+    }
+
+    /// What is shown as an entry's note is what the parser takes off: without it the line reads the same.
+    #[test]
+    fn a_note_is_what_the_parser_takes_off() {
+        for (format, line, rule) in [
+            (Format::Adblock, "ads.example ; note", "ads.example"),
+            (Format::Adblock, "192.0.2.1 ! note", "192.0.2.1"),
+            (Format::Adblock, "||ads.example^ !-- note", "||ads.example^"),
+            (
+                Format::Adblock,
+                "||ads.example^$badfilter\t# a ; b",
+                "||ads.example^$badfilter",
+            ),
+            (Format::Adblock, "/ads #[0-9]/ # note", "/ads #[0-9]/"),
+            (
+                Format::Adblock,
+                "0.0.0.0 ads.example # note",
+                "0.0.0.0 ads.example",
+            ),
+            (
+                Format::Adblock,
+                "ads.example##.a ; b #top",
+                "ads.example##.a ; b #top",
+            ),
+            (Format::Adblock, "/ads/ ; note", "/ads/ ; note"),
+            (Format::Hosts, "0.0.0.0 ads.example # note", "0.0.0.0 ads.example"),
+            (
+                Format::Hosts,
+                "0.0.0.0 ads.example ; note",
+                "0.0.0.0 ads.example ; note",
+            ),
+            (Format::Plain, "ads.example ;note", "ads.example"),
+            (Format::Plain, "*.ads.example # note", "*.ads.example"),
+            (Format::Suricata, "alert # a", "alert # a"),
+        ] {
+            assert_eq!(without_note(format, line), rule, "{line}");
+            let read = |text| parse_line(format, DomainsAs::Exact, text, false);
+            assert_eq!(read(line), read(rule), "{line}");
         }
     }
 

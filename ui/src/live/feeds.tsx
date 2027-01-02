@@ -41,7 +41,7 @@ import type {
   ProfileDef,
 } from "@/api/types";
 import { ruleReach, type RuleReach } from "@/features/bundles/rule";
-import { splitRecord } from "@/features/bundles/rule-comment";
+import { splitEntry, splitRecord } from "@/features/bundles/rule-comment";
 import { feedSource, feedState, FEED_STATE, hasHeldOrRejected, importMismatch, isOwnList, sum } from "@/features/feeds/state";
 import { FEED_FORMATS, formatOptionKeys } from "@/lib/feed-formats";
 import { formatBytes } from "@/lib/format";
@@ -1634,7 +1634,7 @@ function FeedEntryTable({
         const key = `${entry.rule_type}:${entry.id}:${entry.key}`;
         const open = expanded === key;
         const effect = entry.disabled ? "disabled" : escapeControl(entryEffect(entry));
-        const { rule, comment } = splitRecord(entry.raw, feed.format);
+        const { rule, comment } = splitEntry(entry);
         return (
           <RecordEntry
             key={key}

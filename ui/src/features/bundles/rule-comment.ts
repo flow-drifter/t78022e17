@@ -18,6 +18,13 @@ export function splitRecord(text: string, format: string | null | undefined) {
   return format === "suricata" || format === "misp-warninglist" ? { rule: text, comment: "" } : splitRule(text);
 }
 
+/** The same of an entry, whose rule Core tells from the note after it (`EntryView.rule`). */
+export function splitEntry(entry: { raw: string; rule?: string | null }) {
+  const { raw } = entry;
+  const rule = entry.rule ?? raw;
+  return { rule, comment: raw.slice(rule.length).trim().replace(/^(?:!--|[#;!])\s*/, "") };
+}
+
 /** The line that saves a rule with a comment, or the rule alone without one. */
 export function withComment(rule: string, comment: string): string {
   const text = comment.replaceAll(/\s+/g, " ").trim();

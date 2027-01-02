@@ -92,7 +92,7 @@ describe("a rule with a comment in a feed's records", () => {
   it("shows both apart, and is still found by its line", async () => {
     const line = "@@||github.com^  # False positive";
     const entry: EntryView = {
-      id: 1, rule_type: "dns", key: "com.github", kind: "suffix", flags: 0, raw: line, first_run: 1, effect: "allow", disabled: false,
+      id: 1, rule_type: "dns", key: "com.github", kind: "suffix", flags: 0, raw: line, rule: "@@||github.com^", first_run: 1, effect: "allow", disabled: false,
       source: "manual", permanent_allow_eligible: false, first_seen_at: "2026-12-30T10:00:00Z", last_seen_at: "2026-12-30T10:00:00Z",
     };
     const saved: unknown[] = [];

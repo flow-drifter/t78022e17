@@ -745,6 +745,9 @@ pub struct EntryView {
     pub flags: i64,
     /// The rule as written, as first seen (shown as text only).
     pub raw: String,
+    /// The start of `raw` up to the note at its end, which the parser doesn't read. Absent without a note.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
     pub line_no: Option<i64>,
     pub first_run: i64,
     pub first_seen_at: String,
@@ -844,6 +847,7 @@ async fn entries(
                             kind: "suricata".into(),
                             flags: i64::from(sig.rev),
                             raw: sig.raw,
+                            rule: None,
                             line_no: None,
                             first_run: sig.first_run,
                             first_seen_at: sig.first_seen_at,
@@ -909,6 +913,9 @@ async fn entries(
                 });
             };
             let in_ignore_bundle = in_ignore_bundle(c, &id)?;
+            // As the entries were read, while an edit of the format waits.
+            let read = super::store::latest_applied(c, &id)?.and_then(|run| run.params);
+            let format = read.map_or_else(|| super::types::to_rules_format(def.format), |p| p.rules_format());
             let (recs, next) = if filtered {
                 let (recs, next) = super::browse::filtered(&v, &filter, from.as_ref(), lim)
                     .map_err(|e| super::browse::failed(&reg, &v, e))?;
@@ -932,7 +939,7 @@ async fn entries(
                         let ignores = in_ignore_bundle.then(|| def.is_manual() && ignores(&r));
                         EntryView {
                             ignores,
-                            ..entry_view(&v, &def, source, r)
+                            ..entry_view(&v, &def, format, source, r)
                         }
                     })
                     .collect(),
@@ -1007,6 +1014,7 @@ fn permanent_allow_target(r: &crate::store::record::Rec, effect: &str) -> Option
 fn entry_view(
     v: &crate::store::feed::FeedView,
     def: &FeedDef,
+    format: picket_rules::formats::Format,
     source: &str,
     r: crate::store::record::Rec,
 ) -> EntryView {
@@ -1019,7 +1027,9 @@ fn entry_view(
         dropped_at.as_deref(),
         entry_expire_after(def, r.rule_type.as_str()),
     );
+    let rule = picket_rules::formats::without_note(format, &r.raw);
     EntryView {
+        rule: (rule.len() < r.raw.len()).then(|| rule.to_string()),
         id: crate::util::sat_i64(r.id),
         rule_type: r.rule_type.as_str().into(),
         kind: r.kind.as_str().into(),
