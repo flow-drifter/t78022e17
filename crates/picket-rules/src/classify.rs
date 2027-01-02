@@ -302,9 +302,11 @@ pub(crate) fn classify_adblock_with(line: &str, in_conditional: bool, read: Read
     if let Some(item) = bare_form_item(line, read) {
         return Line::Items(vec![item]);
     }
-    // An exception of a wildcard hostname, which browsers read as AdGuard's wildcard.
-    if let Some(rule) = glob_exception(line, read) {
-        let browser = (!in_conditional).then(|| browser_rule(Kind::Network, line));
+    // Its exception. Browsers read a wildcard as AdGuard's and an address as part of a URL, but no regex
+    // without slashes.
+    if let Some(rule) = bare_exception(line, read) {
+        let browser = !in_conditional && rule.key_kind() != Kind::Name;
+        let browser = browser.then(|| browser_rule(Kind::Network, line));
         return Line::Items(std::iter::once(rule).chain(browser).map(Item::Rule).collect());
     }
     // 5. Network rule, without an end-of-line comment.
@@ -571,11 +573,17 @@ fn bare_form_item(line: &str, read: ReadOptions) -> Option<Item> {
     Some(Item::Rule(rule))
 }
 
-/// The DNS rule of `@@ads*.example.com`, with `$badfilter` or not: an exception of that glob, which lifts
-/// the block written like it.
-fn glob_exception(line: &str, read: ReadOptions) -> Option<Rule> {
-    match bare_form_item(line.strip_prefix("@@")?, read)? {
-        Item::Rule(mut rule) if rule.spec.glob.is_some() => {
+/// The DNS or IP rule of `@@ads*.example.com`, `@@(^|\.)example\.com$` and `@@[2001:db8::1]`, with `$badfilter`
+/// or not: an exception of that [`bare_form_item`], which lifts the block written like it. `@@*.name` and
+/// `@@192.0.2.1` lift theirs as AdGuard's text, and stay that. `@@192.0.2.0/24` stays a browser rule: Core's
+/// compiler knows no exception of a range.
+fn bare_exception(line: &str, read: ReadOptions) -> Option<Rule> {
+    let text = line.strip_prefix("@@")?;
+    match bare_form_item(text, read)? {
+        Item::Rule(mut rule)
+            if !text.starts_with("*.")
+                && rule.ip_range().is_none_or(|ip| text.starts_with('[') && !ip.v4) =>
+        {
             rule.flags = rule.flags.as_exception();
             Some(rule)
         }

@@ -42,7 +42,9 @@ others (the corpus groups marked `(picket)` check them):
   those addresses, as in a Plain list: not `177.83.39.188`, nor a name that has the text. With
   `format_options.bare_ips: ignore`, the setting new downloaded lists start with, it is no rule and is counted. `||1.2.3.4^`,
   `|1.2.3.4^`, `1.2.3.4^`, `10.10.34.*` and hosts lines are read as before. `198.51.100.0/24$badfilter`
-  cancels `198.51.100.0/24`, as urlfilter has it for one address.
+  cancels `198.51.100.0/24`, and `77.83.39.188$badfilter` the address alone, where urlfilter also cancels
+  `77.83.39.188$dnstype=A`. `@@[2001:db8::1]` exempts that address. `@@77.83.39.188` stays
+  text, and `@@198.51.100.0/24` a browser rule.
 - A DNS name that only an underscore or an outer hyphen keeps from being a host name
   (`-access-logs-1.net.daraz.com`, `ad_server.example.com`) is that name. It has to end in a known
   public suffix below which its registrable domain is a host name, so parts of URLs (`_ad.png`,
@@ -54,7 +56,7 @@ others (the corpus groups marked `(picket)` check them):
   Adblock syntax (`ad*.bigmir.net^`, `||ad*.bigmir.net^`, options other than `$badfilter`).
   `*.exaapi.com` by itself is every name below `exaapi.com`, as `*.exaapi.com^` is.
 - A regex for a domain without its slashes (`(^|\.)gvgmall\.com$`) is that name and everything below
-  it. urlfilter finds its text in no name. Other regexes without slashes are dropped and counted
+  it, and so is its exception. urlfilter finds its text in no name. Other regexes without slashes are dropped and counted
   (`BareRegex`).
 
 Picket reads three more lines as rules where urlfilter finds nothing to match in a DNS name:

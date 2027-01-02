@@ -404,6 +404,7 @@ const IP_RULES: &[&str] = &[
     "@@2001:db8::2",
     "@@1.2.3.4",
     "1.2.3.0/24",
+    "@@[2001:db8::1]",
     "10.0.0.0/30$badfilter",
     "1.2.3.4",
     "1.2.3.4$badfilter",
@@ -695,6 +696,7 @@ fn an_address_exception_lifts_every_form_of_its_block() {
         (["2001:db8::/32", "@@2001:db8::1"], v6, [false, true]),
         (["2001:db8::/32", "@@|2001:DB8::1^|"], v6, [false, true]),
         (["2001:db8::/32", "@@||2001:db8::1^$important"], v6, [false, true]),
+        (["2001:db8::/32", "@@[2001:db8::1]"], v6, [false, true]),
         (["192.0.2.1", "192.0.2.1$badfilter"], v4, [false, false]),
         (["192.0.2.0/24", "192.0.2.0/24$badfilter"], v4, [false, false]),
         (["192.0.2.0/24", "192.0.2.1$badfilter"], v4, [true, true]),
@@ -715,7 +717,8 @@ fn an_address_exception_lifts_every_form_of_its_block() {
         (["||2001:db8::1^", "@@||2001:db8::1^|"], v6, [true, false]),
     ] {
         let rules = rules.map(String::from);
-        let parsed = parse_rules(&rules);
+        let mut parsed = parse_rules(&rules);
+        parsed.retain(|r| !r.kind.is_browser());
         assert_eq!(parsed.len(), 2, "{rules:?}");
         let mut queries = addresses.map(|ip| Query::ip(ip.parse().unwrap())).to_vec();
         for (feeds, mine) in [(["a", "a"], true), (["a", "b"], false)] {
