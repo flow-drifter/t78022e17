@@ -490,6 +490,42 @@ fn a_proxy_s_new_route_reaches_the_providers_that_use_it() {
     assert!(matches!(e, CoreError::Conflict(_)), "{e}");
 }
 
+/// New certificates in a trust store give a new route to the providers whose proxy uses that store, and to no
+/// others.
+#[test]
+fn a_proxy_s_trust_store_reaches_the_providers_that_use_the_proxy() {
+    let (_dir, mut c) = db();
+    let pem = |name: &str| {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
+        cert.self_signed(&key).unwrap().pem()
+    };
+    for id in ["used", "other"] {
+        let store = json!({"id": id, "name": id, "pem": pem("a.example")});
+        ok(&mut c, EntityKind::TrustStore, Op::Create(store));
+    }
+    for (id, store) in [("relay", json!("used")), ("direct", Value::Null)] {
+        let proxy = json!({"id": id, "name": id, "protocol": "https", "address": "192.0.2.1:3128", "trust_store": store});
+        ok(&mut c, EntityKind::Proxy, Op::Create(proxy));
+        let lists = json!({"id": format!("by-{id}"), "name": id, "module": "http", "enabled": false, "proxy": id,
+            "config": {"url": format!("https://{id}.example/a.txt")}});
+        ok(&mut c, EntityKind::FeedProvider, Op::Create(lists));
+    }
+    for (id, asked) in [("used", vec!["by-relay"]), ("other", vec![])] {
+        let store = json!({"name": id, "pem": pem("b.example")});
+        let saved = ok(&mut c, EntityKind::TrustStore, Op::Update(id.into(), store));
+        let routes: Vec<&str> = saved
+            .set_off
+            .iter()
+            .filter_map(|s| match s {
+                SetOff::ProviderRoute(p) => Some(p.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(routes, asked, "{id}");
+    }
+}
+
 /// Core uses a proxy while something it runs, and that isn't switched off, connects through it.
 #[test]
 fn a_proxy_is_in_use_while_an_enabled_user_needs_it() {

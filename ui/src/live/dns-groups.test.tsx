@@ -370,6 +370,12 @@ describe("live DNS group eligibility helper", () => {
     expect(dns.unavailable("g-edge-only", { crosscheck: true, allowPausedGroup: "g-edge-only" })).toBe("Proxy unavailable to Core");
     expect(dns.unavailable("g-empty")).toBe("No upstreams");
     expect(dns.unavailable("g-missing-up")).toBe("Missing upstream");
+
+    // At the save too: only the independent check needs another provider, and it may keep the group it is paused on.
+    expect(dns.validateEncryptedGroup("g-cf")).toBeNull();
+    expect(dns.validateEncryptedGroup("g-cf", { crosscheck: true })).toMatch(/^Shares a provider with device DNS\. Choose an independent/);
+    expect(dns.validateEncryptedGroup("g-cf", { crosscheck: true, allowPausedGroup: "g-cf" })).toBeNull();
+    expect(dns.validateEncryptedGroup("g-q9", { crosscheck: true })).toBeNull();
   });
 
   it("rejects invalid proposed groups for encrypted, lookup, and independent targets", () => {

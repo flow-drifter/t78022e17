@@ -361,6 +361,31 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     expect(puts).toHaveLength(1);
   });
 
+  it("doesn't rename a gateway whose own settings Core can't read, which the save would lose", async () => {
+    const gateway = { id: "e1", name: "Home gateway", key: FP_A };
+    let stored: unknown = gateway;
+    const puts: unknown[] = [];
+    mockApi([
+      ...gatewayReadRoutes(() => gateway),
+      ...UNIFI_PAGE_ROUTES,
+      { method: "GET", path: "/unifi/controllers", pure: true, body: [] },
+      {
+        method: "GET",
+        path: "/edges/e1/resolved",
+        pure: true,
+        body: () => ({ stored, effective: gateway, inherited: {}, revision: "r1" }),
+      },
+      { method: "PUT", path: "/edges/e1", body: (c: Call) => puts.push(c.body) && { ok: true } },
+    ]);
+    renderLive("/unifi-devices/e1");
+    fireEvent.click(await screen.findByRole("button", { name: "Rename Home gateway" }));
+    stored = null;
+    fireEvent.change(screen.getByRole("textbox", { name: "Rename" }), { target: { value: "Mine" } });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Rename" }), { key: "Enter" });
+    expect(await screen.findByText("Core could not read what this gateway sets here, so it was not changed.")).toBeInTheDocument();
+    expect(puts).toEqual([]);
+  });
+
   it("confirms gateway key replacement on normal save and conflict overwrite while keeping ordinary edits inline (#1219)", async () => {
     let stored: Record<string, unknown> = { id: "e1", name: "Home gateway", key: FP_A, cache: { size_mib: 16 } };
     let revision = "rev-1";

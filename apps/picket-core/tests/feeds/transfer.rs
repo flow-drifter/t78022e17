@@ -1429,14 +1429,24 @@ async fn misp_round_trips_with_its_type_and_dates() {
         "a bad date is a parse error: {run}"
     );
     assert_eq!(run["items"][0]["parse"]["misp_type"], "string");
-    let export = get(&c, "/feeds/w/export").await.bytes().await.unwrap().to_vec();
+    // Both forms are JSON files.
+    let as_json = |r: &reqwest::Response| {
+        let name = r.headers()["content-disposition"].to_str().unwrap().to_owned();
+        assert!(name.contains("\"W.json\""), "{name}");
+        assert_eq!(r.headers()["content-type"], "application/json");
+    };
+    let r = get(&c, "/feeds/w/export").await;
+    as_json(&r);
+    let export = r.bytes().await.unwrap().to_vec();
     let doc: Value = serde_json::from_slice(&export).unwrap();
     assert_eq!(doc["feed"]["misp_type"], "string");
     let (st, v) = import(&c, "/feeds/import?id=w2", export).await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
     runs_done(&c, "w2", 1).await;
     assert_eq!(entries(&c, "w2"), src);
-    let file = get(&c, "/feeds/w/export?as=file").await.text().await.unwrap();
+    let r = get(&c, "/feeds/w/export?as=file").await;
+    as_json(&r);
+    let file = r.text().await.unwrap();
     let f: Value = serde_json::from_str(&file).unwrap();
     assert_eq!(
         (f["type"].as_str(), f["picket_first_seen"]["a.example"].as_str()),
