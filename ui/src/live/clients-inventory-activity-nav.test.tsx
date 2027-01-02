@@ -334,6 +334,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
 
   it("confirms temporary allow revocation, shows pending/refused at 0 active allows, surfaces truncation, and opens DNS target in Queries (#1260)", async () => {
     const revoked: string[] = [];
+    let refuseRevoke = true;
     const dnsAllow: TempAllowView = {
       edge: "e1",
       allow_id: "a-dns-1",
@@ -429,8 +430,10 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
           {
             method: "POST",
             path: "/edges/e1/allows/a-dns-1/revoke",
+            refuses: true,
             body: () => {
               revoked.push("a-dns-1");
+              if (refuseRevoke) return reply(409, { error: { code: "conflict", message: "that allow has already ended" } });
               activeList = activeList.map((a) => (a.allow_id === "a-dns-1" ? { ...a, revoke_pending: true } : a));
               return { request_id: "req-1" };
             },
@@ -496,9 +499,15 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
 
     fireEvent.click(within(dnsCard).getByRole("button", { name: "Revoke" }));
     const confirmDlg = await screen.findByRole("dialog");
+    // Core's refusal stays in the dialog.
+    fireEvent.click(within(confirmDlg).getByRole("button", { name: "Revoke allow" }));
+    expect(await within(confirmDlg).findByText("that allow has already ended")).toBeInTheDocument();
+    expect(screen.queryByText("Temporary allow revoke requested")).not.toBeInTheDocument();
+    expect(revoked).toEqual(["a-dns-1"]);
+    refuseRevoke = false;
     fireEvent.click(within(confirmDlg).getByRole("button", { name: "Revoke allow" }));
     expect(await screen.findByText("Temporary allow revoke requested")).toBeInTheDocument();
-    expect(revoked).toEqual(["a-dns-1"]);
+    expect(revoked).toEqual(["a-dns-1", "a-dns-1"]);
     view.unmount();
   });
 

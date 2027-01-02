@@ -1,11 +1,12 @@
-import { QueryClient } from "@tanstack/react-query";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, fireEvent, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { applyEvent } from "@/api/events";
 import { reconcileControllerStatus } from "@/api/queries/unifi";
 import type { Alert, UnifiClientView, UnifiDeviceView, UnifiEdgeStatus, WriteView } from "@/api/types";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { makeEdgeStatus, renderLive, selectChoiceOption } from "./clients-test-fixtures";
+import { useTrackedWriteReceipt } from "./unifi-writes";
 
 const T0 = "2026-12-19T10:00:00Z";
 const T1 = "2026-12-19T10:01:00Z";
@@ -445,6 +446,38 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     expect(api.calls.filter((c) => c.method === "POST" && c.path === "/unifi/writes")).toMatchObject([
       { body: { edge: "e1", generation: "g1", op: { rename_device: { mac: "aa:bb:cc:dd:ee:20", name: "Desk AP" } } } },
     ]);
+  });
+
+  it("counts a write that no list has shown as aged out only once a full list has nothing but newer ones", () => {
+    const write = (id: string, requested_at: string): WriteView => ({
+      id,
+      edge: "e1",
+      generation: "g1",
+      op: { rename_device: { mac: "aa:bb:cc:dd:ee:20", name: "Desk AP" } },
+      requested_at,
+      state: "requested",
+      error: null,
+      created: null,
+      reported_at: null,
+      verified_read: null,
+      verified_at: null,
+      activation: [{ edge: "e1", active: false }],
+    });
+    const older = write("w-older", T0);
+    const newer = Array.from({ length: 200 }, (_, i) => write(`w-newer-${i}`, T2));
+    const client = new QueryClient();
+    const { result, rerender } = renderHook(({ list }) => useTrackedWriteReceipt(list), {
+      initialProps: { list: [older] },
+      wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+    });
+    act(() => result.current.record(write("w-mine", T1), [older]));
+    const agedOut = (list: WriteView[]) => {
+      rerender({ list });
+      return result.current.resolved?.agedOut;
+    };
+    expect(agedOut(newer.slice(1))).toBe(false);
+    expect(agedOut([...newer.slice(1), older])).toBe(false);
+    expect(agedOut(newer)).toBe(true);
   });
 
   it("removes left-behind memberships safely on unifi_member_without_client alerts, supports retry, and re-enables if membership reappears", async () => {
