@@ -157,8 +157,10 @@ describe("a manual feed's file", () => {
     expect(items.find((e) => e.raw === "@@192.0.2.0/24")).toMatchObject({ range_exception: true, rule_type: "browser", effect: "allow" });
     expect((await read(t)).disabled_lines).toContain(content.split("\n").length + 1);
     expect((await t.ask<Schemas["SaveResult"]>("POST", `${path}/lines`, { lines: ["noted.example"] })).body.changed).toBe(false);
-    const range = await t.ask("POST", `${path}/lines?expect_action=allow`, { lines: ["@@198.51.100.0/24$dnstype=A"] });
-    expect(refused(range.body).message).toContain("exempts no addresses");
+    for (const [options, why] of [["dnstype=A", "exempts no addresses"], ["dnsrewrite", "exempts no addresses"], ["IMPORTANT", "is not a rule"]] as const) {
+      const range = await t.ask("POST", `${path}/lines?expect_action=allow`, { lines: [`@@198.51.100.0/24$${options}`] });
+      expect(refused(range.body).message).toContain(why);
+    }
     // A name made of hexadecimal digits is no address.
     expect(isRangeException("@@||ad.de/24")).toBe(false);
   });
