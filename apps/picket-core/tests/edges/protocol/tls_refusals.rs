@@ -360,3 +360,48 @@ async fn hourly_tls_refusals_never_crowd_other_events_off_the_edge_page() {
     assert!(refusals > 0 && refusals <= 20, "{refusals}");
     assert!(v.events.windows(2).all(|w| w[0].at >= w[1].at), "newest first");
 }
+
+/// The alert names a device as UniFi does, by its MAC address or by the address it asked from, and as the edge does
+/// where UniFi has no name. Its key and details stay as they were, so that an alert from before goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tls_refusal_has_unifis_name_of_the_device() {
+    const MAC: &str = "02:00:00:00:00:01";
+    const OTHER: &str = "02:00:00:00:00:02";
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let refused = |seq: u64, mac: &str| tls_refused(seq, json!({"device": mac, "mac": mac}));
+    assert_eq!(
+        a.post_logs(&[refused(1, MAC), refused(2, OTHER)]).await.status(),
+        200
+    );
+    let get = async |mac: &str| {
+        let key = format!("edge_tls_version_refused:{}:{mac}", a.id);
+        c.state.alerts.get_by_key(&key).await.unwrap().unwrap()
+    };
+    let before = get(MAC).await;
+    assert!(
+        before.title.contains(&format!("{MAC} offers no TLS 1.3")),
+        "{}",
+        before.title
+    );
+
+    common::unifi::list_clients(&c, &[(&a, &[("printer", MAC)])]).await;
+    assert_eq!(
+        a.post_logs(&[refused(3, MAC), refused(4, OTHER)]).await.status(),
+        200
+    );
+    let named = get(MAC).await;
+    assert!(
+        named.title.contains("name of printer offers no TLS 1.3"),
+        "{}",
+        named.title
+    );
+    assert_eq!((named.id, named.count), (before.id, 2));
+    assert_eq!(named.details, before.details);
+    let other = get(OTHER).await;
+    assert!(
+        other.title.contains(&format!("{OTHER} offers no TLS 1.3")),
+        "{}",
+        other.title
+    );
+}
