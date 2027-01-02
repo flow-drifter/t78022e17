@@ -9,8 +9,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use ipnet::IpNet;
 use picket_unifi::api::{
-    ADDRESS_GROUP, FirewallGroup, Legacy, NtpSetting, PORT_GROUP, SlaAlert, SlaMonitor, WNetwork, WanSla,
-    firewall_groups_path, is_new_id, is_old_id, nat_path, networks_path, settings_path, wan_slas_path,
+    ADDRESS_GROUP, FirewallGroup, Legacy, NtpSetting, PORT_GROUP, SlaAlert, SlaMonitor, WDevice, WNetwork,
+    WanSla, firewall_groups_path, is_new_id, is_old_id, legacy, nat_path, networks_path, settings_path,
+    wan_slas_path,
 };
 use picket_unifi::client::{Client, Origin, Trust, is_html_document};
 use picket_unifi::ledger::{
@@ -21,7 +22,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::config::{GuardConfig, MAX_UNIFI_NAME_LEN};
-use crate::iptables::snat_source_is;
+use crate::iptables::{BackstopWans, snat_source_is};
 use crate::state::{load_ledger, persist_unifi_section, record_snat_target, record_untracked_snat_targets};
 
 /// The longest one request may take, its connection included.
@@ -270,6 +271,62 @@ fn enabled_wans(networkconfs: &[WNetwork]) -> Result<Vec<WNetwork>> {
         bail!("no enabled WAN networkconf found on UniFi controller");
     }
     Ok(wans)
+}
+
+/// Whether UniFi puts a WAN of this network group on one of the gateway's ports. Others, such as an LTE
+/// backup, need none.
+fn is_port_group(group: &str) -> bool {
+    matches!(
+        group.strip_prefix("WAN").map(str::as_bytes),
+        Some([] | [b'2'..=b'9'])
+    )
+}
+
+/// The ids of those of `wans` that have no port. UniFi keeps its second WAN in the list of networks without
+/// one and doesn't let anyone delete it, but loads none of its NAT rules into the kernel.
+///
+/// Whatever isn't certain counts as having a port: the coverage check would otherwise miss a WAN. So another
+/// WAN has to be on a port by the same list, or that list says nothing about WANs.
+fn wans_without_port(
+    site: &str,
+    client: &mut dyn UnifiTransport,
+    wans: &[WNetwork],
+) -> Result<BTreeSet<String>> {
+    let devices: Vec<WDevice> = list(client, &legacy(site, "stat/device"))?;
+    let in_overrides: Option<BTreeSet<&str>> = devices
+        .iter()
+        .filter_map(|d| d.ethernet_overrides.as_array())
+        .flatten()
+        .map(|port| port["networkgroup"].as_str())
+        .collect();
+    // A port whose group can't be read may be any WAN's.
+    let Some(in_overrides) = in_overrides else {
+        return Ok(BTreeSet::new());
+    };
+    let port_group = |wan: &WNetwork| wan.wan_networkgroup.clone().filter(|g| is_port_group(g));
+    if !wans
+        .iter()
+        .filter_map(port_group)
+        .any(|g| in_overrides.contains(g.as_str()))
+    {
+        return Ok(BTreeSet::new());
+    }
+    // The overrides may leave out a port that has the group it came with. The table of ports can only speak for
+    // a port, never against one.
+    let in_port_table = |wan: &WNetwork, group: &str| {
+        devices
+            .iter()
+            .flat_map(|d| &d.port_table)
+            .filter_map(|port| port.network_name.as_deref())
+            .any(|name| name.eq_ignore_ascii_case(group) || name == wan.name)
+    };
+    Ok(wans
+        .iter()
+        .filter(|wan| {
+            port_group(wan).is_some_and(|g| !in_overrides.contains(g.as_str()) && !in_port_table(wan, &g))
+        })
+        .map(|wan| wan.id.as_live().to_owned())
+        .collect())
 }
 
 pub fn select_wans_and_gateway_ips(
@@ -587,16 +644,29 @@ pub fn plan_unifi_nat_rules(
     Ok(planned)
 }
 
-/// Number of controller WANs the Layer 2 SNAT backstop is provisioned for: one tracked "Block GW"
-/// rule per WAN in the local state ledger. 0 when none is recorded.
-pub fn backstop_wan_count(ledger: &StateLedger) -> usize {
+/// The tracked "Block GW" rules, one per WAN: the WAN's id and the rule's.
+fn block_rules(ledger: &StateLedger) -> impl Iterator<Item = (&str, &String)> {
     ledger
         .resources
         .iter()
         .filter(|r| r.kind == ResourceKind::NatRule && !r.released)
-        .filter_map(|r| r.logical_key.strip_prefix(KEY_NAT_BLOCK_GW_PREFIX))
+        .filter_map(|r| Some((r.logical_key.strip_prefix(KEY_NAT_BLOCK_GW_PREFIX)?, &r.unifi_id)))
+}
+
+/// The controller WANs the Layer 2 SNAT backstop is provisioned for, by their tracked "Block GW" rules in
+/// the local state ledger. A WAN is expected in the kernel as soon as one of its rules isn't recorded as
+/// that of a WAN without a port.
+pub fn backstop_wans(ledger: &StateLedger) -> BackstopWans {
+    let all: BTreeSet<&str> = block_rules(ledger).map(|(wan, _)| wan).collect();
+    let expected = block_rules(ledger)
+        .filter(|(_, rule)| !ledger.portless_wan_rules.contains(*rule))
+        .map(|(wan, _)| wan)
         .collect::<BTreeSet<&str>>()
-        .len()
+        .len();
+    BackstopWans {
+        expected,
+        portless: all.len() - expected,
+    }
 }
 
 pub fn plan_wan_sla(cfg: &GuardConfig) -> Option<WanSla> {
@@ -2348,6 +2418,20 @@ pub fn provision_unifi(
         }
     };
 
+    // Before anything in UniFi is changed, so that a failed read changes nothing.
+    let portless = if snat_backstop && selected.wans.len() > 1 {
+        wans_without_port(site, client, &selected.wans)?
+    } else {
+        BTreeSet::new()
+    };
+    for wan in selected.wans.iter().filter(|w| portless.contains(w.id.as_live())) {
+        println!(
+            "WAN {:?} has no port in UniFi: its SNAT rules are kept there, but not expected in the kernel. Run \
+             'provision-unifi' again once it has one.",
+            wan.name
+        );
+    }
+
     let mut ledger = load_unifi_ledger(state_path)?;
     ensure_ledger_controller_matches(&ledger, cfg)?;
     crate::new_ids::take_over(site, client, &mut ledger, state_path.filter(|_| !opts.dry_run))?;
@@ -2385,8 +2469,14 @@ pub fn provision_unifi(
     }
 
     reconcile_nat_backstop(cfg, client, opts, &selected, &mut ledger, state_path)?;
-    if ledger.nat_rules_unfinished && !opts.dry_run {
+    let portless_wan_rules = block_rules(&ledger)
+        .filter(|(wan, _)| portless.contains(*wan))
+        .map(|(_, rule)| rule.clone())
+        .collect();
+    // Also when the rules were up to date: a WAN may have got a port or lost it.
+    if !opts.dry_run && (ledger.nat_rules_unfinished || ledger.portless_wan_rules != portless_wan_rules) {
         ledger.nat_rules_unfinished = false;
+        ledger.portless_wan_rules = portless_wan_rules;
         save_unifi_ledger(state_path, &ledger)?;
     }
 
@@ -2788,6 +2878,7 @@ mod tests {
     }
 
     const WAN: &str = "0000000000000000000000a1";
+    const WAN2: &str = "0000000000000000000000a2";
     const ADMINS_SLA: &str = "0000000000000000000000b2";
 
     /// A provisioned guard on Network 10, whose WAN had an SLA of the administrator's, and the update to 11.
@@ -3406,7 +3497,7 @@ mod tests {
     }
 
     #[test]
-    fn backstop_wan_count_counts_each_unreleased_block_gw_wan_once() {
+    fn backstop_wans_counts_each_unreleased_block_gw_wan_once() {
         let nat_rule = |key: &str, id: &str, released: bool| TrackedResource {
             logical_key: key.to_string(),
             kind: ResourceKind::NatRule,
@@ -3419,7 +3510,7 @@ mod tests {
             extra: BTreeMap::new(),
         };
         let mut ledger = StateLedger::new(ManagedOwner::Guard);
-        assert_eq!(backstop_wan_count(&ledger), 0);
+        assert_eq!(backstop_wans(&ledger).expected, 0);
 
         ledger.resources = vec![
             nat_rule("nat:block_gw:wan1", "rule-1", false),
@@ -3429,12 +3520,12 @@ mod tests {
             nat_rule("nat:block_gw:wan2", "rule-3", true),
             nat_rule("nat:allow_sla:wan2", "rule-4", false),
         ];
-        assert_eq!(backstop_wan_count(&ledger), 1);
+        assert_eq!(backstop_wans(&ledger).expected, 1);
 
         ledger
             .resources
             .push(nat_rule("nat:block_gw:wan2", "rule-5", false));
-        assert_eq!(backstop_wan_count(&ledger), 2);
+        assert_eq!(backstop_wans(&ledger).expected, 2);
     }
 
     #[test]
@@ -4122,7 +4213,7 @@ mod tests {
             .unwrap();
         assert!(max_exclude < min_catchall);
         // The ledger records each WAN's blackhole rule, so the coverage check can count WANs locally.
-        assert_eq!(backstop_wan_count(&load_ledger(&state_path).unwrap()), 2);
+        assert_eq!(backstop_wans(&load_ledger(&state_path).unwrap()).expected, 2);
 
         // Mid-way POST failure must keep existing managed rules intact
         let updated = parse_config_str(
@@ -4136,6 +4227,219 @@ mod tests {
         // Unexpected API JSON shape must fail loudly instead of reporting 0 deleted
         fake.0.nat_list_reply = Some(json!({ "unexpected": true }));
         assert!(unprovision_unifi(&cfg, &mut fake, false, Some(&state_path)).is_err());
+    }
+
+    /// Two WANs, as UniFi Network 10 lists them: neither says whether it is enabled. `gateway` is the
+    /// gateway's entry in `stat/device`.
+    fn two_wans(gateway: Value) -> (FakeUnifi, [Ipv4Addr; 2]) {
+        let wan = |id: &str, name: &str, group: &str| json!({"_id": id, "name": name, "purpose": "wan", "wan_networkgroup": group});
+        let (mut fake, local_ips) = backstop_fixture();
+        fake.networks[0] = wan(WAN, "Internet 1", "WAN");
+        fake.networks.insert(1, wan(WAN2, "Internet 2", "WAN2"));
+        fake.networks[2]["_id"] = "0000000000000000000000c3".into();
+        fake.id = "000000000000000000000051".into();
+        fake.devices = vec![json!({"type": "usw", "port_table": [{"port_idx": 1}]}), gateway];
+        (fake, local_ips)
+    }
+
+    /// The gateway with these ports in `ethernet_overrides`.
+    fn ports(overrides: &[(&str, &str)]) -> Value {
+        let overrides: Vec<Value> = overrides
+            .iter()
+            .map(|(ifname, group)| json!({"ifname": ifname, "networkgroup": group}))
+            .collect();
+        json!({"type": "udm", "ethernet_overrides": overrides})
+    }
+
+    fn wans_in(state_path: &Path) -> BackstopWans {
+        backstop_wans(&load_ledger(state_path).unwrap())
+    }
+
+    const ONE_WITHOUT_PORT: BackstopWans = BackstopWans {
+        expected: 1,
+        portless: 1,
+    };
+    const BOTH_EXPECTED: BackstopWans = BackstopWans {
+        expected: 2,
+        portless: 0,
+    };
+
+    /// UniFi keeps its second WAN without a port and loads no rule for it, so the check must not wait for
+    /// one. Whatever isn't certain counts as a WAN with a port.
+    #[test]
+    fn only_a_wan_that_certainly_has_no_port_is_taken_to_have_none() {
+        let without_port = |gateway: &Value, edit: &dyn Fn(&mut FakeUnifi)| -> Vec<String> {
+            let (mut fake, _) = two_wans(gateway.clone());
+            edit(&mut fake);
+            let networks: Vec<WNetwork> = list(&mut fake, &networks_path("default", None)).unwrap();
+            let wans = enabled_wans(&networks).unwrap();
+            assert_eq!(wans.len(), 2);
+            let ids = wans_without_port("default", &mut fake, &wans).unwrap();
+            ids.into_iter().collect()
+        };
+        let as_is = |_: &mut FakeUnifi| {};
+
+        let only_first = ports(&[("eth4", "WAN"), ("eth0", "LAN")]);
+        assert_eq!(without_port(&only_first, &as_is), [WAN2]);
+        let in_lan = ports(&[("eth4", "WAN"), ("eth6", "LAN"), ("eth0", "LAN")]);
+        assert_eq!(without_port(&in_lan, &as_is), [WAN2]);
+        assert_eq!(without_port(&ports(&[("eth6", "WAN2")]), &as_is), [WAN]);
+
+        let with = |key: &str, value: Value| {
+            let mut gateway = only_first.clone();
+            gateway[key] = value;
+            gateway
+        };
+        // A table that has no port for it changes nothing.
+        let table = json!([{"ifname": "eth4", "network_name": "wan"}, {"ifname": "eth6", "network_name": 7}]);
+        assert_eq!(without_port(&with("port_table", table), &as_is), [WAN2]);
+
+        let none: [&str; 0] = [];
+        for gateway in [
+            ports(&[("eth4", "WAN"), ("eth6", "WAN2")]),
+            // Nothing that names a WAN's port.
+            ports(&[]),
+            ports(&[("eth0", "LAN")]),
+            ports(&[("eth4", "WAN3")]),
+            json!({"type": "udm"}),
+            with("ethernet_overrides", Value::Null),
+            with("ethernet_overrides", json!("odd")),
+            // A port whose group can't be read.
+            with(
+                "ethernet_overrides",
+                json!([{"networkgroup": "WAN"}, {"networkgroup": ["WAN2"]}]),
+            ),
+            with(
+                "ethernet_overrides",
+                json!([{"networkgroup": "WAN"}, {"ifname": "eth6"}]),
+            ),
+            with("ethernet_overrides", json!([{"networkgroup": "WAN"}, null])),
+            // The table of ports still has one for it.
+            with("port_table", json!([{"ifname": "eth6", "network_name": "wan2"}])),
+            with(
+                "port_table",
+                json!([{"ifname": "eth6", "network_name": "Internet 2"}]),
+            ),
+        ] {
+            assert_eq!(without_port(&gateway, &as_is), none, "{gateway}");
+        }
+        assert_eq!(without_port(&only_first, &|fake| fake.devices.clear()), none);
+
+        // A WAN that need not be on a port, or doesn't say which it is.
+        for group in [
+            json!("WAN_LTE_FAILOVER"),
+            json!("WAN1"),
+            json!("WAN22"),
+            json!("WAN0"),
+            json!("wan2"),
+            json!(""),
+            json!(2),
+            Value::Null,
+        ] {
+            let other = |fake: &mut FakeUnifi| fake.networks[1]["wan_networkgroup"] = group.clone();
+            assert_eq!(without_port(&only_first, &other), none, "{group}");
+        }
+    }
+
+    #[test]
+    fn provisioning_again_follows_a_wan_that_gets_a_port_or_loses_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+        let cfg = parse_config_str("{}").unwrap();
+        let both = ports(&[("eth4", "WAN"), ("eth6", "WAN2")]);
+        let one = ports(&[("eth4", "WAN"), ("eth6", "LAN")]);
+        let (mut fake, local_ips) = two_wans(both.clone());
+        let provision = |fake: &mut FakeUnifi, opts| {
+            provision_unifi(&cfg, fake, opts, &local_ips, Some(&state_path)).unwrap();
+        };
+        provision(&mut fake, ready_opts());
+        assert_eq!(wans_in(&state_path), BOTH_EXPECTED);
+        // An earlier release's ledger has no such field, and a WAN with a port leaves it out.
+        assert!(!fs::read_to_string(&state_path).unwrap().contains("portless"));
+        let rules = fake.nat_rules().to_vec();
+
+        // The rules are up to date, and the ledger learns of the WAN all the same. A dry run and --prep-only
+        // leave it as it is.
+        fake.devices[1] = one;
+        provision(
+            &mut fake,
+            ProvisionOptions {
+                dry_run: true,
+                ..ready_opts()
+            },
+        );
+        assert_eq!(wans_in(&state_path), BOTH_EXPECTED);
+        provision(&mut fake, ready_opts());
+        assert_eq!(wans_in(&state_path), ONE_WITHOUT_PORT);
+        assert_eq!(fake.nat_rules(), rules);
+        assert_eq!(rules.len(), 6, "every WAN has its rules");
+        fake.devices[1] = both;
+        fake.0.fail.insert("stat/device".into(), 500);
+        provision(
+            &mut fake,
+            ProvisionOptions {
+                prep_only: true,
+                ..ready_opts()
+            },
+        );
+        assert_eq!(wans_in(&state_path), ONE_WITHOUT_PORT);
+
+        // Without the list of ports nothing is changed, in UniFi or in the ledger.
+        let (held_before, ledger) = (held(&fake), fs::read(&state_path).unwrap());
+        let more = parse_config_str(r#"{"unifi":{"extra_allow":[{"kernel":true,"proto":"udp","dst":"203.0.113.50/32","dport":51820}]}}"#)
+            .unwrap();
+        assert!(provision_unifi(&more, &mut fake, ready_opts(), &local_ips, Some(&state_path)).is_err());
+        assert_eq!(held(&fake), held_before);
+        assert_eq!(fs::read(&state_path).unwrap(), ledger);
+
+        fake.0.fail.clear();
+        provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
+        assert_eq!(wans_in(&state_path), BOTH_EXPECTED);
+        assert_eq!(fake.nat_rules(), rules);
+    }
+
+    /// Only a gateway with several WANs needs the list of ports, and only for the SNAT backstop.
+    #[test]
+    fn provisioning_reads_the_ports_only_when_it_has_to_choose() {
+        let on = parse_config_str("{}").unwrap();
+        let off = parse_config_str(r#"{"backstop":{"enabled":false}}"#).unwrap();
+        let provision = |cfg: &GuardConfig, wans: usize| {
+            let (mut fake, local_ips) = two_wans(ports(&[("eth4", "WAN")]));
+            fake.networks.drain(wans..2);
+            fake.0.fail.insert("stat/device".into(), 500);
+            provision_unifi(cfg, &mut fake, ready_opts(), &local_ips, None)
+        };
+        provision(&on, 1).unwrap();
+        provision(&off, 2).unwrap();
+        assert!(provision(&on, 2).is_err());
+    }
+
+    /// The list of WANs without a port names rules: one that an earlier release made since isn't in it, and the
+    /// update to UniFi Network 11 gives those in it new ids.
+    #[test]
+    fn a_rule_made_since_counts_and_one_with_a_new_id_still_has_no_port() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+        let cfg = parse_config_str("{}").unwrap();
+        let (mut fake, local_ips) = two_wans(ports(&[("eth4", "WAN")]));
+        provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
+
+        fake.to_network_11();
+        sync_gateway_ip_group(&cfg, &mut fake, &local_ips, Some(&state_path)).unwrap();
+        let mut ledger = load_ledger(&state_path).unwrap();
+        assert!(ledger.resources.iter().all(|r| is_new_id(&r.unifi_id)));
+        assert_eq!(backstop_wans(&ledger), ONE_WITHOUT_PORT);
+
+        let portless = ledger.portless_wan_rules.first().unwrap().clone();
+        for r in &mut ledger.resources {
+            if r.unifi_id == portless {
+                r.unifi_id = "made-since".into();
+            }
+        }
+        assert_eq!(backstop_wans(&ledger), BOTH_EXPECTED);
+        // What names no rule any more goes with the next save.
+        save_unifi_ledger(Some(&state_path), &ledger).unwrap();
+        assert!(load_ledger(&state_path).unwrap().portless_wan_rules.is_empty());
     }
 
     #[test]
@@ -5235,7 +5539,7 @@ mod tests {
             if enabled {
                 let mut failing = RefuseNatCreate(&mut fake);
                 provision_unifi(&cfg, &mut failing, ready_opts(), &ips, Some(&state_path)).unwrap_err();
-                assert_eq!(backstop_wan_count(&load_ledger(&state_path).unwrap()), 1);
+                assert_eq!(backstop_wans(&load_ledger(&state_path).unwrap()).expected, 1);
                 assert!(fake.nat_rules().contains(&mine));
             }
 

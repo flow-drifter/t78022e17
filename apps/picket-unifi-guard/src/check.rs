@@ -27,15 +27,16 @@ use crate::files::{
 };
 use crate::install::WATCH_UNIT;
 use crate::iptables::{
-    BackstopSnatGaps, TableDump, apply_rules, backstop_snat_coverage, backstop_snat_coverage_from_dump,
-    backstop_snat_gaps, detect_local_gateway_ipv4s, forget_live_converged_snat_targets,
-    live_active_snat_targets, nat_exemption_active, picket_is_cut_off, verify_applied_rules_with_nat,
+    BackstopSnatGaps, BackstopWans, TableDump, apply_rules, backstop_snat_coverage,
+    backstop_snat_coverage_from_dump, backstop_snat_gaps, detect_local_gateway_ipv4s,
+    forget_live_converged_snat_targets, live_active_snat_targets, nat_exemption_active, picket_is_cut_off,
+    verify_applied_rules_with_nat,
 };
 use crate::state::{
     ControllerLock, acquire_controller_lock, load_ledger, replaced_snat_targets, try_acquire_controller_lock,
 };
 use crate::unifi::{
-    HttpUnifiClient, ProvisionOptions, UnifiTransport, backstop_wan_count, ensure_ledger_controller_matches,
+    HttpUnifiClient, ProvisionOptions, UnifiTransport, backstop_wans, ensure_ledger_controller_matches,
     gateway_group_problem, provision_unifi, read_api_key, scan_untracked_unifi_resources,
 };
 use crate::update::{Gateway, Paths, self_test_has_result};
@@ -1671,7 +1672,7 @@ pub const BACKSTOP_SNAT_WAIT_ATTEMPTS: usize = 15;
 fn wait_backstop_snat(
     cfg: &GuardConfig,
     desired_set: &BTreeSet<Ipv4Addr>,
-    provisioned_wans: usize,
+    provisioned_wans: BackstopWans,
 ) -> BackstopSnatGaps {
     wait_backstop_snat_with(
         desired_set,
@@ -1698,7 +1699,7 @@ pub fn settle_backstop_snat(
     desired_set: &BTreeSet<Ipv4Addr>,
     state_path: &Path,
 ) -> Result<BackstopSnatGaps> {
-    let provisioned_wans = backstop_wan_count(&load_ledger(state_path)?);
+    let provisioned_wans = backstop_wans(&load_ledger(state_path)?);
     let in_use = cfg.backstop.blackhole_ipv4;
     Ok(settle_backstop_snat_with(
         state_path,
@@ -1819,7 +1820,7 @@ fn refresh_backstop_snat(
     };
     let desired_set: BTreeSet<Ipv4Addr> = local_ips.iter().copied().collect();
     let coverage = backstop_snat_coverage(cfg.backstop.blackhole_ipv4)?;
-    let provisioned_wans = backstop_wan_count(&load_ledger(state_path)?);
+    let provisioned_wans = backstop_wans(&load_ledger(state_path)?);
     let gaps = backstop_snat_gaps(&coverage, &desired_set, &cfg.wan_interfaces, provisioned_wans);
     let opts = ProvisionOptions {
         dry_run: false,
@@ -1928,7 +1929,7 @@ fn check_and_repair_backstop_snat(
         }
     };
     let provisioned_wans = match load_ledger(state_path) {
-        Ok(ledger) => backstop_wan_count(&ledger),
+        Ok(ledger) => backstop_wans(&ledger),
         Err(err) => {
             rule_failures.push(format!(
                 "cannot count the WANs the Layer 2 SNAT backstop is provisioned for: {err:#}"

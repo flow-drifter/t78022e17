@@ -348,6 +348,11 @@ pub struct StateLedger {
     /// missing, such as an allow rule that UniFi refused.
     #[serde(default, skip_serializing_if = "is_false")]
     pub nat_rules_unfinished: bool,
+    /// Guard only: the SNAT backstop's blocking rules, by their id, whose WAN had no port at the last
+    /// provisioning. UniFi loads none of them into the kernel. They are named by rule, not by WAN: an earlier
+    /// release keeps this list as it is, and a rule that it made since isn't in it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub portless_wan_rules: BTreeSet<String>,
     /// Guard only: what the objects held that the ledger names, by their id: the guard's as it wrote them, and
     /// an administrator's WAN SLAs in `prior`. It tells which is which once UniFi gave them new ids.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -373,6 +378,7 @@ impl StateLedger {
             backstop_snat_targets: BTreeSet::new(),
             untracked_snat_targets: BTreeSet::new(),
             nat_rules_unfinished: false,
+            portless_wan_rules: BTreeSet::new(),
             contents: BTreeMap::new(),
             extra: BTreeMap::new(),
         }

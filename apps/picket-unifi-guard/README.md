@@ -136,6 +136,13 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
      kernel interface there (a stale rule's interface could otherwise stand in for a WAN without
      a rule). Until then `check` and `provision-unifi` fail, reporting the coverage as unknown;
      `--repair` refreshes only gateway IPs found missing.
+   - UniFi keeps a WAN in its list of networks without a port, such as an unused "Internet 2".
+     `provision-unifi` makes its rules too, but UniFi doesn't load them, so the WAN isn't expected in the
+     kernel. It is taken to have no port only if UniFi's list of the gateway's ports (`stat/device`) has one
+     for another WAN and none for this one. **Run `provision-unifi` after you give a WAN a port or take it
+     away**: `check` only knows what the last run found. List the interfaces of the WANs in use in
+     `wan_interfaces`, also if it is only one. Once UniFi loads the rules of a WAN that has its port back,
+     `check` then fails until `wan_interfaces` lists that interface too.
    - All `picket-unifi-guard` systemd service units enforce cgroup memory (`MemoryHigh`/`MemoryMax`,
      `MemorySwapMax=0`) and `TasksMax` caps sized for UniFi OS gateways (with `CPUQuota` on `watch`
      and `check`, plus start-limit crash-loop bounds on `watch.service`).
@@ -537,7 +544,7 @@ check timer, and `unifi-core.service` are not restarted automatically during `in
    On a gateway with more than one WAN, even with only one plugged in, also list each WAN's kernel
    interface in the top-level `wan_interfaces`, such as `["eth4", "eth6"]`. With Layer 2 enabled,
    `provision-unifi` and `check` can otherwise fail, because they cannot tell which interfaces are
-   the WANs.
+   the WANs. Leave out a WAN that has no port in UniFi: it has no interface.
 
    Example tightened `picket.allow_v4` and kernel WireGuard / IPsec `unifi.extra_allow`:
 

@@ -1235,6 +1235,15 @@ impl BackstopSnatGaps {
     }
 }
 
+/// The WANs that the SNAT backstop is provisioned for, from the state ledger.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackstopWans {
+    /// How many must have a blocking rule in the kernel.
+    pub expected: usize,
+    /// How many had no port at the last provisioning. UniFi loads no rule for those.
+    pub portless: usize,
+}
+
 /// Checks that every `desired` source is SNATed to the blackhole on each WAN uplink, using only
 /// local state.
 ///
@@ -1242,17 +1251,21 @@ impl BackstopSnatGaps {
 /// in `wan_interfaces` plus the kernel interfaces the active rules name exactly with `-o` (only
 /// those matching a `wan_interfaces` entry, when any is set). Each uplink is checked against every
 /// rule that applies to it. Only `wan_interfaces` identifies the WANs: coverage is confirmed when
-/// it lists exact names for at least as many WANs as the state ledger records
-/// (`provisioned_wans`, at least one), or with a single WAN whose rules name one interface. A
+/// it lists exact names for at least as many WANs as the state ledger expects rules for
+/// (`wans.expected`, at least one), or with a single WAN whose rules name one interface. A
 /// matching count of the interfaces the rules name is not enough, since a stale rule's interface
 /// can stand in for a WAN without one. Otherwise coverage passes only when rules that apply to
 /// every interface cover every source; if not, it is reported as unknown, along with the sources
 /// no rule covers on any interface when no uplink is known.
+///
+/// While the ledger has a WAN without a port, `wan_interfaces` has to list the others, even a single one:
+/// UniFi loads that WAN's rule once it has a port again, and the rule could stand in for another WAN's. For
+/// the same reason a rule on an interface that isn't listed makes coverage unknown then.
 pub fn backstop_snat_gaps(
     coverage: &BackstopSnatCoverage,
     desired: &BTreeSet<Ipv4Addr>,
     wan_interfaces: &[String],
-    provisioned_wans: usize,
+    wans: BackstopWans,
 ) -> BackstopSnatGaps {
     let listed = |iface: &str| wan_interfaces.iter().any(|p| iface_pattern_matches(p, iface));
     let named_wans: BTreeSet<&str> = wan_interfaces
@@ -1261,8 +1274,9 @@ pub fn backstop_snat_gaps(
         .filter(|iface| !iface.ends_with('+'))
         .collect();
     let mut uplinks = coverage.named_out_ifaces();
+    let mut unlisted = BTreeSet::new();
     if !wan_interfaces.is_empty() {
-        uplinks.retain(|iface| listed(iface));
+        (uplinks, unlisted) = uplinks.into_iter().partition(|iface| listed(iface));
     }
     uplinks.extend(named_wans.iter().copied().map(str::to_string));
     let mut gaps = BackstopSnatGaps::default();
@@ -1273,8 +1287,11 @@ pub fn backstop_snat_gaps(
                 .insert(Some(iface.clone()), missing.into_iter().collect());
         }
     }
-    let wans = provisioned_wans.max(1);
-    let identified = named_wans.len() >= wans || (wans == 1 && uplinks.len() == 1);
+    let expected = wans.expected.max(1);
+    // With a WAN that had no port, the one interface the rules name may be that WAN's by now.
+    let inferred = expected == 1 && wans.portless == 0 && uplinks.len() == 1;
+    let as_provisioned = wans.portless == 0 || (unlisted.is_empty() && gaps.missing.is_empty());
+    let identified = as_provisioned && (named_wans.len() >= expected || inferred);
     let on_every_iface = |out: &OutIfaceMatch| *out == OutIfaceMatch::Any;
     if identified || coverage.missing(desired, on_every_iface).is_empty() {
         return gaps;
@@ -1285,13 +1302,24 @@ pub fn backstop_snat_gaps(
     if uplinks.is_empty() && !missing.is_empty() {
         gaps.missing.insert(None, missing.into_iter().collect());
     }
-    let named: Vec<&str> = uplinks.iter().map(String::as_str).collect();
-    gaps.unknown = Some(format!(
-        "cannot tell which kernel interfaces are the {wans} provisioned WAN uplink(s) (Layer 2 SNAT \
+    let names = |ifaces: &BTreeSet<String>| ifaces.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+    let mut unknown = format!(
+        "cannot tell which kernel interfaces are the {expected} provisioned WAN uplink(s) (Layer 2 SNAT \
          coverage checked on [{}]); list each WAN's kernel interface in wan_interfaces, and run \
          'provision-unifi' if a WAN's SNAT rule is missing",
-        named.join(", ")
-    ));
+        names(&uplinks)
+    );
+    if wans.portless > 0 {
+        if !unlisted.is_empty() {
+            unknown += &format!(". SNAT rules are also loaded on [{}]", names(&unlisted));
+        }
+        unknown += &format!(
+            ". {} more WAN(s) had no port in UniFi when 'provision-unifi' last ran: leave such a WAN out of \
+             wan_interfaces, and run 'provision-unifi' again once it has a port",
+            wans.portless
+        );
+    }
+    gaps.unknown = Some(unknown);
     gaps
 }
 
@@ -2744,8 +2772,22 @@ COMMIT
 
     /// Gaps for both gateway IPs, given `wan_interfaces` and the WAN count in the ledger.
     fn gaps_for(coverage: &BackstopSnatCoverage, wan_interfaces: &[&str], wans: usize) -> BackstopSnatGaps {
+        gaps_with_portless(coverage, wan_interfaces, wans, 0)
+    }
+
+    fn gaps_with_portless(
+        coverage: &BackstopSnatCoverage,
+        wan_interfaces: &[&str],
+        expected: usize,
+        portless: usize,
+    ) -> BackstopSnatGaps {
         let wan_interfaces: Vec<String> = wan_interfaces.iter().map(ToString::to_string).collect();
-        backstop_snat_gaps(coverage, &BTreeSet::from([GW_A, GW_B]), &wan_interfaces, wans)
+        backstop_snat_gaps(
+            coverage,
+            &BTreeSet::from([GW_A, GW_B]),
+            &wan_interfaces,
+            BackstopWans { expected, portless },
+        )
     }
 
     #[test]
@@ -3159,6 +3201,56 @@ COMMIT
         let gaps = gaps_for(&stale_ppp0, &["eth8", "eth9"], 2);
         assert_eq!(gaps.missing, missing(&[(Some("eth9"), &[GW_A, GW_B])]));
         assert_eq!(gaps.unknown, None);
+    }
+
+    /// UniFi loads the rule of a WAN without a port once it has one again. Until provisioning runs then, the
+    /// ledger still doesn't expect that rule, and the check must not pass because of it.
+    #[test]
+    fn a_wan_whose_port_is_back_is_reported_until_it_is_provisioned() {
+        let rules_on = |ifaces: &[&str]| {
+            let rules: String = ifaces
+                .iter()
+                .map(|i| format!("-A UBIOS_POSTROUTING_USER_HOOK -o {i} -j SNAT --to-source 192.0.2.1\n"))
+                .collect();
+            snat_coverage(&rules, &[])
+        };
+        let eth4 = rules_on(&["eth4"]);
+        let both = rules_on(&["eth4", "eth6"]);
+
+        // Without its port: the WAN in use is enough, if it is listed. The rule could be the other's otherwise.
+        assert!(gaps_with_portless(&eth4, &["eth4"], 1, 1).is_complete());
+        for wan_interfaces in [&[][..], &["eth+"]] {
+            assert!(
+                gaps_with_portless(&rules_on(&["eth6"]), wan_interfaces, 1, 1)
+                    .unknown
+                    .is_some()
+            );
+        }
+        // And it must be covered.
+        let gaps = gaps_with_portless(&rules_on(&[]), &["eth4"], 1, 1);
+        assert_eq!(gaps.missing, missing(&[(Some("eth4"), &[GW_A, GW_B])]));
+        assert!(!gaps_with_portless(&rules_on(&[]), &[], 1, 1).is_complete());
+
+        // With the port back, until both are listed.
+        for wan_interfaces in [&[][..], &["eth4"]] {
+            let gaps = gaps_with_portless(&both, wan_interfaces, 1, 1);
+            assert!(gaps.missing.is_empty(), "{wan_interfaces:?}");
+            let unknown = gaps.unknown.unwrap();
+            assert!(unknown.contains("eth6"), "{unknown}");
+            assert!(unknown.contains("1 more WAN(s) had no port"), "{unknown}");
+        }
+        assert!(gaps_with_portless(&both, &["eth4", "eth6"], 1, 1).is_complete());
+        // The WAN without a port is listed by mistake: the message says what to do.
+        let gaps = gaps_with_portless(&eth4, &["eth4", "eth6"], 1, 1);
+        assert_eq!(gaps.missing, missing(&[(Some("eth6"), &[GW_A, GW_B])]));
+        assert!(
+            gaps.unknown
+                .unwrap()
+                .contains("leave such a WAN out of wan_interfaces")
+        );
+
+        // Every WAN has a port: a leftover rule on another interface changes nothing.
+        assert!(gaps_for(&both, &["eth4"], 1).is_complete());
     }
 
     #[test]
