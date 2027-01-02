@@ -170,7 +170,23 @@
 15 keep	http://1.2.3.4^	dns http://1.2.3.4^
 15 keep	http://ads.	dns http://ads.
 15 keep	|http://ads.^	browser
-15 keep	|http://example.com/*	browser
+15	|http://example.com/*	name example.com, exact
+15	|http://example.com	name example.com, exact
+15	|http://example.com^|	name example.com, exact
+15	HTTP://example.com/	name example.com, exact
+15	|HTTP://example.com^	name example.com, exact
+15	|http://[2001:db8::1]^	ip 2001:db8::1
+15 keep	http://example.com/*	dns http://example.com^
+15 keep	http://example.com	dns http://example.com
+15 keep	|http://printer.lan	browser
+15 keep	|http://ads	browser
+15 keep	|http://ads*.example.com^	browser
+15 keep	|http://example.com/ads	browser
+15 keep	|http://example.com?ad	browser
+15 keep	|http://example.com$third-party	browser
+15 keep	|http://example.com$dnsrewrite=NXDOMAIN	browser
+15 keep	@@|http://example.com/*	browser
+15 keep	@@|http://[2001:db8::1]^	browser
 16	amic.ru партнеров)	unusable
 16	hdfilmcehennemi.nl,pekcazip.com	unusable
 16	||liadm.com^ -- liveintent	unusable

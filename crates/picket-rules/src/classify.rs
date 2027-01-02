@@ -1135,7 +1135,7 @@ fn classify_network_inner(
     } = if rewrites || for_names {
         Reading { form, text: None }
     } else {
-        read_by_match(form, &pattern, &text.pattern, text.exception, read)
+        read_by_match(form, &pattern, text.exception, read)
     };
     let unusable = Item::Warning {
         rule_type: Some(RuleType::Dns),
@@ -1282,11 +1282,11 @@ struct Reading {
 
 /// The reading of a rule that `form` says of `pattern` alone. Forms with a key keep it; other text is
 /// a name, an address or a pattern by what it can match, or no DNS rule
-/// (`docs/hostname-policy.md`, "Which rules go where"). `written`: the pattern before it was normalised.
-fn read_by_match(form: Form, pattern: &str, written: &str, exception: bool, read: ReadOptions) -> Reading {
+/// (`docs/hostname-policy.md`, "Which rules go where").
+fn read_by_match(form: Form, pattern: &str, exception: bool, read: ReadOptions) -> Reading {
     let as_written = |form| Reading { form, text: None };
     let ip = match form {
-        Form::Browser if !exception => return as_written(http_host(written, read).unwrap_or(form)),
+        Form::Browser if !exception => return as_written(http_host(pattern, read).unwrap_or(form)),
         Form::Regex => {
             let text = reading::without_scheme(pattern);
             let form = if text.is_some() || reading::can_match_dns(pattern) {
@@ -1331,25 +1331,13 @@ fn read_by_match(form: Form, pattern: &str, written: &str, exception: bool, read
     Reading { form, text }
 }
 
-/// `|http://host^`, `|http://host/` and `http://host/`: the host exactly, as with `https`. The host is a
-/// complete name or an IPv4 address.
+/// `|http://host^` and the other forms of a whole site: the host exactly, as with `https`
+/// ([`extension_form`]). The host is a complete name or an address.
 fn http_host(pattern: &str, read: ReadOptions) -> Option<Form> {
-    let host = match pattern.strip_prefix("|http://") {
-        Some(host) => host.strip_suffix(['^', '/'])?,
-        None => pattern.strip_prefix("http://")?.strip_suffix('/')?,
-    };
-    if let Ok(ip) = host.parse::<Ipv4Addr>() {
-        return Some(Form::IpLiteral {
-            range: IpRange::single(IpAddr::V4(ip)),
-            flags: Flags::B_EXACT,
-            extension: true,
-        });
-    }
-    let name = keyable_name(host, read).ok()?;
-    (!host.ends_with('.') && reading::is_complete_name(name.as_str())).then_some(Form::Keyed {
-        name,
-        flags: Flags::B_EXACT,
-        extension: true,
+    let url = parse_url_form(pattern).filter(|u| u.scheme.as_deref() == Some("http"))?;
+    extension_form(&url, read).filter(|form| match form {
+        Form::Keyed { name, .. } => reading::is_complete_name(name.as_str()),
+        _ => true,
     })
 }
 
@@ -1406,7 +1394,7 @@ pub(crate) fn is_read_twice(text: &adguard::NetworkText) -> bool {
     let read = ReadOptions::default();
     let both = || {
         let form = analyse_pattern(&pattern, text.exception, false, read);
-        let reading = read_by_match(form, &pattern, &text.pattern, text.exception, read);
+        let reading = read_by_match(form, &pattern, text.exception, read);
         matches!(reading.form, Form::Pattern { ip: false })
             && is_open_text(reading.text.as_deref().unwrap_or(&pattern))
     };
