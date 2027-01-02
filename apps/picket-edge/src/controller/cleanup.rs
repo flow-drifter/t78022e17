@@ -1062,31 +1062,27 @@ pub async fn tell_core(
     let same_console =
         overrides.controller_url.is_none() && overrides.pin_sha256.is_none() && !overrides.insecure_tls;
     let mut rules = BTreeMap::new();
+    // The two records of a rule can differ in its target: none may fit one that is listed.
+    let mut maybe_there = BTreeSet::new();
     if same_console && let (Some(live), Some((cfg, _))) = (live, stored) {
         for r in known.into_iter().filter(|r| r.generation == cfg.generation) {
-            // Left out of a record that Core has, where a later pass couldn't read the rules. The ledger has it.
-            let gone = report.tracked_nat_already_gone.iter();
-            let recorded = gone
-                .filter(|g| g.marker.as_ref() == Some(&r.marker))
-                .find_map(nat_identity);
-            let target = r.target.or(recorded.map(|(.., target)| target));
             let listed = |id: &String| {
                 // This list can lack one that the cleanup saw and left alone, maybe under a new id.
                 let mut left = report
                     .tracked_nat_skipped_modified
                     .iter()
                     .chain(&report.tracked_nat_released);
-                // Which of several it is now isn't known, but one of them may be it.
-                let new = |t| {
-                    nat::maybe_renumbered(&live, id, &r.network, r.family, t)
-                        .next()
-                        .is_some()
-                };
+                // Which of several it is now isn't known, but one of them may be it. The target isn't known after
+                // a pass that couldn't read the rules.
+                let mut new = nat::maybe_renumbered(&live, id, &r.network, r.family, r.target);
                 left.any(|l| l.unifi_id == *id || l.marker.as_ref() == Some(&r.marker))
                     || live.iter().any(|l| l.id == *id)
-                    || target.is_some_and(new)
+                    || new.next().is_some()
             };
-            if r.rule_id.as_ref().is_some_and(|id| !listed(id)) {
+            let Some(id) = &r.rule_id else { continue };
+            if listed(id) {
+                maybe_there.insert(&r.marker);
+            } else {
                 let gone = NatRule {
                     state: RuleState::Removed,
                     error: None,
@@ -1096,6 +1092,7 @@ pub async fn tell_core(
             }
         }
     }
+    rules.retain(|marker, _| !maybe_there.contains(marker));
     let core = core()?;
     // Core takes no more than this many at a time. With none it still says how many it lists.
     loop {
