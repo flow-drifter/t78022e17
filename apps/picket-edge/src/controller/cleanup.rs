@@ -341,6 +341,8 @@ fn follow_new_ids(ledger: &mut StateLedger, nat: &[nat::Rule], policies: &[Firew
             ResourceKind::NatRule if !nat.iter().any(|l| l.id == r.unifi_id) => nat_identity(r)
                 .and_then(|(n, f, t)| nat::renumbered(nat, &r.unifi_id, &known, n, f, t))
                 .map(|rule| &rule.id),
+            // Another with the marks of a deleted one is a copy.
+            ResourceKind::FirewallPolicy if r.logical_key.starts_with(dns_firewall::DELETED) => None,
             ResourceKind::FirewallPolicy if !policies.iter().any(|p| p.id == r.unifi_id) => {
                 let marked = r
                     .marker
@@ -1639,6 +1641,37 @@ mod tests {
         }
         assert_eq!(elsewhere.0, ["new-gw", "new-ext"]);
         assert_eq!(elsewhere.1.deleted_tracked_firewall, 0);
+    }
+
+    /// A policy that UniFi said it deleted isn't the copy that somebody made of it.
+    #[test]
+    fn a_deleted_policy_has_no_new_id() {
+        let copy: FirewallPolicy = serde_json::from_value(json!({
+            "id": "copy", "enabled": true, "name": "PicketEdge:DNS:Internal",
+            "description": "PicketEdge:DNSFW[gw:z]", "action": {"type": "REJECT"},
+            "source": {"zoneId": "zone-internal"}, "destination": {"zoneId": "zone-gateway"},
+            "metadata": {"origin": "USER_DEFINED"},
+        }))
+        .unwrap();
+        for (key, id) in [
+            ("dns_fw:gateway_dns:z", "copy"),
+            ("dns_fw:deleted:dns_fw:gateway_dns:z", "old"),
+        ] {
+            let mut ledger = StateLedger::new(ManagedOwner::Edge);
+            ledger.record_resource(TrackedResource {
+                logical_key: key.into(),
+                kind: ResourceKind::FirewallPolicy,
+                unifi_id: "old".into(),
+                name: None,
+                site: None,
+                marker: Some("gw:z".into()),
+                released: false,
+                networks: BTreeMap::new(),
+                extra: BTreeMap::new(),
+            });
+            follow_new_ids(&mut ledger, &[], std::slice::from_ref(&copy));
+            assert_eq!(ledger.resources[0].unifi_id, id, "{key}");
+        }
     }
 
     /// One list that lacks a policy or a NAT rule doesn't say that it's gone: neither the first, nor the one read

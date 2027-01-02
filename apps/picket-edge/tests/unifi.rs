@@ -6114,6 +6114,11 @@ mod nat_rules {
         // The profile is taken away.
         let out = reconcile(&c, "default", &out.tracked, &Redirects::default(), &AlwaysGate).await;
         assert_eq!(allow_policies(&f), Vec::<Value>::new());
+        // The records of both policies it had go once UniFi has left them out for a minute.
+        let none = Redirects::default();
+        let out = reconcile_at(&c, &out.tracked, &none, 10, out.absent).await;
+        assert_eq!(out.tracked.len(), 14);
+        let out = reconcile_at(&c, &out.tracked, &none, 10 + nat::UNLISTED_S, out.absent).await;
         assert_eq!(out.tracked.len(), 12);
     }
 
@@ -6703,7 +6708,8 @@ mod nat_rules {
             }
             let out = reconcile(&c, "default", &out.tracked, &Redirects::default(), &AlwaysGate).await;
             assert_eq!(out.error, None, "{gone}");
-            assert!(out.tracked.iter().all(|t| t.unifi_id != id), "{gone}");
+            // A 404 says that it is gone. After any other answer the next passes look.
+            assert_eq!(out.tracked.iter().any(|t| t.unifi_id == id), !gone, "{gone}");
             assert!(gone || allow_policies(&f).is_empty());
         }
     }
@@ -6975,6 +6981,97 @@ mod nat_rules {
         assert!(names.iter().all(|n| n != "Ours now"));
     }
 
+    /// UniFi says that it deleted a policy that isn't wanted any more, and keeps it: it is deleted again once it is
+    /// listed, also if the next list lacks it. The record goes a minute after the policy has.
+    #[tokio::test]
+    async fn an_obsolete_policy_is_deleted_until_it_is_gone() {
+        for lists_it in [true, false] {
+            let f = with_zone_firewall().await;
+            let c = client(&f.config());
+            let none = Redirects::default();
+            let kids = kids_redirected("192.168.20.1:5335", &[]);
+            let out = reconcile(&c, "default", &[], &kids, &AlwaysGate).await;
+            let allow = |f: &Fixture| {
+                let all = firewall_policies(f);
+                all.into_iter()
+                    .find(|p| p["name"] == "PicketEdge:DNS-Allow4:Internal")
+            };
+            let id = allow(&f).unwrap()["id"].as_str().unwrap().to_owned();
+            let recorded = |out: &dns_firewall::Outcome| out.tracked.iter().any(|t| t.unifi_id == id);
+            f.with(|s| {
+                s.keep_deleted.insert(id.clone());
+                if !lists_it {
+                    // The first list of the pass has it, the last one doesn't.
+                    s.unlisted_after.insert(id.clone(), 1);
+                }
+            });
+            let out = reconcile_at(&c, &out.tracked, &none, 100, out.absent).await;
+            assert!(allow(&f).is_some() && recorded(&out) && out.retry, "{lists_it}");
+            assert!(out.untracked.is_empty(), "{lists_it}");
+            assert!(out.external_dot_armed && out.gateway_dns_armed, "{lists_it}");
+
+            f.with(|s| s.keep_deleted.clear());
+            let out = reconcile_at(&c, &out.tracked, &none, 101, out.absent).await;
+            assert!(allow(&f).is_none() && recorded(&out) && out.retry, "{lists_it}");
+            let writes = f.writes_seen().len();
+            let out = reconcile_at(&c, &out.tracked, &none, 102, out.absent).await;
+            assert!(recorded(&out) && out.retry, "{lists_it}");
+            let out = reconcile_at(&c, &out.tracked, &none, 102 + nat::UNLISTED_S, out.absent).await;
+            assert!(
+                !recorded(&out) && !out.retry && out.absent.is_empty(),
+                "{lists_it}"
+            );
+            assert_eq!(f.writes_seen().len(), writes, "{lists_it}");
+        }
+    }
+
+    /// A policy that was deleted is wanted again within the minute: it is made at once. If UniFi had kept the old
+    /// one, that one is used, or goes where a list lacked it and there are two.
+    #[tokio::test]
+    async fn a_policy_wanted_again_after_its_deletion_is_made_at_once() {
+        for (kept, lists_it) in [(false, true), (true, true), (true, false)] {
+            let f = with_zone_firewall().await;
+            let c = client(&f.config());
+            let none = Redirects::default();
+            let kids = kids_redirected("192.168.20.1:5335", &[]);
+            let out = reconcile(&c, "default", &[], &kids, &AlwaysGate).await;
+            let allow = |f: &Fixture| {
+                let mut all = firewall_policies(f);
+                all.retain(|p| p["name"] == "PicketEdge:DNS-Allow4:Internal");
+                all
+            };
+            let id = allow(&f)[0]["id"].as_str().unwrap().to_owned();
+            if kept {
+                f.with(|s| s.keep_deleted.insert(id.clone()));
+            }
+            let out = reconcile_at(&c, &out.tracked, &none, 100, out.absent).await;
+            f.with(|s| {
+                s.keep_deleted.clear();
+                if !lists_it {
+                    s.unlisted_after.insert(id.clone(), 0);
+                }
+            });
+            let out = reconcile_at(&c, &out.tracked, &kids, 101, out.absent).await;
+            assert!(
+                out.redirects_blocked.as_ref().is_some_and(Vec::is_empty),
+                "{kept} {lists_it}"
+            );
+            assert_eq!(allow(&f).len(), if lists_it { 1 } else { 2 }, "{kept} {lists_it}");
+            let out = reconcile_at(&c, &out.tracked, &kids, 102, out.absent).await;
+            assert!(
+                out.redirects_blocked.as_ref().is_some_and(Vec::is_empty),
+                "{kept} {lists_it}"
+            );
+            let left = allow(&f);
+            assert_eq!(left.len(), 1, "{kept} {lists_it}");
+            assert_eq!(
+                left[0]["id"] == id.as_str(),
+                kept && lists_it,
+                "{kept} {lists_it}"
+            );
+        }
+    }
+
     /// While UniFi doesn't list the policy for redirected DNS, the redirect ends, or its port changes: the
     /// policy is deleted or follows once it is listed again, and until then the redirect keeps its port. The
     /// second list of a pass may be the one that lacks it.
@@ -7009,7 +7106,8 @@ mod nat_rules {
                 ports,
                 wanted.map(|port| vec![port]).into_iter().collect::<Vec<_>>()
             );
-            assert!(out.redirects_outdated.is_empty() && !out.retry);
+            // The next pass looks whether one that it deleted is gone.
+            assert!(out.redirects_outdated.is_empty() && out.retry == wanted.is_none());
         }
     }
 
