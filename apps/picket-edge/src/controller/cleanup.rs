@@ -975,8 +975,15 @@ pub async fn tell_core(
     if same_console && let (Some(live), Some((cfg, _))) = (live, stored) {
         for r in known.into_iter().filter(|r| r.generation == cfg.generation) {
             let listed = |id: &String| {
+                // This list can lack one that the cleanup saw and left alone.
+                let mut left = report
+                    .tracked_nat_skipped_modified
+                    .iter()
+                    .chain(&report.tracked_nat_released);
                 let new = |t| nat::renumbered(&live, id, &BTreeSet::new(), &r.network, r.family, t);
-                live.iter().any(|l| l.id == *id) || r.target.and_then(new).is_some()
+                left.any(|l| l.unifi_id == *id)
+                    || live.iter().any(|l| l.id == *id)
+                    || r.target.and_then(new).is_some()
             };
             if r.rule_id.as_ref().is_some_and(|id| !listed(id)) {
                 let gone = NatRule {
