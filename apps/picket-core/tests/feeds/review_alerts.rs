@@ -97,6 +97,15 @@ async fn alerts_about_skipped_files_wait_for_another_file() {
     for a in announced(&["b.txt", "c.txt"]).await {
         assert_eq!(a.state, AlertState::Open, "{a:?}");
     }
+    // More than the alerts name: one that goes lets the next be named, which is nothing new.
+    let many: Vec<String> = (0..120).map(|i| format!("{i:03}.txt")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    for a in announced(&many).await {
+        c.state.alerts.resolve_id(a.id).await.unwrap();
+    }
+    for a in announced(&many[1..]).await {
+        assert!(a.resolved_by_hand, "{a:?}");
+    }
 }
 
 /// The alerts about a provider's files end when it reads another source, those resolved by hand too: the
