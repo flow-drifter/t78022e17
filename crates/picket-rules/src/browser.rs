@@ -581,9 +581,12 @@ impl NetworkRule {
         }
         let pattern = crate::adguard::normalize_pattern(&self.pattern);
         let rest = HOST_ANCHORS.iter().find_map(|p| pattern.strip_prefix(p))?;
-        let rest = crate::name::root_path_host(rest).unwrap_or(rest);
-        let host = rest.trim_end_matches('|');
-        let host = host.strip_suffix('^').unwrap_or(host);
+        let address = |h: &&str| h.starts_with('[') || h.parse::<std::net::Ipv4Addr>().is_ok();
+        let root = crate::name::root_path_host(rest).or_else(|| rest.strip_suffix('/').filter(address));
+        let host = root.unwrap_or_else(|| {
+            let host = rest.trim_end_matches('|');
+            host.strip_suffix('^').unwrap_or(host)
+        });
         let v6 = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
         if let Some(ip) = v6.and_then(|h| h.parse::<std::net::Ipv6Addr>().ok()) {
             return Some(ip.to_string());
