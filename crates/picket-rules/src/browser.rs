@@ -114,11 +114,13 @@ struct CosmeticMarker {
 
 /// Where a cosmetic marker is, as urlfilter finds it (`findCosmeticRuleMarker`): only the first
 /// `#` and the first `$` are tried, `#` first, and one preceded by a space doesn't count (hosts
-/// lines with `## comment`). Returns the byte index and the marker text.
+/// lines with `## comment`), nor here a `#` after a tab, where a comment may be too. Returns the byte
+/// index and the marker text.
 pub fn find_cosmetic_marker(text: &str) -> Option<(usize, &'static str)> {
     for first in ['#', '$'] {
         let Some(idx) = text.find(first) else { continue };
-        if idx > 0 && text.as_bytes().get(idx.saturating_sub(1)) == Some(&b' ') {
+        let before = text.get(..idx).unwrap_or("");
+        if before.ends_with(' ') || (first == '#' && before.ends_with('\t')) {
             return None;
         }
         let rest = text.get(idx..).unwrap_or("");
@@ -898,6 +900,8 @@ mod tests {
     fn markers() {
         assert_eq!(find_cosmetic_marker("example.org##.ad"), Some((11, "##")));
         assert_eq!(find_cosmetic_marker("0.0.0.0 a.com  ## comment"), None);
+        assert_eq!(find_cosmetic_marker("||a.com^\t## comment"), None);
+        assert_eq!(find_cosmetic_marker("a.com\t$$script"), Some((6, "$$")));
         assert_eq!(find_cosmetic_marker("a.com#@?#div"), Some((5, "#@?#")));
         assert_eq!(find_cosmetic_marker("||a.com^$domain=b.com"), None);
         assert_eq!(find_cosmetic_marker("a.com$$script"), Some((5, "$$")));

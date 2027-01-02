@@ -352,6 +352,21 @@ fn a_moved_text_is_kept_as_written() {
     }
 }
 
+/// A comment follows a tab as it does a space, `##` at its start or not.
+#[test]
+fn a_comment_may_follow_a_tab() {
+    for (line, want) in [
+        ("||ads.example^ ## note", "name ads.example and below"),
+        ("||ads.example^\t## note", "name ads.example and below"),
+        ("||ads.example^\t# note", "name ads.example and below"),
+        ("0.0.0.0\tads.example\t## note", "name ads.example, exact"),
+        ("192.0.2.1\t## note", "ip 192.0.2.1"),
+        ("ads.example##.ad\t## note", "cosmetic"),
+    ] {
+        assert_eq!(describe(line, All::None), want, "{line}");
+    }
+}
+
 /// In an `!#if` block only DNS takes the text; the browser rule is for some browsers alone.
 #[test]
 fn a_conditional_block_gives_no_browser_rule() {
