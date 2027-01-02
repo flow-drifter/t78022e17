@@ -267,8 +267,12 @@ pub(crate) fn classify_adblock_with(line: &str, in_conditional: bool, read: Read
         return Line::Skipped;
     }
     let line = strip_note(line);
-    // 1. Cosmetic (urlfilter tries these first).
-    if let Some(c) = browser::parse_cosmetic(line) {
+    // 1. Cosmetic (urlfilter tries these first). The `$$` of `(^|\.)example\.com$$badfilter` is the end of a regex
+    // and the start of its option.
+    let cancels_regex = line.strip_suffix("$badfilter").is_some_and(|rule| {
+        crate::bare::domain_regex(rule.strip_prefix("@@").unwrap_or(rule), strict).is_some()
+    });
+    if !cancels_regex && let Some(c) = browser::parse_cosmetic(line) {
         let item = match c {
             CosmeticParse::AdguardOnly => Item::Warning {
                 rule_type: Some(RuleType::Browser),

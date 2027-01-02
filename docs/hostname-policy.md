@@ -108,7 +108,8 @@ and are no parse errors, however many there are.
   options such as `$dnstype=A`. For browsers it stays AdGuard's wildcard.
 
 **A regex for a domain** (`(^|\.)gvgmall\.com$`) is that name and everything below it, like
-`||gvgmall.com^`, and `@@(^|\.)gvgmall\.com$` is its exception. `(?:^|\.)`, `(\.|^)`, `^(.*\.)?` and `^(.+\.)?` at the start mean the same. Every dot
+`||gvgmall.com^`, and `@@(^|\.)gvgmall\.com$` is its exception. Either is cancelled by the same line with
+`$badfilter` after it. `(?:^|\.)`, `(\.|^)`, `^(.*\.)?` and `^(.+\.)?` at the start mean the same. Every dot
 of the name must be escaped, or the regex would match other names too. Other regexes need slashes in
 an Adblock list (`/^ad[0-9]+\./`). Without them they are no rule: an Adblock list counts them as
 `BareRegex` warnings, a Plain one as unreadable lines.
