@@ -82,7 +82,17 @@ Hot share 85%, four cores, hit rates and names found again in %. The third row c
 
 ¹ Bytes allocated for entries and tables, without the allocator's own rounding.
 
-- **Lookup tier's limit:** it counted 48 bytes per result beside the name and the value, which is too few with either version. It now counts 92, and 16 for a block's reason. A tier filled at its size then stays within `max_mib`, at 1 to 24 and 44 to 47 MiB, on 1 to 16 cores and with names of up to 144 bytes. With 88 it was up to 1.5% over at some sizes. While its tables still grow on one core, it can be 6% over for a moment. A quarter fewer results fit than before (10,700 at 2 MiB), which costs the hit rates in the last row.
+- **Lookup tier's limit:** it counted 48 bytes per result beside the name and the value, which is too few with either version. It now counts 92, and 16 for a block's reason. A tier that fills up with results of one kind then stays within `max_mib`, at 1 to 64 MiB, on 1 to 8 cores and with names of up to 144 bytes. It can go over when longer results replace shorter ones (see below). With 88 it was up to 1.5% over at some sizes. While its tables still grow on one core, it can be 7% over for a moment. A quarter fewer results fit than before (10,700 at 2 MiB), which costs the hit rates in the last row.
+- **When longer results replace shorter ones**, the lookup tier can take more than `max_mib`: neither version gives back the slots of entries that are gone, and the longer texts come on top. Highest figures measured, in % of the limit, at 18 sizes from 1 to 64 MiB on 1, 4 and 8 cores. Except in the last row, the tier was first full of mostly clean results for names as long as those in public block lists (19 bytes on average):
+
+  | Replaced by | 1.0.7, 2 and 64 MiB | Now, 2 and 64 MiB | Now, all 18 sizes |
+  |---|---:|---:|---:|
+  | Such names, half of them blocks with a usual reason (26 bytes) | 206 | 96 | 107 |
+  | Such names, 90% blocks | 216 | 103 | 113 |
+  | Names 20 bytes longer, 90% blocks | 223 | 109 | 119 |
+  | Worst case: a tier full of clean results for 8-byte names, then 240-byte names with reasons of 256 bytes | 261 | 151 | 165 |
+
+  The tables also keep their size when the tier is emptied or made smaller. The memory is used again, or freed when the edge restarts.
 - **After a burst**, 1.0 finds slightly fewer new names where the new part is small: 67% instead of 74% in the DNS cache at 8 MiB on eight cores, 6% instead of 11% at 1 MiB on four.
 - **Hot share with 1.0:** in the DNS cache at 8 MiB, 90% gains 0.2 to 0.6 points on popular names, but after a burst finds only 32% on four cores and 13% on eight, where 85% finds 97% and 67%. 97% loses 2 to 3 points in the mixed load, in the lookup tier too.
 
@@ -95,7 +105,7 @@ Time per question at 85% on arm64 (Neoverse N2, GitHub's runners), fastest of 20
 | Hit, 4 threads | 237 → 237 ns | see below |
 | 5% new names, 4 threads | 544 → 530 ns | 949 → 964 ns (median) |
 
-x86-64 shows no difference. **One case is slower:** four threads that do nothing but hit the lookup tier on arm64. Both versions then jump between about 250 and 1,400 ns, and 1.0 is more often at the slow end (medians of 730 to 1,460 ns, 0.8: 370 to 740). The cause wasn't found. With 2 to 3 µs of other work before each hit the versions are within 0.13 µs of each other, and a query on a gateway takes about 211 µs ([packed names](packed-names.md)).
+x86-64 shows no difference. **One case is slower:** four threads that do nothing but hit the lookup tier on arm64. Both versions then jump between about 250 and 1,400 ns, and 1.0 is more often at the slow end (medians of 730 to 1,460 ns, 0.8: 370 to 740). The cause wasn't found. With 2 to 3 µs of other work before each hit the versions are within 0.13 µs of each other, and a query costs about 211 µs of CPU time on a gateway, measured with 0.7 ([quick_cache 0.8](quick-cache-0.8.md)).
 
 ## What remains
 
