@@ -2,7 +2,7 @@
 import { createRoot } from "react-dom/client";
 import { hrefOf, pageAddress } from "@/lib/address";
 import { required } from "@/lib/required";
-import "../console/styles.css";
+import "../src/shared/styles.css";
 import { LiveApp } from "@/live/app";
 import { createCore, routes } from "./index";
 import { installNetwork } from "./browser";

@@ -1,6 +1,6 @@
 import type { PicketRule } from "@/api/types";
 import { nameOfRule } from "./rule-name";
-import { Note, Section, Toggle } from "../../../console/primitives";
+import { Note, Section, Toggle } from "@/shared/primitives";
 
 /** Why a rule is off, where the admin didn't switch it off. */
 const OFF: Partial<Record<NonNullable<PicketRule["why"]>, string>> = {

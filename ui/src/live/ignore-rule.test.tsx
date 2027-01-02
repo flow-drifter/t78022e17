@@ -8,7 +8,7 @@ import { mockApi, reply, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
 import { LiveIgnoreRule } from "./ignore-rule";
 import { LiveProvider } from "./provider";
-import type { Go } from "../../console/routes";
+import type { Go } from "@/shared/routes";
 
 const feeds: FeedDef[] = [
   { id: "ads", name: "Ad list", format: "adblock", enabled: true, provider: "http" },

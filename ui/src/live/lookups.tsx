@@ -40,7 +40,7 @@ import type {
 import { LOOKUP_PROVIDER_LAYERS, overIntent, sameJson } from "@/features/lists/inherit";
 import { generateEntityId } from "@/lib/ids";
 import { hasOwnLookupForm, moduleLabel } from "@/lib/plugins";
-import { WaitsForPlugin } from "../../console/plugins";
+import { WaitsForPlugin } from "@/shared/plugins";
 import { CATEGORY, label, SELF_TEST_RESULT } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
@@ -57,10 +57,10 @@ import {
   State,
   UnavailableAction,
   type FactRow,
-} from "../../console/primitives";
-import { fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
-import { relativeTime, timestamp } from "../../console/time";
-import type { TimeSpan } from "../../console/time-span";
+} from "@/shared/primitives";
+import { fmt, type Go, type LinkProps, type SelectTab } from "@/shared/routes";
+import { relativeTime, timestamp } from "@/shared/time";
+import type { TimeSpan } from "@/shared/time-span";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { RecentQueriesLoading } from "./chart-loading";
 import { CheckedQueriesSection, LookupHealthSection } from "./lookup-activity";

@@ -21,9 +21,9 @@ import {
   validateNewPassword,
 } from "@/lib/password";
 import { offlineCommand } from "@/lib/recovery";
-import { isComposingKey } from "../../console/keyboard";
-import { Note } from "../../console/primitives";
-import { SignedOutFrame } from "../../console/shell";
+import { isComposingKey } from "@/shared/keyboard";
+import { Note } from "@/shared/primitives";
+import { SignedOutFrame } from "@/shared/shell";
 import { Field } from "./field";
 import { CommandBlock, InstallationSelector } from "./offline-command";
 import { useLiveSession } from "./provider";

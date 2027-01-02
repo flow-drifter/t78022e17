@@ -30,10 +30,10 @@ import {
   Note,
   Section,
   State,
-} from "../../console/primitives";
-import { CopyValue } from "../../console/copy";
-import { fmt, type Go, type LiveFilters, type Page } from "../../console/routes";
-import { timestamp } from "../../console/time";
+} from "@/shared/primitives";
+import { CopyValue } from "@/shared/copy";
+import { fmt, type Go, type LiveFilters, type Page } from "@/shared/routes";
+import { timestamp } from "@/shared/time";
 import { Loading } from "./loading";
 import { BundleCancellations, CAUSES } from "./alert-cancellations";
 import { PublicSuffixGuardrail } from "./alert-public-suffixes";

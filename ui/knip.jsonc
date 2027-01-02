@@ -3,7 +3,7 @@
   // What CI or a person starts by path. The console and the tests are found from the Vite and Vitest
   // configuration.
   "entry": ["simulator/main.tsx", "scripts/{capture-w5,check-coverage}.mjs"],
-  "project": ["{build,console,dev,scripts,simulator,src}/**/*.{ts,tsx,mjs}"],
+  "project": ["{build,dev,scripts,simulator,src}/**/*.{ts,tsx,mjs}"],
   // Generated from core's OpenAPI document, whole.
   "ignore": ["src/api/schema.d.ts"],
   "ignoreExportsUsedInFile": true

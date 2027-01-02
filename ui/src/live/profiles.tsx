@@ -69,12 +69,12 @@ import {
   State,
   UnavailableAction,
   type Dependency,
-} from "../../console/primitives";
-import { CREATE_ID, fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
-import { useListPage } from "../../console/table";
-import { relativeTime, timestamp } from "../../console/time";
-import { rangeLabel, type TimeSpan } from "../../console/time-span";
-import { useDecisions } from "../../console/view-state";
+} from "@/shared/primitives";
+import { CREATE_ID, fmt, type Go, type LinkProps, type SelectTab } from "@/shared/routes";
+import { useListPage } from "@/shared/table";
+import { relativeTime, timestamp } from "@/shared/time";
+import { rangeLabel, type TimeSpan } from "@/shared/time-span";
+import { useDecisions } from "@/shared/view-state";
 import { nameIn } from "./entity-name";
 import { copyName, copySource, DuplicateSection, useCopySeed } from "./duplicate";
 import { Field } from "./field";

@@ -7,11 +7,11 @@ import type { BundleDef, BundleDetail, FeedDef, SafetyCheck, SafetyFinding } fro
 import { disabledLabel } from "@/features/feeds/state";
 import { SAFETY_CHECK_OVER, SAFETY_CHECK_PENDING, SAFETY_CHECK_STATE, SAFETY_FINDING } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { Choice, DisabledMark, FactList, type FactRow, HeaderLink, LinkRow, Note, Section, State } from "../../console/primitives";
-import { fmt, type Go } from "../../console/routes";
-import { CursorPagination, useListPage } from "../../console/table";
-import { relativeTime } from "../../console/time";
-import { useView } from "../../console/view-state";
+import { Choice, DisabledMark, FactList, type FactRow, HeaderLink, LinkRow, Note, Section, State } from "@/shared/primitives";
+import { fmt, type Go } from "@/shared/routes";
+import { CursorPagination, useListPage } from "@/shared/table";
+import { relativeTime } from "@/shared/time";
+import { useView } from "@/shared/view-state";
 import { Loading } from "./loading";
 import { ReadErrorNote } from "./read-note";
 import { RecordEntry, RecordTable } from "./record-table";

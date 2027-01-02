@@ -10,8 +10,8 @@ import type { PslSection, PublicSuffixRule, PublicSuffixView } from "@/api/schem
 import type { Alert } from "@/api/types";
 import { displayText } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
-import { FactList, Note, Section, State, type FactRow } from "../../console/primitives";
-import { fmt } from "../../console/routes";
+import { FactList, Note, Section, State, type FactRow } from "@/shared/primitives";
+import { fmt } from "@/shared/routes";
 import { Loading } from "./loading";
 import { asRecord, numField, strArrayField, strField } from "./helpers";
 import { useQueryPages } from "./query-pages";

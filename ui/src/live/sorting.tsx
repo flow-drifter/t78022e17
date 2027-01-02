@@ -1,6 +1,6 @@
 import { ArrowDown, ArrowUp } from "lucide-react";
 import type { ReactNode } from "react";
-import { cleanLiveFilters, type LiveFilters } from "../../console/routes";
+import { cleanLiveFilters, type LiveFilters } from "@/shared/routes";
 
 /** A sortable column's `aria-sort`. */
 export function sortAriaValue(active: boolean, desc: boolean): "ascending" | "descending" | "none" {

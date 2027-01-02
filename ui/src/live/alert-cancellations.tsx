@@ -9,12 +9,12 @@ import { client, unwrap } from "@/api/http";
 import { ALERT_PAGES_GAP_MS, useLoadedPagesRefresh } from "@/api/queries";
 import type { Alert, CancellerItem } from "@/api/types";
 import { escapeControl } from "@/lib/text";
-import { Section } from "../../console/primitives";
+import { Section } from "@/shared/primitives";
 import { EntityName } from "./entity-name";
 import { Loading } from "./loading";
 import { useQueryPages } from "./query-pages";
 import { ReadErrorNote } from "./read-note";
-import { fmt } from "../../console/routes";
+import { fmt } from "@/shared/routes";
 
 /** Cancelling rules one page reads. */
 const CANCELLERS_PAGE = 50;

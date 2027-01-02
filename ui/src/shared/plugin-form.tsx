@@ -10,13 +10,13 @@ import {
   type PluginEdits,
   type PluginField,
   type PluginRaw,
-} from "../src/lib/plugin-config";
+} from "../lib/plugin-config";
 import { whyWaiting } from "@/lib/plugins";
-import { deepEqual, isPlainObject, omitKey } from "../src/lib/merge";
-import { secretRefs } from "../src/lib/secret-refs";
-import { escapeControl } from "../src/lib/text";
-import { Field } from "../src/live/field";
-import { FieldError } from "../src/live/field-error";
+import { deepEqual, isPlainObject, omitKey } from "../lib/merge";
+import { secretRefs } from "../lib/secret-refs";
+import { escapeControl } from "../lib/text";
+import { Field } from "../live/field";
+import { FieldError } from "../live/field-error";
 import { Choice, FactList, InheritedField, MultiChoice, Note, Toggle, editMark, optionalName } from "./primitives";
 
 /** What was changed of a plugin's settings, and which ones go back to what they inherit. */

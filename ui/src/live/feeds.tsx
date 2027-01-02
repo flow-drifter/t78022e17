@@ -82,11 +82,11 @@ import {
   type PanelItem,
   type PanelLauncher,
   type PanelRoute,
-} from "../../console/primitives";
-import { fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
-import { CursorPagination, Pagination } from "../../console/table";
-import { relativeTime, timestamp } from "../../console/time";
-import { useView } from "../../console/view-state";
+} from "@/shared/primitives";
+import { fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "@/shared/routes";
+import { CursorPagination, Pagination } from "@/shared/table";
+import { relativeTime, timestamp } from "@/shared/time";
+import { useView } from "@/shared/view-state";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { Loading, loadingFacts, loadingPanels } from "./loading";
 import { feedFormatLabel } from "./download-url";

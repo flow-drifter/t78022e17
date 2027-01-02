@@ -45,9 +45,9 @@ import {
   Section,
   State,
   UnavailableAction,
-} from "../../console/primitives";
-import { fmt, names, type Go, type SelectCopy } from "../../console/routes";
-import { relativeTime, timestamp } from "../../console/time";
+} from "@/shared/primitives";
+import { fmt, names, type Go, type SelectCopy } from "@/shared/routes";
+import { relativeTime, timestamp } from "@/shared/time";
 import { nameIn } from "./entity-name";
 import { Loading } from "./loading";
 import { DecodedDnsMessage } from "./dns-message";

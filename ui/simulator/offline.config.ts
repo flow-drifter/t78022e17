@@ -17,7 +17,7 @@ const oneFile: Plugin = {
     const script = scripts[0];
     if (!script || scripts.length > 1 || css?.type !== "asset") throw new Error("The offline file needs one script and one style sheet");
     const licence = readFileSync(path.join(ui, "public/Inter-LICENSE.txt"), "utf8");
-    const icon = readFileSync(path.join(ui, "console/favicon.svg")).toString("base64");
+    const icon = readFileSync(path.join(ui, "src/shared/favicon.svg")).toString("base64");
     const styles = typeof css.source === "string" ? css.source : new TextDecoder().decode(css.source);
     const code = script.code.replace(/<\/script/gi, String.raw`<\/script`);
     const source = `<!doctype html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="color-scheme" content="light dark"><link rel="icon" type="image/svg+xml" sizes="any" href="data:image/svg+xml;base64,${icon}"><title>Picket · Demo</title><style>/* ${licence} */${styles}</style></head><body><div id="root"></div><script>${code}</script></body></html>`;

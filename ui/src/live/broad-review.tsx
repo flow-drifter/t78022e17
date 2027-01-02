@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { ApiError } from "@/api/errors";
 import { escapeControl } from "@/lib/text";
-import { Note } from "../../console/primitives";
-import { fmt } from "../../console/routes";
+import { Note } from "@/shared/primitives";
+import { fmt } from "@/shared/routes";
 
 type Breadth = "broad" | "public_suffix" | "private_suffix";
 

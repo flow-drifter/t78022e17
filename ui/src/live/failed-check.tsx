@@ -1,8 +1,8 @@
 import type { Alert, ProviderCheckView } from "@/api/types";
 import { escapeControl } from "@/lib/text";
-import { HeaderLink, Note } from "../../console/primitives";
-import type { Go } from "../../console/routes";
-import { relativeTime } from "../../console/time";
+import { HeaderLink, Note } from "@/shared/primitives";
+import type { Go } from "@/shared/routes";
+import { relativeTime } from "@/shared/time";
 import { archiveRefusalLabel } from "./provider-checks";
 
 /** Why the last check failed, in words. Nothing while the history read is older than the status. */

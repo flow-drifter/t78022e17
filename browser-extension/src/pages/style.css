@@ -1,4 +1,4 @@
-/* Colours, controls and messages as in the console (ui/console/styles.css), with the system's font: its
+/* Colours, controls and messages as in the console (ui/src/shared/styles.css), with the system's font: its
    weights are whole hundreds, as a font without the console's in-between ones would round them up to bold. */
 :root {
   color-scheme: light dark;

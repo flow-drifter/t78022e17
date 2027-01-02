@@ -6,9 +6,9 @@ import type { ProviderCheckView } from "@/api/types";
 import { parseTime } from "@/lib/format";
 import { ARCHIVE_REFUSAL } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { Note, Section, SettingsGroup, State } from "../../console/primitives";
-import { fmt } from "../../console/routes";
-import { relativeTime } from "../../console/time";
+import { Note, Section, SettingsGroup, State } from "@/shared/primitives";
+import { fmt } from "@/shared/routes";
+import { relativeTime } from "@/shared/time";
 import { Loading } from "./loading";
 import { ReadErrorNote } from "./read-note";
 

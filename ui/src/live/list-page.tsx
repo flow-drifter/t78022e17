@@ -1,9 +1,9 @@
 import { Children, isValidElement, useContext, useLayoutEffect, useRef, type ReactElement, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { LucideIcon } from "lucide-react";
-import { HeadingActions, HeadingTools } from "../../console/overlay-context";
-import { SettingHelp } from "../../console/primitives";
-import type { LinkProps } from "../../console/routes";
+import { HeadingActions, HeadingTools } from "@/shared/overlay-context";
+import { SettingHelp } from "@/shared/primitives";
+import type { LinkProps } from "@/shared/routes";
 import { useListColumns } from "./list-columns";
 import { ListCount, Loading } from "./loading";
 import { sortAriaValue, SortIcon } from "./sorting";

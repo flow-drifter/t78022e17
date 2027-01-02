@@ -9,9 +9,9 @@ import { sum } from "@/features/feeds/state";
 import { DEFAULT_DOWNLOAD_MIB } from "@/lib/import-file";
 import { exampleRule, sourceRows, writeSource } from "@/lib/feed-source-lines";
 import { escapeControl } from "@/lib/text";
-import { Action, HeaderLink, Note, PanelAction, type PanelLauncher } from "../../console/primitives";
-import { fmt } from "../../console/routes";
-import { timestamp } from "../../console/time";
+import { Action, HeaderLink, Note, PanelAction, type PanelLauncher } from "@/shared/primitives";
+import { fmt } from "@/shared/routes";
+import { timestamp } from "@/shared/time";
 import { BroadReviewNote, useBroadReview } from "./broad-review";
 import {
   useManualFileSession,

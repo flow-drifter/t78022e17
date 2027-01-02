@@ -2,8 +2,8 @@ import { useMemo } from "react";
 import { retainedFromOf } from "@/api/errors";
 import { useCoverage, useMetricsRange } from "@/api/queries/metrics";
 import { metricsRangeParams } from "@/features/status/metrics";
-import { expiredChartPoints, markBeforeLog } from "../../console/charts";
-import type { TimeSpan } from "../../console/time-span";
+import { expiredChartPoints, markBeforeLog } from "@/shared/charts";
+import type { TimeSpan } from "@/shared/time-span";
 import { useLastRead } from "./read-note";
 
 /** A card's metrics, with the steps of its range that have expired. */

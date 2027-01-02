@@ -23,8 +23,8 @@ import { formatBytes } from "@/lib/format";
 import { LOG_AREAS, componentLabel, componentsIn, pluginComponent } from "@/lib/log-components";
 import { moduleChoices, moduleLabel } from "@/lib/plugins";
 import { escapeControl, escapeControlKeepLines } from "@/lib/text";
-import { isComposingKey } from "../../console/keyboard";
-import { Choice, ListSearch, Note, State, Toggle, alertTone, type ChoiceOption } from "../../console/primitives";
+import { isComposingKey } from "@/shared/keyboard";
+import { Choice, ListSearch, Note, State, Toggle, alertTone, type ChoiceOption } from "@/shared/primitives";
 import {
   cleanLiveFilters,
   diagEdgeRouteId,
@@ -34,9 +34,9 @@ import {
   type DiagSourceRef,
   type Go,
   type LiveFilters,
-} from "../../console/routes";
-import { capitalise, tablePane, toggle, type FilterGroup, type FilterKind } from "../../console/table";
-import { nextTimeRowIndex, relativeTime, timestamp } from "../../console/time";
+} from "@/shared/routes";
+import { capitalise, tablePane, toggle, type FilterGroup, type FilterKind } from "@/shared/table";
+import { nextTimeRowIndex, relativeTime, timestamp } from "@/shared/time";
 import { FilterChips, FilterMenu, type FilterChip } from "./filter-menu";
 import { followRead } from "./follow-read";
 import { ListCount, Loading } from "./loading";

@@ -23,9 +23,9 @@ import { asReason, blockedByUpstream, failedUpstream } from "@/features/queries/
 import { displayText } from "@/lib/defang";
 import { FW_SERVFAIL, label, SEVERITY } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { AlertIcon, FactList, LinkRow, Note, Section, type FactRow } from "../../console/primitives";
-import { fmt, type Go } from "../../console/routes";
-import { timestamp } from "../../console/time";
+import { AlertIcon, FactList, LinkRow, Note, Section, type FactRow } from "@/shared/primitives";
+import { fmt, type Go } from "@/shared/routes";
+import { timestamp } from "@/shared/time";
 import { nameIn } from "./entity-name";
 import { asSeverity, numField } from "./helpers";
 import { Loading } from "./loading";

@@ -1,5 +1,5 @@
 import type { MouseEventHandler } from "react";
-import { hrefOf, pageAddress } from "../src/lib/address";
+import { hrefOf, pageAddress } from "../lib/address";
 import { DEFAULT_PRESET_HOURS, parseRangeSearchOptional, writeRangeSearch, type TimeSpan } from "./time-span";
 
 export { queryTime, windowTime } from "./time-span";

@@ -23,8 +23,8 @@ import {
   Note,
   Section,
   Toggle,
-} from "../../console/primitives";
-import { fmt, type Go } from "../../console/routes";
+} from "@/shared/primitives";
+import { fmt, type Go } from "@/shared/routes";
 import { SettingsConflictBanner, useSettingsConflictReload } from "./administration";
 import { FieldError } from "./field-error";
 import { Loading, LoadingFields, type LoadingField } from "./loading";

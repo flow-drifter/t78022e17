@@ -35,7 +35,7 @@ describe("console routes, links, and icon registry", () => {
   });
 
   it("every literal go/go.link navigation target in console and live sources targets a known page", () => {
-    const dirs = [import.meta.dirname, path.resolve(import.meta.dirname, "../src/live")];
+    const dirs = [import.meta.dirname, path.resolve(import.meta.dirname, "../live")];
     const unknown: string[] = [];
     const literalNewSentinel: string[] = [];
     let checked = 0;
@@ -291,7 +291,7 @@ describe("addresses of 1.0.5", () => {
 
 describe("the paths that Core keeps for itself", () => {
   it("has no page under one of them", () => {
-    const source = readFileSync(path.resolve(import.meta.dirname, "../../apps/picket-core/src/web/protect.rs"), "utf8");
+    const source = readFileSync(path.resolve(import.meta.dirname, "../../../apps/picket-core/src/web/protect.rs"), "utf8");
     const classify = /\npub fn classify\(.*?\n\}/s.exec(source)?.[0] ?? "";
     const api = /const API: &str = "([^"]+)"/.exec(source)?.[1];
     const kept = [api ?? "", ...Array.from(classify.matchAll(/"(\/[^"]+)"/g), (m) => m[1]!)];

@@ -10,7 +10,7 @@ import { chromium } from '@playwright/test';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const out = path.join(root, 'public', 'icons');
-const svg = await readFile(path.join(root, '..', 'ui', 'console', 'favicon.svg'), 'base64');
+const svg = await readFile(path.join(root, '..', 'ui', 'src', 'shared', 'favicon.svg'), 'base64');
 
 const browser = await chromium.launch();
 try {

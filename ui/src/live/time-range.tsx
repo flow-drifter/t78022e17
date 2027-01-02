@@ -6,10 +6,10 @@ import { useCoverage } from "@/api/queries/metrics";
 import type { RangeUsed } from "@/api/schema";
 import { formatSeconds } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
-import { useShellOverlay } from "../../console/overlay-context";
-import { Note } from "../../console/primitives";
-import { fullTime, timestamp } from "../../console/time";
-import { RangeTimeField } from "../../console/time-field";
+import { useShellOverlay } from "@/shared/overlay-context";
+import { Note } from "@/shared/primitives";
+import { fullTime, timestamp } from "@/shared/time";
+import { RangeTimeField } from "@/shared/time-field";
 import {
   DEFAULT_PRESET_HOURS,
   MAX_RANGE_SPAN_MS,
@@ -23,7 +23,7 @@ import {
   resolveEndpointDraft,
   tickTime,
   type TimeSpan,
-} from "../../console/time-span";
+} from "@/shared/time-span";
 import { ReadErrorNote, useAlreadyShown } from "./read-note";
 
 function validateCustomRange(from: number, to: number, checkedAt: number): string | null {

@@ -12,7 +12,7 @@ Checks at build time keep the simulator and its sample data out of `ui/dist`.
 | Folder | What it has |
 | --- | --- |
 | `src/live` | The pages |
-| `console` | The parts that the pages share: shell, tables, charts, fields, addresses (`routes.ts`) and the style sheet |
+| `src/shared` | The parts that the pages share: shell, tables, charts, fields, addresses (`routes.ts`) and the style sheet |
 | `src/features`, `src/lib` | Rules and texts without markup |
 | `simulator` | The demo's Core and its sample data |
 | `src/test` | Mock Core, contract checks and fixtures of the unit tests |

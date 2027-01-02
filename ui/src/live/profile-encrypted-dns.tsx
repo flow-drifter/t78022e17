@@ -4,11 +4,11 @@ import type { ProfileUsage, Settings } from "@/api/types";
 import { dohUrl, dotName, encryptedDns, type EncryptedDns } from "@/features/network/edge-dns";
 import { isDnsLabel } from "@/lib/ids";
 import { escapeControl } from "@/lib/text";
-import { CopyValue } from "../../console/copy";
-import { Note, Section } from "../../console/primitives";
+import { CopyValue } from "@/shared/copy";
+import { Note, Section } from "@/shared/primitives";
 import { Loading, LoadingCopy } from "./loading";
 import { ReadErrorNote } from "./read-note";
-import { fmt, type Go } from "../../console/routes";
+import { fmt, type Go } from "@/shared/routes";
 
 export interface ProfileEncryptedDnsContext {
   settings: Settings | undefined;

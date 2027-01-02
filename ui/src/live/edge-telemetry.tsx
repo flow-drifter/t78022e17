@@ -10,16 +10,16 @@ import {
   metricsRangeParams,
 } from "@/features/status/metrics";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
-import { ChartFilters, ChartTotal } from "../../console/chart-filters";
-import { ChartBars, expiredChartPoints, markBeforeLog, type ChartPart, type ChartPoint } from "../../console/charts";
-import { DECISIONS } from "../../console/decisions";
-import { FactList, HeaderLink, LinkRow, Note, Section } from "../../console/primitives";
-import { EdgePerformanceView, EdgeResourceTitle, LatencyChoice } from "../../console/resource-charts";
-import { cleanLiveFilters, fmt, type Go, type LiveFilters } from "../../console/routes";
-import { useListPage } from "../../console/table";
-import { relativeTime, timestamp } from "../../console/time";
-import { rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
-import { useDecisions, useView } from "../../console/view-state";
+import { ChartFilters, ChartTotal } from "@/shared/chart-filters";
+import { ChartBars, expiredChartPoints, markBeforeLog, type ChartPart, type ChartPoint } from "@/shared/charts";
+import { DECISIONS } from "@/shared/decisions";
+import { FactList, HeaderLink, LinkRow, Note, Section } from "@/shared/primitives";
+import { EdgePerformanceView, EdgeResourceTitle, LatencyChoice } from "@/shared/resource-charts";
+import { cleanLiveFilters, fmt, type Go, type LiveFilters } from "@/shared/routes";
+import { useListPage } from "@/shared/table";
+import { relativeTime, timestamp } from "@/shared/time";
+import { rangeLabel, tickTime, type TimeSpan } from "@/shared/time-span";
+import { useDecisions, useView } from "@/shared/view-state";
 import { QueryResult } from "./query-result";
 import { Loading } from "./loading";
 import { ChartLoading, LatencyLoading, MetricLoading, RecentQueriesLoading, ResourceChartsLoading } from "./chart-loading";

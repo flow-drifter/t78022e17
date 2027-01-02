@@ -1,6 +1,6 @@
 import { render } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import type { LiveFilters } from "../../console/routes";
+import type { LiveFilters } from "@/shared/routes";
 import { filteredRows, proxyRoute } from "./row-filters";
 
 const rows = [

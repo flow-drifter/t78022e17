@@ -5,9 +5,9 @@ import type { AllowGrant, TempAllowView, UnifiDeviceView } from "@/api/types";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { ALLOW_STATE, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { Section } from "../../console/primitives";
-import { fmt, type Go } from "../../console/routes";
-import { timestamp } from "../../console/time";
+import { Section } from "@/shared/primitives";
+import { fmt, type Go } from "@/shared/routes";
+import { timestamp } from "@/shared/time";
 import { Loading } from "./loading";
 import { ReadErrorNote } from "./read-note";
 import {

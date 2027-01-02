@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Alert } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply } from "@/test/mock-api";
-import { livePathOf, readLiveRoute, viewKeys, type Page } from "../../console/routes";
+import { livePathOf, readLiveRoute, viewKeys, type Page } from "@/shared/routes";
 import { alertLogRange } from "./alert-findings";
 import { LiveApp } from "./app";
 import { chooseFilter } from "./provider-test-helpers";

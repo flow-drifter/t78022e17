@@ -1,8 +1,8 @@
 import type { SecretView } from "@/api/types";
 import { schemedReference, schemedSecretOf } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
-import type { SecretPicker } from "../../console/plugin-form";
-import { Choice, type Dependency } from "../../console/primitives";
+import type { SecretPicker } from "@/shared/plugin-form";
+import { Choice, type Dependency } from "@/shared/primitives";
 import { asString } from "./helpers";
 import { buildSecretOptions } from "./references";
 

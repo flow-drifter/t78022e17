@@ -9,10 +9,10 @@ import {
 import type { Alert, AlertKindView, EdgeView } from "@/api/types";
 import { displayText } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
-import { CopyValue } from "../../console/copy";
-import { FactList, type FactRow, LinkRow, Note, Section } from "../../console/primitives";
-import { fmt, type Go } from "../../console/routes";
-import { timestamp } from "../../console/time";
+import { CopyValue } from "@/shared/copy";
+import { FactList, type FactRow, LinkRow, Note, Section } from "@/shared/primitives";
+import { fmt, type Go } from "@/shared/routes";
+import { timestamp } from "@/shared/time";
 import {
   AlertGatewayRow,
   AlertLogsLink,

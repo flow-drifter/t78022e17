@@ -23,9 +23,9 @@ import {
   editMark,
   type Dependency,
   type FactRow,
-} from "../../console/primitives";
-import { CREATE_ID, fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
-import { relativeTime } from "../../console/time";
+} from "@/shared/primitives";
+import { CREATE_ID, fmt, type Go, type LinkProps, type SelectTab } from "@/shared/routes";
+import { relativeTime } from "@/shared/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";

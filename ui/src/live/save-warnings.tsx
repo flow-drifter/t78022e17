@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react";
 import { saveWarnings } from "@/api/save-warnings";
 import { session } from "@/api/session";
 import { escapeControl } from "@/lib/text";
-import { Note } from "../../console/primitives";
+import { Note } from "@/shared/primitives";
 import { refKindLabel } from "./references";
 
 const count = (warnings: number) => (warnings === 1 ? "a warning" : `${warnings} warnings`);

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { PASSWORD_CONTROL_HINT, hasControlCharacter, validateNewPassword } from "@/lib/password";
-import { Note, PanelAction, type PanelLauncher } from "../../console/primitives";
+import { Note, PanelAction, type PanelLauncher } from "@/shared/primitives";
 import { Field } from "./field";
 import { useLiveSession } from "./provider";
 import {

@@ -10,9 +10,9 @@ import { applyPluginEdits, knownEdits, pluginConfigErrors, type PluginEdits } fr
 import { LITERAL_HEADERS, schemedSecretOf } from "@/lib/secret-refs";
 import { ARCHIVE_FORMATS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { PluginSettings, WaitingInPlace, WaitingSettings } from "../../console/plugin-form";
-import { Choice, FactList, HeaderLink, InheritedField, MultiChoice, Note, SettingLabel, Toggle, optionalName, type Dependency, Section } from "../../console/primitives";
-import type { LinkProps } from "../../console/routes";
+import { PluginSettings, WaitingInPlace, WaitingSettings } from "@/shared/plugin-form";
+import { Choice, FactList, HeaderLink, InheritedField, MultiChoice, Note, SettingLabel, Toggle, optionalName, type Dependency, Section } from "@/shared/primitives";
+import type { LinkProps } from "@/shared/routes";
 import { CredentialSelect, pluginSecretPicker } from "./credential-select";
 import { FIELD_HELP } from "./field-help";
 import { Field } from "./field";

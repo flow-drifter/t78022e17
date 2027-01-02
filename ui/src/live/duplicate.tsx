@@ -5,7 +5,7 @@ import type { ResolvedView } from "@/api/types";
 import { generateEntityId } from "@/lib/ids";
 import { isPlainObject } from "@/lib/merge";
 import { escapeControl } from "@/lib/text";
-import { Note } from "../../console/primitives";
+import { Note } from "@/shared/primitives";
 import { asRecord } from "./helpers";
 import { InspectorShell } from "./inspector-shell";
 

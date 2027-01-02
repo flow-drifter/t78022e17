@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { Columns3 } from "lucide-react";
-import { Pop, Toggle } from "../../console/primitives";
+import { Pop, Toggle } from "@/shared/primitives";
 
 const keyOf = (list: string) => `picket.columns.${list}`;
 

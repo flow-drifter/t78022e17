@@ -34,7 +34,7 @@ import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { matchRoleLabel } from "@/lib/terms";
 import { displayValue, escapeControl } from "@/lib/text";
 import { assignmentReason } from "@/features/unifi/reasons";
-import { DeviceArt } from "../../console/art";
+import { DeviceArt } from "@/shared/art";
 import {
   ActionHint,
   FactList,
@@ -46,9 +46,9 @@ import {
   Panels,
   QuickActions,
   Section,
-} from "../../console/primitives";
-import { fmt, type Go, type LiveFilters, type SelectTab } from "../../console/routes";
-import { relativeTime, timestamp } from "../../console/time";
+} from "@/shared/primitives";
+import { fmt, type Go, type LiveFilters, type SelectTab } from "@/shared/routes";
+import { relativeTime, timestamp } from "@/shared/time";
 import { nameIn } from "./entity-name";
 import { InspectorShell } from "./inspector-shell";
 import { DecodedMessageSection } from "./dns-message";

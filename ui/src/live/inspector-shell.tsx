@@ -3,9 +3,9 @@ import { X } from "lucide-react";
 import { useSaveEntity } from "@/api/queries/entities";
 import type { EntityKind, EntityTypes } from "@/api/entities";
 import { escapeControl } from "@/lib/text";
-import { hasDraft } from "../../console/drafts";
-import { firstField } from "../../console/primitives";
-import { TitleEditor } from "../../console/title-editor";
+import { hasDraft } from "@/shared/drafts";
+import { firstField } from "@/shared/primitives";
+import { TitleEditor } from "@/shared/title-editor";
 import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
 

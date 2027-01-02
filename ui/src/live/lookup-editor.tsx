@@ -22,7 +22,7 @@ import { hasOwnLookupForm, moduleChoices } from "@/lib/plugins";
 import { matchesPattern } from "@/lib/schema";
 import { LOOKUP_FAIL_MODE, options } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { PluginSettings, WaitingSettings, type PluginDraft } from "../../console/plugin-form";
+import { PluginSettings, WaitingSettings, type PluginDraft } from "@/shared/plugin-form";
 import {
   Choice,
   ClearErrorContext,
@@ -36,9 +36,9 @@ import {
   Toggle,
   editMark,
   type Dependency,
-} from "../../console/primitives";
-import { countLabel, type LinkProps } from "../../console/routes";
-import { Schedule } from "../../console/schedule";
+} from "@/shared/primitives";
+import { countLabel, type LinkProps } from "@/shared/routes";
+import { Schedule } from "@/shared/schedule";
 import {
   PLAIN_DNS_LOOKUP_WARNING,
   classifyLiveDnsGroups,

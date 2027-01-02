@@ -6,7 +6,7 @@ import { parseCoreDuration } from "@/lib/duration";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { saveEnded } from "@/test/save-bar";
-import { queryTime } from "../../console/routes";
+import { queryTime } from "@/shared/routes";
 import { clickFeedTransfer, openFeedText, openFeedTransfer } from "@/test/feed-files";
 import { LiveApp } from "./app";
 import {

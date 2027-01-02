@@ -1,4 +1,4 @@
-import { StateRow } from "../../console/status-parts";
+import { StateRow } from "@/shared/status-parts";
 import { Layers, Radar, RefreshCw } from "lucide-react";
 import { useFlushEdgeCache } from "@/api/queries/edges";
 import type { ActivationFailure, Alert, EdgeStatusView } from "@/api/types";
@@ -26,10 +26,10 @@ import {
 } from "@/features/edges/rollout";
 import { REQUEST_RETIRED, alertKindLabel, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { Action, AlertIcon, FactList, HeaderLink, LinkRow, Note, QuickActions, Section, State, type FactRow } from "../../console/primitives";
-import { fmt, type Go } from "../../console/routes";
-import { useListPage } from "../../console/table";
-import { relativeTime, timestamp } from "../../console/time";
+import { Action, AlertIcon, FactList, HeaderLink, LinkRow, Note, QuickActions, Section, State, type FactRow } from "@/shared/primitives";
+import { fmt, type Go } from "@/shared/routes";
+import { useListPage } from "@/shared/table";
+import { relativeTime, timestamp } from "@/shared/time";
 import { useEdgeTextNames } from "./entity-name";
 import { asSeverity } from "./helpers";
 import { useLiveSession } from "./provider";

@@ -14,8 +14,8 @@ import type {
 import { disabledLabel } from "@/features/feeds/state";
 import { secretRefs } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
-import { Choice, DisabledMark, FactList, Note } from "../../console/primitives";
-import { type Go } from "../../console/routes";
+import { Choice, DisabledMark, FactList, Note } from "@/shared/primitives";
+import { type Go } from "@/shared/routes";
 import { nameIn, presetTitleIn } from "./entity-name";
 import { Field } from "./field";
 import { ReadErrorNote } from "./read-note";

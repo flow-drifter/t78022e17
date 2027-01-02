@@ -1,9 +1,9 @@
 import { useSettings } from "@/api/queries/core";
 import type { ProfileDef } from "@/api/types";
 import { encryptedDns } from "@/features/network/edge-dns";
-import { TouchHint } from "../../console/hint";
-import { AlertIcon } from "../../console/primitives";
-import type { Go } from "../../console/routes";
+import { TouchHint } from "@/shared/hint";
+import { AlertIcon } from "@/shared/primitives";
+import type { Go } from "@/shared/routes";
 import type { ClientEffectiveSummary } from "./client-model";
 import { ProfileNames } from "./profile-label";
 

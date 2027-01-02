@@ -16,7 +16,7 @@ import { isDnsLabel } from "@/lib/ids";
 import { isIpAddress, parseAndValidateWebAddresses, validateBindAddress } from "@/lib/ip";
 import { offlineCommand, resetListenersCommand } from "@/lib/recovery";
 import { escapeControl } from "@/lib/text";
-import { CopyValue } from "../../console/copy";
+import { CopyValue } from "@/shared/copy";
 import { corePortDefaults, edgeDnsPortDefaults, sessionLimitDefaults } from "./defaults";
 import {
   Choice,
@@ -26,9 +26,9 @@ import {
   Note,
   SettingInput,
   editMark,
-} from "../../console/primitives";
-import type { Go } from "../../console/routes";
-import { timestamp } from "../../console/time";
+} from "@/shared/primitives";
+import type { Go } from "@/shared/routes";
+import { timestamp } from "@/shared/time";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { Loading, LoadingPageCards } from "./loading";

@@ -8,11 +8,11 @@ import { dohUrl, encryptedDns } from "@/features/network/edge-dns";
 import { formatBytes } from "@/lib/format";
 import { BROWSER_LIST_NOTE, BROWSER_LIST_VARIANTS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { EdgeAddresses } from "../../console/edge-addresses";
-import { CopyValue } from "../../console/copy";
-import { Choice, Note } from "../../console/primitives";
-import { fmt, type Go } from "../../console/routes";
-import { useView } from "../../console/view-state";
+import { EdgeAddresses } from "@/shared/edge-addresses";
+import { CopyValue } from "@/shared/copy";
+import { Choice, Note } from "@/shared/primitives";
+import { fmt, type Go } from "@/shared/routes";
+import { useView } from "@/shared/view-state";
 import {
   resolveExtensionDownloadUrl,
   resolveListDownloadUrl,

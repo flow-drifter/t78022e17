@@ -29,8 +29,8 @@ import {
   Toggle,
   editMark,
   type Dependency,
-} from "../../console/primitives";
-import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+} from "@/shared/primitives";
+import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "@/shared/routes";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
 import { filteredRows } from "./row-filters";

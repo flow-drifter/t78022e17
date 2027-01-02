@@ -1,7 +1,7 @@
 // The time a trial's numbers cover, and the filters that show the same queries.
 import { describe, expect, it } from "vitest";
 import type { TrialResults } from "@/api/types";
-import { presetRange, type TimeSpan } from "../../console/time-span";
+import { presetRange, type TimeSpan } from "@/shared/time-span";
 import { effectiveTrialWindow, formatTrialDistinctCount, trialMatchFilters, trialRangeForSpan } from "./trials";
 
 const at = (h: number) => new Date(Date.parse("2026-12-26T00:00:00Z") + h * 3_600_000).toISOString();

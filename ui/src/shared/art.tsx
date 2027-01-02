@@ -1,5 +1,5 @@
 import { useId, useState, type ReactNode } from "react";
-import { API_BASE } from "../src/api/http";
+import { API_BASE } from "../api/http";
 type DeviceAppearance = { name: string; model?: string | null; type?: string; is_gateway?: boolean };
 
 export function Brand() {

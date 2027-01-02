@@ -8,9 +8,9 @@ import type {
 import { ApiError } from "@/api/errors";
 import { useReviewProviderDiscoveries } from "@/api/queries/lists";
 import { escapeControl } from "@/lib/text";
-import { Choice, Note, Section, State } from "../../console/primitives";
-import { fmt, type Go } from "../../console/routes";
-import { relativeTime } from "../../console/time";
+import { Choice, Note, Section, State } from "@/shared/primitives";
+import { fmt, type Go } from "@/shared/routes";
+import { relativeTime } from "@/shared/time";
 import { nameIn } from "./entity-name";
 import { Loading } from "./loading";
 import { bundleAcceptsFormat } from "./download-url";

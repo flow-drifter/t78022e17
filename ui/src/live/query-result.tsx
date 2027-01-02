@@ -1,7 +1,7 @@
 import { blockedByUpstream, failedUpstream } from "@/features/queries/reason";
 import { escapeControl } from "@/lib/text";
-import { State } from "../../console/primitives";
-import { names } from "../../console/routes";
+import { State } from "@/shared/primitives";
+import { names } from "@/shared/routes";
 import { decisionTone } from "./helpers";
 
 type QueryRecord = Readonly<{ decision: string; rcode: string; answer?: { blocked: boolean } | null }>;

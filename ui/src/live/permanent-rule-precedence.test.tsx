@@ -11,7 +11,7 @@ import {
 } from "./permanent-rule";
 import { LiveProvider, useLiveSession } from "./provider";
 import { LiveQueryInspector } from "./query-inspector";
-import type { Go, SelectTab } from "../../console/routes";
+import type { Go, SelectTab } from "@/shared/routes";
 
 function ToastProbe() {
   const { toast } = useLiveSession();

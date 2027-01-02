@@ -1,5 +1,5 @@
 import { escapeControl } from "@/lib/text";
-import type { Go } from "../../console/routes";
+import type { Go } from "@/shared/routes";
 
 export function NotFoundPage({ path, go }: Readonly<{ path: string; go: Go }>) {
   return (

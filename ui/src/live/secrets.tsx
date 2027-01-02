@@ -15,7 +15,7 @@ import { idFromName } from "@/lib/ids";
 import { SECRET_NAME } from "@/lib/secret-refs";
 import { SECRET_DELIVERY } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { CopyValue } from "../../console/copy";
+import { CopyValue } from "@/shared/copy";
 import {
   FactList,
   Identity,
@@ -27,13 +27,13 @@ import {
   State,
   UnavailableAction,
   editMark,
-} from "../../console/primitives";
-import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../console/routes";
-import { relativeTime, timestamp } from "../../console/time";
+} from "@/shared/primitives";
+import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "@/shared/routes";
+import { relativeTime, timestamp } from "@/shared/time";
 import { InspectorShell } from "./inspector-shell";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";
-import { capitalise } from "../../console/table";
+import { capitalise } from "@/shared/table";
 import { filteredRows } from "./row-filters";
 import { sortedList, stateValue, timeValue, type ListRoute } from "./sorting";
 import { loadingPanels } from "./loading";

@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
-import { Brand } from "../../console/art";
-import { Identity, Section, settingCaption, type FactRow, type PanelItem } from "../../console/primitives";
+import { Brand } from "@/shared/art";
+import { Identity, Section, settingCaption, type FactRow, type PanelItem } from "@/shared/primitives";
 
 const ROWS = { text: 1, panel: 3, fields: 3, list: 6 };
 const slots = (count: number) => Array.from({ length: count }, (_, slot) => slot);

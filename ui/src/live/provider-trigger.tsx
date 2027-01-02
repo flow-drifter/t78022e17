@@ -4,8 +4,8 @@ import type { FeedProviderDef, SqsQueueDef } from "@/api/types";
 import { nextRuns } from "@/lib/cron";
 import { CHECK_TRIGGER } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { Choice, Note, optionalName, type Dependency } from "../../console/primitives";
-import { CRON_NEVER_RUNS, Schedule } from "../../console/schedule";
+import { Choice, Note, optionalName, type Dependency } from "@/shared/primitives";
+import { CRON_NEVER_RUNS, Schedule } from "@/shared/schedule";
 import { parseCoreDuration } from "@/lib/duration";
 import { Field } from "./field";
 

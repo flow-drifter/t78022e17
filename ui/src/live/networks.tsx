@@ -51,18 +51,18 @@ import {
   Toggle,
   type FactRow,
   MultiChoice,
-} from "../../console/primitives";
+} from "@/shared/primitives";
 import {
   fmt,
   type Go,
   type LinkProps,
   type LiveFilters,
   type SelectTab,
-} from "../../console/routes";
-import { CopyValue } from "../../console/copy";
-import { useListPage } from "../../console/table";
+} from "@/shared/routes";
+import { CopyValue } from "@/shared/copy";
+import { useListPage } from "@/shared/table";
 import { sortedList } from "./sorting";
-import { relativeTime, timestamp } from "../../console/time";
+import { relativeTime, timestamp } from "@/shared/time";
 import { Field } from "./field";
 import { ListFilters } from "./filter-menu";
 import { InspectorShell } from "./inspector-shell";
