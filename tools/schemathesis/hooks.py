@@ -13,6 +13,7 @@ import json
 import os
 import random
 from pathlib import Path
+from urllib.parse import urlencode
 
 import schemathesis
 from api import PREFIX, Api
@@ -292,6 +293,17 @@ def set_query(case, path: str) -> None:
         query["edge"] = one_of(["all", EDGE])
 
 
+# The HTTP server under Core takes an address of 65,534 bytes at most, and answers a longer one itself, with an
+# empty 414. This leaves room for the path.
+MAX_QUERY = 60_000
+
+
+def fit_query(query: dict) -> None:
+    """Drops the longest values until the address is one that Core gets to see: a character can take 12 bytes."""
+    while len(urlencode(query, doseq=True)) > MAX_QUERY:
+        del query[max(query, key=lambda name: len(urlencode({name: query[name]}, doseq=True)))]
+
+
 # --- Hooks ------------------------------------------------------------------------------------
 
 
@@ -311,6 +323,7 @@ def before_call(_context, case, **_kwargs) -> None:
             set_upload(case, path)
         else:
             set_body(case, path)
+    fit_query(case.query)
 
 
 @schemathesis.hook
