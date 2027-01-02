@@ -893,6 +893,40 @@ async fn an_open_safety_alert_follows_the_findings_that_are_left() {
     assert_eq!(open_findings(&c).await.len(), 1);
 }
 
+/// A feed of several block bundles has a finding in each for one name. The alert about the feed names each
+/// name once, the newest first, when it is raised and when it follows what is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_safety_alert_names_a_name_of_several_bundles_once() {
+    let c = core().await;
+    save(&c, "manual-warn", "||mycompany.example^\n").await;
+    build(&c, "warn-common").await;
+    manual_feed(&c, "wf", json!({"category": "security"})).await;
+    for id in ["w1", "w2"] {
+        let def = json!({"id": id, "name": id, "feeds": [{"feed": "wf"}]});
+        put_entity(&c, "bundles", id, def).await;
+    }
+    let sample_with = async |names: &[&str]| {
+        let rules: String = names
+            .iter()
+            .map(|n| format!("||{n}.mycompany.example^\n"))
+            .collect();
+        save(&c, "wf", &format!("{rules}||ads.example^\n")).await;
+        for id in ["w1", "w2"] {
+            build(&c, id).await;
+        }
+        idle(&c).await;
+        let alert = c.state.alerts.get_by_key("safety_finding:warn-common:wf").await;
+        let details = alert.unwrap().unwrap().details;
+        assert_eq!(details["open_findings"], 2 * names.len(), "{details}");
+        let sample: Vec<String> = serde_json::from_value(details["sample"].clone()).unwrap();
+        let unique: std::collections::BTreeSet<&String> = sample.iter().collect();
+        assert_eq!(unique.len(), sample.len(), "{details}");
+        sample.len()
+    };
+    sample_with(&["a", "b", "c", "d"]).await;
+    assert_eq!(sample_with(&["a", "b", "d"]).await, 3);
+}
+
 /// A reference bundle's exception for an address makes no warning, as one for a name makes none, in the
 /// block bundle's build and in a re-check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

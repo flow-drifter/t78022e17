@@ -1755,6 +1755,9 @@ fn check_ip_rows(
     Ok(())
 }
 
+/// The names an alert about warnings gives as examples.
+const ALERT_SAMPLE: usize = 5;
+
 /// Builds the operational alert dedupe key for a warning row's `(kind, by_bundle_id, pair)`.
 pub(crate) fn alert_dedupe_key(kind: &str, by_bundle: &str, pair: &str) -> Option<String> {
     let alert_kind = match kind {
@@ -1869,7 +1872,14 @@ pub fn apply(
             alerts.resolve_in(tx, &key, Some(&json!({"open_findings": 0})), ch)?;
             continue;
         }
+        // Each name once: a feed can list it against several block bundles.
         if let Some(values) = new.get(&(by.clone(), kind, pair.clone())) {
+            let mut sample: Vec<&String> = Vec::new();
+            for value in values {
+                if sample.len() < ALERT_SAMPLE && !sample.contains(&value) {
+                    sample.push(value);
+                }
+            }
             let title = if kind == "warn" {
                 format!(
                     "Feed {} lists names warn bundle {} warns about",
@@ -1888,7 +1898,7 @@ pub fn apply(
                 Severity::Info,
                 key,
                 title,
-                json!({"by_bundle": by, "pair": pair, "new": values.len(), "sample": values.iter().take(5).collect::<Vec<_>>(), "open_findings": open}),
+                json!({"by_bundle": by, "pair": pair, "new": values.len(), "sample": sample, "open_findings": open}),
             );
             spec = if kind == "warn" {
                 spec.feed(pair.clone())
@@ -1907,7 +1917,9 @@ pub fn apply(
             .optional()?;
         if said.is_some_and(|n| n != Some(open)) {
             let sample: Vec<String> = tx
-                .prepare(&format!("SELECT value {open_ones} ORDER BY id DESC LIMIT 5"))?
+                .prepare(&format!(
+                    "SELECT value {open_ones} GROUP BY value ORDER BY max(id) DESC LIMIT {ALERT_SAMPLE}"
+                ))?
                 .query_map(params![kind, by, pair], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             let details = json!({"by_bundle": by, "pair": pair, "sample": sample, "open_findings": open});
