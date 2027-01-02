@@ -546,6 +546,19 @@ async fn an_unfinished_listing_raises_listing_incomplete_until_one_finishes() {
     checked().await;
     assert!(incomplete().await.resolved_by_hand);
     c.state.alerts.reopen_id(open.id).await.unwrap();
+    // While it is open, it gives the last check's reason, without a new occurrence.
+    let mut earlier = picket_core::alerts::RaiseSpec::new(
+        &open.kind,
+        open.severity,
+        "feed_provider_listing_incomplete:big",
+        open.title.clone(),
+        json!({"reason": "another error"}),
+    );
+    earlier.feed_provider_id.clone_from(&open.feed_provider);
+    let earlier = c.state.alerts.raise(earlier).await.unwrap();
+    checked().await;
+    let now = incomplete().await;
+    assert_eq!((&now.details, now.count), (&open.details, earlier.count));
     // A new head within the limits: the next listing finishes and resolves it.
     {
         let mut r = repo.lock().unwrap();
