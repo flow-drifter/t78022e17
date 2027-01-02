@@ -498,12 +498,13 @@ pub struct Refs {
 impl Refs {
     /// Gives each proxy its epoch ([`ProxyRef::epoch`]) against `before`, the references
     /// published until now. Called on every publication, so a change that a later one undoes
-    /// still ends the epoch.
+    /// still ends the epoch. So does a time without a user ([`Refs::proxies_in_use`]).
     pub fn carry_epochs(&mut self, before: &Refs) {
         use std::sync::atomic::Ordering;
         for (id, p) in &mut self.proxies {
+            let used_again = self.proxies_in_use.contains(id) && !before.proxies_in_use.contains(id);
             p.epoch = match before.proxies.get(id) {
-                Some(b) if b.epoch != 0 && b.same_endpoint_as(&p.def, &p.trust) => b.epoch,
+                Some(b) if b.epoch != 0 && !used_again && b.same_endpoint_as(&p.def, &p.trust) => b.epoch,
                 _ => NEXT_PROXY_EPOCH.fetch_add(1, Ordering::Relaxed),
             };
         }

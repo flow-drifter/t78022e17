@@ -674,6 +674,17 @@ mod tests {
         let again = publish(&refs, proxy());
         reach.observe("relay", again, failed());
         assert_eq!(sent(&mut rx), [(again, false)]);
+
+        // Another user comes before core handles that the last one went: its alert ends all the same.
+        publish_used(&refs, proxy(), false);
+        let other = publish(&refs, proxy());
+        assert_ne!(other, again);
+        reach.forget_stale();
+        assert!(!reach.unreachable("relay"));
+        reach.observe("relay", again, failed());
+        assert!(sent(&mut rx).is_empty(), "a late failure of the one before");
+        reach.observe("relay", other, failed());
+        assert_eq!(sent(&mut rx), [(other, false)]);
     }
 
     /// Commits that take the proxy out of core's reach and bring it back before core handles
