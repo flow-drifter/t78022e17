@@ -95,7 +95,7 @@ fn describe(line: &str, all: All) -> String {
 #[test]
 fn every_case_is_read_as_wanted() {
     let cases = cases();
-    assert_eq!(cases.len(), 200);
+    assert_eq!(cases.len(), 201);
     let mut wrong = Vec::new();
     for case in &cases {
         let (want, all) = if let Some(want) = case.want.strip_suffix(", with all_as_dns") {
@@ -404,6 +404,31 @@ fn a_plain_line_with_a_note_is_read_as_without_it() {
                     line
                 );
             }
+        }
+    }
+}
+
+/// An exception of a range is a rule for browsers, and the run says that it exempts no address.
+#[test]
+fn an_exception_of_a_range_is_noticed() {
+    for (line, noticed) in [
+        ("@@192.0.2.0/24", true),
+        ("@@192.0.2.0/24 # note", true),
+        ("@@||192.0.2.0/24^", true),
+        ("@@2001:db8::/32$important", true),
+        ("@@192.0.2.0/24$dnstype=A", true),
+        ("@@192.0.2.0/24$badfilter", false),
+        ("@@192.0.2.1", false),
+        ("@@||192.0.2.0/24$script", false),
+        ("@@||example.com/24", false),
+        ("@@||example.com^", false),
+        ("192.0.2.0/24", false),
+    ] {
+        let (rules, stats) = read(line, All::None);
+        assert!(!rules.is_empty(), "{line}");
+        assert_eq!(stats.notices.contains_key("RangeException"), noticed, "{line}");
+        if noticed {
+            assert_eq!(describe(line, All::None), "browser", "{line}");
         }
     }
 }

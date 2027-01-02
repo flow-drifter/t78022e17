@@ -825,6 +825,12 @@ fn validate_appended_rule_line(
     rule_type: Option<picket_rules::RuleType>,
 ) -> Result<(), SaveError> {
     let format = picket_rules::formats::Format::Adblock;
+    if action == Some("allow") && picket_rules::classify::is_range_exception(line.trim()) {
+        return Err(SaveError::Invalid(
+            "an exception of a range exempts no addresses: write one exception per address, or put the range in an allow bundle"
+                .into(),
+        ));
+    }
     let parsed = picket_rules::formats::parse_line_with(format, read, line, false);
     let items = match parsed {
         picket_rules::classify::Line::Items(items) if !items.is_empty() => items,

@@ -2268,6 +2268,53 @@ async fn a_file_save_is_the_file_as_it_is() {
     wait_until("staging/ empty", || async { staged(&c) == 0 }).await;
 }
 
+/// The entry list tells a rule from the note after it as the parser does, and says of an exception of a range
+/// that it exempts nothing, as the run does.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_has_its_rule_apart_from_its_note() {
+    let c = core_with(None, None).await;
+    create_feed(
+        &c,
+        json!({"id": "notes", "name": "Notes", "provider": "manual", "format": "adblock"}),
+    )
+    .await;
+    let rows = [
+        ("ads.example ; note", Some("ads.example"), false),
+        ("||x.example^ !-- note", Some("||x.example^"), false),
+        ("||y.example^ # note", Some("||y.example^"), false),
+        ("##.a ; b", None, false),
+        ("example.com##.a #top", None, false),
+        ("||z.example^", None, false),
+        ("@@192.0.2.0/24 # lan", Some("@@192.0.2.0/24"), true),
+    ];
+    let text: String = rows.iter().map(|(line, ..)| format!("{line}\n")).collect();
+    assert_eq!(put_file(&c, "notes", &text, None).await.status(), StatusCode::OK);
+    wait_until("the run", || async {
+        runs(&c, "notes").await == 1 && !c.state.feeds.is_busy("notes")
+    })
+    .await;
+    let parse = &newest_run(&c, "notes").await["parse"];
+    assert_eq!(parse["notices"]["RangeException"], 1, "{parse}");
+    // Also while the feed keeps its entries because the file can't be read in a new format.
+    for format in ["adblock", "plain"] {
+        if format == "plain" {
+            let def = json!({"id": "notes", "name": "Notes", "provider": "manual", "format": format});
+            update_feed(&c, "notes", def).await;
+            wait_until("the refused format", || async {
+                newest_run(&c, "notes").await["status"] == "rejected" && !c.state.feeds.is_busy("notes")
+            })
+            .await;
+        }
+        let (_, page) = common::bundles::get(&c, "/feeds/notes/entries").await;
+        let items = page["items"].as_array().unwrap();
+        for (line, rule, range) in rows {
+            let entry = items.iter().find(|e| e["raw"] == line).unwrap();
+            assert_eq!(entry["rule"].as_str(), rule, "{format}: {entry}");
+            assert_eq!(entry["range_exception"] == true, range, "{format}: {entry}");
+        }
+    }
+}
+
 /// A line that is a DNS rule and a browser rule is taken for either, and the rule asked for says
 /// whether it allows; a line that is neither, or not the one asked for, is refused.
 #[tokio::test(flavor = "multi_thread")]
@@ -2298,6 +2345,7 @@ async fn an_appended_line_may_be_two_rules() {
         ("_728x90.", "allow", "dns", "expected an allow exception"),
         ("@@_728x90.", "block", "dns", "expected a block rule"),
         ("a.example,b.example", "block", "dns", "Unusable"),
+        (" @@192.0.2.0/24", "allow", "ip", "exempts no addresses"),
     ] {
         let (status, text) = append("manual-block", line, action, rule_type).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{line}: {text}");
