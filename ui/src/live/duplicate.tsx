@@ -140,11 +140,14 @@ export interface ProviderCopy<T> {
  * what it inherits, the copy inherits. `own` is what the copy has of its own.
  */
 export function providerCopy<T extends Named>(source: T, view: ResolvedView, records: readonly Named[], own: Partial<T> = {}): ProviderCopy<T> {
-  const mine = { ...own, id: generateEntityId(), name: copyName(source, records) };
+  const read = asRecord(withoutPlaceholders(view.effective).value);
+  const name = typeof read.name === "string" ? read.name : source.name;
+  const mine = { ...own, id: generateEntityId(), name: copyName({ id: source.id, name }, records) };
   const { value: stored, missing } = withoutPlaceholders(view.stored);
-  const effective = { ...asRecord(withoutPlaceholders(view.effective).value), ...mine };
+  const effective = { ...read, ...mine };
   return {
-    provider: { ...source, ...effective },
+    // Core leaves out what isn't set, so the source, read earlier, must not show through.
+    provider: effective as T & { id: string; name: string },
     resolved: { ...view, revision: null, stored: { ...asRecord(stored), ...mine }, effective },
     missing,
   };

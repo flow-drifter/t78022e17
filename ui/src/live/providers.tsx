@@ -3219,7 +3219,8 @@ function ProviderSettingsForm({
   const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
 
   const liveEffective = useMemo(
-    () => ({ ...provider, ...asProviderDef(resolved.effective, provider) }),
+    // Core leaves out what isn't set, so the provider of the list, read earlier, must not show through.
+    () => ({ ...asProviderDef(resolved.effective, provider), id: provider.id }),
     [provider, resolved.effective],
   );
   const liveStored = useMemo(() => asProviderDef(resolved.stored, provider), [provider, resolved.stored]);
@@ -3763,7 +3764,7 @@ export function LiveProviderInspector({
     routeTab === "Duplicate",
     // Files would make the same feeds again, or keep the copy from being saved once its source is another.
     provider && copyView
-      ? () => ({ source: provider, ...providerCopy<FeedProviderDef>(provider, copyView, providers, { files: [], system: undefined }) })
+      ? () => ({ source: { ...asProviderDef(copyView.effective, provider), id: provider.id }, ...providerCopy<FeedProviderDef>(provider, copyView, providers, { files: [], system: undefined }) })
       : undefined,
   );
   if (copy) {

@@ -351,6 +351,22 @@ describe("duplicating a feed provider", () => {
     await waitFor(() => expect(window.location.pathname).toBe(`/feed-providers/${id}`));
   });
 
+  it("shows what Core answers, and not what the list of providers had before", async () => {
+    // Somebody has removed the proxy, and renamed the provider, since the list was read.
+    const view = providerIntentView(stored);
+    const { proxy: _, ...effective } = view.effective;
+    const { proxy: __, ...intent } = stored;
+    open("/feed-providers/lists/duplicate", "feed-providers", [
+      list("/feed-providers", [{ ...view.effective, name: "Before", proxy: "gateway" }]),
+      { method: "GET", path: "/feed-providers/lists/resolved", body: { ...view, stored: intent, effective } },
+      list("/feeds", []),
+      list("/proxies", [{ id: "gateway", name: "Gateway", reachable_from: { core: true, edges: "all" } }]),
+    ]);
+    const form = within(await panel("Duplicate feed provider"));
+    expect(await form.findByRole("combobox", { name: "Proxy" })).toHaveTextContent("Direct HTTPS");
+    expect(form.getByLabelText("Name")).toHaveValue("Lists copy");
+  });
+
   it("keeps the preset as a reference, and takes a pattern typed for the copy", async () => {
     const preset = { id: "lists", name: "Lists", module: "emerging_threats", preset: { id: "et-open" }, files: [] };
     const view = providerIntentView({ ...preset, preset: null });

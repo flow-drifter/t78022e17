@@ -1231,8 +1231,9 @@ function FeedSettingsForm({
   );
 
   const layers = editSnapshot?.layers ?? liveLayers;
-  // What was read again last, also when the list of feeds couldn't be.
-  const liveFeed = useMemo(() => ({ ...feed, ...liveLayers.effective, id: feed.id }), [feed, liveLayers]);
+  // What was read again last, also when the list of feeds couldn't be. Core leaves out what isn't set, so the feed
+  // of the list, read earlier, must not show through.
+  const liveFeed = useMemo(() => ({ ...liveLayers.effective, id: feed.id }), [feed.id, liveLayers]);
   const activeFeed = editSnapshot?.feed ?? liveFeed;
   const isManual = !activeFeed.provider;
   const activeFormat = draft.format ?? activeFeed.format;

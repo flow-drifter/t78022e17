@@ -295,6 +295,35 @@ describe("HTTP auth schemes, MISP filters, gateway-only proxies, and required fi
     expect((created[0]?.config as Record<string, unknown>).published_only).toBe(true);
   });
 
+  it("shows no proxy or trust store that was removed after the list was read", async () => {
+    const now: FeedProviderDef = {
+      id: "http-p",
+      name: "HTTP Provider",
+      module: "http",
+      enabled: true,
+      config: { url: "https://lists.example/a.txt" },
+      trigger: { kind: "dynamic", min_interval: "15m" },
+    };
+    const api = mockApi([
+      { path: "/feed-providers", method: "GET", body: { items: [{ ...now, proxy: "gw", trust_store: "roots" }] } },
+      { path: "/feed-provider-status", body: { items: [makeProviderStatus({ provider: "http-p", name: "HTTP Provider", module: "http" })] } },
+      { path: "/feed-providers/http-p/status", body: makeProviderStatus({ provider: "http-p", name: "HTTP Provider", module: "http" }) },
+      { path: "/feed-providers/http-p/resolved", body: { stored: now, effective: now, inherited: {}, provenance: {}, chain: [], revision: "r1" } },
+      { path: "/proxies", body: { items: [makeProxy({ id: "gw", name: "Gateway proxy" })] } },
+      { path: "/trust-stores", body: { items: [{ id: "roots", name: "Private roots" }] } },
+      { path: "/secrets", body: { items: [] } },
+      { path: "/sqs-queues", body: { items: [] } },
+      { path: "/feeds", body: { items: [] } },
+      { path: "/bundles", body: { items: [] } },
+    ]);
+
+    renderLive("/feed-providers/http-p/settings");
+
+    await waitFor(() => expect(api.calls.some((c) => c.path === "/proxies")).toBe(true));
+    expect(await screen.findByRole("combobox", { name: "Proxy" })).toHaveTextContent("Direct HTTPS");
+    expect(screen.queryByText("Private roots")).toBeNull();
+  });
+
   it("shows gateway-only proxies as unavailable and validates source-specific required fields before provider creation", async () => {
     const provider: FeedProviderDef = {
       id: "proxy-prov",
