@@ -713,10 +713,15 @@ async fn a_provider_that_keeps_its_settings_can_be_saved() {
     let srv = server().await;
     let c = start(options(&srv)).await;
     let strict = |config: &Value| config["strict"] == true && config["part"] == "new";
-    let refuses: [fn(&Value) -> bool; 2] = [strict, |config| {
-        // It takes no null where it has a default.
-        config["strict"] == true && config["part"] == "new" || config.get("more") == Some(&Value::Null)
-    }];
+    let refuses: [fn(&Value) -> bool; 3] = [
+        strict,
+        |config| {
+            // It takes no null where it has a default.
+            config["strict"] == true && config["part"] == "new" || config.get("more") == Some(&Value::Null)
+        },
+        // It takes null for all of `options` only, and none for `more`.
+        |config| !config["options"].is_null() || config.get("more") == Some(&Value::Null),
+    ];
     for (n, (before, now, refuses, kept)) in [
         (
             json!({"part": null}),
@@ -741,6 +746,12 @@ async fn a_provider_that_keeps_its_settings_can_be_saved() {
             json!({"part": "new", "more": 1}),
             refuses[1],
             json!({"strict": true, "part": null}),
+        ),
+        (
+            json!({}),
+            json!({"options": {"mode": "new", "depth": 1}, "more": 1}),
+            refuses[2],
+            json!({"strict": true, "options": null}),
         ),
     ]
     .into_iter()
