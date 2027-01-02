@@ -6,6 +6,7 @@ import { SAMPLES, type Sample } from "../samples";
 import { testCore } from "../testing";
 import { HOUR, MINUTE } from "../time";
 import { BUNDLE, FEED, LISTED, PROFILE, PROVIDER } from "../world";
+import { isRangeException } from "./lists/rules";
 
 type Page<T> = { items: T[]; next_cursor?: string | null };
 type Status = Schemas["FeedStatus"];
@@ -158,6 +159,8 @@ describe("a manual feed's file", () => {
     expect((await t.ask<Schemas["SaveResult"]>("POST", `${path}/lines`, { lines: ["noted.example"] })).body.changed).toBe(false);
     const range = await t.ask("POST", `${path}/lines?expect_action=allow`, { lines: ["@@198.51.100.0/24$dnstype=A"] });
     expect(refused(range.body).message).toContain("exempts no addresses");
+    // A name made of hexadecimal digits is no address.
+    expect(isRangeException("@@||ad.de/24")).toBe(false);
   });
 
   test("isn't there for a downloaded feed, and Picket's own lists are changed by rule", async () => {
