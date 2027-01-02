@@ -256,6 +256,9 @@ pub struct WNetwork {
     pub enabled: Option<bool>,
     /// The `_id` of a WAN's custom SLA; empty or absent for the default.
     pub wan_sla: Option<String>,
+    /// Which WAN of the gateway it is (`WAN`, `WAN2`), as [`WDevice::ethernet_overrides`] names it.
+    #[serde(deserialize_with = "loose_text")]
+    pub wan_networkgroup: Option<String>,
 }
 
 /// The answer to [`models_path`]. Without its list it is no such answer.
@@ -329,8 +332,11 @@ pub struct WDevice {
     pub architecture: Option<String>,
     /// Device SSH host key fingerprint reported by `stat/device`, when present.
     pub x_ssh_hostkey_fingerprint: Option<String>,
-    /// A switch's ports, for their labels.
+    /// A switch's ports, for their labels, and a gateway's.
     pub port_table: Vec<WPort>,
+    /// Which network group each of a gateway's ports is in (`[{"ifname": "eth4", "networkgroup": "WAN"}]`).
+    /// An odd one must never fail the read.
+    pub ethernet_overrides: serde_json::Value,
 }
 
 /// Site `mgmt` setting from `get/setting`, holding UniFi device SSH credentials.
@@ -359,7 +365,7 @@ impl std::fmt::Debug for WMgmtSetting {
     }
 }
 
-/// One port of a switch's `port_table`.
+/// One port of a device's `port_table`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct WPort {
@@ -368,6 +374,8 @@ pub struct WPort {
     pub up: Option<bool>,
     pub is_uplink: Option<bool>,
     pub name: Option<String>,
+    #[serde(deserialize_with = "loose_text")]
+    pub network_name: Option<String>,
 }
 
 /// A client group (`network-members-groups`): `type` `CLIENTS` holds client MACs.

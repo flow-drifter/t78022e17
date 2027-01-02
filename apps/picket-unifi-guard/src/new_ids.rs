@@ -169,6 +169,7 @@ fn rename(ledger: &mut StateLedger, new: &BTreeMap<String, String>) -> usize {
     }
     let prior = std::mem::take(&mut ledger.prior.wan_slas);
     ledger.prior.wan_slas = prior.iter().map(|(wan, sla)| (now(wan), now(sla))).collect();
+    ledger.portless_wan_rules = ledger.portless_wan_rules.iter().map(now).collect();
     let contents = std::mem::take(&mut ledger.contents);
     ledger.contents = contents
         .iter()

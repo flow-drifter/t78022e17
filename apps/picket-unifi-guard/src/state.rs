@@ -305,7 +305,7 @@ pub fn update_ledger<T>(state_path: &Path, mutate: impl FnOnce(&mut StateLedger)
 }
 
 /// Persists only the controller state (`controller_url`, `site`, `resources`, `prior`,
-/// `nat_rules_unfinished`) of `source`
+/// `nat_rules_unfinished`, `portless_wan_rules`) of `source`
 /// into `state_path`, preserving any concurrent `host_files` updates made under [`StateFileLock`].
 ///
 /// `backstop_snat_targets` keep their value on disk: only [`record_snat_target`] adds one and only
@@ -332,6 +332,8 @@ pub fn persist_unifi_section(state_path: &Path, source: &StateLedger) -> Result<
         disk.contents = source.contents.clone();
         disk.contents.retain(|id, _| named(id));
         disk.nat_rules_unfinished = source.nat_rules_unfinished;
+        disk.portless_wan_rules = source.portless_wan_rules.clone();
+        disk.portless_wan_rules.retain(|id| named(id));
         disk.sort_entries();
         Ok(())
     })
