@@ -6667,6 +6667,126 @@ mod nat_rules {
         }
     }
 
+    /// Policies whose place in UniFi's order can't be read don't count as in force, though each is as
+    /// Picket made it: an administrator's may come first.
+    #[tokio::test]
+    async fn policies_whose_order_is_unknown_dont_count() {
+        let f = with_zone_firewall().await;
+        let c = client(&f.config());
+        let out = reconcile(&c, "default", &[], &Redirects::default(), &AlwaysGate).await;
+        assert!(out.external_dot_armed && out.gateway_dns_armed);
+        f.with(|s| s.fail.insert("/policies/ordering".into(), 500));
+        let out = reconcile(&c, "default", &out.tracked, &Redirects::default(), &AlwaysGate).await;
+        assert!(out.read_ok && !out.external_dot_armed && !out.gateway_dns_armed);
+        f.with(|s| s.fail.clear());
+        let out = reconcile(&c, "default", &out.tracked, &Redirects::default(), &AlwaysGate).await;
+        assert!(out.external_dot_armed && out.gateway_dns_armed);
+    }
+
+    /// The policy of a redirect that ended goes, also when an administrator has taken over another one and
+    /// when it was deleted in UniFi just before.
+    #[tokio::test]
+    async fn a_policy_no_longer_needed_goes_beside_one_taken_over() {
+        for gone in [false, true] {
+            let f = with_zone_firewall().await;
+            let c = client(&f.config());
+            let kids = kids_redirected("192.168.20.1:5335", &[]);
+            let out = reconcile(&c, "default", &[], &kids, &AlwaysGate).await;
+            edit_policy(&f, "PicketEdge:DNS-Ext:Internal", |p| {
+                p["description"] = "ours now".into()
+            });
+            let out = reconcile(&c, "default", &out.tracked, &kids, &AlwaysGate).await;
+            assert!(out.tracked.iter().any(|t| t.released));
+            let id = allow_policies(&f)[0]["id"].as_str().unwrap().to_owned();
+            if gone {
+                f.with(|s| s.fail.insert(id.clone(), 404));
+            }
+            let out = reconcile(&c, "default", &out.tracked, &Redirects::default(), &AlwaysGate).await;
+            assert_eq!(out.error, None, "{gone}");
+            assert!(out.tracked.iter().all(|t| t.unifi_id != id), "{gone}");
+            assert!(gone || allow_policies(&f).is_empty());
+        }
+    }
+
+    /// While UniFi's list of applications can't be read, the policies that block DoH by application stay, above
+    /// a block of everything that an administrator adds meanwhile.
+    #[tokio::test]
+    async fn application_policies_keep_their_place_while_the_applications_are_unknown() {
+        let f = with_zone_firewall().await;
+        let c = client(&f.config());
+        let out = reconcile(&c, "default", &[], &Redirects::default(), &AlwaysGate).await;
+        let policies = firewall_policies(&f).len();
+        f.with(|s| {
+            s.fail.insert("dpi/applications".into(), 500);
+            let site = &mut s.sites[0];
+            let mut block = block_all("zone-internal", Value::Null);
+            block["id"] = "no-internet".into();
+            block["destination"]["zoneId"] = "zone-external".into();
+            site.firewall_policies.push(block);
+            let pair = ("zone-internal".to_owned(), "zone-external".to_owned());
+            let order = &mut site.firewall_policy_ordering.entry(pair).or_default().0;
+            order.retain(|id| id != "no-internet");
+            order.insert(0, "no-internet".into());
+        });
+        reconcile(&c, "default", &out.tracked, &Redirects::default(), &AlwaysGate).await;
+        let now = firewall_policies(&f);
+        assert_eq!(now.len(), policies + 1);
+        let order = f.with(|s| {
+            let pair = ("zone-internal".to_owned(), "zone-external".to_owned());
+            s.sites[0].firewall_policy_ordering[&pair].0.clone()
+        });
+        for name in ["PicketEdge:DNS-App:Internal", "PicketEdge:DNS-Ext:Internal"] {
+            let id = now.iter().find(|p| p["name"] == name).unwrap()["id"].as_str();
+            let at = |id: Option<&str>| order.iter().position(|o| Some(o.as_str()) == id).unwrap();
+            assert!(at(id) < at(Some("no-internet")), "{name}: {order:?}");
+        }
+    }
+
+    /// The gateway's own filter leaves DNS over TLS on IPv6 to UniFi only while UniFi's policies are known to come
+    /// first. When UniFi loses a redirect meanwhile, the gap is reported, but not as time without protection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_edge_relies_on_unifis_policies_only_while_they_are_in_force() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_zone_firewall().await;
+        let mut t = tuning(&d);
+        t.controller.min_refresh = Duration::from_millis(50);
+        t.controller.retry = Duration::from_millis(50);
+        let (r, env) = integrated(&core, &d, &f, t).await;
+        let mut want = managed("k4", "192.168.20.1:5335");
+        want.generation = "gen1".into();
+        reserve_and_own_nat(&core, &r, &env, &f, &want).await;
+        assert!(wait_until(T, || r.edge.fw.unifi_dot_managed()).await);
+        let mut cfg = f.config();
+        cfg.refresh_s = 0;
+        let m = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": cfg},
+            "controller_authority": grant("gen1"),
+            "controller_nat": [want],
+            "controller_nat_rules": r.edge.state.get().applied.controller_nat_rules.values().collect::<Vec<_>>(),
+        })));
+        core.changed(&m);
+        // More reads of each list in turns, so that the redirect was verified after the last pass that made
+        // policies. The read of the whole controller lists `/nat` too.
+        for list in ["/firewall/policies", "/nat", "/firewall/policies", "/nat"] {
+            let reads = f.reads_of(list);
+            assert!(wait_until(T, || f.reads_of(list) > reads + 1).await, "{list}");
+        }
+        let result = || r.edge.state.get().applied.controller_nat.get("k4").cloned();
+        f.with(|s| s.sites[0].nat.as_mut().unwrap().clear());
+        let gap = || result().and_then(|x| x.repaired);
+        assert!(wait_until(T, || gap().is_some()).await, "{:?}", result());
+        assert_eq!(gap().unwrap().unprotected_from, None);
+
+        f.with(|s| s.fail.insert("/policies/ordering".into(), 500));
+        assert!(wait_until(T, || !r.edge.fw.unifi_dot_managed()).await);
+        assert!(wait_until(T, || gap().is_some_and(|g| g.unprotected_from.is_some())).await);
+        f.with(|s| s.fail.clear());
+        assert!(wait_until(T, || r.edge.fw.unifi_dot_managed()).await);
+        r.shutdown().await;
+    }
+
     /// Lists that lack all policies or some of them, with a restart of the edge between them, for less than a
     /// minute: nothing is written, none counts as in place, and all are as before once UniFi lists them again,
     /// one that an administrator took over too.

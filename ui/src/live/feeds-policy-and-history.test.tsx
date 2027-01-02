@@ -1283,6 +1283,10 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
       .getAllByText(/^1[89] Dec 2026$/)
       .map((el) => el.textContent);
     expect(dayHeadings).toEqual(["19 Dec 2026", "18 Dec 2026"]);
+    // What was held, rejected or unreadable is said only for the days that had some.
+    const dayText = (day: string) => within(historyPanel).getByText(day).closest("li")?.textContent;
+    expect(dayText("19 Dec 2026")).toBe("19 Dec 2026106 active+23 / −3 · 1 applied · 1 held · 1 rejected · 12 parse errors");
+    expect(dayText("18 Dec 2026")).toBe("18 Dec 202686 active+5 / −8 · 1 applied");
     expiredRender.unmount();
 
     // Also verify 404 on a specific run detail after jumping from a stale pending run shows expired notice + summaries.

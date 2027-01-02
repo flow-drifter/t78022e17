@@ -2914,6 +2914,17 @@ async fn network_policies_are_listed_changed_and_followed() {
     common::wait::settled(&c).await;
     assert!(nat_requests(&e2).await.0.is_empty());
 
+    // A policy that is back at the defaults isn't kept.
+    let kept = async || {
+        let model = c.state.config.model().await.unwrap();
+        let networks = &model.edges[&id2].settings.unifi.networks;
+        networks.iter().map(|p| p.network.clone()).collect::<Vec<_>>()
+    };
+    put_policy(&c, &id2, &g, json!({"network": "iot", "destination": "monitor"})).await;
+    assert_eq!(kept().await, ["lan", "iot"]);
+    put_policy(&c, &id2, &g, json!({"network": "iot"})).await;
+    assert_eq!(kept().await, ["lan"]);
+
     // With a DNS profile, e2 gets the intent for its own controller.
     let lan = bind(&c, &e2, json!({"object": "lan", "profile": "home"})).await;
     until("the intent in e2's manifest", || async {

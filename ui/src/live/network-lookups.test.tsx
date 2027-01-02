@@ -1922,6 +1922,46 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     expect(Object.keys(fieldsOf({ rust_only: "123", code: "not valid" }))).toEqual(["preset.params.code"]);
   });
 
+  it("tells a DNS rule without a reason by its conditions", async () => {
+    const stored = {
+      id: "dns-words",
+      name: "Words",
+      module: "dns",
+      config: {
+        servers: { group: "g-dns" },
+        qtype: "A",
+        rules: [
+          { verdict: "block", when: { rcode: ["NXDOMAIN", "REFUSED"], ede: [15, 16], ede_text: "policy" } },
+          { verdict: "clean", when: { ede: "none", soa: true } },
+          { verdict: "unknown", when: { answers_in: ["192.0.2.0/24"], cname_suffix: ["page.example"], soa: false } },
+        ].map((rule, i) => ({ ...rule, id: `d0a900000000400080000000000000a${i}` })),
+      },
+    };
+    mockApi([
+      {
+        method: "GET",
+        path: "/lookup-providers",
+        pure: true,
+        body: { items: [{ ...stored, category: "security", cache_generation: "gen-w" }], next_cursor: null },
+      },
+      ...dnsLookupSupportRoutes("dns-words", { cacheGeneration: "gen-w", withGroup: true }),
+      {
+        method: "GET",
+        path: "/lookup-providers/dns-words/resolved",
+        pure: true,
+        body: { stored, inherited: {}, effective: { ...stored, category: "security" }, provenance: {}, layers: [] },
+      },
+    ]);
+    renderLive("/lookup-providers/dns-words/settings");
+    await screen.findByLabelText("Rule 1 EDE text (optional)");
+    const lines = [...screen.getByRole("group", { name: "Verdict rules" }).querySelectorAll("summary")].map((line) => line.textContent);
+    expect(lines).toEqual([
+      "1. NXDOMAIN, REFUSED · EDE 15, 16 · EDE text “policy”Block",
+      "2. No EDE · SOA presentClean",
+      "3. Addresses in 192.0.2.0/24 · CNAME to page.example · No SOAUnknown",
+    ]);
+  });
+
   it("preserves preset rule IDs when reordering inherited DNS rules and clears EDE errors on Reset rules to preset", async () => {
     const idFirst = "d0a90000000040008000000000000001";
     const idSecond = "d0a90000000040008000000000000002";
