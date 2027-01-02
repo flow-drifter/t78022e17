@@ -85,7 +85,8 @@ changed.
   before does not reach it.
 - A new download or settings edit gets the same review while the feed still has another version's
   entries, since the change cannot be told from the parser's. An admin accepts one held for this
-  like any other, but waiting does not confirm it. Accepting one held for another reason is no
+  like any other, but waiting does not confirm it. Once the replay is approved it is judged again by itself, by
+  the usual gates. Accepting one held for another reason is no
   approval: it is held again, now with the changes shown.
 - Other feeds, and bundles without the feed, go on. A bundle with it builds from the entries the
   feed has; `BundleStatus.earlier_parser_feeds` names it.

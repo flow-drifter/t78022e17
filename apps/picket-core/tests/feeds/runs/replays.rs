@@ -771,6 +771,120 @@ async fn an_ignore_list_that_ignores_more_waits_for_approval() {
     assert_eq!(newest_run(&c, IGNORES).await["status"], "accepted");
 }
 
+/// An entry saved while the reading of an ignore list waits for approval waits too. With the reading approved
+/// it is judged by itself, and accepting it first ends the wait of the reading. Either way both are in force
+/// after one click, and nothing waits or runs again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_beside_a_held_reading_needs_no_click_of_its_own() {
+    const LINE: &str = "|http://r6.example.com/*\n";
+    for save_first in [false, true] {
+        let mut c = core_with(None, None).await;
+        create_feed(
+            &c,
+            json!({"id": "mine", "name": "Mine", "provider": "manual", "format": "adblock"}),
+        )
+        .await;
+        save_and_run(&c, "mine", 1, format!("||said.example^\n{LINE}")).await;
+        put_bundle(&c, "ignored", "ignore", &["mine"]).await;
+        let mut recs = testkit::records(&c.state, "mine");
+        recs.retain(|r| r.raw == "||said.example^");
+        testkit::put(&c.state, "mine", None, recs).await.unwrap();
+        outdate(&c, "mine", 21).await;
+        c = start_again(c, None, None).await;
+        let reading = replayed(&c, "mine").await;
+        assert_eq!(reading["gate"], "parser_scope", "{reading}");
+
+        let ran = runs(&c, "mine").await;
+        let text = format!("||said.example^\n{LINE}||added.example^\n");
+        save_and_run(&c, "mine", ran + 1, text).await;
+        let save = newest_run(&c, "mine").await;
+        assert_eq!(
+            (&save["status"], &save["gate"]),
+            (&json!("held"), &json!("parser_scope")),
+            "{save}"
+        );
+        assert_eq!(open(&c, "mine").len(), 1);
+        if save_first {
+            let r = ui(
+                &c,
+                Method::POST,
+                &format!("/feeds/mine/runs/{}/accept", save["id"]),
+            )
+            .json(&json!({"blob": save["blob"]}))
+            .send()
+            .await
+            .unwrap();
+            assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+        } else {
+            let (code, body) = parser_replay(&c, "mine", json!({"approve": reading["id"]})).await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+        }
+        let settled = async |c: &Core| {
+            let waits = "SELECT count(*) FROM feed_runs WHERE feed_id = ?1 AND status = 'held'";
+            open(c, "mine").len() == 3 && q_i64(c, waits, "mine").await == 0 && !c.state.feeds.is_busy("mine")
+        };
+        wait_until("both in force", || settled(&c)).await;
+        if !save_first {
+            let save = newest_run(&c, "mine").await;
+            assert_eq!(save["resolution"]["by"], "replay", "{save}");
+        }
+        common::settled(&c).await;
+        let status = get_json(&c, "/feeds/mine/status").await;
+        assert_eq!(status["pending_update"], Value::Null, "{status}");
+        let ran = runs(&c, "mine").await;
+        c = start_again(c, None, None).await;
+        common::settled(&c).await;
+        assert!(settled(&c).await);
+        assert_eq!(runs(&c, "mine").await, ran, "save first: {save_first}");
+    }
+}
+
+/// A download that waited beside the reading of its feed is judged once the reading is approved. One that an
+/// admin discarded meanwhile stays so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_beside_a_held_reading_is_judged_after_it() {
+    let (srv, body) = list_server().await;
+    let mut c = core_with(Some(&srv), None).await;
+    let list = format!("{}ad*.bigmir.net\n", names("n", 50));
+    *body.lock().unwrap() = list.clone();
+    for f in ["kept", "dropped"] {
+        create_feed(&c, feed_def(f, "exact")).await;
+        first_run(&c, f).await;
+        let mut recs = testkit::records(&c.state, f);
+        recs.retain(|r| r.raw != "ad*.bigmir.net");
+        testkit::put(&c.state, f, None, recs).await.unwrap();
+        outdate(&c, f, 21).await;
+    }
+    put_bundle(&c, "passes", "allow", &["kept", "dropped"]).await;
+    c = start_again(c, Some(&srv), None).await;
+    *body.lock().unwrap() = format!("{list}new.example\n");
+    for (f, entries) in [("kept", 52), ("dropped", 51)] {
+        let reading = replayed(&c, f).await;
+        assert_eq!(reading["gate"], "parser_scope", "{reading}");
+        check_now(&c, f).await;
+        let held = || async {
+            let run = newest_run(&c, f).await;
+            run["kind"] == "download" && run["status"] == "held" && !c.state.feeds.is_busy(f)
+        };
+        wait_until("the download to wait", held).await;
+        let download = newest_run(&c, f).await;
+        assert_eq!(download["gate"], "parser_scope", "{download}");
+        if f == "dropped" {
+            let path = format!("/feeds/{f}/runs/{}/discard", download["id"]);
+            let r = ui(&c, Method::POST, &path).send().await.unwrap();
+            assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+        }
+        let (code, body) = parser_replay(&c, f, json!({"approve": reading["id"]})).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        wait_until("the approved reading, and what waited beside it", || async {
+            open(&c, f).len() == entries && !c.state.feeds.is_busy(f)
+        })
+        .await;
+        common::settled(&c).await;
+        assert_eq!(open(&c, f).len(), entries, "{f}");
+    }
+}
+
 /// An entry the file no longer has is corrected only by a line that is one rule. One that is two is
 /// kept as it is and counted.
 #[tokio::test(flavor = "multi_thread")]
@@ -1532,12 +1646,14 @@ async fn a_settings_edit_that_allows_more_waits_for_approval() {
 
     let (code, answer) = parser_replay(&c, "allowed", json!({"approve": held["id"]})).await;
     assert_eq!(code, StatusCode::OK, "{answer}");
-    wait_until("the approved edit", || async {
-        open(&c, "allowed")["name:com.example.one"].flags == 3 && !c.state.feeds.is_busy("allowed")
+    // The download that waited beside it follows by itself.
+    wait_until("the approved edit, and the download", || async {
+        let now = open(&c, "allowed");
+        now.contains_key("name:com.example.three") && !c.state.feeds.is_busy("allowed")
     })
     .await;
-    assert_eq!(open(&c, "allowed")["name:io.github"].flags, 1);
-    assert_eq!(newest_run(&c, "allowed").await["kind"], "reingest");
+    let now = open(&c, "allowed");
+    assert!(now.len() == 3 && now.values().all(|r| r.flags == 3), "{now:?}");
     // The provider's activity has it when it was applied, not when the file came.
     exec(
         &c,
