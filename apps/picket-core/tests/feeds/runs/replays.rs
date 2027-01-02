@@ -746,7 +746,7 @@ async fn an_ignore_list_that_ignores_more_waits_for_approval() {
         "{held}"
     );
     let replay = &held["parse"]["replay"];
-    assert_eq!(replay["scope"]["allows"], json!(["dns", "ip"]), "{held}");
+    assert_eq!(replay["scope"]["ignores"], json!(["dns", "ip"]), "{held}");
     assert_eq!(replay["widened"], 2, "{held}");
     common::settled(&c).await;
     for name in ["r6.example.com", "noted.example.com"] {

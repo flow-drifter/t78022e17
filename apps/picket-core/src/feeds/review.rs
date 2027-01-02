@@ -55,7 +55,7 @@ impl Scope {
                 // Its entries end blocks. One that is a browser rule ignores nothing.
                 BundlePurpose::Ignore if parser => {
                     let types = member.types.iter().filter(|t| **t != RuleType::Browser);
-                    out.allows.extend(types.map(|t| t.as_str().to_string()));
+                    out.ignores.extend(types.map(|t| t.as_str().to_string()));
                     out.bundles.push(def.id.clone());
                     continue;
                 }
@@ -73,7 +73,12 @@ impl Scope {
             }
         }
         out.bundles.extend(blocks);
-        for types in [&mut out.allows, &mut out.blocks, &mut out.excludes] {
+        for types in [
+            &mut out.allows,
+            &mut out.ignores,
+            &mut out.blocks,
+            &mut out.excludes,
+        ] {
             types.sort();
             types.dedup();
         }
@@ -93,7 +98,7 @@ impl Scope {
 
     /// True when some change of the feed could let more through.
     pub fn any(&self) -> bool {
-        !(self.allows.is_empty() && self.blocks.is_empty() && self.excludes.is_empty())
+        *self != Scope::default()
     }
 
     /// True when adding (`added`) or closing `rec` lets more through.
@@ -112,8 +117,9 @@ impl Scope {
             // An exception, or the cancellation of a rule that is none.
             let opens = exception != cancels;
             // Every rule of an allow bundle allows, and its cancellation does not. A browser list
-            // carries a cancellation as it stands, against the rules of every list.
-            let allows = holds(&self.allows)
+            // carries a cancellation as it stands, against the rules of every list. Every rule of an ignore
+            // bundle counts likewise.
+            let allows = (holds(&self.allows) || holds(&self.ignores))
                 && match browser && cancels {
                     true => opens == added,
                     false => cancels != added,
@@ -250,7 +256,7 @@ mod tests {
             allows: dns(allows),
             blocks: dns(blocks),
             excludes: dns(excludes),
-            bundles: vec![],
+            ..Scope::default()
         }
     }
 
@@ -393,12 +399,20 @@ mod tests {
         };
         model.bundles.insert("ig".into(), bundle);
         let wanted = Scope {
-            allows: vec!["dns".into(), "ip".into()],
+            ignores: vec!["dns".into(), "ip".into()],
             bundles: vec!["ig".into()],
             ..Scope::default()
         };
         assert_eq!(Scope::of(&model, "f", true), wanted);
         assert_eq!(Scope::of(&model, "f", false), Scope::default());
+        let entry = rec(Kind::Name, "a.example", Flags::B_EXACT);
+        assert!(wanted.widened_by(&entry, true) && !wanted.widened_by(&entry, false));
+        // An approval for this use is none for an allow bundle of the same name.
+        model.bundles.get_mut("ig").unwrap().purpose = BundlePurpose::Allow;
+        assert_ne!(Scope::of(&model, "f", true), wanted);
+        // A scope without one is stored as an earlier release does.
+        let stored = serde_json::to_value(scope(true, false, false)).unwrap();
+        assert_eq!(stored.get("ignores"), None);
     }
 
     /// A moved rewrite is closed and added again, which changes nothing, also where the changes under

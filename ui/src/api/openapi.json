@@ -21627,7 +21627,7 @@
         "properties": {
           "allows": {
             "default": [],
-            "description": "The rule types an allow bundle takes, or an ignore bundle: each rule lets what it matches pass.",
+            "description": "The rule types an allow bundle takes: each rule lets what it matches pass.",
             "items": {
               "type": "string"
             },
@@ -21652,6 +21652,13 @@
           "excludes": {
             "default": [],
             "description": "The rule types a lookup exclusion takes: a name such a rule matches is not looked up. `ip`\ncounts for the address rules that match names too (`||192.0.2.1^`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "ignores": {
+            "description": "The rule types an ignore bundle takes: each rule ends the blocks of what it names.",
             "items": {
               "type": "string"
             },
