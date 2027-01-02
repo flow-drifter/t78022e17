@@ -438,8 +438,11 @@ pub struct ReplaySummary {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ReplayScope {
-    /// The rule types an allow bundle takes, or an ignore bundle: each rule lets what it matches pass.
+    /// The rule types an allow bundle takes: each rule lets what it matches pass.
     pub allows: Vec<String>,
+    /// The rule types an ignore bundle takes: each rule ends the blocks of what it names.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ignores: Vec<String>,
     /// The rule types a block bundle takes: an exception does.
     pub blocks: Vec<String>,
     /// The rule types a lookup exclusion takes: a name such a rule matches is not looked up. `ip`

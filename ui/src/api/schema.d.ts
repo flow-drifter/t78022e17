@@ -10071,7 +10071,7 @@ export type ReplayBody = {
  */
 export type ReplayScope = {
     /**
-     * The rule types an allow bundle takes, or an ignore bundle: each rule lets what it matches pass.
+     * The rule types an allow bundle takes: each rule lets what it matches pass.
      */
     allows?: Array<string>;
     /**
@@ -10087,6 +10087,10 @@ export type ReplayScope = {
      * counts for the address rules that match names too (`||192.0.2.1^`).
      */
     excludes?: Array<string>;
+    /**
+     * The rule types an ignore bundle takes: each rule ends the blocks of what it names.
+     */
+    ignores?: Array<string>;
 };
 
 /**
