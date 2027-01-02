@@ -896,8 +896,6 @@ fn validate_appended_rule_line(
 const MAX_DEDUP_CANDIDATES: usize = 65_536;
 /// Maximum normalized byte length of a line considered for deduplication.
 const MAX_DEDUP_LINE_BYTES: usize = 64 * 1024;
-/// The longest comment at the end of a line under which its rule is still recognised.
-const MAX_END_COMMENT: usize = 1024;
 
 /// The rule of a trimmed line without the note at its end that the parser takes off: the same rule with
 /// another note is the same.
@@ -1015,8 +1013,6 @@ const DIRECTIVE_HEAD: usize = 64;
 struct ExistingLineScanner<'a> {
     candidates: &'a std::collections::HashSet<blake3::Hash>,
     max_candidate_len: usize,
-    /// The bytes of a line that are kept: a candidate's, and a comment after it.
-    max_line: usize,
     blocks: Blocks,
     hits: std::collections::HashSet<blake3::Hash>,
     line_buf: Vec<u8>,
@@ -1042,9 +1038,6 @@ impl<'a> ExistingLineScanner<'a> {
         Self {
             candidates,
             max_candidate_len,
-            max_line: max_candidate_len
-                .saturating_add(MAX_END_COMMENT)
-                .min(MAX_DEDUP_LINE_BYTES),
             blocks,
             hits: std::collections::HashSet::new(),
             line_buf: Vec::new(),
@@ -1107,7 +1100,7 @@ impl<'a> ExistingLineScanner<'a> {
             .saturating_add(1);
         if b.is_ascii_whitespace() {
             if !self.pending_ws_overflowed {
-                if next_len <= self.max_line {
+                if next_len <= MAX_DEDUP_LINE_BYTES {
                     self.pending_ws.push(b);
                 } else {
                     self.pending_ws_overflowed = true;
@@ -1115,7 +1108,7 @@ impl<'a> ExistingLineScanner<'a> {
             }
             return;
         }
-        if self.pending_ws_overflowed || next_len > self.max_line {
+        if self.pending_ws_overflowed || next_len > MAX_DEDUP_LINE_BYTES {
             self.overflowed = true;
             self.line_buf.clear();
             self.pending_ws.clear();
@@ -1239,15 +1232,14 @@ fn stage_deduped_batch(
         }
         // A line in a block may give less than the same line outside.
         if depth == 0
-            && let Some((key, _)) = line_dedup_key(l, blocks)
+            && let Some((key, len)) = line_dedup_key(l, blocks)
         {
             if candidate_hashes.contains(&key) {
                 return Ok(());
             }
             if candidate_hashes.len() < MAX_DEDUP_CANDIDATES {
                 candidate_hashes.insert(key);
-                // With its note: the same line in the file may have one as long.
-                max_candidate_len = max_candidate_len.max(l.trim_ascii().len());
+                max_candidate_len = max_candidate_len.max(len);
             }
         }
         lines.write(l).map_err(BodyError::write)?;

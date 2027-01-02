@@ -2109,7 +2109,8 @@ async fn a_rule_with_a_note_is_not_added_twice() {
         };
         assert!(!add(again).await, "{format}");
         let long = format!("{more} # {}", "why ".repeat(1000));
-        assert!(add(&[&long]).await && !add(&[&long]).await, "{format}");
+        assert!(add(&[&long]).await, "{format}");
+        assert!(!add(&[&long]).await && !add(&[more]).await, "{format}");
         let file = get_json(&c, &format!("/feeds/{id}/file")).await;
         assert_eq!(file["content"], format!("{text}{long}\n"), "{format}");
     }
