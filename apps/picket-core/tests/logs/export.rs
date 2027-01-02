@@ -94,6 +94,14 @@ async fn an_export_holds_every_match() {
     let query = "from=&to=&edge=%20&qname=other.example";
     let (_, file) = get(&c, &format!("/logs/export?{query}")).await;
     assert_eq!(file["filter"], json!({"qname": "other.example"}));
+    // And blanks around one aren't part of it.
+    let query = "from=%202026-11-24T09:00:00Z%20&to=2026-11-24T10:00:00Z%20&edge=%20home";
+    let (_, file) = get(&c, &format!("/logs/export?{query}")).await;
+    assert_eq!(
+        file["filter"],
+        json!({"from": "2026-11-24T09:00:00Z", "to": "2026-11-24T10:00:00Z", "edge": "home"})
+    );
+    assert_eq!(file["totals"]["total"], 1);
 
     let (status, none) = get(&c, "/logs/export?qname=other.example").await;
     assert_eq!((status, &none["items"]), (StatusCode::OK, &json!([])));
