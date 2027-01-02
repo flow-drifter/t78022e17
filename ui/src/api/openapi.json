@@ -21627,7 +21627,7 @@
         "properties": {
           "allows": {
             "default": [],
-            "description": "The rule types an allow bundle takes: each rule lets what it matches pass.",
+            "description": "The rule types an allow bundle takes, or an ignore bundle: each rule lets what it matches pass.",
             "items": {
               "type": "string"
             },
@@ -21643,7 +21643,7 @@
           },
           "bundles": {
             "default": [],
-            "description": "The allow bundles and lookup exclusions, then the block bundles.",
+            "description": "The allow bundles, ignore bundles and lookup exclusions, then the block bundles.",
             "items": {
               "type": "string"
             },

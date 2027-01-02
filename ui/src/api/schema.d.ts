@@ -10071,7 +10071,7 @@ export type ReplayBody = {
  */
 export type ReplayScope = {
     /**
-     * The rule types an allow bundle takes: each rule lets what it matches pass.
+     * The rule types an allow bundle takes, or an ignore bundle: each rule lets what it matches pass.
      */
     allows?: Array<string>;
     /**
@@ -10079,7 +10079,7 @@ export type ReplayScope = {
      */
     blocks?: Array<string>;
     /**
-     * The allow bundles and lookup exclusions, then the block bundles.
+     * The allow bundles, ignore bundles and lookup exclusions, then the block bundles.
      */
     bundles?: Array<string>;
     /**

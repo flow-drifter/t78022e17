@@ -59,7 +59,8 @@ generation and the settings are the ones it was set up for.
 in a lookup exclusion (a scope or block bundle) skips a check, also an address rule of a block bundle
 that matches names too (`||192.0.2.1^`), and one more exception (`@@`) in a
 block bundle unblocks. So does one cancellation (`$badfilter`) less of such a rule, one more of a
-block rule and, in an exclusion, one exception less. Browser rules count too, since the exported lists carry them. A run that reads the
+block rule and, in an exclusion, one exception less. A DNS or IP rule more in an ignore bundle ends the blocks
+of what it names, so it counts as in an allow bundle. Browser rules count too, since the exported lists carry them. A run that reads the
 feed with another parser than its entries is reviewed for that (`feeds/review.rs`), given the
 bundles that hold the feed. A changed rule does not count if the same rule with at least its
 coverage goes in the same run, so an exact rule made of a wider one passes. Other rules that may
