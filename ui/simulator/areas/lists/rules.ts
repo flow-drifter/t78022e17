@@ -32,7 +32,7 @@ const V6 = /^[\da-f]*:[\da-f:]+(?:\/\d{1,3})?$/i;
 export const isAddress = (text: string) => V4.test(text) || V6.test(text);
 const NAME = /^(?=.{1,253}$)[a-z\d_](?:[a-z\d_-]*[a-z\d_])?(?:\.[a-z\d_](?:[a-z\d_-]*[a-z\d_])?)*$/i;
 const COSMETIC = /^[^\s#]*#[@?$%]*#/;
-const RANGE_EXCEPTION = /^@@\|{0,2}[\da-f.:]+\/\d{1,3}\^?(?:\$(.*))?$/i;
+const RANGE_EXCEPTION = /^@@\|{0,2}([\da-f.:]+\/\d{1,3})\^?(?:\$(.*))?$/i;
 /** What may be a name or an address by itself, with a note that Plain and Adblock lists take after it. */
 const NOTED_VALUE = /^((?:\*?\.)?[\w.:/-]+)\s+[;!]/;
 const NOTED_RULE = /^((?:@@)?\|\|[\w.-]+\^(?:\$important)?)\s+!--(?:\s|$)/;
@@ -61,8 +61,8 @@ export function withoutNote(line: string, format: FeedDef["format"]): string {
 /** An exception of a range of addresses: a rule for browsers, which exempts none. */
 export function isRangeException(rule: string): boolean {
   const found = RANGE_EXCEPTION.exec(rule);
-  const options = found?.[1]?.split(",").map((option) => option.split("=", 1)[0] ?? "") ?? [];
-  return found !== null && options.every((name) => name === "important" || CONDITIONS.has(name));
+  const options = found?.[2]?.split(",").map((option) => option.split("=", 1)[0] ?? "") ?? [];
+  return isAddress(found?.[1] ?? "") && options.every((name) => name === "important" || CONDITIONS.has(name));
 }
 
 function wildcard(pattern: string): (name: string) => boolean {
