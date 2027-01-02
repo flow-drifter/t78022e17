@@ -178,6 +178,28 @@ fn redirect_zone(entry: &TrackedResource) -> Option<&str> {
         .strip_prefix(&PolicyKind::RedirectDns.logical_key(""))
 }
 
+/// What the key of a policy starts with that UniFi said it deleted, before the key that it had: it is none of the
+/// policies a zone has, so another can take its place at once. It is on record until UniFi has left it out as long
+/// as any other ([`still_recorded`]), and deleted again if it is listed.
+pub(super) const DELETED: &str = "dns_fw:deleted:";
+
+/// Gives the policies that UniFi lists though it said it deleted them their keys back, where no other has the
+/// key by now.
+fn restore_listed(tracked: &mut [TrackedResource], live: &BTreeMap<String, FirewallPolicy>) {
+    for i in 0..tracked.len() {
+        let entry = tracked.get(i).filter(|t| live.contains_key(&t.unifi_id));
+        let Some(key) = entry.and_then(|t| t.logical_key.strip_prefix(DELETED)) else {
+            continue;
+        };
+        let key = key.to_owned();
+        if !tracked.iter().any(|t| t.logical_key == key)
+            && let Some(t) = tracked.get_mut(i)
+        {
+            t.logical_key = key;
+        }
+    }
+}
+
 /// Whether `live` still has the marks that make it Picket's. Asked anew in every pass: an administrator takes
 /// a policy over by removing one, but a single reply may also lack them.
 pub(super) fn entry_is_owned(entry: &TrackedResource, live: &FirewallPolicy) -> bool {
@@ -1302,6 +1324,8 @@ impl<'a> ReconcileCtx<'a> {
         let matches = with_marker(self.live_by_id.values(), &want.marker);
         match matches.as_slice() {
             [one] => {
+                // The pass can have begun with a list that lacked one that was to be deleted.
+                self.tracked.retain(|t| t.unifi_id != one.id);
                 self.tracked.push(TrackedResource {
                     logical_key: want.logical_key.clone(),
                     kind: ResourceKind::FirewallPolicy,
@@ -1589,8 +1613,14 @@ impl<'a> ReconcileCtx<'a> {
         match send_json(self.client, self.gate, Method::DELETE, &path, None).await {
             Ok(_) => {
                 self.wrote_any = true;
+                // UniFi can say so and keep it, and one list can lack it: the next passes look.
+                self.retry = true;
                 self.live_by_id.remove(id);
-                self.tracked.retain(|t| t.unifi_id != id);
+                for t in self.tracked.iter_mut().filter(|t| t.unifi_id == id) {
+                    if !t.logical_key.starts_with(DELETED) {
+                        t.logical_key.insert_str(0, DELETED);
+                    }
+                }
             }
             Err(e) if e.code == code::NOT_FOUND => {
                 self.live_by_id.remove(id);
@@ -2021,6 +2051,7 @@ pub async fn reconcile(
         let live = live_by_id.get(&t.unifi_id);
         still_recorded(t, live, absent, &mut out.absent)
     });
+    restore_listed(&mut tracked, &live_by_id);
     let own = tracked
         .iter()
         .filter(|t| !t.released)
