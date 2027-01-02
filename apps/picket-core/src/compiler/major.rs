@@ -255,7 +255,7 @@ pub fn apply(
     let found = if stands { found } else { &none };
     for (feed, hits) in found {
         let spec = alert(bundle, feed, hits);
-        if !Alerts::stays_resolved_in(tx, &spec, "sites", "count")? {
+        if !Alerts::stays_resolved_in(tx, &spec, "sites", "count", false)? {
             alerts.raise_or_refresh_in(tx, &spec, ch)?;
         }
     }
