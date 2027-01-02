@@ -180,7 +180,7 @@ fn has_adblock_only_syntax(line: &str) -> bool {
 
 /// The first token of a line, when any later token is a comment (starts with `#`, `;` or `!`), as
 /// the Plain parser reads it.
-fn sole_token(line: &str) -> Option<&str> {
+pub(crate) fn sole_token(line: &str) -> Option<&str> {
     let mut tokens = line.split_whitespace();
     let value = tokens.next()?;
     let rest_is_comment = tokens.next().is_none_or(|t| t.starts_with(['#', ';', '!']));
