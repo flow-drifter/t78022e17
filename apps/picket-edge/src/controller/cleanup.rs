@@ -1062,16 +1062,27 @@ pub async fn tell_core(
     let mut rules = BTreeMap::new();
     if same_console && let (Some(live), Some((cfg, _))) = (live, stored) {
         for r in known.into_iter().filter(|r| r.generation == cfg.generation) {
+            // Left out of a record that Core has, where a later pass couldn't read the rules. The ledger has it.
+            let gone = report.tracked_nat_already_gone.iter();
+            let recorded = gone
+                .filter(|g| g.marker.as_ref() == Some(&r.marker))
+                .find_map(nat_identity);
+            let target = r.target.or(recorded.map(|(.., target)| target));
             let listed = |id: &String| {
-                // This list can lack one that the cleanup saw and left alone.
+                // This list can lack one that the cleanup saw and left alone, maybe under a new id.
                 let mut left = report
                     .tracked_nat_skipped_modified
                     .iter()
                     .chain(&report.tracked_nat_released);
-                let new = |t| nat::renumbered(&live, id, &BTreeSet::new(), &r.network, r.family, t);
-                left.any(|l| l.unifi_id == *id)
+                // Which of several it is now isn't known, but one of them may be it.
+                let new = |t| {
+                    nat::maybe_renumbered(&live, id, &r.network, r.family, t)
+                        .next()
+                        .is_some()
+                };
+                left.any(|l| l.unifi_id == *id || l.marker.as_ref() == Some(&r.marker))
                     || live.iter().any(|l| l.id == *id)
-                    || r.target.and_then(new).is_some()
+                    || target.is_some_and(new)
             };
             if r.rule_id.as_ref().is_some_and(|id| !listed(id)) {
                 let gone = NatRule {

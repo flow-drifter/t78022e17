@@ -9337,6 +9337,115 @@ async fn cleanup_uses_the_stored_api_key() {
     assert!(e.to_string().contains("--api-key-file"), "{e}");
 }
 
+/// UniFi gave its rules new ids. Core isn't told that a rule is gone while one of several that fit it may be it, nor
+/// one that somebody changed during the cleanup, which has it under its new id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cleanup_tells_core_of_no_rule_that_may_be_there_under_a_new_id() {
+    use picket_api::unifi_nat::{Family, NatRule};
+    use picket_edge::controller::cleanup::{self, CleanupOptions, ClientOverrides};
+    use picket_edge::paths::DataLayout;
+    use picket_edge::state::{StateStore, StoredConfig};
+    use picket_unifi::testkit::new_id;
+
+    const SITE: &str = "000000000000000000000051";
+    const LANS: [&str; 2] = ["0000000000000000000000a1", "0000000000000000000000a2"];
+    const RULES: [&str; 2] = ["0000000000000000000000b1", "0000000000000000000000b2"];
+    const COPY: &str = "0000000000000000000000b3";
+    const MARKERS: [&str; 2] = ["00000000000000aa", "00000000000000bb"];
+    let live = |id: &str, lan: &str, index: u32| {
+        json!({"_id": id, "type": "DNAT", "description": "PicketEdge:DNS:LAN:IPv4", "enabled": true,
+            "in_interface": lan, "ip_version": "IPV4", "protocol": "tcp_udp", "ip_address": "192.0.2.1",
+            "port": "5353", "destination_filter": {"filter_type": "ADDRESS_AND_PORT", "port": "53"},
+            "rule_index": index})
+    };
+    for copied in [true, false] {
+        let network = |id| json!({"_id": id, "name": id, "purpose": "corporate", "enabled": true, "ip_subnet": "192.0.2.1/24"});
+        let mut s = Site {
+            id: SITE.into(),
+            name: "default".into(),
+            role: "admin".into(),
+            networks: LANS.map(network).into(),
+            devices: vec![
+                json!({"_id": "gateway", "mac": "f0:00:00:00:00:01", "name": "Gateway", "type": "udm", "adopted": true, "state": 1}),
+            ],
+            ..Site::default()
+        };
+        let mut rules = vec![live(RULES[0], LANS[0], 1), live(RULES[1], LANS[1], 2)];
+        rules.extend(copied.then(|| live(COPY, LANS[1], 3)));
+        s.nat = Some(rules);
+        s.to_network_11();
+        let f = Fixture::start(vec![s], Duration::ZERO).await;
+        if !copied {
+            // Somebody edits the second rule while the first is deleted.
+            f.with(|s| s.strip_on_nat = Some((Method::DELETE, new_id(RULES[1]))));
+        }
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        let layout = DataLayout::new(d.data.clone());
+        service::ensure_data_dir(&layout.root).unwrap();
+        let id = picket_edge::identity::load_or_create(&layout).unwrap();
+        let hash = "a".repeat(64);
+        std::fs::create_dir_all(layout.config_dir()).unwrap();
+        std::fs::write(
+            layout.config_dir().join(format!("{hash}.json")),
+            json!({"unifi": {"controller": f.config()}}).to_string(),
+        )
+        .unwrap();
+        let known = [0, 1].map(|i| NatRule {
+            marker: MARKERS[i].into(),
+            key: "k1".into(),
+            generation: "gen1".into(),
+            edge: "e1".into(),
+            network: LANS[i].into(),
+            family: Family::Ipv4,
+            // Not known after a pass that couldn't read the rules.
+            target: (!copied).then(|| "192.0.2.1:5353".parse().unwrap()),
+            rule_id: Some(RULES[i].into()),
+            ..Default::default()
+        });
+        StateStore::load(&layout.state_json())
+            .unwrap()
+            .update(|s| {
+                s.configs = vec![StoredConfig { hash }];
+                s.applied.controller_nat_rules = known.into_iter().map(|r| (r.marker.clone(), r)).collect();
+            })
+            .unwrap();
+        let tracked = |i: usize| {
+            json!({"logical_key": format!("nat:{}:ipv4", LANS[i]), "kind": "nat_rule", "unifi_id": RULES[i],
+                "site": "default", "marker": MARKERS[i], "target": "192.0.2.1:5353"})
+        };
+        std::fs::write(
+            layout.unifi_state_json(),
+            json!({"format": 1, "owner": "edge", "controller_url": f.url(), "site": "default",
+                "console": {"site_id": SITE, "gateway_mac": "f0:00:00:00:00:01"},
+                "resources": [tracked(0), tracked(1)]})
+            .to_string(),
+        )
+        .unwrap();
+        let yes = CleanupOptions {
+            yes: true,
+            ..Default::default()
+        };
+        let unifi = client(&f.config());
+        let report = cleanup::run_cleanup(&unifi, &layout.unifi_state_json(), &Default::default(), yes)
+            .await
+            .unwrap();
+        assert_eq!(report.deleted_tracked_nat, 1, "copied: {copied}");
+        assert_eq!(report.tracked_nat_skipped_modified.len(), usize::from(!copied));
+        let to_core = || {
+            let url = picket_edge::local_config::CoreUrl::parse(&core.url()).unwrap();
+            picket_edge::core_client::CoreClient::new(url, &id, &core.id.fingerprint)
+        };
+        cleanup::tell_core(&unifi, &layout, &ClientOverrides::default(), &report, to_core)
+            .await
+            .unwrap();
+        let told = core.with(|s| s.nat_gone.pop().expect("a report"));
+        let told: Vec<String> = told.rules.into_keys().collect();
+        assert_eq!(told, [MARKERS[0]], "copied: {copied}");
+    }
+}
+
 /// After `cleanup-unifi --yes` core is told which rules UniFi no longer lists, and of which site.
 /// None through another address or trust, and never one still listed, of another controller
 /// generation, or whose id was never known. Core not answering doesn't fail the cleanup.
@@ -9472,7 +9581,13 @@ async fn cleanup_tells_core_which_nat_rules_are_gone() {
 
     // More than core takes at a time: told in parts, each rule once, and core's last word counts.
     let many: BTreeMap<_, _> = (0..=picket_api::unifi_nat::MAX_NAT_RULES)
-        .map(|i| rule(&format!("{i:016x}"), Some(&format!("nat_gone_{i}")), "gen1"))
+        .map(|i| {
+            rule(
+                &format!("{:016x}", i + 0x1000),
+                Some(&format!("nat_gone_{i}")),
+                "gen1",
+            )
+        })
         .collect();
     let all: Vec<String> = many.keys().cloned().collect();
     StateStore::load(&layout.state_json())
