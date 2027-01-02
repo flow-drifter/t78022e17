@@ -1239,14 +1239,15 @@ fn stage_deduped_batch(
         }
         // A line in a block may give less than the same line outside.
         if depth == 0
-            && let Some((key, len)) = line_dedup_key(l, blocks)
+            && let Some((key, _)) = line_dedup_key(l, blocks)
         {
             if candidate_hashes.contains(&key) {
                 return Ok(());
             }
             if candidate_hashes.len() < MAX_DEDUP_CANDIDATES {
                 candidate_hashes.insert(key);
-                max_candidate_len = max_candidate_len.max(len);
+                // With its note: the same line in the file may have one as long.
+                max_candidate_len = max_candidate_len.max(l.trim_ascii().len());
             }
         }
         lines.write(l).map_err(BodyError::write)?;
