@@ -21,6 +21,7 @@ use serde_json::json;
 
 use super::schedule::{self, learner::Frozen};
 use crate::alerts::{Alerts, Changes as AlertChanges, RaiseSpec, Severity};
+use crate::modules::plugins;
 use crate::state::SharedState;
 
 /// The fewest changes in the frozen count before `feed_stale` can fire.
@@ -113,6 +114,10 @@ pub struct Input {
     pub feed: String,
     pub name: String,
     pub provider: Option<String>,
+    /// The provider's module.
+    pub module: String,
+    /// The modules there are, as they are once the judge reads them.
+    pub modules: crate::modules::Catalogues,
     pub now: jiff::Timestamp,
     /// The model right after this check's change, its time and pattern; `None` for a check
     /// without a change.
@@ -154,6 +159,11 @@ pub fn after_check(
         super::store::set_stale_ref(tx, &i.feed, Some(&r.to_json()))?;
     }
     if i.just_stepped || !r.stale_at(t, i.days) || Alerts::is_open_in(tx, &key)? {
+        return Ok(());
+    }
+    // The check ended with a plugin that somebody has switched off. Nothing checks the feed any more, so nothing
+    // would end the alert. An alert from before the switch ends with it (`waiting`).
+    if i.modules.downloads.waiting(&i.module).is_some() && plugins::are_off(tx)?.contains_key(&i.module) {
         return Ok(());
     }
     let last = schedule::from_unix(r.t_change);
