@@ -643,6 +643,7 @@ export const ALERT_KIND: Record<string, string> = {
   feed_provider_down: "A feed provider cannot be reached",
   feed_files_failing: "Selected feed files cannot be read",
   plugin_missing: "A plugin cannot run",
+  plugin_crashing: "A plugin keeps crashing",
   built_in_module: "Built-in module or plugin",
   feed_provider_on_backup: "A feed provider reads its backup source",
   feed_provider_other_account: "A feed provider's source has another owner",

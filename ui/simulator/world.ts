@@ -139,8 +139,15 @@ export const SECRET = {
   cabinController: "cabin-unifi-api-key",
   proxy: "outbound-proxy-password",
 } as const;
-/** The modules that uploaded plugins bring. The file of `office` is missing, and `team` is switched off. */
-export const PLUGIN = { example: "example_list", reputation: "name_reputation", office: "office_lists", team: "team_lists" } as const;
+/** The modules that uploaded plugins bring. The file of `office` is missing, and `team` is switched off. `scores` is
+ * only in the full sample, and keeps crashing. */
+export const PLUGIN = {
+  example: "example_list",
+  reputation: "name_reputation",
+  office: "office_lists",
+  team: "team_lists",
+  scores: "community_scores_of_the_upstairs_annex",
+} as const;
 
 export const NETWORK = {
   home: uuid("network:home"),

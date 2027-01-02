@@ -29333,6 +29333,7 @@
                 "feed_provider_other_account",
                 "built_in_module",
                 "plugin_missing",
+                "plugin_crashing",
                 "feed_down",
                 "feed_files_failing",
                 "feed_stale",

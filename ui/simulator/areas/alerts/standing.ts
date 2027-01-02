@@ -156,6 +156,25 @@ const ofPlugins = (core: Core): Standing[] => core.areas.system.plugins().flatMa
   }];
 });
 
+/** So many crashes in a row hold a plugin's lookups back. */
+const CRASHES = 10;
+const ofCrashing = (core: Core): Standing[] => core.areas.system.plugins().flatMap(({ module, name, process, providers }): Standing[] => {
+  if (!process || process.crashes < CRASHES || providers.length === 0) return [];
+  const wait = providers.length === 1 ? "1 lookup provider waits" : `${providers.length} lookup providers wait`;
+  return [{
+    kind: "plugin_crashing", severity: "warning", title: `Plugin ${name ?? module} has crashed ${process.crashes} times: ${wait} for it`, dedupe_key: `plugin_crashing:${module}`,
+    since: core.startedAt - 2 * HOUR,
+    details: {
+      module, crashes: process.crashes, count: providers.length, providers: providers.map((p) => ({ id: p.id, name: p.name })), lookups_waiting: 1_240, asked_again_at: iso(core.startedAt + 4 * MINUTE),
+      steps: [
+        "After each crash Picket waits 5 minutes before it asks the plugin again. Until then new names aren't looked up with its providers.",
+        "Look for the cause in the plugin's log in Diagnostics.",
+        "Upload a version of the plugin that doesn't crash, or switch the plugin off until there is one.",
+      ],
+    },
+  }];
+});
+
 const ofLookups = (core: Core): Standing[] => core.config["lookup-providers"].list().flatMap(({ id = "", name = id }): Standing[] => {
   const trouble = core.areas.dns.lookups.troubleOf(id);
   if (!trouble) return [];
@@ -177,4 +196,4 @@ const ofLookups = (core: Core): Standing[] => core.config["lookup-providers"].li
 });
 
 export const standing = (core: Core): Standing[] =>
-  [ofGateways, ofRedirects, ofCertificates, ofProviders, ofFeeds, ofBundles, ofPlugins, ofLookups, (c: Core) => c.areas.lists.alerts()].flatMap((of) => of(core));
+  [ofGateways, ofRedirects, ofCertificates, ofProviders, ofFeeds, ofBundles, ofPlugins, ofCrashing, ofLookups, (c: Core) => c.areas.lists.alerts()].flatMap((of) => of(core));

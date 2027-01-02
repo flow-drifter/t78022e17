@@ -599,4 +599,24 @@ describe("the way from a provider or an alert to the plugin", () => {
     renderLive("/alerts/7");
     expect(await screen.findByRole("link", { name: `Reputation${meta}` })).toHaveAttribute("href", href);
   });
+
+  it("shows what a plugin that keeps crashing holds up, with its log and its providers", async () => {
+    const alert = {
+      id: 7, kind: "plugin_crashing", type: "operational", area: areaOfKind("plugin_crashing"), severity: "warning", state: "open", title: "Plugin x has crashed 12 times: 1 lookup provider waits for it",
+      details: { module: "x", crashes: 12, count: 1, providers: [{ id: "rep", name: "Reputation" }], lookups_waiting: 1240, asked_again_at: "2026-12-31T09:05:00Z", steps: ["Look for the cause"] },
+      count: 1, dedupe_key: "plugin_crashing:x", first_seen: "2026-12-31T09:00:00Z", last_seen: "2026-12-31T09:00:00Z", resolved_by_hand: false, edge: null, feed: null, feed_provider: null, bundle: null,
+    };
+    mockApi([
+      { path: "/alerts", body: { items: [alert], next_cursor: null } },
+      { path: "/alerts/7", body: { alert, history: [] } },
+      { path: "/plugins", body: { max_size: 1, items: [{ module: "x", kind: "lookup", version: "1.0.0", file_name: "x", size: 1, uploaded_at: "2026-12-30T10:00:00Z", removed: false, providers: [] }] } },
+      { path: "/lookup-providers", body: { items: [{ id: "rep", name: "Reputation", module: "x" }], next_cursor: null } },
+    ]);
+    renderLive("/alerts/7");
+    expect(await screen.findByRole("link", { name: "ReputationLookup provider" })).toHaveAttribute("href", "/lookup-providers/rep");
+    expect(screen.getByRole("link", { name: "xPlugin" })).toHaveAttribute("href", "/plugins/x");
+    expect(screen.getByRole("link", { name: "View logs" })).toHaveAttribute("href", expect.stringMatching(/^\/diagnostics\?.*component=plugin:x/));
+    const summary = screen.getByRole("complementary");
+    for (const text of ["Crashes12", "Lookups waiting after the last crash1,240", "Asked again after", "Look for the cause"]) expect(summary).toHaveTextContent(text);
+  });
 });

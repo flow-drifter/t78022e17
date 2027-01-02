@@ -93,6 +93,7 @@ function fullSample(core: Core) {
   ));
   many(MANY, (n) => zones.save({ id: uuid(`zone:branch:${n}`), zone: `branch-${pad(n)}.example`, group: branchGroup(n), fallback: n % 9 ? "none" : "default" }));
   many(12, (n) => providers.save(branchProvider(n)));
+  providers.save({ id: branchLookup(13), name: nameOf("Branch lookup", 13), module: PLUGIN.scores, preset: null, config: { server: "https://scores.example" } });
 }
 
 export function seedDns(core: Core) {

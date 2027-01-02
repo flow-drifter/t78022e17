@@ -89,7 +89,7 @@ function seeded(core: Core): Stored[] {
       ? [
           made("gitlab", "3.2.0", 11_534_336, 48),
           made("misp", "1.1.0", 10_485_760, 1_100, { set_aside: true }),
-          made("community_scores_of_the_upstairs_annex", "0.1.12", 5_242_880, 12, { kind: "lookup", process: { running: false, crashes: 27, memory: null } }),
+          made(PLUGIN.scores, "0.1.12", 5_242_880, 12, { kind: "lookup", process: { running: false, crashes: 27, memory: null } }),
         ]
       : []),
   ];

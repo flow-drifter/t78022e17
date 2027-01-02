@@ -37,6 +37,9 @@ comes too late is dropped. Requests and DNS queries of the plugin are Core's, on
 the last attempt. They are asked about again with their next query.
 Between its starts a plugin that keeps crashing is asked nothing, so the breaker might never open. So three processes in
 a row that ended without answering anything count as a provider that is down, with the alert that this has.
+One that answers and crashes on gets an alert of its own (`plugin_crashing`, #3147) once the pauses are at their longest, until a
+process has lived for 10 minutes. While that one is open, its crashes don't also count as a provider that is down; an open breaker still
+does. The alert has no name that was looked up, and nothing of the plugin's log.
 
 **A sign of life after a timeout.** When a lookup runs out of time, the plugin has 5 seconds to answer a ping. A module that waits for its
 service answers; one that blocks all four threads doesn't, and is ended. Without a timeout nothing is pinged.

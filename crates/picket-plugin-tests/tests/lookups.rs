@@ -379,6 +379,48 @@ async fn a_plugin_that_keeps_crashing() {
     assert_eq!(b.plugin.failing(), None);
 }
 
+/// Lets this long pass on the clock.
+async fn later(s: u64) {
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(s)).await; // flaky-ok: the clock is paused
+    tokio::time::resume();
+}
+
+/// A plugin that answers, and crashes soon after each start, is held back once the pauses are at their longest. That
+/// ends while its process still runs.
+#[tokio::test]
+async fn a_plugin_that_answers_and_keeps_crashing_is_held_back() {
+    let b = Bench::new();
+    let crash = async || {
+        assert!(b.ask("a.test").await.is_ok());
+        let e = b.ask("exit.test").await.unwrap_err();
+        assert!(matches!(e, LookupError::Failed(_)), "{e:?}");
+        assert_eq!(b.plugin.failing(), None, "it answers");
+    };
+    for n in 1..=9 {
+        crash().await;
+        assert_eq!(b.plugin.held_back(), None, "{n}");
+        later(1 << (n - 1)).await;
+    }
+    crash().await;
+    assert_eq!(b.plugin.held_back(), Some(10));
+    later(300).await;
+    crash().await;
+    assert_eq!(b.plugin.held_back(), Some(11));
+
+    later(300).await;
+    assert_eq!(b.plugin.held_back(), Some(11), "nothing was asked since");
+    let pid = b.pid().await;
+    later(500).await;
+    assert_eq!(b.pid().await, pid);
+    assert_eq!(b.plugin.held_back(), Some(11), "it could crash again soon");
+    later(100).await;
+    assert_eq!(b.plugin.held_back(), None);
+    assert_eq!(b.pid().await, pid, "it still runs");
+    crash().await;
+    assert_eq!(b.plugin.held_back(), None, "the pauses begin anew");
+}
+
 /// The pause counts from the crash, and starts anew once a process ended as it should.
 #[tokio::test]
 async fn the_pause_after_a_crash() {
@@ -386,11 +428,6 @@ async fn the_pause_after_a_crash() {
     let crash = async || {
         let e = b.ask("exit.test").await.unwrap_err();
         assert!(matches!(e, LookupError::Failed(_)), "{e:?}");
-    };
-    let later = async |s: u64| {
-        tokio::time::pause();
-        tokio::time::sleep(Duration::from_secs(s)).await; // flaky-ok: the clock is paused
-        tokio::time::resume();
     };
     crash().await;
     for pause in [1, 2, 4] {

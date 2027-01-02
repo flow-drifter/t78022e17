@@ -42,6 +42,10 @@ pub trait Runner: Send + Sync {
     fn failing(&self) -> Option<String> {
         None
     }
+    /// How often it crashed, once it does so again and again and is asked nothing most of the time.
+    fn held_back(&self) -> Option<u32> {
+        None
+    }
     /// The end of the pause after a crash: until then it is asked nothing.
     fn paused_until(&self) -> Option<Instant> {
         None
@@ -99,6 +103,11 @@ impl Plugin {
     /// Why the plugin runs, but doesn't get anywhere ([`Runner::failing`]).
     pub fn failing(&self) -> Option<String> {
         self.runner.as_ref().ok()?.failing()
+    }
+
+    /// How often the plugin crashed, once its lookups fall behind for it ([`Runner::held_back`]).
+    pub fn held_back(&self) -> Option<u32> {
+        self.runner.as_ref().ok()?.held_back()
     }
 
     /// Whether a lookup would ask nothing now, and why. Whoever has names that can wait then leaves them where
