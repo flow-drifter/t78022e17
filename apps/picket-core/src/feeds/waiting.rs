@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _, params};
 use serde_json::json;
 
 use crate::alerts::{Alerts, Changes, RaiseSpec, Severity};
@@ -149,6 +149,28 @@ async fn try_update(state: &SharedState) -> anyhow::Result<()> {
         .await?;
     state.alerts.announce(changes);
     Ok(())
+}
+
+/// Whether nothing checks `provider`, or `feed` of it, any more: one is switched off or gone, or the plugin is off.
+/// A check that was under way then still ends, but an alert that it raised would stay, as what ends those about
+/// checks ([`try_update`], the reload after an edit) has run or runs without it.
+pub fn is_unchecked(
+    tx: &Connection,
+    modules: &crate::modules::Catalogues,
+    provider: &str,
+    feed: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let module: Option<String> = tx
+        .query_row(
+            "SELECT module FROM feed_providers WHERE id = ?1 AND enabled
+               AND (?2 IS NULL OR EXISTS (SELECT 1 FROM feeds WHERE id = ?2 AND enabled))",
+            params![provider, feed],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(module) = module else { return Ok(true) };
+    Ok(modules.downloads.waiting(&module).is_some()
+        && crate::modules::plugins::are_off(tx)?.contains_key(&module))
 }
 
 /// The unsettled alerts about failing checks and quiet feeds, by key, and their providers.

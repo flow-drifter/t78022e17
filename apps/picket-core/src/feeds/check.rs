@@ -698,7 +698,6 @@ impl FeedCtx<'_> {
             feed: self.def.id.clone(),
             name: self.def.name.clone(),
             provider: Some(self.pdef.id.clone()),
-            module: self.pdef.module.clone(),
             modules: self.state.config.modules.clone(),
             now: self.now,
             change: tr.frozen.clone(),
@@ -1871,6 +1870,8 @@ async fn finish_feeds(
         .plugin(&pdef.module)
         .filter(|_| downloads.has_built_in(&pdef.module))
         .map(|p| p.id().to_owned());
+    // Not as the check began: one of them may be switched off since.
+    let modules_now = state.config.modules.clone();
     let stored = state
         .config
         .change_when(
@@ -1955,6 +1956,9 @@ async fn finish_feeds(
                 )?;
                 let mut ch = AlertChanges::default();
                 let first_error = store::set_source(tx, &p, from.backup, from.first_error.as_deref(), now)?;
+                if super::waiting::is_unchecked(tx, &modules_now, &p, None)? {
+                    return Ok(Some((check_id, all_failed, (earlier_failures, failures), applied, ch)));
+                }
                 source::alerts_in(&alerts, tx, &pdef2, &from, first_error.as_deref(), read, !all_failed, &mut ch)?;
                 let spec = RaiseSpec::new(
                     "feed_provider_down",
@@ -3631,6 +3635,7 @@ async fn on_failure(fc: &FeedCtx<'_>, e: CheckError, suppress_down: bool) -> Res
             .threshold(crate::alerts::delayed::FEED_DOWN)
     };
     let alerts = state.alerts.clone();
+    let (modules, provider) = (state.config.modules.clone(), fc.pdef.id.clone());
     let sgen = fc.source_gen;
     let ask = tr.ask;
     let stored = state
@@ -3643,7 +3648,9 @@ async fn on_failure(fc: &FeedCtx<'_>, e: CheckError, suppress_down: bool) -> Res
             store::record_check(&tx, &rec)?;
             store::set_ask(&tx, &f, ask)?;
             let mut ch = AlertChanges::default();
-            let open = if suppress_down && !over_limit {
+            let open = if super::waiting::is_unchecked(&tx, &modules, &provider, Some(&f))? {
+                false
+            } else if suppress_down && !over_limit {
                 // The provider's alert covers this failure, but one already open must not keep
                 // giving an earlier cause (a limit raised since).
                 crate::alerts::Alerts::is_open_in(&tx, &spec.dedupe_key)?
