@@ -188,7 +188,7 @@ pub(crate) fn sole_token(line: &str) -> Option<&str> {
 }
 
 /// The value of a Plain line: its [`sole_token`], when that is a Plain entry.
-fn plain_value(line: &str) -> Option<&str> {
+pub(crate) fn plain_value(line: &str) -> Option<&str> {
     sole_token(line).filter(|value| is_plain_token(value))
 }
 
