@@ -277,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "picket-edge-update"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "picket-release",
  "picket-version",
@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "picket-release"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "blake3",
  "minisign-verify",
@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "picket-version"
-version = "1.0.7"
+version = "1.0.8"
 
 [[package]]
 name = "proc-macro2"
