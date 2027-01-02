@@ -571,12 +571,15 @@ impl NetworkRule {
 
     /// The host that the rule blocks as a whole, and nothing else: a pattern of a host alone (`||host^`), whatever
     /// the options, in a rule that blocks. A rule with `$redirect` does, and gives the browser something else.
+    /// The root of a site (`||host/`, `||host/*`) is the host, as in DNS rules.
     pub fn blocked_host(&self) -> Option<String> {
         let changes = |o: &BrowserOption| o.name != "redirect" && MODIFYING.contains(&o.name.as_str());
         if self.exception || self.is_badfilter() || self.options.iter().any(changes) {
             return None;
         }
-        let rest = HOST_ANCHORS.iter().find_map(|p| self.pattern.strip_prefix(p))?;
+        let pattern = crate::adguard::normalize_pattern(&self.pattern);
+        let rest = HOST_ANCHORS.iter().find_map(|p| pattern.strip_prefix(p))?;
+        let rest = crate::name::root_path_host(rest).unwrap_or(rest);
         let host = rest.trim_end_matches('|');
         let host = host.strip_suffix('^').unwrap_or(host);
         let v6 = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
