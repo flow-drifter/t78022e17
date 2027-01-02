@@ -37,7 +37,9 @@ const RANGE_EXCEPTION = /^@@\|{0,2}([\da-f.:]+\/\d{1,3})\^?(?:\$(.*))?$/i;
 const NOTED_VALUE = /^((?:\*?\.)?[\w.:/-]+)\s+[;!]/;
 const NOTED_RULE = /^((?:@@)?\|\|[\w.-]+\^(?:\$important)?)\s+!--(?:\s|$)/;
 const CONDITIONS = new Set(["dnstype", "client", "ctag", "denyallow"]);
-const DNS_MODIFIERS = new Set([...CONDITIONS, "dnsrewrite", "important", "badfilter", "all"]);
+/** The options for DNS. Core knows them in small letters only. */
+const DNS_OPTIONS = new Set([...CONDITIONS, "dnsrewrite", "important", "badfilter"]);
+const DNS_MODIFIERS = new Set([...DNS_OPTIONS, "all"]);
 
 type Reads = Pick<FeedDef, "format" | "format_options">;
 type Made = Pick<Rule, "type" | "kind" | "target"> & Partial<Rule>;
@@ -62,7 +64,7 @@ export function withoutNote(line: string, format: FeedDef["format"]): string {
 export function isRangeException(rule: string): boolean {
   const found = RANGE_EXCEPTION.exec(rule);
   const options = found?.[2]?.split(",").map((option) => option.split("=", 1)[0] ?? "") ?? [];
-  return isAddress(found?.[1] ?? "") && options.every((name) => name === "important" || CONDITIONS.has(name));
+  return isAddress(found?.[1] ?? "") && options.every((name) => name !== "badfilter" && DNS_OPTIONS.has(name));
 }
 
 function wildcard(pattern: string): (name: string) => boolean {
@@ -102,6 +104,8 @@ interface Modifiers {
   conditional: boolean;
   important: boolean;
   badfilter: boolean;
+  /** One has capital letters (`$IMPORTANT`), and Core refuses an option that it doesn't know. */
+  unknown: boolean;
   /** Some only mean something to a browser. */
   browser: boolean;
   rewrite: string | undefined;
@@ -118,7 +122,7 @@ function modifiers(text: string): [pattern: string, Modifiers] {
   }));
   const keys = [...all.keys()];
   return [at < 0 ? body : body.slice(0, at), {
-    exception, conditional: keys.some((k) => CONDITIONS.has(k)), important: all.has("important"), badfilter: all.has("badfilter"), browser: keys.some((k) => !DNS_MODIFIERS.has(k)), rewrite: all.get("dnsrewrite"),
+    exception, conditional: keys.some((k) => CONDITIONS.has(k)), important: all.has("important"), badfilter: all.has("badfilter"), unknown: keys.some((k) => !DNS_OPTIONS.has(k) && DNS_OPTIONS.has(k.toLowerCase())), browser: keys.some((k) => !DNS_MODIFIERS.has(k)), rewrite: all.get("dnsrewrite"),
   }];
 }
 
@@ -126,9 +130,9 @@ function adblockLine(line: number, raw: string, reads: Reads): Rule | undefined 
   const text = withoutNote(raw, "adblock");
   if (isRangeException(text)) return rule(line, raw, { type: "browser", kind: "browser_network", target: text, effect: "allow" });
   if (COSMETIC.test(text)) return rule(line, raw, { type: "browser", kind: "browser_cosmetic", target: text, effect: text.includes("#@#") ? "allow" : "block" });
-  const [body, { exception, conditional, important, badfilter, browser, rewrite }] = modifiers(text);
+  const [body, { exception, conditional, important, badfilter, unknown, browser, rewrite }] = modifiers(text);
   const made = pattern(body, reads);
-  if (!made) return undefined;
+  if (!made || unknown) return undefined;
   const shared = { ...made, conditional, important };
   if (browser) return rule(line, raw, { ...shared, type: "browser", kind: "browser_network", effect: exception ? "allow" : "block" });
   if (badfilter) return rule(line, raw, { ...shared, effect: "badfilter" });
