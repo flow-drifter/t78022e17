@@ -3894,6 +3894,12 @@ mod tests {
             },
             Line::Skipped => panic!("{line}"),
         };
+        for prefix in ["", "@@"] {
+            let line = format!(r"{prefix}(^|\.)gvgmall\.com$");
+            let cancel = rule(&format!("{line}$badfilter"));
+            assert!(cancels(&cancel, &rule(&line)), "{line}");
+            assert_eq!(rule(&format!("{line}$badfilter # note")), cancel, "{line}");
+        }
         for line in ["ad*.bigmir.net", "*.exaapi.com", "192.0.2.1", "2001:db8::1"] {
             let (block, cancel) = (rule(line), rule(&format!("{line}$badfilter")));
             // The compiler meets a rule and its `$badfilter` under one key.
