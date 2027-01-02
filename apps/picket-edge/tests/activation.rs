@@ -8898,6 +8898,8 @@ async fn a_block_holds_while_its_rule_moves_to_another_bundle() {
             );
         } else {
             wait_live(&r, &second).await;
+            // The config is live a moment before `seen` has its publication.
+            activation_ended(&r).await;
         }
         let seen = seen.take();
         assert!(seen.iter().all(|(blocks, _)| *blocks), "{what}: {seen:?}");
@@ -8906,7 +8908,9 @@ async fn a_block_holds_while_its_rule_moves_to_another_bundle() {
             !seen.last().unwrap().1,
             "{what}: the config swap drops it: {seen:?}"
         );
-        assert_eq!(seen.len() > 2, steps, "{what}: {seen:?}");
+        // By the record: the edge's check of its storage can add a publication of the same versions.
+        let x = r.edge.bundles.executed();
+        assert_eq!(x.ran.len() > 1, steps, "{what}: {x:#?}");
         r.shutdown().await;
     }
 }
@@ -16898,7 +16902,9 @@ async fn a_kept_version_that_takes_too_much_room_goes_and_the_changeover_complet
             "+{extra} MiB: once gone it doesn't come back: {keeps:?} {x:#?}"
         );
         assert_eq!(keeps.last(), Some(&false), "+{extra} MiB: {keeps:?}");
-        let gone = keeps.len() > keeps.iter().position(|k| *k).unwrap() + kept + 1;
+        // It stays through every batch but the last, which has the config. Publications aren't counted for that: the
+        // edge's check of its storage can add one of the same versions after the changeover.
+        let gone = kept + 1 < x.ran.len();
         let ev = || events(&case.core, "activation_unstaged").split_off(before);
         if gone {
             dropped += 1;
