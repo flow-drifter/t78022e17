@@ -3226,3 +3226,64 @@ async fn replay_candidate_cache_separates_same_text_name_and_address() {
     assert_eq!(m4["self_check"], "ok", "{m4}");
     assert_eq!(m4["decisive"], json!([3, "b-name"]), "{m4}");
 }
+
+/// An ignored address takes the rule that a list writes as a pattern, and edges let it through: replay leaves that
+/// rule out, for a block and for a trial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ignored_address_pattern_decides_nothing() {
+    let lists = common::bundles::Lists::start().await;
+    let s = Setup::start(None, lists.options()).await;
+    let (ignored, blocked) = ("2001:db8::9", "2001:db8::a");
+    lists
+        .set(&s.c, "listed", &format!("||{ignored}^\n||{blocked}^\n"))
+        .await;
+    save(&s.c, "manual-ignore", &format!("{ignored}\n")).await;
+    for id in ["b-listed", "t-listed"] {
+        let bundle = json!({"id": id, "name": id, "feeds": [{"feed": "listed"}]});
+        put_entity(&s.c, "bundles", id, bundle).await;
+    }
+    let head = build(&s.c, "b-listed").await.expect("the block bundle's head");
+    build(&s.c, "t-listed").await.expect("the trial's head");
+    let profile =
+        json!({"id": "p-listed", "name": "p", "block": ["b-listed"], "trial_bundles": ["t-listed"]});
+    put_entity(&s.c, "profiles", "p-listed", profile).await;
+    let config = publish(&s, "p-listed").await;
+    let versions = json!({"config": short(&config), "bundles": {"b-listed": short(&head)}});
+    let now = s.c.state.clock.now();
+    let answered = |seq: u64, decision: &str, reason: Value, answers: Value| {
+        let pv = ("p-listed", &versions);
+        let mut r = rec(&s, seq, now, "site.example", decision, reason, pv);
+        r["qtype"] = json!("AAAA");
+        r["answers"] = answers;
+        r
+    };
+    let by = format!("||{blocked}^");
+    let reason = json!({"step": 5, "bundle": "b-listed", "key": by, "kind": "pattern", "stage": "answer_ip", "value": blocked});
+    s.post(vec![
+        answered(1, "allow", Value::Null, json!([ignored])),
+        answered(2, "block", reason, json!([ignored, blocked])),
+    ])
+    .await;
+    assert_eq!(s.drain().await, 2);
+
+    let count = "SELECT count(*) FROM would_blocks WHERE seq = 1";
+    assert_eq!(
+        s.part::<i64>(now, count),
+        0,
+        "the trial would have let it through too"
+    );
+    let (status, m) = attribution(&s, now, 2);
+    assert_eq!(
+        (status.as_str(), &m["self_check"]),
+        ("complete", &json!("ok")),
+        "{m}"
+    );
+    let decisive: Vec<&Value> = m["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["role"] == "decisive")
+        .map(|x| &x["text"])
+        .collect();
+    assert_eq!(decisive, [&json!(by)], "{m}");
+}

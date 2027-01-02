@@ -1430,8 +1430,8 @@ impl ReplayCaches {
         Ok(v)
     }
 
-    /// The patterns of `v` that match the text form `text`, with the `$badfilter` rules written as
-    /// one of them, at their members' positions; and whether a feed's patterns are past the cap
+    /// The patterns of `v` that match the text form `text`, without the ignored ones, with the `$badfilter` rules
+    /// written as one of them, at their members' positions; and whether a feed's patterns are past the cap
     /// (left out).
     fn patterns_matching(&self, c: &Connection, v: &VersionInfo, text: &str) -> Result<(Vec<Row>, bool)> {
         let view = View::new(&self.entries, &v.spec, &v.runs)?;
@@ -1443,7 +1443,8 @@ impl ReplayCaches {
             let fp = self.feed_patterns(c, &v.spec, m, run)?;
             over_cap |= fp.over_cap;
             let (h, b) = (hit.len(), badfilters.len());
-            hit.extend(fp.matching(text, &self.budget));
+            let matching = fp.matching(text, &self.budget).into_iter();
+            hit.extend(matching.filter(|r| !view.ignores(feed, &r.rule)));
             badfilters.extend(fp.badfilters.iter().cloned());
             for r in hit.iter_mut().skip(h).chain(badfilters.iter_mut().skip(b)) {
                 r.order.position = m.position;
@@ -1635,7 +1636,7 @@ impl ReplayCaches {
                 position: 0,
                 ..m.clone()
             }],
-            // A pattern is never ignored.
+            // Kept for every bundle with the feed: `patterns_matching` leaves the ignored ones out.
             ignores: Vec::new(),
             max_shard_keys: 0,
             hot_max_mib: None,
