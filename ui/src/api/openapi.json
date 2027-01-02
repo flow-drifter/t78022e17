@@ -7545,6 +7545,13 @@
             "description": "The rule as written, as first seen (shown as text only).",
             "type": "string"
           },
+          "rule": {
+            "description": "The start of `raw` up to the note at its end, which the parser doesn't read. Absent without a note.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "rule_type": {
             "type": "string"
           },

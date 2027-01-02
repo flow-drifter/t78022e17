@@ -2,6 +2,7 @@
 import { sorted } from "../../ids";
 import type { FeedDef } from "../../../src/api/types";
 import { ignoringBundles } from "../../../src/features/bundles/picket";
+import { splitRecord } from "../../../src/features/bundles/rule-comment";
 import type { Core } from "../../core";
 import { entityRoutes } from "../../entities";
 import { pageOf } from "../../paging";
@@ -22,7 +23,9 @@ const LEFT = 10 ** 9;
 
 function entryView(def: FeedDef, r: Rule, at: { first: RunRow | undefined; last: string; ignoring: boolean }): Schemas["EntryView"] {
   const named = r.effect === "block" && !r.conditional && ["dns_exact", "dns_subdomains", "ip_literal"].includes(r.kind) && !r.target.includes(":");
+  const { rule } = splitRecord(r.raw, def.format);
   return {
+    ...(rule === r.raw ? {} : { rule }),
     id: r.line * 10, rule_type: r.type, key: r.type === "dns" && !r.matches ? reversed(r.target) : r.target, kind: kindOf(r), flags: 3, raw: r.raw, line_no: r.line,
     effect: r.effect, ignores: at.ignoring ? takesOut(def, r) : null, source: def.provider ? "provider" : "manual", disabled: false,
     first_run: at.first?.id ?? 0, first_seen_at: at.first?.confirmed_at ?? at.last, last_seen_at: at.last, dropped_at: null, expires_at: null,

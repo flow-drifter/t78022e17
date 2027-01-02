@@ -359,6 +359,15 @@ pub(crate) fn strip_plain_note(line: &str) -> &str {
 /// (`crates/picket-rules/PARITY.md`).
 pub fn strip_end_comment(line: &str) -> &str {
     // A `/…/` regex pattern may hold ` #`: search for a comment only after its closing `/`.
+/// A line of an Adblock list without the note that [`classify_adblock_with`] takes off: none in a cosmetic rule.
+pub(crate) fn without_note(line: &str) -> &str {
+    let line = strip_note(strip_plain_note(line));
+    match browser::parse_cosmetic(line) {
+        Some(_) => line,
+        None => strip_end_comment(line),
+    }
+}
+
     let (prefix_len, rule) = match line.strip_prefix("@@") {
         Some(rest) => (2usize, rest),
         None => (0usize, line),

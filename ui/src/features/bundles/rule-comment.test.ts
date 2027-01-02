@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { splitRecord, splitRule, withComment } from "./rule-comment";
+import { splitEntry, splitRecord, splitRule, withComment } from "./rule-comment";
 
 describe("the comment at the end of a rule's line", () => {
   it.each([
@@ -19,6 +19,20 @@ describe("the comment at the end of a rule's line", () => {
       expect(splitRule(line)).toEqual({ rule: line, comment: "" });
     },
   );
+
+  it.each([
+    ["ads.example ; note", "ads.example", "note"],
+    ["192.0.2.1\t!note # x", "192.0.2.1", "note # x"],
+    ["||ads.example^ !-- not sure", "||ads.example^", "not sure"],
+    ["||ads.example^ # note", "||ads.example^", "note"],
+    ["ads.example ;", "ads.example", ""],
+  ])("of an entry is what Core leaves out: %s", (raw, rule, comment) => {
+    expect(splitEntry({ raw, rule })).toEqual({ rule, comment });
+  });
+
+  it("of an entry isn't looked for here", () => {
+    expect(splitEntry({ raw: "##.a ; b" })).toEqual({ rule: "##.a ; b", comment: "" });
+  });
 
   it("isn't looked for in a signature or a warning list", () => {
     const text = 'alert dns any any -> any any (content:"a # b"; sid:1;)';

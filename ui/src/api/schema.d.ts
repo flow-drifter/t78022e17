@@ -3764,6 +3764,10 @@ export type EntryView = {
      * The rule as written, as first seen (shown as text only).
      */
     raw: string;
+    /**
+     * The start of `raw` up to the note at its end, which the parser doesn't read. Absent without a note.
+     */
+    rule?: string | null;
     rule_type: string;
     /**
      * Entry source: `manual` or `provider`.
