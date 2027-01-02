@@ -1,11 +1,10 @@
 // The file of a manual feed: read, saved, added to, imported and exported. A save is stored at once and read a moment later.
 import type { FeedDef } from "../../../src/api/types";
-import { splitRule } from "../../../src/features/bundles/rule-comment";
 import { hash, sorted } from "../../ids";
 import { FileAnswer, found, invalid, Refusal, type Schemas } from "../../routes";
 import { iso } from "../../time";
 import { Content, type Source } from "./content";
-import { breadth, parseText, rulesOfLine, type Rule, type Totals } from "./rules";
+import { breadth, isRangeException, parseText, rulesOfLine, withoutNote, type Rule, type Totals } from "./rules";
 import { keepsRule, versionOf, type ListsState } from "./state";
 
 const READ_MS = 1_200;
@@ -143,10 +142,10 @@ function refuseOtherReach(s: ListsState, def: FeedDef, q: Expected) {
 const withLines = (text: string, lines: readonly string[]) => text + (text && !text.endsWith("\n") ? "\n" : "") + lines.map((l) => l + "\n").join("");
 
 /** The lines that a text doesn't have yet. */
-function missing(text: string, lines: readonly string[]): string[] {
-  const known = new Set(text.split(/\r?\n/).map((l) => splitRule(l).rule));
+function missing(text: string, lines: readonly string[], format: FeedDef["format"] = "adblock"): string[] {
+  const known = new Set(text.split(/\r?\n/).map((l) => withoutNote(l, format)));
   return lines.filter((l) => {
-    const { rule } = splitRule(l);
+    const rule = withoutNote(l, format);
     if (known.has(rule)) return false;
     known.add(rule);
     return true;
@@ -156,13 +155,16 @@ function missing(text: string, lines: readonly string[]): string[] {
 export function appendLines(s: ListsState, id: string, lines: readonly string[], q: Expected = {}): Schemas["SaveResult"] {
   const def = ownOf(s, id);
   if (Object.keys(q).length > 0) refuseOtherReach(s, def, q);
+  if (q.expect_action === "allow" && lines.some((l) => isRangeException(withoutNote(l, "adblock")))) {
+    throw new Refusal(422, "invalid", "an exception of a range exempts no addresses: write one exception per address, or put the range in an allow bundle");
+  }
   const wrong = lines.find((l) => {
     const [rule] = rulesOfLine(1, l.trim(), def);
     return !rule || (q.expect_action !== undefined && rule.effect !== q.expect_action);
   });
   if (wrong !== undefined) throw new Refusal(422, "invalid", `${JSON.stringify(wrong)} is not a rule that ${q.expect_action ?? "the feed"} takes`);
   const text = s.feed(id).file?.text ?? "";
-  return store(s, id, withLines(text, missing(text, lines.map((l) => l.trim()))));
+  return store(s, id, withLines(text, missing(text, lines.map((l) => l.trim()), def.format)));
 }
 
 // Import and export
@@ -265,13 +267,13 @@ export function importInto(s: ListsState, id: string, body: unknown, q: Settings
   const done = { feed: id, created: false, left_out: settings?.left_out ?? 0, run_queued: true, warnings: [] };
   if (def.provider) {
     if (q.mode === "replace") throw new Refusal(422, "invalid", "a provider feed takes an import only as an addition (mode=merge)");
-    const added = importIntoProvider(s, def, missing([...s.feed(id).content.file(keepsRule(def))].join(""), lines));
+    const added = importIntoProvider(s, def, missing([...s.feed(id).content.file(keepsRule(def))].join(""), lines, def.format));
     return { ...done, changed: added > 0, entries: entries ?? lines.length, saved_at: null, version: null };
   }
   ownOf(s, id);
   refuseOther(s, id, q.base_version);
   const now = s.feed(id).file?.text ?? "";
-  const saved = store(s, id, q.mode === "replace" ? text : withLines(now, missing(now, lines)), "import");
+  const saved = store(s, id, q.mode === "replace" ? text : withLines(now, missing(now, lines, def.format)), "import");
   return { ...done, changed: saved.changed, entries: entries ?? lines.length, saved_at: saved.saved_at, version: saved.version };
 }
 

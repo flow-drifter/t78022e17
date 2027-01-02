@@ -1,6 +1,6 @@
 // Reads the lines of a list as Core does, as far as the console shows it: what a line matches, what it does, and
 // which lines are comments.
-import { splitRule } from "../../../src/features/bundles/rule-comment";
+import { splitRecord, splitRule } from "../../../src/features/bundles/rule-comment";
 import { isFeedComment } from "../../../src/lib/feed-source-lines";
 import type { FeedDef } from "../../../src/api/types";
 import type { Schemas } from "../../routes";
@@ -32,6 +32,10 @@ const V6 = /^[\da-f]*:[\da-f:]+(?:\/\d{1,3})?$/i;
 export const isAddress = (text: string) => V4.test(text) || V6.test(text);
 const NAME = /^(?=.{1,253}$)[a-z\d_](?:[a-z\d_-]*[a-z\d_])?(?:\.[a-z\d_](?:[a-z\d_-]*[a-z\d_])?)*$/i;
 const COSMETIC = /^[^\s#]*#[@?$%]*#/;
+const RANGE_EXCEPTION = /^@@\|{0,2}([\d.]+|[\da-f:]+)\/\d{1,3}\^?(?:\$important)?$/i;
+/** What may be a name or an address by itself, with a note that Plain and Adblock lists take after it. */
+const NOTED_VALUE = /^((?:\*?\.)?[\w.:/-]+)\s+[;!]/;
+const NOTED_RULE = /^((?:@@)?\|\|[\w.-]+\^(?:\$important)?)\s+!--(?:\s|$)/;
 const CONDITIONS = new Set(["dnstype", "client", "ctag", "denyallow"]);
 const DNS_MODIFIERS = new Set([...CONDITIONS, "dnsrewrite", "important", "badfilter", "all"]);
 
@@ -45,6 +49,17 @@ const bareName = (target: string, { format_options }: Reads): Made => ({
   kind: format_options?.domains_as === "subdomains" ? "dns_subdomains" : "dns_exact",
   target: target.toLowerCase(),
 });
+
+/** A line without the note at its end. */
+export function withoutNote(line: string, format: FeedDef["format"]): string {
+  const text = line.trim();
+  const value = format === "plain" || format === "adblock" ? NOTED_VALUE.exec(text)?.[1] : undefined;
+  if (value && (isAddress(value) || NAME.test(value.replace(/^\*?\./, "")))) return value;
+  return (format === "adblock" && NOTED_RULE.exec(text)?.[1]) || splitRecord(text, format).rule;
+}
+
+/** An exception of a range of addresses: a rule for browsers, which exempts none. */
+export const isRangeException = (rule: string) => RANGE_EXCEPTION.test(rule);
 
 function wildcard(pattern: string): (name: string) => boolean {
   const anchored = /^(\|{0,2})(.*?)(\^?)$/.exec(pattern);
@@ -104,7 +119,8 @@ function modifiers(text: string): [pattern: string, Modifiers] {
 }
 
 function adblockLine(line: number, raw: string, reads: Reads): Rule | undefined {
-  const { rule: text } = splitRule(raw);
+  const text = withoutNote(raw, "adblock");
+  if (isRangeException(text)) return rule(line, raw, { type: "browser", kind: "browser_network", target: text, effect: "allow" });
   if (COSMETIC.test(text)) return rule(line, raw, { type: "browser", kind: "browser_cosmetic", target: text, effect: text.includes("#@#") ? "allow" : "block" });
   const [body, { exception, conditional, important, badfilter, browser, rewrite }] = modifiers(text);
   const made = pattern(body, reads);
@@ -137,7 +153,7 @@ function signatureLine(line: number, raw: string): Rule[] {
 const isSignature = (raw: string) => /^(?:alert|drop|pass|reject)\s+\w+\s/.test(raw) && raw.includes("(") && /;\s?\)$/.test(raw);
 
 function plainLine(line: number, raw: string, reads: Reads): Rule[] {
-  const text = splitRule(raw).rule;
+  const text = withoutNote(raw, "plain");
   if (isAddress(text)) return reads.format_options?.bare_ips === "ignore" ? [] : [rule(line, raw, address(text))];
   const zone = text.startsWith("*.") ? text.slice(2) : "";
   if (NAME.test(zone)) return [rule(line, raw, { type: "dns", kind: "dns_subdomains", target: zone.toLowerCase() })];
@@ -192,7 +208,7 @@ function readComment(parsed: Parsed, line: number, raw: string, reads: Reads) {
   const format = reads.format ?? "adblock";
   parsed.comments.push(line);
   const inner = raw.replace(/^[!#;]\s*/, "");
-  if (!looksLikeRule(inner, format)) return;
+  if (!looksLikeRule(withoutNote(inner, format), format)) return;
   if (format === "suricata") parsed.signatures.push({ line, raw: inner, disabled: true });
   else if (rulesOfLine(line, inner, reads).length > 0) parsed.disabled.push(line);
 }

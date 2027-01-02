@@ -217,7 +217,7 @@ export function alertExamples(subjects: Subjects, now: number): Record<string, (
     edge_crash_loop: () => on(office, "critical", `Edge ${office.name} keeps restarting`, { starts: 6, boots_in_10_min: 6 }),
     edge_panic: () => on(office, "warning", `Edge ${office.name}: a task panicked`, { event: { task: "log_spool", message: "index out of bounds" } }),
     edge_page_file_refetched: () => ({ ...on(office, "warning", `Edge ${office.name} could not read or verify a page file for ${bundle.name}`, { event: { bundle: bundle.id, missing: true }, provider: null }, bundle.id), bundle: bundle.id }),
-    edge_tls_version_refused: () => on(home, "warning", `Edge ${home.name}: ${workstation.mac} offers no TLS 1.3, so listener dot refuses it`, {
+    edge_tls_version_refused: () => on(home, "warning", `Edge ${home.name}: ${workstation.name} offers no TLS 1.3, so listener dot refuses it`, {
       device: workstation.mac, mac: workstation.mac, source_addr: workstation.address, listener: "dot", transport: "dot", sni: "default.dns.example.org", offered: "tls12",
     }, workstation.mac),
     edge_fw_repairs: () => on(office, "warning", `Edge ${office.name}: Picket's firewall rules keep being repaired`, { repairs_last_hour: 14 }),
