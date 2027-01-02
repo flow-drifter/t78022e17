@@ -1172,6 +1172,19 @@ pub const KINDS: &[KindDef] = &[
         NotRaised,
     ),
     k(
+        "plugin_crashing",
+        O,
+        H,
+        "Plugin keeps crashing",
+        "A lookup plugin crashed ten times in a row, each time within ten minutes of its start. Picket now waits five minutes after each crash before it asks the plugin again, so new names wait for their lookups. A plugin that crashes before it answers anything raises \"Lookup provider down\" instead.",
+        Now("Raised at the tenth crash in a row, as one alert for each plugin."),
+        Condition(
+            None,
+            "Resolved once the plugin has run for ten minutes, or when it is replaced, switched off or removed, or no provider uses it. When Picket restarts, it counts the crashes from zero.",
+        ),
+        NotRaised,
+    ),
+    k(
         "feed_down",
         O,
         H,
@@ -1407,7 +1420,7 @@ pub const KINDS: &[KindDef] = &[
         O,
         H,
         "Lookup provider down",
-        "A lookup provider can't be used: its breaker is open, it is paused after rate-limiting or repeated refusals on core or an edge, or its plugin keeps crashing.",
+        "A lookup provider can't be used: its breaker is open, it is paused after rate-limiting or repeated refusals on core or an edge, or its plugin keeps crashing before it answers anything.",
         Waits(delayed::LOOKUP_PROVIDER_DOWN),
         Condition(None, "Resolved when the provider is usable again."),
         NotRaised,

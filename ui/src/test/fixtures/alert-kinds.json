@@ -1891,6 +1891,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "plugin_crashing",
+  "title": "Plugin keeps crashing",
+  "description": "A lookup plugin crashed ten times in a row, each time within ten minutes of its start. Picket now waits five minutes after each crash before it asks the plugin again, so new names wait for their lookups. A plugin that crashes before it answers anything raises \"Lookup provider down\" instead.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised at the tenth crash in a row, as one alert for each plugin."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved once the plugin has run for ten minutes, or when it is replaced, switched off or removed, or no provider uses it. When Picket restarts, it counts the crashes from zero."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "feed_down",
   "title": "Feed failing",
   "description": "A feed's checks keep failing, or its file is over the download limit; its last good content stays in use.",
@@ -2384,7 +2409,7 @@
  {
   "kind": "lookup_provider_down",
   "title": "Lookup provider down",
-  "description": "A lookup provider can't be used: its breaker is open, or it is paused after rate-limiting or repeated refusals on core or an edge.",
+  "description": "A lookup provider can't be used: its breaker is open, it is paused after rate-limiting or repeated refusals on core or an edge, or its plugin keeps crashing before it answers anything.",
   "area": "health",
   "type": "operational",
   "delay": {

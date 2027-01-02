@@ -105,11 +105,16 @@ impl Ends {
         self.last = Some(Ended { at, why, log });
     }
 
+    /// How long a pause after the last one is.
+    fn pause_length(&self) -> Duration {
+        let pause = FIRST_PAUSE.saturating_mul(1 << self.in_a_row.saturating_sub(1).min(16));
+        pause.min(MAX_PAUSE)
+    }
+
     /// Until when there is no process, and why, while the pause lasts.
     fn pause(&self) -> Option<(Instant, &str)> {
         let last = self.last.as_ref()?;
-        let pause = FIRST_PAUSE.saturating_mul(1 << self.in_a_row.saturating_sub(1).min(16));
-        let until = last.at + pause.min(MAX_PAUSE);
+        let until = last.at + self.pause_length();
         (Instant::now() < until).then_some((until, &last.why))
     }
 }
@@ -121,6 +126,7 @@ const SILENT: u32 = 3;
 #[derive(Clone)]
 struct Live {
     tell: UnboundedSender<Told>,
+    started: Instant,
     pid: Arc<OnceLock<i32>>,
 }
 
@@ -245,6 +251,15 @@ impl LookupProgram {
         Some(last.why.clone())
     }
 
+    /// How often it ended unexpectedly, once the pauses after that have reached their longest, until a process has
+    /// lived for [`GOOD`].
+    pub fn held_back(&self) -> Option<u32> {
+        let live = lock(&self.live).clone().filter(|live| !live.tell.is_closed());
+        let good = live.is_some_and(|live| live.started.elapsed() >= GOOD);
+        let ends = lock(&self.ends);
+        (ends.pause_length() == MAX_PAUSE && !good).then_some(ends.all)
+    }
+
     /// The end of the pause after a crash.
     pub fn paused_until(&self) -> Option<Instant> {
         lock(&self.ends).pause().map(|(until, _)| until)
@@ -323,12 +338,13 @@ impl LookupProgram {
         let (tell, told) = unbounded_channel();
         let new = Live {
             tell,
+            started: Instant::now(),
             pid: Arc::default(),
         };
         *live = Some(new.clone());
         // Without its sender: the task ends when the last one is gone.
-        let (pid, ends) = (new.pid.clone(), self.ends.clone());
-        tokio::spawn(run(self.program.clone(), told, pid, ends));
+        let (started, pid, ends) = (new.started, new.pid.clone(), self.ends.clone());
+        tokio::spawn(run(self.program.clone(), told, started, pid, ends));
         Ok(new)
     }
 }
@@ -353,10 +369,10 @@ fn shortened(e: LookupError) -> LookupError {
 async fn run(
     program: Program,
     told: UnboundedReceiver<Told>,
+    started: Instant,
     pid: Arc<OnceLock<i32>>,
     ends: Arc<Mutex<Ends>>,
 ) {
-    let started = Instant::now();
     let place = Place {
         names: true,
         ..Place::default()

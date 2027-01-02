@@ -44,6 +44,8 @@ const ELSEWHERE: &[&str] = &[
     "sqs_queue_down",
     // tests/feeds/plugins.rs: a plugin's, which ends with the last provider that waits.
     "plugin_missing",
+    // crates/picket-plugin-tests/tests/uploads/lookups.rs: a lookup plugin's, which ends with its last provider.
+    "plugin_crashing",
     // tests/compiler/warnings.rs
     "allow_override",
     "safety_finding",

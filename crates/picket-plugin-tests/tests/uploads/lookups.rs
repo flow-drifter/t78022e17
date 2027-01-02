@@ -626,7 +626,7 @@ impl Core {
         &self,
         version: &str,
         defaults: Value,
-        runner: Scripted,
+        runner: impl picket_lookup::plugin::Runner + 'static,
     ) -> picket_core::error::CoreResult<()> {
         let property = |(key, default): (&String, &Value)| (key.clone(), json!({"default": default}));
         let properties: serde_json::Map<_, _> = defaults.as_object().unwrap().iter().map(property).collect();
@@ -656,6 +656,228 @@ fn takes_all() -> Scripted {
         crashes: |_| false,
         held: None,
     }
+}
+
+/// A build whose process crashes as often as a test says.
+#[derive(Clone, Default)]
+struct Crashing(Arc<std::sync::Mutex<Crashes>>);
+
+#[derive(Default)]
+struct Crashes {
+    held_back: Option<u32>,
+    failing: bool,
+    until: Option<tokio::time::Instant>,
+}
+
+#[async_trait::async_trait]
+impl picket_lookup::plugin::Runner for Crashing {
+    async fn describe(&self, config: &Value) -> Result<picket_lookup::plugin::ConfigDescription, Declined> {
+        takes_all().describe(config).await
+    }
+    async fn lookup(
+        &self,
+        ctx: &picket_lookup::LookupCtx,
+        config: &Value,
+        names: &[&str],
+        batch: bool,
+    ) -> Result<std::collections::BTreeMap<String, picket_lookup::Answer>, picket_lookup::LookupError> {
+        takes_all().lookup(ctx, config, names, batch).await
+    }
+    fn failing(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .failing
+            .then(|| "it ended at looked-up.test".into())
+    }
+    fn held_back(&self) -> Option<u32> {
+        self.0.lock().unwrap().held_back
+    }
+    fn paused_until(&self) -> Option<tokio::time::Instant> {
+        self.0.lock().unwrap().until
+    }
+}
+
+const CRASHING: &str = "plugin_crashing:faulty_lookup";
+
+impl Core {
+    /// Installs a build that [`Crashing`] scripts.
+    async fn crashing(&self, version: &str) -> Crashing {
+        let plugin = Crashing::default();
+        self.try_scripted(version, json!({}), plugin.clone())
+            .await
+            .unwrap();
+        plugin
+    }
+
+    /// The lookups hear of a change of the providers after its reply.
+    async fn providers_are(&self, ids: &[&str]) {
+        until("the lookups to know the providers", async || {
+            self.state.lookups.model().lookup_providers.keys().eq(ids)
+        })
+        .await;
+    }
+
+    /// A look at the providers, this long after `begin`.
+    async fn sampled(&self, begin: tokio::time::Instant, seconds: u64) {
+        let at = begin + Duration::from_secs(seconds);
+        picket_core::lookups::sample_at(&self.state, at).await.unwrap();
+    }
+
+    async fn queue(&self, provider: &'static str, names: std::ops::Range<u32>) {
+        let write = self.state.db.write(move |db| {
+            for n in names {
+                db.execute(
+                    "INSERT INTO lookup_queue(provider_id, name, reason, first_seen, next_at, context_json)
+                     VALUES (?1, 'looked-up-' || ?2 || '.test', 'new', '2026-12-20T10:00:00Z', '2999-01-01T00:00:00Z', '{}')",
+                    rusqlite::params![provider, n],
+                )?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        write.await.unwrap();
+    }
+}
+
+/// One alert for a plugin whose crashes hold its lookups back. It is written again after a crash, not at each look.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_that_keeps_crashing_gets_one_alert() {
+    let srv = server().await;
+    let c = start(options(&srv)).await;
+    let plugin = c.crashing("1.0.0").await;
+    c.create("a", json!({})).await;
+    c.create("b", json!({})).await;
+    c.providers_are(&["a", "b"]).await;
+    c.queue("a", 0..3).await;
+    c.queue("b", 0..1).await;
+    let begin = tokio::time::Instant::now();
+    c.sampled(begin, 0).await;
+    assert!(!c.is_open(CRASHING).await);
+
+    *plugin.0.lock().unwrap() = Crashes {
+        held_back: Some(10),
+        failing: false,
+        until: Some(begin + Duration::from_secs(300)),
+    };
+    c.sampled(begin, 30).await;
+    let alert = async || c.state.alerts.get_by_key(CRASHING).await.unwrap().unwrap();
+    let first = alert().await;
+    assert_eq!(
+        first.title,
+        "Plugin faulty_lookup has crashed 10 times: 2 lookup providers wait for it"
+    );
+    let d = &first.details;
+    assert_eq!(
+        (&d["crashes"], &d["lookups_waiting"], &d["count"]),
+        (&json!(10), &json!(4), &json!(2))
+    );
+    let named = |id: &str| json!({"id": id, "name": "The service"});
+    assert_eq!(d["providers"], json!([named("a"), named("b")]));
+    assert!(d["asked_again_at"].is_string(), "{d}");
+    assert!(!d.to_string().contains("looked-up"), "{d}");
+
+    c.queue("a", 3..9).await;
+    c.sampled(begin, 60).await;
+    assert_eq!(alert().await.details, first.details, "no crash since");
+    plugin.0.lock().unwrap().held_back = Some(11);
+    c.sampled(begin, 90).await;
+    let second = alert().await;
+    assert_eq!(
+        (&second.details["crashes"], &second.details["lookups_waiting"]),
+        (&json!(11), &json!(10))
+    );
+    assert_eq!((second.id, second.count), (first.id, 1));
+
+    // It answers nothing any more: that has an alert already.
+    {
+        let mut crashes = plugin.0.lock().unwrap();
+        (crashes.held_back, crashes.failing) = (Some(12), true);
+    }
+    for seconds in [120, 1200] {
+        c.sampled(begin, seconds).await;
+        let d = alert().await.details;
+        assert_eq!(d["crashes"], 12);
+        assert!(!d.to_string().contains("looked-up"), "{d}");
+        assert!(c.is_open(CRASHING).await);
+        assert!(!c.is_open("lookup_provider_down:a").await, "{seconds}");
+    }
+    *plugin.0.lock().unwrap() = Crashes::default();
+    c.sampled(begin, 1230).await;
+    assert!(!c.is_open(CRASHING).await);
+}
+
+/// A plugin that answers nothing has the alert of its providers, which ends first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_whose_providers_are_down_gets_no_second_alert() {
+    let srv = server().await;
+    let c = start(options(&srv)).await;
+    let plugin = c.crashing("1.0.0").await;
+    c.create("a", json!({})).await;
+    c.providers_are(&["a"]).await;
+    let begin = tokio::time::Instant::now();
+    *plugin.0.lock().unwrap() = Crashes {
+        held_back: Some(10),
+        failing: true,
+        until: None,
+    };
+    let down = "lookup_provider_down:a";
+    let open = async || (c.is_open(down).await, c.is_open(CRASHING).await);
+    c.sampled(begin, 0).await;
+    assert_eq!(open().await, (false, false));
+    c.sampled(begin, 900).await;
+    assert_eq!(open().await, (true, false));
+    // It answered once. The provider counts as down for two minutes more.
+    plugin.0.lock().unwrap().failing = false;
+    c.sampled(begin, 930).await;
+    assert_eq!(open().await, (true, false));
+    c.sampled(begin, 1020).await;
+    c.sampled(begin, 1050).await;
+    assert_eq!(open().await, (false, true));
+}
+
+/// The alert ends when the plugin is replaced, switched off or removed, and with its last provider.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_alert_of_a_crashing_plugin_ends_with_it() {
+    let srv = server().await;
+    let c = start(options(&srv)).await;
+    let begin = tokio::time::Instant::now();
+    let crashes = async |version: &str| {
+        let plugin = c.crashing(version).await;
+        c.sampled(begin, 0).await;
+        assert!(!c.is_open(CRASHING).await, "{version}: another build");
+        plugin.0.lock().unwrap().held_back = Some(10);
+        c.sampled(begin, 0).await;
+        assert!(c.is_open(CRASHING).await, "{version}");
+    };
+    c.crashing("0.1.0").await;
+    c.create("a", json!({})).await;
+    c.providers_are(&["a"]).await;
+    crashes("1.0.0").await;
+    crashes("1.0.1").await;
+
+    let named = json!({"providers": ["a"]});
+    let (status, body) = c
+        .send(Method::POST, "/plugins/faulty_lookup/off", named.clone())
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    c.sampled(begin, 0).await;
+    assert!(!c.is_open(CRASHING).await, "off");
+
+    c.upload("faulty_lookup", "1.0.0").await;
+    let (status, body) = c.switch_on("faulty_lookup").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    crashes("1.0.2").await;
+    let (status, body) = c.send(Method::DELETE, "/plugins/faulty_lookup", named).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    c.sampled(begin, 0).await;
+    assert!(!c.is_open(CRASHING).await, "removed");
+
+    crashes("1.0.3").await;
+    let (status, body) = c.send(Method::DELETE, "/lookup-providers/a", json!({})).await;
+    assert!(status.is_success(), "{body}");
+    c.providers_are(&[]).await;
+    c.sampled(begin, 0).await;
+    assert!(!c.is_open(CRASHING).await, "no provider");
 }
 
 /// A flush isn't a change of the configuration that the update's plan is made again for.

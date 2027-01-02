@@ -216,6 +216,10 @@ impl LookupRunner for Installed {
         self.lookups.failing()
     }
 
+    fn held_back(&self) -> Option<u32> {
+        self.lookups.held_back()
+    }
+
     fn paused_until(&self) -> Option<tokio::time::Instant> {
         self.lookups.paused_until()
     }

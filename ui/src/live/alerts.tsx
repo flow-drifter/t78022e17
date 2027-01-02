@@ -51,6 +51,7 @@ import type {
 import { parseActivationDetails } from "@/lib/activation-details";
 import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
 import { wholeFailures } from "@/lib/guard-failures";
+import { pluginComponent } from "@/lib/log-components";
 import { ALERT_AREA, ALERT_STATE, ALERT_TYPE, label, options, SELF_TEST_RESULT, SEVERITY } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { DeviceArt } from "@/shared/art";
@@ -188,6 +189,8 @@ function logsLinkArgs(edge: EdgeView | undefined, alert: Alert, fallbackEdgeId?:
     if (edge?.status?.online) return ["diagnostics", diagEdgeRouteId(edgeId), undefined, undefined, undefined, range];
     return ["diagnostics", "core", edgeId, undefined, undefined, range];
   }
+  const crashing = recordedIdOf(alert, "plugin_crashing", "module");
+  if (crashing) return ["diagnostics", "core", undefined, undefined, undefined, { ...range, component: pluginComponent(crashing) }];
   return ["diagnostics", "core", alert.feed_provider || alert.feed || alert.bundle || "", undefined, undefined, range];
 }
 
@@ -2197,6 +2200,7 @@ function SecurityAlertSection({
 /** The plugin that an alert is about. A failing provider's can be one in the place of a built-in module. */
 const pluginOf = (alert: Alert) =>
   recordedIdOf(alert, "plugin_missing", "module") ??
+  recordedIdOf(alert, "plugin_crashing", "module") ??
   // Once the built-in module has taken over, there is no plugin any more.
   (asRecord(alert.details).runs === "built_in" ? undefined : recordedIdOf(alert, "built_in_module", "module")) ??
   recordedIdOf(alert, "feed_provider_down", "plugin_in_place_of");
@@ -2215,13 +2219,14 @@ function AlertPluginInPlace({ module }: Readonly<{ module: string }>) {
   return <PluginInPlace name={usePluginName(module)} />;
 }
 
-/** The providers of a `plugin_missing` alert. Only the plugin itself says whether they are of feeds or of lookups. */
+/** The providers of a `plugin_missing` alert, whose plugin alone says whether they are of feeds or of lookups, or of a `plugin_crashing` one. */
 function WaitingProviderRows({ alert, go }: Readonly<{ alert: Alert; go: Go }>) {
-  const plugins = usePlugins();
+  const crashing = alert.kind === "plugin_crashing";
+  const plugins = usePlugins({ enabled: !crashing });
   const providers = asAlertDetails(alert.details).providers ?? [];
-  if (plugins.isPending) return null;
-  if (!plugins.data) return <p>{providers.map((p) => escapeControl(p.name)).join(", ")}</p>;
-  const kind = plugins.data.items.find((p) => p.module === pluginOf(alert))?.kind;
+  if (!crashing && plugins.isPending) return null;
+  if (!crashing && !plugins.data) return <p>{providers.map((p) => escapeControl(p.name)).join(", ")}</p>;
+  const kind = crashing ? "lookup" : plugins.data?.items.find((p) => p.module === pluginOf(alert))?.kind;
   return providers.map((p) =>
     kind === "lookup" ? (
       <VerifiedEntityRow key={p.id} kind="lookup-providers" id={p.id} page="lookups" meta="Lookup provider" icon={<Radar size={16} />} go={go} />
@@ -2307,7 +2312,7 @@ function AlertRelatedItems({
         <VerifiedEntityRow kind="feed-providers" id={alert.feed_provider} page="providers" meta="Feed provider" icon={<FolderGit2 size={16} />} go={go} />
       )}
       {plugin && <AlertPluginRow module={plugin} go={go} />}
-      {alert.kind === "plugin_missing" && <WaitingProviderRows alert={alert} go={go} />}
+      {(alert.kind === "plugin_missing" || alert.kind === "plugin_crashing") && <WaitingProviderRows alert={alert} go={go} />}
       {alert.kind === "feed_added" && alert.feed_provider && (
         <LinkRow
           go={go}
@@ -2348,6 +2353,18 @@ function pluginRows(alert: Alert): FactRow[] {
     const value = strField(asRecord(alert.details), field);
     return value ? [{ label, value: escapeControl(value) }] : [];
   });
+}
+
+/** What held a plugin's lookups back at its last crash. */
+function crashRows(alert: Alert): FactRow[] {
+  if (alert.kind !== "plugin_crashing") return [];
+  const d = asRecord(alert.details);
+  const [crashes, waiting, again] = [numField(d, "crashes"), numField(d, "lookups_waiting"), strField(d, "asked_again_at")];
+  return [
+    ...(crashes === undefined ? [] : [{ label: "Crashes", value: fmt(crashes) }]),
+    ...(waiting === undefined ? [] : [{ label: "Lookups waiting after the last crash", value: fmt(waiting) }]),
+    ...(again ? [{ label: "Asked again after", value: timestamp(again) }] : []),
+  ];
 }
 
 /** How many names an `edge_names_skipped` alert is about, and since when. */
@@ -2412,7 +2429,7 @@ function GenericAlertSummary({
     const names = d.files.map(escapeControl);
     rows.push({ label: "Files", value: firstNames(names, { shown: names.length, all: Math.max(d.count ?? 0, names.length), sentence: true }) });
   }
-  rows.push(...pluginRows(alert));
+  rows.push(...pluginRows(alert), ...crashRows(alert));
 
   return (
     <>

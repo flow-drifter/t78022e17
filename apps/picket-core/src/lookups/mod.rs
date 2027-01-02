@@ -25,6 +25,7 @@
 pub mod answered;
 pub mod api;
 pub mod clients;
+mod crashing;
 pub mod ingest;
 pub mod queue;
 #[cfg(feature = "testkit")]
@@ -1169,7 +1170,8 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
 /// (one still running, or `paused` or `rejected` totals that moved within [`EDGE_PAUSE_FRESH`]).
 /// A sample between two pauses, or between two open periods of the breaker, doesn't restart the
 /// 15 minutes: the provider must look up for [`UP_GRACE`] first. Alerts whose provider or self-test
-/// is gone are resolved here too ([`resolve_orphaned_alerts`]).
+/// is gone are resolved here too ([`resolve_orphaned_alerts`]). `plugin_crashing` is raised and resolved here
+/// ([`crashing`]).
 async fn sample(state: SharedState) {
     let mut t = tokio::time::interval(Duration::from_secs(30));
     t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1276,14 +1278,14 @@ fn edge_retry_at(
 /// 15-minute timer, [`EDGE_PAUSE_FRESH`] and [`UP_GRACE`] do as time passes).
 pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::Result<()> {
     let model = state.lookups.model();
-    let (depths, off): (HashMap<String, i64>, _) = state
+    let (depths, off, unsettled): (HashMap<String, i64>, _, _) = state
         .db
         .read(|c| {
             let mut st = c.prepare("SELECT provider_id, count(*) FROM lookup_queue GROUP BY provider_id")?;
             let m = st
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
                 .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-            Ok::<_, anyhow::Error>((m, crate::modules::plugins::are_off(c)?))
+            Ok::<_, anyhow::Error>((m, crate::modules::plugins::are_off(c)?, crashing::unsettled(c)?))
         })
         .await?;
     let now = state.clock.now();
@@ -1358,6 +1360,7 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
         .lock()
         .map(|m| m.clone())
         .unwrap_or_default();
+    let crashing = crashing::update(state, &model, &unsettled, &depths, now).await;
     for id in model.lookup_providers.keys() {
         use picket_api::session::LookupClientState;
         let module = model.lookup_providers.get(id).map(|p| p.module.as_str());
@@ -1439,8 +1442,10 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
         let core_paused_until = rt.paused_until.filter(|u| !is_off && *u > now);
         let core_paused = core_paused || core_paused_until.is_some();
         let paused = core_paused || !edges_paused.is_empty();
-        // Between its starts a plugin that keeps crashing is asked nothing, so the breaker may never open.
+        // Between its starts a plugin that keeps crashing is asked nothing, so the breaker may never open. Its own
+        // alert is enough, if it has one.
         let failing = module
+            .filter(|m| !crashing.contains(*m))
             .and_then(|m| state.config.modules.lookups.plugin(m))
             .and_then(|plugin| plugin.failing());
         let down = breaker || paused || failing.is_some();
