@@ -252,8 +252,27 @@ mod tests {
             "|https://site.example^$all",
             "||site.example^$script,redirect=noopjs",
             "||site.example^$domain=a.example|b.example",
+            "||site.example/$third-party",
+            "||site.example/*$all",
         ] {
             assert_eq!(Target::of_browser(text), site(), "{text}");
+        }
+        // The DNS rules read the root of a site alike.
+        for pattern in ["||site.example/", "||site.example/*", "||site.example^"] {
+            assert_eq!(target(pattern), site(), "{pattern}");
+        }
+        for pattern in [
+            "||site.example/|",
+            "||site.example//",
+            "||site.example/a",
+            "||site.example/a/*",
+        ] {
+            assert_eq!(target(pattern), None, "{pattern}");
+            assert_eq!(
+                Target::of_browser(&format!("{pattern}$third-party")),
+                None,
+                "{pattern}"
+            );
         }
         for text in [
             "@@||site.example^$image",
