@@ -327,7 +327,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
         { match: "lists/*.txt", feed: { format: "adblock", category: "security" } },
         { match: "lists/later.txt", feed: { format: "hosts" } },
       ],
-      exclude: ["lists/ignored.txt", "lists/*.bak"],
+      exclude: ["lists/ignored.txt", "lists/*.bak", "lists/o\\*d.bak"],
     };
     const feeds: FeedDef[] = [
       {
@@ -375,12 +375,17 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
               excluded: (provider.exclude ?? []).includes("lists/*.bak"),
               excluded_by: (provider.exclude ?? []).includes("lists/*.bak") ? ["lists/*.bak"] : [],
             }),
+            makeFile({
+              file: "lists/o*d.bak",
+              excluded: true,
+              excluded_by: (provider.exclude ?? []).filter((x) => x.endsWith(".bak")),
+            }),
             makeFile({ file: "lists/open.txt" }),
           ],
-          total: 4,
+          total: 5,
           prefixes: [],
           next_cursor: null,
-          listing: { files: 4, whole: true },
+          listing: { files: 5, whole: true },
           source_version: "1",
         }),
       },
@@ -463,7 +468,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     expect(named).toHaveValue("Exclusions Provider");
     fireEvent.change(leaveOut, { target: { value: "lists/*.bak\n lists/old-*.txt \n" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-    await waitFor(() => expect(provider.exclude).toEqual(["lists/ignored.txt", "lists/*.bak", "lists/old-*.txt"]));
+    await waitFor(() => expect(provider.exclude).toEqual(["lists/ignored.txt", "lists/o\\*d.bak", "lists/*.bak", "lists/old-*.txt"]));
     fireEvent.click(await screen.findByRole("button", { name: "Remove exclusion lists/ignored.txt" }));
     await waitFor(() => {
       const call = api.calls.find(
@@ -479,7 +484,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     fireEvent.click(screen.getByRole("tab", { name: "Files" }));
     const all = await screen.findByRole("checkbox", { name: "Select all files shown" });
     fireEvent.click(all);
-    expect(screen.getAllByRole("checkbox", { checked: true })).toHaveLength(5);
+    expect(screen.getAllByRole("checkbox", { checked: true })).toHaveLength(6);
     fireEvent.click(all);
     expect(screen.queryByRole("group", { name: "Selected files" })).toBeNull();
     fireEvent.click(await screen.findByRole("checkbox", { name: "Select lists/open.txt" }));
@@ -491,6 +496,16 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     fireEvent.click(screen.getByRole("checkbox", { name: "Select lists/old.bak" }));
     expect(actions()).toEqual(["Clear", "Add as feed"]);
     fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    // What goes is the file's own entry, which isn't spelled like its name here.
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select lists/o*d.bak" }));
+    fireEvent.click(screen.getByRole("button", { name: "Stop ignoring" }));
+    await waitFor(() =>
+      expect(api.calls.filter((c) => c.path === "/feed-providers/ex/files/apply").at(-1)?.body).toEqual({
+        unignore: ["lists/o\\*d.bak"],
+        source_version: "1",
+      }),
+    );
+    await waitFor(() => expect(screen.queryByRole("group", { name: "Selected files" })).toBeNull());
 
     // A feed is removed after a warning that names its bundles. Adding one to a bundle needs the bundle.
     fireEvent.click(screen.getByRole("checkbox", { name: "Select lists/active.txt" }));

@@ -1563,6 +1563,7 @@
           },
           "unignore": {
             "default": [],
+            "description": "Entries of the provider's `exclude` to remove, as they are written there.",
             "items": {
               "type": "string"
             },
