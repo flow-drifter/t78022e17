@@ -108,6 +108,27 @@ async fn an_export_fails_when_records_expire_meanwhile() {
     assert!(r.bytes().await.is_err(), "the file looks complete");
 }
 
+/// Records that come in after the totals were counted are in the file, and its end says how many.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_export_says_how_many_records_came_in_meanwhile() {
+    let (c, [_, older]) = core().await;
+    let whole: Value = stalled(&c).await.json().await.unwrap();
+    assert!(whole.get("late").is_none());
+    let r = stalled(&c).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    // Nothing else writes to this hour.
+    let hour = c.state.logs.writer().store().open(&older, true).unwrap().unwrap();
+    let ts = picket_api::time::format_micros(&(older + SignedDuration::from_mins(1)));
+    let insert = "INSERT INTO events(edge_id, boot, seq, ts, qname, qtype, decision)
+                  VALUES ('home', 'late', 1, ?1, 'late.example', 'A', 'allow')";
+    hour.conn.execute(insert, [ts]).unwrap();
+    let file: Value = r.json().await.unwrap();
+    let items = file["items"].as_array().unwrap();
+    assert_eq!((items.len(), &file["late"]), (MANY + 2, &json!(1)));
+    assert_eq!(file["totals"]["total"], json!(MANY + 1));
+    assert_eq!(items[MANY]["qname"], "late.example");
+}
+
 /// Only a few run at once, and one whose client goes away makes room for another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_export_ends_with_its_client() {

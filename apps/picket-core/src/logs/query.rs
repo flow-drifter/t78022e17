@@ -251,6 +251,9 @@ pub struct LogExport {
     pub truncated: bool,
     /// Every record the filters match, newest first.
     pub items: Vec<LogRecord>,
+    /// How many of `items` in the range of `totals` came in after it was counted. Left out when none did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub late: Option<u64>,
 }
 
 /// `filters` without those left out.

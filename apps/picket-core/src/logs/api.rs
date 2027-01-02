@@ -308,7 +308,11 @@ async fn export(
         totals: reading.totals(&s, false).await?,
         truncated: false,
         items: Vec::new(),
+        late: None,
     };
+    // Over a range that is too long the totals count the newest records only.
+    let counted_from = picket_api::time::parse(&file.totals.from).map_err(anyhow::Error::from)?;
+    let counted = file.totals.total;
     let first = reading.page(&s, None, Some(query::MAX_LIMIT)).await?;
     let (mut out, body) = crate::web::download::body(2);
     let idle = s.recovery.stream_idle();
@@ -318,13 +322,14 @@ async fn export(
             let file = serde_json::to_string_pretty(&file)?;
             let (head, end) = file.split_at(file.len() - "]\n}".len());
             out.send(head.to_owned(), idle).await?;
-            let (mut page, mut separator) = (first, "\n    ");
+            let (mut page, mut separator, mut sent) = (first, "\n    ", 0_u64);
             loop {
                 let mut chunk = String::new();
                 for record in &page.items {
                     chunk.push_str(separator);
                     chunk.push_str(&serde_json::to_string_pretty(record)?.replace('\n', "\n    "));
                     separator = ",\n    ";
+                    sent += u64::from(picket_api::time::parse(&record.ts).is_ok_and(|ts| ts >= counted_from));
                 }
                 out.send(chunk, idle).await?;
                 let Some(cursor) = page.next_cursor else { break };
@@ -344,7 +349,11 @@ async fn export(
             if separator.starts_with(',') {
                 out.send("\n  ", idle).await?;
             }
-            out.send(end.to_owned(), idle).await?;
+            let end = match sent.saturating_sub(counted) {
+                0 => end.to_owned(),
+                late => format!("],\n  \"late\": {late}\n}}"),
+            };
+            out.send(end, idle).await?;
             anyhow::Ok(())
         }
         .await;
