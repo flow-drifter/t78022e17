@@ -60,7 +60,10 @@ address may be noise in a list of names. Two format options decide, for each fee
   too, unless a bare one would stay exact (`*.github.io`, `*.sch.uk`). It ends with the name:
   `a.example.com.evil.net` does not match. In an Adblock list this takes a name that ends in a known
   public suffix, since `*.min.js` is part of a URL.
-- `192.0.2.1$badfilter` and `192.0.2.0/24$badfilter` cancel the line without `$badfilter`.
+- `192.0.2.1$badfilter` and `192.0.2.0/24$badfilter` cancel the line without `$badfilter`, and
+  `192.0.2.1$dnstype=A,badfilter` the pattern with that option, as with hostnames with stars.
+- `@@[2001:db8::1]` and `@@192.0.2.1` exempt that address, with either value of `bare_ips`. `@@192.0.2.0/24` is a
+  rule for browsers only.
 - A feed that sets neither option reads as `exact` and `keep`. A new feed stores what it starts
   with. A manual feed starts with those two. A downloaded one starts with `subdomains` if it is
   Plain or Adblock, and with `exact` if it is Hosts, where a row means its one name. It ignores bare
@@ -105,7 +108,7 @@ and are no parse errors, however many there are.
   options such as `$dnstype=A`. For browsers it stays AdGuard's wildcard.
 
 **A regex for a domain** (`(^|\.)gvgmall\.com$`) is that name and everything below it, like
-`||gvgmall.com^`. `(?:^|\.)`, `(\.|^)`, `^(.*\.)?` and `^(.+\.)?` at the start mean the same. Every dot
+`||gvgmall.com^`, and `@@(^|\.)gvgmall\.com$` is its exception. `(?:^|\.)`, `(\.|^)`, `^(.*\.)?` and `^(.+\.)?` at the start mean the same. Every dot
 of the name must be escaped, or the regex would match other names too. Other regexes need slashes in
 an Adblock list (`/^ad[0-9]+\./`). Without them they are no rule: an Adblock list counts them as
 `BareRegex` warnings, a Plain one as unreadable lines.

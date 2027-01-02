@@ -750,6 +750,18 @@ e example.com block
 e sub.example.com block
 e example.com.evil.net none
 
+= an exception of a domain's regex or an address in brackets is read as the block (picket)
+r 2001:db8:1::/64
+r @@[2001:db8:1::1]
+r ||gvgmall.com^
+r @@(^|\.)ok\.gvgmall\.com$
+i 2001:db8:1::1 exception qtype=AAAA
+i 2001:db8:1::2 block qtype=AAAA
+e gvgmall.com block
+e ok.gvgmall.com exception
+e a.ok.gvgmall.com exception
+e notok.gvgmall.com block
+
 = an address or a CIDR block by itself is cancelled as it is written (picket)
 r 77.83.39.188
 r 77.83.39.188$badfilter

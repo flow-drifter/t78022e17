@@ -834,6 +834,49 @@ async fn an_ordinary_exception_leaves_the_bundle_building() {
     assert_eq!(blocked(&c, "of", &names).await, [false, true, false, true]);
 }
 
+/// `$badfilter` rules of addresses and CIDR blocks by themselves, and exceptions of addresses in brackets, lift
+/// the blocks written so in their own list, in an incremental build as in a fresh one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exception_lifts_addresses_as_they_are_written() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let (block, same) = (
+        "192.0.2.0/24\n198.51.100.1\n[2001:db8::1]\n||192.0.2.7^\n",
+        "192.0.2.1\n",
+    );
+    lists.set(&c, "own", block).await;
+    lists.set(&c, "other", "||x.example^\n").await;
+    let feeds = [("own", "hot"), ("other", "hot")];
+    bundle(&c, "inc", &feeds).await;
+    let names = [
+        "192.0.2.1",
+        "192.0.2.7",
+        "192.0.2.77",
+        "198.51.100.1",
+        "2001:db8::1",
+    ];
+    let exempt = format!("{block}@@[2001:db8::1]\n");
+    let cancel = format!("{block}192.0.2.0/24$badfilter\n198.51.100.1$badfilter\n");
+    for (step, (list, text, want)) in [
+        ("own", block, [true; 5]),
+        ("own", &exempt, [true, true, true, true, false]),
+        ("other", same, [true, true, true, true, false]),
+        ("own", &cancel, [true, true, false, false, true]),
+        ("other", "||x.example^\n", [false, true, false, false, true]),
+        ("own", block, [true; 5]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        lists.set(&c, list, text).await;
+        let fresh = format!("new{step}");
+        bundle(&c, &fresh, &feeds).await;
+        for id in ["inc", &fresh] {
+            assert_eq!(blocked(&c, id, &names).await, want, "{step}: {id}");
+        }
+    }
+}
+
 /// Explain names a feed's exception for an address of a range, when no keyed rule matches it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn explain_applies_an_address_exception_beside_a_range() {

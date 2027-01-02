@@ -620,6 +620,78 @@ async fn version_10_corrects_what_version_9_accepted() {
     assert_eq!(open(&c, "allowed"), before);
 }
 
+/// Version 22 reads exceptions and `$badfilter` rules of addresses as what they name, notes in a list of
+/// plain names, and every `|http://` form. Rules that only block are corrected at once, and what lifts a block
+/// waits for approval. A feed whose rules stay the same is read again too, and its bundle keeps its version.
+#[tokio::test(flavor = "multi_thread")]
+async fn version_22_corrects_what_version_21_accepted() {
+    const SAME: &str = "||same.example^\n192.0.2.9\nads.example # note\n";
+    const BLOCKS: &str =
+        "||kept.example^\n||tab.example^\t## note\nnoted.example ; note\n|http://r6.example.com/*\n";
+    // What version 21 had of the last three: browser rules, and a cancellation of text.
+    const LIFTS: &str = "2001:db8::/32\n203.0.113.7\n||x.example.com^\n\
+                         @@[2001:db8::1]\n@@(^|\\.)ok\\.x\\.example\\.com$\n203.0.113.7$badfilter\n";
+    let feeds = [("same", SAME), ("blocks", BLOCKS), ("lifts", LIFTS)];
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    for (f, text) in feeds {
+        create_feed(
+            &c,
+            json!({"id": f, "name": f, "provider": "manual", "format": "adblock"}),
+        )
+        .await;
+        save_and_run(&c, f, 1, text.into()).await;
+        put_bundle(&c, &format!("b-{f}"), "block", &[f]).await;
+    }
+    common::settled(&c).await;
+    let new = feeds.map(|(f, _)| open(&c, f));
+    for (f, _) in feeds {
+        let mut recs = testkit::records(&c.state, f);
+        recs.retain(|r| {
+            let changed = r.raw.starts_with("@@") || f == "blocks" && r.raw != "||kept.example^";
+            !changed || r.rule_type == picket_rules::RuleType::Browser
+        });
+        for r in recs.iter_mut().filter(|r| r.raw.ends_with("$badfilter")) {
+            r.value_json = r#"{"pattern":"203.0.113.7","target":"pattern"}"#.into();
+        }
+        testkit::put(&c.state, f, None, recs).await.unwrap();
+        outdate(&c, f, 21).await;
+    }
+    let old = open(&c, "lifts");
+    let versions = "SELECT count(*) FROM bundle_versions WHERE bundle_id = ?1";
+    let published = q_i64(&c, versions, "b-same").await;
+    assert!(published > 0);
+
+    let c = start_again(c, None, None).await;
+    for (f, want) in [("same", &new[0]), ("blocks", &new[1])] {
+        assert_eq!(replayed(&c, f).await["status"], "accepted", "{f}");
+        assert_eq!(
+            open(&c, f).keys().collect::<Vec<_>>(),
+            want.keys().collect::<Vec<_>>()
+        );
+    }
+    let held = replayed(&c, "lifts").await;
+    assert_eq!(
+        (&held["status"], &held["gate"]),
+        (&json!("held"), &json!("parser_scope")),
+        "{held}"
+    );
+    let widened = held["parse"]["replay"]["widened_samples"].as_array().unwrap();
+    let mut lines: Vec<&str> = widened.iter().map(|w| w["line"].as_str().unwrap()).collect();
+    lines.sort_unstable();
+    let mut all: Vec<&str> = LIFTS.lines().skip(3).collect();
+    all.sort_unstable();
+    assert_eq!(lines, all, "{held}");
+    common::settled(&c).await;
+    assert_eq!(open(&c, "lifts"), old, "the accepted entries stay");
+    assert_eq!(q_i64(&c, versions, "b-same").await, published);
+    let (code, body) = parser_replay(&c, "lifts", json!({"approve": held["id"]})).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    wait_until("the approved replay", || async {
+        open(&c, "lifts").keys().eq(new[2].keys())
+    })
+    .await;
+}
+
 /// An entry the file no longer has is corrected only by a line that is one rule. One that is two is
 /// kept as it is and counted.
 #[tokio::test(flavor = "multi_thread")]

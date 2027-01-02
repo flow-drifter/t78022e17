@@ -1911,6 +1911,40 @@ mod tests {
         }
     }
 
+    /// The exceptions of a domain's regex and of an address in brackets are read as their blocks.
+    #[test]
+    fn an_exception_of_a_bare_form_is_read_as_its_block() {
+        let rules = |line: &str| -> Vec<Rule> {
+            let (e, s) = run(Format::Adblock, DomainsAs::Exact, line);
+            assert_eq!((s.errors, s.warnings.total(), s.bare_ips), (0, 0, 0), "{line}");
+            e.into_iter().map(|e| e.rule).collect()
+        };
+        for (line, kind, key, in_browsers) in [
+            ("@@[2001:db8::1] # note", Kind::IpRange, "2001:db8::1", true),
+            (r"@@(^|\.)x\.com$", Kind::Name, "com.x", false),
+            // As AdGuard reads them.
+            ("@@192.0.2.1", Kind::Pattern, "192.0.2.1", false),
+            ("@@2001:db8::1", Kind::Pattern, "2001:db8::1", false),
+            ("@@*.example.com", Kind::Pattern, "*.example.com", true),
+        ] {
+            let (own, browser) = (rules(line), format!("!#if env_firefox\n{line}\n!#endif\n"));
+            assert_eq!((own[0].kind, &*own[0].key), (kind, key), "{line}");
+            assert!(own[0].is_exception(), "{line}");
+            assert_eq!(own.len(), 1 + usize::from(in_browsers), "{line}");
+            assert_eq!(rules(&browser), own[..1], "{line}");
+        }
+        let cancel = rules("@@[2001:db8::1]$badfilter");
+        assert!(crate::badfilter::cancels(
+            &cancel[0],
+            &rules("@@[2001:db8::1]")[0]
+        ));
+        // A range, and a regex that is none of a domain, stay the browser rules they were.
+        for line in ["@@192.0.2.0/24", "@@[::ffff:192.0.2.1]", "@@^banner[0-9]$"] {
+            let got = rules(line);
+            assert_eq!((got.len(), got[0].kind), (1, Kind::Network), "{line}");
+        }
+    }
+
     #[test]
     fn regexes_without_slashes_are_domains_or_reported() {
         let domains = "(^|\\.)gvgmall\\.com$\n(^|\\.)gameforge\\.com$ # note\n";
