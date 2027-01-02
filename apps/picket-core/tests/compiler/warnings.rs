@@ -811,6 +811,54 @@ async fn a_removed_ip_rule_resolves_its_warning() {
     );
 }
 
+/// When some of an alert's findings end and none is new, the open alert says what is left: no new
+/// occurrence, and one resolved by hand stays so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_safety_alert_follows_the_findings_that_are_left() {
+    let c = core().await;
+    save(&c, "manual-warn", "||mycompany.example^\n").await;
+    build(&c, "warn-common").await;
+    manual_feed(&c, "wf", json!({"category": "security"})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "wb",
+        json!({"id": "wb", "name": "wb", "feeds": [{"feed": "wf"}]}),
+    )
+    .await;
+    let built_with = async |names: &[&str]| {
+        let rules: String = names
+            .iter()
+            .map(|n| format!("||{n}.mycompany.example^\n"))
+            .collect();
+        save(&c, "wf", &format!("{rules}||ads.example^\n")).await;
+        build(&c, "wb").await;
+        idle(&c).await;
+        let alert = c.state.alerts.get_by_key("safety_finding:warn-common:wf").await;
+        alert.unwrap().unwrap()
+    };
+    let first = built_with(&["a", "b", "c", "d"]).await;
+    assert_eq!(
+        (&first.details["open_findings"], &first.details["new"]),
+        (&json!(4), &json!(4))
+    );
+    let left = built_with(&["c", "d"]).await;
+    assert_eq!(
+        left.details,
+        json!({"by_bundle": "warn-common", "pair": "wf", "open_findings": 2,
+               "sample": ["d.mycompany.example", "c.mycompany.example"]})
+    );
+    assert_eq!(
+        (left.id, left.count, &left.last_seen),
+        (first.id, 1, &first.last_seen)
+    );
+
+    c.state.alerts.resolve_id(first.id).await.unwrap();
+    let by_hand = built_with(&["d"]).await;
+    assert!(by_hand.resolved_by_hand, "{by_hand:?}");
+    assert_eq!(open_findings(&c).await.len(), 1);
+}
+
 /// A reference bundle's exception for an address makes no warning, as one for a name makes none, in the
 /// block bundle's build and in a re-check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
