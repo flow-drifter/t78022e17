@@ -764,72 +764,73 @@ impl BuildJob {
         let entries = self.cx.entries.clone();
         let force = request.force;
         let now = self.cx.clock.now();
-        let read =
-            self.cx
-                .db
-                .read(move |c| {
-                    let Some(incarnation) = store::incarnation(c, &bundle)? else {
-                        return Ok::<_, anyhow::Error>(None);
-                    };
-                    let snapshot = spec::snapshot(&entries, &spec2);
-                    // A row another incarnation left is not this bundle's: it builds afresh.
-                    let row = store::build_row(c, &bundle)?.filter(|r| r.incarnation == incarnation);
-                    // A routine build writes only what changes, so it wouldn't see a lost file. One is
-                    // looked for when a build is asked for, and after a build that failed.
-                    let lost_file = match row.as_ref().filter(|r| force || r.status != "ok") {
-                        Some(r) => store::missing_file(c, &dd, &bundle, r)?,
+        let read = self
+            .cx
+            .db
+            .read(move |c| {
+                let Some(incarnation) = store::incarnation(c, &bundle)? else {
+                    return Ok::<_, anyhow::Error>(None);
+                };
+                let snapshot = spec::snapshot(&entries, &spec2);
+                // A row another incarnation left is not this bundle's: it builds afresh.
+                let row = store::build_row(c, &bundle)?.filter(|r| r.incarnation == incarnation);
+                // A routine build writes only what changes, so it wouldn't see a lost file. One is
+                // looked for when a build is asked for, and after a build that failed.
+                let lost_file = match row.as_ref().filter(|r| force || r.status != "ok") {
+                    Some(r) => store::missing_file(c, &dd, &bundle, r)?,
+                    None => None,
+                };
+                let prev = match row.as_ref().and_then(|r| r.head_id.clone()) {
+                    Some(h) => match store::previous_head(c, &dd, &bundle, &h, lost_file.is_some())? {
+                        Some(head) => {
+                            // A fresh build, as after a lost file, reads neither of these.
+                            let read = |id: Option<&str>| match id {
+                                Some(id) if lost_file.is_none() => crate::blobs::read(c, &dd, id),
+                                _ => Ok(None),
+                            };
+                            let rich_bytes =
+                                read(head.segment(picket_bundle::head::RICH))?.unwrap_or_default();
+                            let override_index =
+                                read(row.as_ref().and_then(|r| r.state.override_index.as_deref()))?;
+                            Some(Prev {
+                                head,
+                                head_id: h,
+                                rich_bytes,
+                                override_index,
+                            })
+                        }
                         None => None,
-                    };
-                    let prev = match row.as_ref().and_then(|r| r.head_id.clone()) {
-                        Some(h) => match store::previous_head(c, &dd, &bundle, &h, lost_file.is_some())? {
-                            Some(head) => {
-                                // A fresh build, as after a lost file, reads neither of these.
-                                let read = |id: Option<&str>| match id {
-                                    Some(id) if lost_file.is_none() => crate::blobs::read(c, &dd, id),
-                                    _ => Ok(None),
-                                };
-                                let rich_bytes =
-                                    read(head.segment(picket_bundle::head::RICH))?.unwrap_or_default();
-                                let override_index =
-                                    read(row.as_ref().and_then(|r| r.state.override_index.as_deref()))?;
-                                Some(Prev {
-                                    head,
-                                    head_id: h,
-                                    rich_bytes,
-                                    override_index,
-                                })
-                            }
-                            None => None,
-                        },
-                        None => None,
-                    };
-                    let seed_head = match prev {
-                        Some(_) => None,
-                        None => layout_seed(c, &dd, &bundle)?,
-                    };
-                    let hot_cost = store::hot_cost(c, &bundle)?;
-                    let first_cutoffs = super::tier::first_cutoffs(c, &spec2, incarnation, hot_cost, now)?;
-                    let ignored_anew = row.as_ref().is_some_and(|r| {
-                        super::ignore::read_otherwise(&entries, &spec2.ignores, &snapshot.runs, &r.state)
-                    });
-                    // Read this way, what it held can be more than a build takes.
-                    let ignored_lost = row.as_ref().filter(|_| ignored_anew).is_some_and(|r| {
-                        super::ignore::at(&entries, &r.state.ignores, &r.feed_runs).is_err()
-                    });
-                    Ok(Some((
-                        snapshot,
-                        row,
-                        prev,
-                        seed_head,
-                        incarnation,
-                        lost_file,
-                        hot_cost,
-                        first_cutoffs,
-                        super::guard::psl_full(c, &bundle)?,
-                        (ignored_anew, ignored_lost),
-                    )))
-                })
-                .await?;
+                    },
+                    None => None,
+                };
+                let seed_head = match prev {
+                    Some(_) => None,
+                    None => layout_seed(c, &dd, &bundle)?,
+                };
+                let hot_cost = store::hot_cost(c, &bundle)?;
+                let first_cutoffs = super::tier::first_cutoffs(c, &spec2, incarnation, hot_cost, now)?;
+                let ignored_anew = row.as_ref().is_some_and(|r| {
+                    super::ignore::read_otherwise(&entries, &spec2.ignores, &snapshot.runs, &r.state)
+                });
+                // Read this way, what it held can be more than a build takes, also where nothing is ignored now.
+                let ignored_lost = row.as_ref().is_some_and(|r| {
+                    r.state.ignored_as != super::ignore::READING
+                        && super::ignore::at(&entries, &r.state.ignores, &r.feed_runs).is_err()
+                });
+                Ok(Some((
+                    snapshot,
+                    row,
+                    prev,
+                    seed_head,
+                    incarnation,
+                    lost_file,
+                    hot_cost,
+                    first_cutoffs,
+                    super::guard::psl_full(c, &bundle)?,
+                    (ignored_anew, ignored_lost),
+                )))
+            })
+            .await?;
         let Some((
             crate::entries::Snapshot {
                 runs,

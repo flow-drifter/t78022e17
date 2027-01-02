@@ -954,6 +954,27 @@ async fn too_many_entries_keep_the_last_version() {
     assert_eq!(decides(&c, "bb", &head, &Q::name("site.example")).await, "none");
     // Nor where one list alone has too many.
     save(&c, "more", &format!("com\n{}{}", names("a"), names("b"))).await;
+    // An earlier release's build read fewer entries in them: once none is ignored, the next build still works.
+    common::idle(&c).await;
+    let read_then = |db: &mut rusqlite::Connection| {
+        let run = "(SELECT max(id) FROM feed_runs WHERE feed_id = ";
+        let sql = format!(
+            "UPDATE bundle_builds SET state_json = json_remove(state_json, '$.ignored_as'), feed_runs_json =
+                json_set(feed_runs_json, '$.more', {run}'more'), '$.manual-ignore', {run}'manual-ignore'))
+             WHERE bundle_id = 'bb'"
+        );
+        Ok::<_, anyhow::Error>(db.execute(&sql, [])?)
+    };
+    assert_eq!(c.state.db.write(read_then).await.unwrap(), 1);
+    block_bundle(
+        &c,
+        "bb",
+        json!([{"feed": "ads"}]),
+        json!({"ignore": {"bundle": null}}),
+    )
+    .await;
+    let head = build(&c, "bb").await.unwrap();
+    assert_eq!(decides(&c, "bb", &head, &Q::name("site.example")).await, "block");
     assert_eq!(shrink().await, StatusCode::OK);
 }
 
