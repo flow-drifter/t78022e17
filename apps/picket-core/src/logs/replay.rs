@@ -2946,6 +2946,82 @@ mod tests {
         (c, entries)
     }
 
+    /// A rule whose line a damaged store lost stays among the matches, without its text: another try
+    /// would read nothing of the feed any more. A read that fails for the moment is an error instead.
+    #[test]
+    fn a_match_outlives_its_lost_line() {
+        use crate::logs::attribution::{Env, MatchRole, matches_of};
+        use crate::store::fs::{Fault, MemFs, Op};
+        use crate::store::record::tests::run;
+
+        let c = crate::store::control::tests::db();
+        let fs = MemFs::new();
+        let reg = crate::store::feed::Registry::new(Arc::new(fs.clone()), std::path::Path::new("/d"));
+        crate::store::control::load(&reg, &c).unwrap();
+        let entries = Entries::new(reg);
+        let block = crate::feeds::testkit::rule(1, &rule("||ads.example^"), "||ads.example^", run(1));
+        crate::feeds::testkit::seed(&c, entries.registry(), "f", Some(1), vec![block]).unwrap();
+        let caches = ReplayCaches::new(entries);
+        let at = BundleAt {
+            bundle: "b".into(),
+            head: version_at("b", "head1", "f", 1),
+            shards: Vec::new(),
+            cold: Vec::new(),
+            ip_shards: HashMap::new(),
+            patterns: None,
+            whole: true,
+            truncated: false,
+            previous: None,
+            retained: false,
+        };
+        let value = Value::name_from_log("www.ads.example").unwrap();
+        let key = CandKey {
+            versions: "v1".into(),
+            value: value.clone(),
+            qtype: 1,
+            profile: "p1".into(),
+            bundle: "b".into(),
+            retained: false,
+        };
+        let cands = candidates(&c, &caches, &at, key).unwrap();
+        let client = ClientCtx {
+            ip: None,
+            names: Vec::new(),
+            tags: Vec::new(),
+            identity_known: true,
+        };
+        let res = client.eval(&cands, &value, 1);
+        let model = crate::config::Model::default();
+        let env = Env {
+            c: &c,
+            caches: &caches,
+            model: &model,
+        };
+        let read = || {
+            let mut out = Vec::new();
+            let role = |_: &_| MatchRole::Decisive;
+            let whole = matches_of(
+                &env,
+                "b",
+                &cands,
+                &res,
+                picket_api::logs::Stage::Query,
+                &value,
+                role,
+                &mut out,
+            );
+            let texts: Vec<String> = out.into_iter().map(|(_, m)| m.text).collect();
+            whole.map(|whole| (whole, texts))
+        };
+        fs.count_only(&[Op::Read]);
+        fs.fail_at(0, Fault::Error);
+        assert!(read().is_err(), "the moment's");
+        fs.fail_at(0, Fault::Device);
+        assert_eq!(read().unwrap(), (false, vec![String::new()]));
+        fs.heal();
+        assert_eq!(read().unwrap(), (false, vec![String::new()]), "until the rebuild");
+    }
+
     #[test]
     fn candidate_cache_name_first_does_not_poison_address() {
         use picket_rules::matcher::Outcome;

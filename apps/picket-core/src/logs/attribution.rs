@@ -13,7 +13,8 @@
 //!    its `response`, else the preview. Scope bundles and other profiles' bundles yield no matches.
 //! 3. Every match is stored with its feed, original text, line, format and role: `decisive`,
 //!    `also_matched` or `overridden` (by an exception or `$badfilter`). The attribution
-//!    of a record whose answer core doesn't hold whole is `incomplete` ([`Rec::incomplete`]).
+//!    of a record whose answer core doesn't hold whole is `incomplete` ([`Rec::incomplete`]), and so
+//!    is one with a rule whose text a damaged store lost.
 //! 4. **Self-check** (#187): replay against what the edge logged, as the edge could evaluate it.
 //!    - **The edge view:** a bundle the record lists in `cold_unchecked` ran without its cold
 //!      part. Where replay's result there is a block by a key that could be cold (a plain block
@@ -73,6 +74,15 @@ pub struct Env<'a> {
     pub c: &'a Connection,
     pub caches: &'a ReplayCaches,
     pub model: &'a Model,
+}
+
+impl Env<'_> {
+    /// Whether a failed read of `feed` fails for good: its store is damaged, and the rebuild ends what
+    /// older versions read. Another try would find no match at all. Any other failure is the moment's.
+    fn lost(&self, feed: &str) -> bool {
+        let reg = self.caches.entries.registry();
+        reg.stores_of(feed).iter().any(|v| reg.is_damaged(v.dir))
+    }
 }
 
 /// Attribution status (storage.md §3 `attribution.status`).
@@ -271,7 +281,7 @@ fn overridden_by(role: Role) -> Option<String> {
 /// Turns one bundle's result into matches to store, each with its canonical value
 /// ([`dedup_matches`]). A match's format is its feed's as the version replayed had it (#188,
 /// [`replay::VersionInfo::formats`]): never the feed's current one, and none when that run
-/// recorded none.
+/// recorded none. `false` when a damaged store lost the text and line of some: these matches have none.
 #[expect(
     clippy::too_many_arguments,
     reason = "one bundle result's context for the matches it stores"
@@ -285,13 +295,20 @@ pub fn matches_of(
     value: &Value,
     role: impl Fn(&RuleMatch) -> MatchRole,
     out: &mut Vec<(Value, Match)>,
-) {
+) -> anyhow::Result<bool> {
     let canonical = value.canonical();
+    let mut whole = true;
     for m in &res.matches {
         let Some(row) = cands.rows.get(m.rule) else {
             continue;
         };
-        let (text, line) = replay::raw_of(env.c, env.caches, row).unwrap_or_default();
+        let (text, line) = match replay::raw_of(env.c, env.caches, row) {
+            Err(_) if env.lost(&row.feed) => {
+                whole = false;
+                Default::default()
+            }
+            read => read?,
+        };
         let stored = Match {
             bundle: bundle.to_string(),
             feed: row.feed.clone(),
@@ -307,6 +324,7 @@ pub fn matches_of(
         };
         out.push((canonical.clone(), stored));
     }
+    Ok(whole)
 }
 
 /// Keeps one match per rule, value and bundle, the one with the strongest role: a rule can match
@@ -599,6 +617,7 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
         decisive = kept;
     }
     let mut matches = Vec::new();
+    let mut whole = true;
     for ((bi, vi), full) in &results_full {
         let (_, at) = &bundles[*bi];
         let (stage, v, _) = &values[*vi];
@@ -608,7 +627,7 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
         } else {
             full
         };
-        matches_of(
+        whole &= matches_of(
             env,
             &at.bundle,
             cands,
@@ -617,7 +636,7 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
             v,
             |m| role_of(m.role, here),
             &mut matches,
-        );
+        )?;
     }
     let matches = dedup_matches(matches);
     let replayed = decisive.map(|(bi, _, st)| (st, bundles[bi].1.bundle.clone()));
@@ -639,7 +658,7 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
     } else {
         checks.run(decisive)?
     };
-    fx.attribution.comparisons = overblock::compare(&overblock::Replayed {
+    let compared = overblock::compare(&overblock::Replayed {
         env,
         r,
         client: &client,
@@ -654,7 +673,15 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
             .profiles
             .get(&profile)
             .is_some_and(|p| p.response_checks.apply(true)),
-    })?;
+    });
+    fx.attribution.comparisons = match compared {
+        // The matches still say what blocked the query.
+        Err(_) if matches.iter().any(|m| env.lost(&m.feed)) => {
+            whole = false;
+            Vec::new()
+        }
+        compared => compared?,
+    };
     let (result, why) = verdict.parts();
     fx.attribution.self_check = result.into();
     fx.attribution.self_check_reason = why.map(str::to_string);
@@ -683,7 +710,7 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
         fx.key_hit = Some((b.clone(), rev.join(".")));
     }
     fx.attribution.matches = matches;
-    fx.status = Some(if r.incomplete() || partial {
+    fx.status = Some(if r.incomplete() || partial || !whole {
         Status::Incomplete
     } else {
         Status::Complete

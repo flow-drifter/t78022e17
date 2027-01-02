@@ -726,7 +726,7 @@ pub fn check_bundles(
                     .unwrap_or_else(|| v.text());
                 first = Some((vi, k, *stage));
             }
-            matches_of(
+            partial |= !matches_of(
                 env,
                 bundle,
                 &cands,
@@ -739,7 +739,7 @@ pub fn check_bundles(
                     })
                 },
                 if hit { &mut matches } else { &mut passed },
-            );
+            )?;
         }
         // Of equal roles the first is kept: the one at a stage that would block.
         matches.append(&mut passed);
