@@ -1766,7 +1766,8 @@ pub(crate) fn alert_dedupe_key(kind: &str, by_bundle: &str, pair: &str) -> Optio
 }
 
 /// Applies warning changes in a transaction, raising `safety_finding` / `allow_override` for new
-/// warnings and resolving them when a pair has none open.
+/// warnings and resolving them when a pair has none open. When some of a pair's end and none is new,
+/// its open alert follows.
 pub fn apply(
     tx: &rusqlite::Transaction<'_>,
     alerts: &crate::alerts::Alerts,
@@ -1857,8 +1858,10 @@ pub fn apply(
         let Some(key) = alert_dedupe_key(kind, &by, &pair) else {
             continue;
         };
+        let open_ones =
+            format!("FROM warnings WHERE kind = ?1 AND by_bundle_id = ?2 AND {col} = ?3 AND status = 'open'");
         let open: i64 = tx.query_row(
-            &format!("SELECT count(*) FROM warnings WHERE kind = ?1 AND by_bundle_id = ?2 AND {col} = ?3 AND status = 'open'"),
+            &format!("SELECT count(*) {open_ones}"),
             params![kind, by, pair],
             |r| r.get(0),
         )?;
@@ -1893,6 +1896,22 @@ pub fn apply(
                 spec.bundle(pair.clone())
             };
             alerts.raise_in(tx, &spec, ch)?;
+            continue;
+        }
+        let said: Option<Option<i64>> = tx
+            .query_row(
+                "SELECT details_json ->> 'open_findings' FROM alerts WHERE dedupe_key = ?1 AND state = 'open'",
+                [&key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if said.is_some_and(|n| n != Some(open)) {
+            let sample: Vec<String> = tx
+                .prepare(&format!("SELECT value {open_ones} ORDER BY id DESC LIMIT 5"))?
+                .query_map(params![kind, by, pair], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let details = json!({"by_bundle": by, "pair": pair, "sample": sample, "open_findings": open});
+            alerts.update_details_in(tx, &key, &details, &[], ch)?;
         }
     }
     Ok(())
