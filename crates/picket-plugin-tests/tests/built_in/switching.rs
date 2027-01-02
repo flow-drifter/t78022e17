@@ -359,19 +359,17 @@ fn quiet_for_60_days() -> String {
     Reference::new(learner.frozen(), last, 30, 30.0, "daily".into()).to_json()
 }
 
-/// A check that is under way while its plugin is switched off ends with that plugin. It doesn't say that the feed is
-/// quiet: nothing checks the feed any more, so nothing would end that alert.
+/// A check that is under way while its plugin is switched off ends with that plugin. It says neither that the
+/// feed is quiet nor that the provider fails: nothing checks them any more, so nothing would end those alerts.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_check_that_outlasts_its_plugin_raises_no_alert_about_a_quiet_feed() {
-    for off in [false, true] {
+async fn a_check_that_outlasts_its_plugin_raises_no_alert() {
+    for (fails, off) in [(false, false), (false, true), (true, false), (true, true)] {
         let hold: Arc<Mutex<Option<CancellationToken>>> = Arc::default();
         let held = hold.clone();
-        let srv = TestServer::start(&["lists.example"], move |s| {
-            if s.header("if-none-match") != Some(TAG) {
-                return Reply::ok("one.example\n").header("etag", TAG);
-            }
-            let unchanged = Reply::status(304).header("etag", TAG);
+        let srv = TestServer::start(&["lists.example"], move |_| {
+            let unchanged = Reply::ok("one.example\n").header("etag", TAG);
             match held.lock().unwrap().clone() {
+                Some(release) if fails => Reply::status(500).held(&release),
                 Some(release) => unchanged.held(&release),
                 None => unchanged,
             }
@@ -392,6 +390,9 @@ async fn a_check_that_outlasts_its_plugin_raises_no_alert_about_a_quiet_feed() {
             );
         })
         .await;
+        let at_once = json!({"alerts": {"delays": {"feed_provider_down": "0s"}}});
+        let (status, body) = c.send(Method::PUT, "/settings", at_once).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
         let feed = c.state.feeds.provider_feeds("list").pop().unwrap().id;
         let release = CancellationToken::new();
         *hold.lock().unwrap() = Some(release.clone());
@@ -416,9 +417,13 @@ async fn a_check_that_outlasts_its_plugin_raises_no_alert_about_a_quiet_feed() {
             .await;
         }
         release.cancel();
-        assert!(c.checked_after(&before).await);
-        let alert = c.state.alerts.get_by_key(&format!("feed_stale:{feed}")).await;
-        assert_eq!(alert.unwrap().is_some(), !off, "off: {off}");
+        assert_eq!(c.checked_after(&before).await, !fails);
+        let key = match fails {
+            true => "feed_provider_down:list".to_owned(),
+            false => format!("feed_stale:{feed}"),
+        };
+        let alert = c.state.alerts.get_by_key(&key).await;
+        assert_eq!(alert.unwrap().is_some(), !off, "{key}, off: {off}");
     }
 }
 

@@ -363,6 +363,56 @@ async fn a_feed_over_the_limit_alerts_at_once_and_loads_once_it_is_raised() {
     );
 }
 
+/// A check that was under way while its feed or provider was switched off raises no alert: nothing checks
+/// them any more, so nothing would end it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_that_ends_after_its_feed_was_switched_off_raises_no_alert() {
+    for off in [None, Some("feeds"), Some("feed-providers")] {
+        let hold: Arc<std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>> = Arc::default();
+        let (held, list) = (hold.clone(), big_list());
+        let srv = TestServer::start(&[HOST], move |_: &Seen| match held.lock().unwrap().clone() {
+            Some(release) => Reply::ok(list.clone()).held(&release),
+            None => Reply::ok("a.example\n"),
+        })
+        .await;
+        let time = ManualTime::new();
+        let c = core_set(&srv, &time, json!({"feeds": {"max_download_mib": 1}})).await;
+        create_feed(
+            &c,
+            json!({"id": "big", "name": "Big", "provider": "http", "provider_config": {"url": format!("https://{HOST}/big.txt")}}),
+        )
+        .await;
+        let free = || async { !c.state.feeds.is_busy("big") && !c.state.feeds.is_checking("big") };
+        wait_until("the first check", || async {
+            checks(&c, "big").await >= 1 && free().await
+        })
+        .await;
+        let release = tokio_util::sync::CancellationToken::new();
+        *hold.lock().unwrap() = Some(release.clone());
+        let asked = srv.seen().len();
+        time.advance(61 * MINUTE);
+        check_provider(&c, "big").await;
+        wait_until("the check to ask", || async { srv.seen().len() > asked }).await;
+        if let Some(kind) = off {
+            let path = format!("/{kind}/big");
+            let now = ui(&c, Method::GET, &path).send().await.unwrap();
+            let mut def: serde_json::Value = now.json().await.unwrap();
+            def["enabled"] = json!(false);
+            let r = ui(&c, Method::PUT, &path).json(&def).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+            let edited = *c.state.config.subscribe().borrow();
+            wait_until("the feeds to see the edit", || async {
+                c.state.feeds.config_seen().get() >= edited
+            })
+            .await;
+        }
+        release.cancel();
+        wait_until("the check to end", free).await;
+        let raised = alert(&c, "feed_down:big").await;
+        assert_eq!(raised.is_some(), off.is_none(), "{off:?}: {raised:?}");
+    }
+}
+
 /// The limit counts what a file decompresses to: sent with a content encoding, as a gzip file and
 /// as a member of an archive.
 #[tokio::test(flavor = "multi_thread")]
