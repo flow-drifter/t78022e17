@@ -164,7 +164,8 @@ async fn answer(plugin: &Plugin, config: &Value) -> Result<ConfigDescription, De
 
 /// What a provider with `config` can store, beside what it has `stored`, so that it keeps its settings where `next`
 /// has others: in the order in which a build is to be asked about them. A setting that it doesn't have is null
-/// then, but for one that the build doesn't take that way. The last form does without any null.
+/// then, or the whole object that it is in if that is missing too, but for one that the build doesn't take that way.
+/// The last form does without any null.
 pub fn its_own(config: &Value, mut stored: Value, next: &Value) -> impl Iterator<Item = Value> {
     let mut missing = Vec::new();
     if let Some(stored) = stored.as_object_mut() {
@@ -182,15 +183,37 @@ pub fn its_own(config: &Value, mut stored: Value, next: &Value) -> impl Iterator
             }
         }
     }
-    // With a null for each, for each but one, and for none.
-    let n = missing.len();
-    let forms = (0..=n + 1).filter(move |form| *form == 0 || n > 1 || n == 1 && *form == 2);
-    forms.map(move |form| {
+    // The highest part of `path` that `config` doesn't have.
+    let whole = |path: &String| {
+        let ends = path.match_indices('.').map(|(i, _)| &path[..i]);
+        let mut parts = ends.chain([path.as_str()]);
+        parts.find(|p| layers::at(config, p).is_none()).map(str::to_owned)
+    };
+    let objects: BTreeSet<String> = missing.iter().filter_map(whole).collect();
+    let objects: Vec<_> = objects.into_iter().collect();
+    // All of them, and all but each one if there are others.
+    let forms = |paths: &[String]| -> Vec<Vec<String>> {
+        let but = |out| {
+            paths
+                .iter()
+                .filter(move |path| Some(*path) != out)
+                .cloned()
+                .collect()
+        };
+        let outs = paths.iter().filter(|_| paths.len() > 1).map(Some);
+        std::iter::once(None).chain(outs).map(but).collect()
+    };
+    let mut nulls = forms(&missing);
+    if objects != missing {
+        nulls.extend(forms(&objects));
+    }
+    if !missing.is_empty() {
+        nulls.push(Vec::new());
+    }
+    nulls.into_iter().map(move |nulls| {
         let mut stored = stored.clone();
-        for (i, path) in missing.iter().enumerate() {
-            if form <= n && form != i + 1 {
-                layers::put(&mut stored["config"], path, Some(Value::Null));
-            }
+        for path in &nulls {
+            layers::put(&mut stored["config"], path, Some(Value::Null));
         }
         stored
     })
@@ -1074,6 +1097,19 @@ mod tests {
             [
                 json!({"a": null, "b": null}),
                 json!({"b": null}),
+                json!({"a": null}),
+                json!({})
+            ]
+        );
+        // The object is missing as a whole.
+        assert_eq!(
+            forms(json!({}), json!({}), json!({"a": {"b": {"c": 1}}, "d": 2})),
+            [
+                json!({"a": {"b": {"c": null}}, "d": null}),
+                json!({"d": null}),
+                json!({"a": {"b": {"c": null}}}),
+                json!({"a": null, "d": null}),
+                json!({"d": null}),
                 json!({"a": null}),
                 json!({})
             ]

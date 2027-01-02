@@ -184,7 +184,7 @@ pub async fn plan(
                         reason,
                     })
                 })?;
-                plan.edited.push(own);
+                plan.edited.extend(own);
                 plan.kept.push(Said {
                     provider: named(p),
                     reason,
@@ -197,13 +197,14 @@ pub async fn plan(
 }
 
 /// `p` with the values that it runs with set by itself where the build's defaults, in `next`, are others, as
-/// [`its_own`] says. The error says why the build didn't answer: then nothing is known of it.
+/// [`its_own`] says. `None` if the build takes no such form. The error says why it didn't answer: then nothing is
+/// known of it.
 async fn with_its_own(
     plugin: &Plugin,
     modules: &Catalogues,
     p: &LookupProviderDef,
     next: &Value,
-) -> Result<LookupProviderDef, String> {
+) -> Result<Option<LookupProviderDef>, String> {
     let mut edited = p.clone();
     for stored in its_own(&p.config, live::stored_of(p), next) {
         edited.stored = Some(stored);
@@ -211,12 +212,12 @@ async fn with_its_own(
             continue;
         };
         match answer(plugin, &resolved.config).await {
-            Ok(_) => break,
+            Ok(_) => return Ok(Some(edited)),
             Err(Declined::Refused(_)) => {}
             Err(Declined::Unanswered(why)) => return Err(why),
         }
     }
-    Ok(edited)
+    Ok(None)
 }
 
 /// Puts the build behind `runner` in the place of what runs the module now.
