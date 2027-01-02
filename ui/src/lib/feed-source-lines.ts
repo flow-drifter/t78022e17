@@ -25,7 +25,7 @@ type SourceRow = {
 export function isFeedComment(text: string, format: FeedFormat): boolean {
   // Cosmetic rules without a domain: ##, #@#, #?#, #$#, #%# and their combinations.
   if (format === "adblock" && /^#[@?$%]*#/.test(text)) return false;
-  return /^[!#]/.test(text) || (format === "plain" && text.startsWith(";"));
+  return /^[!#]/.test(text) || ((format === "plain" || format === "hosts") && text.startsWith(";"));
 }
 
 /** `!` before text like `#if` makes a directive of a comment. */

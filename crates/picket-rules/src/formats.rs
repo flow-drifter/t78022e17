@@ -230,8 +230,8 @@ pub struct ParseStats {
 /// How many files a run names of those a list includes.
 pub const MAX_INCLUDE_NAMES: usize = 20;
 
-/// The files an `adblock` or `plain` list includes (`!#include filters-2020.txt`). Nothing fetches them, so
-/// the feed lacks their rules.
+/// The files an `adblock`, `hosts` or `plain` list includes (`!#include filters-2020.txt`). Nothing fetches
+/// them, so the feed lacks their rules.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Includes {
@@ -559,7 +559,7 @@ pub fn parse_lines<R: BufRead, F: FnMut(Entry)>(
             if bang && stats.rule_lines == 0 && stats.expires_secs.is_none() {
                 stats.expires_secs = parse_expires_header(body);
             }
-            // A Plain list has `!` comments too.
+            // Plain and Hosts lists have `!` comments too.
             if text.starts_with('!') {
                 stats.includes.read(body);
             }
@@ -712,8 +712,7 @@ pub fn comment_body(format: Format, text: &str) -> Option<&str> {
     match format {
         Format::Adblock => text.strip_prefix('!').or_else(|| slash_comment(text)),
         Format::Suricata => text.strip_prefix('#'),
-        Format::Hosts => text.strip_prefix('#').or_else(|| slash_comment(text)),
-        Format::Plain => text
+        Format::Hosts | Format::Plain => text
             .strip_prefix('!')
             .or_else(|| text.strip_prefix('#'))
             .or_else(|| text.strip_prefix(';'))
@@ -2018,6 +2017,20 @@ mod tests {
         // A hosts list has addresses with names only.
         let (_, s) = read(Format::Hosts, ignore, "77.83.39.188\n");
         assert_eq!((s.errors, s.bare_ips), (1, 0));
+    }
+
+    /// The parser skips the comments that detection does, so a Hosts list with a long header isn't refused.
+    #[test]
+    fn a_hosts_list_may_have_comments_of_every_kind() {
+        let text = "! Title: ads\n; by example.com\n# note\n// note\n!#include more.txt\n0.0.0.0 ads.example\n";
+        let detected = crate::detect::detect_format(text.as_bytes());
+        assert_eq!(detected.detected_format(), Some(Format::Hosts));
+        let (e, s) = run(Format::Hosts, DomainsAs::Exact, text);
+        assert_eq!((e.len(), s.skipped, s.rule_lines, s.errors), (1, 5, 1, 0));
+        assert_eq!(s.includes.names, ["more.txt"]);
+        for line in ["! note", "; note", ";0.0.0.0 ads.example"] {
+            assert!(is_comment(Format::Hosts, line), "{line}");
+        }
     }
 
     #[test]
