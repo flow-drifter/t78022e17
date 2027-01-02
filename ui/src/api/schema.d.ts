@@ -6307,6 +6307,10 @@ export type LogExport = {
      * Every record the filters match, newest first.
      */
     items: Array<LogRecord>;
+    /**
+     * How many of `items` in the range of `totals` came in after it was counted. Left out when none did.
+     */
+    late?: number | null;
     totals: LogTotals;
     /**
      * Always false: a file that can't hold every record isn't finished.

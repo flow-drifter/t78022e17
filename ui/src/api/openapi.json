@@ -12402,6 +12402,15 @@
             },
             "type": "array"
           },
+          "late": {
+            "description": "How many of `items` in the range of `totals` came in after it was counted. Left out when none did.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "totals": {
             "$ref": "#/components/schemas/LogTotals"
           },
