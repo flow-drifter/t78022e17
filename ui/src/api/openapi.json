@@ -7541,6 +7541,10 @@
               "null"
             ]
           },
+          "range_exception": {
+            "description": "The entry is an exception of a range of addresses (`@@192.0.2.0/24`). It is a rule for browsers and\nexempts no address.",
+            "type": "boolean"
+          },
           "raw": {
             "description": "The rule as written, as first seen (shown as text only).",
             "type": "string"
@@ -17427,7 +17431,7 @@
               "minimum": 0,
               "type": "integer"
             },
-            "description": "Rules kept that are worth a look, by reason (`BroadBrowser`: a browser rule with no\nrestriction whose pattern matches most requests; `ClientNeverMatches`, `TagNeverMatches`: a\n`$client` value that is no address, range or MAC, a `$ctag` value no profile had). They are\nentries like any other.",
+            "description": "Rules kept that are worth a look, by reason (`BroadBrowser`: a browser rule with no\nrestriction whose pattern matches most requests; `ClientNeverMatches`, `TagNeverMatches`: a\n`$client` value that is no address, range or MAC, a `$ctag` value no profile had; `RangeException`: an\nexception of a range of addresses, which exempts none). They are entries like any other.",
             "type": "object"
           },
           "rebuild": {

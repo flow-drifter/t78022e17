@@ -3761,6 +3761,11 @@ export type EntryView = {
      */
     permanent_allow_name?: string | null;
     /**
+     * The entry is an exception of a range of addresses (`@@192.0.2.0/24`). It is a rule for browsers and
+     * exempts no address.
+     */
+    range_exception?: boolean;
+    /**
      * The rule as written, as first seen (shown as text only).
      */
     raw: string;
@@ -8156,8 +8161,8 @@ export type ParseSummary = {
     /**
      * Rules kept that are worth a look, by reason (`BroadBrowser`: a browser rule with no
      * restriction whose pattern matches most requests; `ClientNeverMatches`, `TagNeverMatches`: a
-     * `$client` value that is no address, range or MAC, a `$ctag` value no profile had). They are
-     * entries like any other.
+     * `$client` value that is no address, range or MAC, a `$ctag` value no profile had; `RangeException`: an
+     * exception of a range of addresses, which exempts none). They are entries like any other.
      */
     notices?: {
         [key: string]: number;

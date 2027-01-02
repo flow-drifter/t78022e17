@@ -26,6 +26,7 @@ function entryView(def: FeedDef, r: Rule, at: { first: RunRow | undefined; last:
   const { rule } = splitRecord(r.raw, def.format);
   return {
     ...(rule === r.raw ? {} : { rule }),
+    ...(/^@@\|{0,2}[\d.]+\/\d+\^?$/.test(rule) ? { range_exception: true } : {}),
     id: r.line * 10, rule_type: r.type, key: r.type === "dns" && !r.matches ? reversed(r.target) : r.target, kind: kindOf(r), flags: 3, raw: r.raw, line_no: r.line,
     effect: r.effect, ignores: at.ignoring ? takesOut(def, r) : null, source: def.provider ? "provider" : "manual", disabled: false,
     first_run: at.first?.id ?? 0, first_seen_at: at.first?.confirmed_at ?? at.last, last_seen_at: at.last, dropped_at: null, expires_at: null,

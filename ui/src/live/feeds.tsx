@@ -1593,6 +1593,11 @@ function FeedEntryDetails({
   return (
     <>
       <FactList rows={rows} />
+      {entry.range_exception && (
+        <Note severity="warning">
+          Exempts no addresses. Write one exception per address, or put the range in an allow bundle.
+        </Note>
+      )}
       <div className="line-tools">
         {edit && entry.source === "manual" && !entry.dropped_at && !entry.disabled && (
           <>

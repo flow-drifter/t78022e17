@@ -96,6 +96,9 @@ pub enum NoticeReason {
     ClientNeverMatches,
     /// A `$ctag` value that is no profile's tag (`$ctag=device_phone`): the same.
     TagNeverMatches,
+    /// An exception of a range (`@@192.0.2.0/24`), which is a rule for browsers and exempts no address
+    /// ([`is_range_exception`]).
+    RangeException,
 }
 
 /// Why a line can't be read (a parse error, feeds.md §5).
@@ -316,6 +319,9 @@ pub(crate) fn classify_adblock_with(line: &str, in_conditional: bool, read: Read
     // 5. Network rule, without an end-of-line comment.
     let mut more = None;
     let item = classify_network_inner(line, in_conditional, false, read, &mut more);
+    if more.is_none() && matches!(item, Item::Rule(_)) && is_range_exception(line) {
+        more = Some(Item::Notice(NoticeReason::RangeException));
+    }
     Line::Items(std::iter::once(item).chain(more).collect())
 }
 
@@ -353,12 +359,6 @@ pub(crate) fn strip_plain_note(line: &str) -> &str {
     crate::detect::plain_value(line).unwrap_or(line)
 }
 
-/// A network rule without its end-of-line comment: whitespace, `#`, then the rest of the line
-/// (`||x^$badfilter  # note` is `||x^$badfilter`). A `#` with no whitespace before it is rule text
-/// (`||x^#y`). urlfilter rejects such lines; Picket reads them as uBlock Origin does
-/// (`crates/picket-rules/PARITY.md`).
-pub fn strip_end_comment(line: &str) -> &str {
-    // A `/…/` regex pattern may hold ` #`: search for a comment only after its closing `/`.
 /// A line of an Adblock list without the note that [`classify_adblock_with`] takes off: none in a cosmetic rule.
 pub(crate) fn without_note(line: &str) -> &str {
     let line = strip_note(strip_plain_note(line));
@@ -368,6 +368,12 @@ pub(crate) fn without_note(line: &str) -> &str {
     }
 }
 
+/// A network rule without its end-of-line comment: whitespace, `#`, then the rest of the line
+/// (`||x^$badfilter  # note` is `||x^$badfilter`). A `#` with no whitespace before it is rule text
+/// (`||x^#y`). urlfilter rejects such lines; Picket reads them as uBlock Origin does
+/// (`crates/picket-rules/PARITY.md`).
+pub fn strip_end_comment(line: &str) -> &str {
+    // A `/…/` regex pattern may hold ` #`: search for a comment only after its closing `/`.
     let (prefix_len, rule) = match line.strip_prefix("@@") {
         Some(rest) => (2usize, rest),
         None => (0usize, line),
@@ -602,6 +608,20 @@ fn bare_exception(line: &str, read: ReadOptions) -> Option<Rule> {
         }
         _ => None,
     }
+}
+
+/// True for an exception of a CIDR block, with or without anchors, that is meant for DNS: `@@192.0.2.0/24`,
+/// `@@||192.0.2.0/24^$important`. With options for browsers it is part of a URL.
+pub fn is_range_exception(line: &str) -> bool {
+    if !line.starts_with("@@") {
+        return false;
+    }
+    adguard::split_network(strip_end_comment(line)).is_some_and(|rule| {
+        let range = rule.pattern.trim_start_matches('|').trim_end_matches(['^', '|']);
+        range.contains('/')
+            && IpRange::parse(range).is_some()
+            && matches!(read_options(&rule.options, false), OptionsOutcome::Dns(opts) if !opts.badfilter)
+    })
 }
 
 /// urlfilter `NewHostRule`. `None` when the line isn't a host rule. `rows`: how the blocked names

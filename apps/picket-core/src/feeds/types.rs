@@ -325,8 +325,8 @@ pub struct ParseSummary {
     pub all_rules: AllRules,
     /// Rules kept that are worth a look, by reason (`BroadBrowser`: a browser rule with no
     /// restriction whose pattern matches most requests; `ClientNeverMatches`, `TagNeverMatches`: a
-    /// `$client` value that is no address, range or MAC, a `$ctag` value no profile had). They are
-    /// entries like any other.
+    /// `$client` value that is no address, range or MAC, a `$ctag` value no profile had; `RangeException`: an
+    /// exception of a range of addresses, which exempts none). They are entries like any other.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub notices: BTreeMap<String, u64>,
     /// The first few of those rules for each reason: line, reason, text (cut).

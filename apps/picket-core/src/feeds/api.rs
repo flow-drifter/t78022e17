@@ -748,6 +748,10 @@ pub struct EntryView {
     /// The start of `raw` up to the note at its end, which the parser doesn't read. Absent without a note.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+    /// The entry is an exception of a range of addresses (`@@192.0.2.0/24`). It is a rule for browsers and
+    /// exempts no address.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub range_exception: bool,
     pub line_no: Option<i64>,
     pub first_run: i64,
     pub first_seen_at: String,
@@ -848,6 +852,7 @@ async fn entries(
                             flags: i64::from(sig.rev),
                             raw: sig.raw,
                             rule: None,
+                            range_exception: false,
                             line_no: None,
                             first_run: sig.first_run,
                             first_seen_at: sig.first_seen_at,
@@ -1030,6 +1035,8 @@ fn entry_view(
     let rule = picket_rules::formats::without_note(format, &r.raw);
     EntryView {
         rule: (rule.len() < r.raw.len()).then(|| rule.to_string()),
+        range_exception: r.rule_type == picket_rules::RuleType::Browser
+            && picket_rules::classify::is_range_exception(&r.raw),
         id: crate::util::sat_i64(r.id),
         rule_type: r.rule_type.as_str().into(),
         kind: r.kind.as_str().into(),
