@@ -521,7 +521,7 @@ pub struct Applied {
 pub const CAPACITY_SAMPLE: usize = 20;
 
 /// The files of a provider skipped for lack of room, as stored (`capacity_skipped_json`): how
-/// many, and the first [`CAPACITY_SAMPLE`] of them.
+/// many, and the first [`CAPACITY_SAMPLE`] of them by name.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CapacitySkipped {
     pub count: usize,
@@ -530,9 +530,11 @@ pub struct CapacitySkipped {
 
 impl CapacitySkipped {
     fn of(files: &[String]) -> Self {
+        let mut sample: Vec<_> = files.iter().collect();
+        sample.sort_unstable();
         Self {
             count: files.len(),
-            sample: files.iter().take(CAPACITY_SAMPLE).cloned().collect(),
+            sample: sample.into_iter().take(CAPACITY_SAMPLE).cloned().collect(),
         }
     }
 }
@@ -895,7 +897,9 @@ pub async fn announce(state: &SharedState) {
             };
             for (p, s) in skipped {
                 let key = format!("feed_added:provider:{p}");
-                let files: Vec<String> = s.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+                let mut files: Vec<String> = s.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+                // A provider that can't list its files has them in the order of its `files`.
+                files.sort_unstable();
                 if files.is_empty() {
                     alerts.resolve_in(&tx, &key, Some(&json!({"by": "no file skipped"})), &mut ch)?;
                     continue;
@@ -1333,6 +1337,14 @@ mod tests {
         super::new_feed(id, provider, file, name, t, |f| {
             FormatOptions::for_download(f, None)
         })
+    }
+
+    #[test]
+    fn files_without_room_are_named_in_order() {
+        let files: Vec<String> = (0..30).rev().map(|i| format!("{i:02}.txt")).collect();
+        let skipped = CapacitySkipped::of(&files);
+        assert_eq!(skipped.count, 30);
+        assert!(skipped.sample.iter().eq(files.iter().rev().take(CAPACITY_SAMPLE)));
     }
 
     #[test]
