@@ -1382,8 +1382,13 @@ fn known_event(kind: &str) -> bool {
 /// [`crate::edges::status::TLS_REFUSED_QUIET`] without a new event (`edges::status::watch_once`).
 /// The fields come from the edge: each is checked for type and size (a device name as config
 /// checks one: up to 128 characters), the client must be an address and the MAC one in the
-/// edge's form (`aa:bb:cc:dd:ee:ff`).
-fn tls_version_refused_spec(edge: &str, edge_name: &str, e: &EventRecord) -> RaiseSpec {
+/// edge's form (`aa:bb:cc:dd:ee:ff`). The title has UniFi's name of the device, if it has one.
+fn tls_version_refused_spec(
+    tx: &rusqlite::Transaction<'_>,
+    edge: &str,
+    edge_name: &str,
+    e: &EventRecord,
+) -> rusqlite::Result<RaiseSpec> {
     let field = |k: &str, max: usize| {
         decode::event_str(e, k)
             .filter(|s| !s.is_empty() && s.len() <= max)
@@ -1409,9 +1414,19 @@ fn tls_version_refused_spec(edge: &str, edge_name: &str, e: &EventRecord) -> Rai
         .get("refused")
         .and_then(serde_json::Value::as_u64)
         .map_or(1, |n| u32::try_from(n).unwrap_or(u32::MAX));
-    let shown = device.as_deref().unwrap_or(&who);
+    let name = crate::unifi::topology::device_display_name(
+        tx,
+        &super::record::Rec {
+            edge: edge.into(),
+            ts: crate::util::ts(&e.h.ts),
+            client_ip: client.clone().unwrap_or_default(),
+            mac: mac.clone(),
+            ..Default::default()
+        },
+    )?;
+    let shown = name.as_deref().or(device.as_deref()).unwrap_or(&who);
     let offered = field("offered", 32);
-    RaiseSpec::new(
+    let spec = RaiseSpec::new(
         "edge_tls_version_refused",
         Severity::Warning,
         format!("edge_tls_version_refused:{edge}:{who}"),
@@ -1426,7 +1441,8 @@ fn tls_version_refused_spec(edge: &str, edge_name: &str, e: &EventRecord) -> Rai
                "offered": offered}),
     )
     .edge(edge)
-    .occurrences(refused)
+    .occurrences(refused);
+    Ok(spec)
 }
 
 /// An `edge_tls_version_refused` alert's title for a refusal of `shown` by `listener`, true for
@@ -1621,8 +1637,8 @@ fn store_one(
                 }
                 event_kind::TLS_VERSION_REFUSED => {
                     fx.tls_unlogged += tls_unlogged(e);
-                    ctx.alerts
-                        .raise_in(tx, &tls_version_refused_spec(edge, &ctx.name, e), &mut fx.alerts)?;
+                    let spec = tls_version_refused_spec(tx, edge, &ctx.name, e)?;
+                    ctx.alerts.raise_in(tx, &spec, &mut fx.alerts)?;
                 }
                 // A clean stop's count no refusal record carried: counted, attributed to no
                 // device, so no alert.
