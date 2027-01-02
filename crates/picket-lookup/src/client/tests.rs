@@ -1536,6 +1536,34 @@ fn a_full_ram_tier_keeps_a_new_verdict_for_its_second_use() {
     assert_eq!(new.filter(|i| ask(*i)).count(), 50);
 }
 
+/// The reasons of blocks, which can be longer than all else, count towards the limit too.
+#[test]
+fn ram_tier_with_long_reasons_stays_within_its_limit() {
+    let mut c = LookupSettings::default().cache;
+    c.max_mib = 1;
+    let ram = RamTier::new(&c);
+    let entry = RamEntry {
+        result: RamResult::Verdict(StoredVerdict::Block {
+            score: None,
+            reason: "r".repeat(super::MAX_REASON).into(),
+        }),
+        obtained_at: t0(),
+        obtained_mono: Instant::now(),
+        gen_key: 1,
+        epoch: 0,
+    };
+    for i in 0..10_000 {
+        ram.insert(&format!("name-{i}.example.com"), entry.clone(), &c);
+    }
+    let texts = usize::try_from(ram.len()).unwrap() * ("name-1000.example.com".len() + super::MAX_REASON);
+    assert!(ram.len() > 1000, "{}", ram.len());
+    assert!(
+        ram.table_bytes() + texts <= 1024 * 1024,
+        "{} + {texts}",
+        ram.table_bytes()
+    );
+}
+
 #[test]
 fn ram_tier_bounded_by_bytes_with_evictions() {
     let mut c = LookupSettings::default().cache;

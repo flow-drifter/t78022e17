@@ -959,6 +959,43 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
     expect(screen.queryByText(/was blocked from bad\.example/)).not.toBeInTheDocument();
   });
 
+  it("filters the networks by assignment, attention, gateway and any of their profiles", async () => {
+    const network = (edge: string, id: string, name: string) => ({
+      edge, id, name, generation: "g1", purpose: "corporate", enabled: true, subnets: [], ipv6_pd: false, bindings: [],
+    });
+    const binding = (id: string, object: string, profile: string, additional: boolean, state = "active") => ({
+      id, edge: "e1", object, profile, additional, state, name: object, name_at_bind: object, renamed: false,
+      created_at: "2026-12-19T01:00:00Z", updated_at: "2026-12-19T01:00:00Z",
+    });
+    mockApi(
+      baseRoutes({
+        edges: () => ({ items: [{ id: "e1", name: "Alpha Gateway" }, { id: "e2", name: "Beta Gateway" }], next_cursor: null }),
+        networks: () => [network("e1", "lan", "Office"), network("e1", "kids", "Playroom"), network("e2", "iot", "Sensors")],
+        bindings: () => [
+          binding("b1", "lan", "p-home", false),
+          binding("b2", "lan", "p-kids", true),
+          binding("b3", "kids", "p-kids", false, "controller_changed"),
+        ],
+      }),
+    );
+    const expectShown = async (filter: string, expected: string[]) => {
+      const view = renderLive(`/networks?${filter}`);
+      const shown = () => {
+        const links = within(screen.getByRole("table", { name: "Networks" })).getAllByRole("link");
+        return ["Office", "Playroom", "Sensors"].filter((name) => links.some((link) => link.textContent.includes(name)));
+      };
+      await waitFor(() => expect(shown()).toEqual(expected));
+      view.unmount();
+    };
+    await expectShown("", ["Office", "Playroom", "Sensors"]);
+    await expectShown("state=assigned", ["Office", "Playroom"]);
+    await expectShown("state=unassigned", ["Sensors"]);
+    await expectShown("state=attention", ["Playroom"]);
+    await expectShown("gateway=e2", ["Sensors"]);
+    await expectShown("profile=p-home", ["Office"]);
+    await expectShown("profile=p-kids", ["Office", "Playroom"]);
+  });
+
   it("never treats failed network reads as absent inventory, requires IPv6 reject proof, and surfaces expired gateway leases", async () => {
     // 1) When /unifi/networks fails while bindings/policies load, active assignments must NOT be offered for cleanup.
     mockApi(

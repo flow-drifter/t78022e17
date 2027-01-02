@@ -361,7 +361,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     expect(puts).toHaveLength(1);
   });
 
-  it("doesn't rename a gateway whose own settings Core can't read, which the save would lose", async () => {
+  it("doesn't save a rename or an edit in Settings while Core can't read the gateway's own settings", async () => {
     const gateway = { id: "e1", name: "Home gateway", key: FP_A };
     let stored: unknown = gateway;
     const puts: unknown[] = [];
@@ -377,12 +377,22 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       },
       { method: "PUT", path: "/edges/e1", body: (c: Call) => puts.push(c.body) && { ok: true } },
     ]);
-    renderLive("/unifi-devices/e1");
+    const unread = "Core could not read what this gateway sets here, so it was not changed.";
+    const view = renderLive("/unifi-devices/e1");
     fireEvent.click(await screen.findByRole("button", { name: "Rename Home gateway" }));
     stored = null;
     fireEvent.change(screen.getByRole("textbox", { name: "Rename" }), { target: { value: "Mine" } });
     fireEvent.keyDown(screen.getByRole("textbox", { name: "Rename" }), { key: "Enter" });
-    expect(await screen.findByText("Core could not read what this gateway sets here, so it was not changed.")).toBeInTheDocument();
+    expect(await screen.findByText(unread)).toBeInTheDocument();
+    view.unmount();
+
+    stored = gateway;
+    renderLive("/unifi-devices/e1/settings");
+    const section = (await screen.findByLabelText("Gateway name")).closest("section") as HTMLElement;
+    fireEvent.change(within(section).getByLabelText("Gateway name"), { target: { value: "Mine" } });
+    stored = null;
+    fireEvent.click(within(section).getByRole("button", { name: "Apply Changes" }));
+    expect(await within(section).findByText(unread)).toBeInTheDocument();
     expect(puts).toEqual([]);
   });
 
