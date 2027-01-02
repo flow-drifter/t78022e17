@@ -9,7 +9,7 @@ import { found, invalid, notFound, Refusal, type Routes, type Schemas } from "./
 type Described = { id?: string | null; name?: string | null; system?: boolean; revision?: string | null };
 
 /** The kinds without live defaults: a read has the revision itself, as there is no resolved view to give it. */
-const RETURNS_REVISION: readonly Kind[] = ["bundles", "forward-zones", "proxies", "sqs-queues", "trust-stores"];
+const RETURNS_REVISION = new Set<Kind>(["bundles", "forward-zones", "proxies", "sqs-queues", "trust-stores"]);
 
 /** What an area adds to the saves of one kind of entity. */
 export interface Hooks<K extends Kind> {
@@ -53,7 +53,7 @@ export function entityRoutes<K extends Kind>(kind: K, hooks: Hooks<K> = {}): Ent
   };
   const show = (core: Core, def: Def) => {
     const shown = hooks.shown?.(core, def) ?? def;
-    return RETURNS_REVISION.includes(kind) ? { ...shown, revision: of(core).revision((def as Described).id ?? "") } : shown;
+    return RETURNS_REVISION.has(kind) ? { ...shown, revision: of(core).revision((def as Described).id ?? "") } : shown;
   };
 
   const store = (core: Core, body: Def, id: string | undefined): Schemas["Outcome"] => {
