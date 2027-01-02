@@ -160,7 +160,10 @@ export function appendLines(s: ListsState, id: string, lines: readonly string[],
   }
   const wrong = lines.find((l) => {
     const [rule] = rulesOfLine(1, l.trim(), def);
-    return !rule || (q.expect_action !== undefined && rule.effect !== q.expect_action);
+    // A name with a path is for browsers: it allows no name, and is no DNS or IP rule.
+    const path = rule?.type === "browser" && rule.target.includes("/");
+    const unfit = path && (q.expect_action === "allow" || q.expect_rule_type !== undefined);
+    return !rule || unfit || (q.expect_action !== undefined && rule.effect !== q.expect_action);
   });
   if (wrong !== undefined) throw new Refusal(422, "invalid", `${JSON.stringify(wrong)} is not a rule that ${q.expect_action ?? "the feed"} takes`);
   const text = s.feed(id).file?.text ?? "";

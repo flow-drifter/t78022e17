@@ -6,7 +6,7 @@ import { SAMPLES, type Sample } from "../samples";
 import { testCore } from "../testing";
 import { HOUR, MINUTE } from "../time";
 import { BUNDLE, FEED, LISTED, PROFILE, PROVIDER } from "../world";
-import { isRangeException } from "./lists/rules";
+import { isRangeException, parseText, rulesOfLine } from "./lists/rules";
 
 type Page<T> = { items: T[]; next_cursor?: string | null };
 type Status = Schemas["FeedStatus"];
@@ -162,8 +162,17 @@ describe("a manual feed's file", () => {
       expect(refused(range.body).message).toContain(why);
     }
     expect(isRangeException("@@::ffff:192.0.2.0/120")).toBe(true);
-    // A name made of hexadecimal digits is no address.
+    // A name made of hexadecimal digits is no address, and with a path it is for browsers.
     expect(isRangeException("@@||ad.de/24")).toBe(false);
+    const reads = { format: "adblock" } as const;
+    expect(rulesOfLine(1, "@@||ad.de/24", reads)).toMatchObject([{ type: "browser", kind: "browser_network", effect: "allow" }]);
+    expect(rulesOfLine(1, "||ad.de/x$important", reads)).toMatchObject([{ type: "browser", effect: "block" }]);
+    for (const option of ["network", "dnstype=INVALID"]) expect(rulesOfLine(1, `||ad.de/x$${option}`, reads)).toEqual([]);
+    expect((await t.ask("POST", `${path}/lines?expect_action=block&expect_rule_type=ip`, { lines: ["192.0.2.1$network"] })).status).toBe(200);
+    for (const [q, line] of [["expect_action=allow", "@@||ad.de/24"], ["expect_action=block&expect_rule_type=dns", "||ad.de/x"]] as const) {
+      expect(refused((await t.ask("POST", `${path}/lines?${q}`, { lines: [line] })).body).message).toContain("is not a rule");
+    }
+    expect(parseText("! Added/changed names\n! Feed/list of ads\n! 192.0.2.0/24\n! 192.0.2.0/24$badfilter\n", reads).disabled).toEqual([3, 4]);
   });
 
   test("isn't there for a downloaded feed, and Picket's own lists are changed by rule", async () => {
