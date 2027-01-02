@@ -1086,9 +1086,12 @@ impl Alerts {
         .optional()
     }
 
-    /// Whether the alert of `spec` was resolved by hand and `spec` has nothing new: in `list` of its
-    /// details no entry (a text, or an object's `name`) that the alert didn't show, and no higher `count`. Of
-    /// an alert that counted more than it showed, as many unknown entries may be those.
+    /// Whether the alert of `spec` was resolved by hand and nothing in `spec` has to be new: its details have no
+    /// higher `count`, and in `list` no entry (a text, or an object's `name`) that the alert didn't name. An
+    /// alert can count more than it names, in an order that hardly changes. Then an unknown entry may have moved
+    /// up, unless the count is higher than what was left once the named ones that are gone went. Such an alert
+    /// says from now on what is left, without opening or being announced: what comes later is compared with it.
+    /// One that named them all stays as it is, so none of them is announced again when it comes back.
     pub fn stays_resolved_in(
         tx: &rusqlite::Transaction<'_>,
         spec: &RaiseSpec,
@@ -1111,14 +1114,23 @@ impl Alerts {
             all.filter_map(|e| e.as_str().or_else(|| e["name"].as_str()).map(str::to_owned))
                 .collect()
         };
-        let before = entries(&shown);
-        let had = shown[count].as_u64();
-        let hidden = had.unwrap_or(0).saturating_sub(before.len() as u64);
-        let unknown = entries(&spec.details)
-            .iter()
-            .filter(|e| !before.contains(e))
-            .count() as u64;
-        Ok(unknown <= hidden && spec.details[count].as_u64() <= had)
+        let (before, after) = (entries(&shown), entries(&spec.details));
+        let (had, has) = (shown[count].as_u64(), spec.details[count].as_u64());
+        let gone = before.iter().filter(|e| !after.contains(e)).count() as u64;
+        let stays = match after.iter().all(|e| before.contains(e)) {
+            true => has <= had,
+            false => has.zip(had).is_some_and(|(n, had)| n.saturating_add(gone) <= had),
+        };
+        if stays && has < had && had > Some(before.len() as u64) {
+            let details = spec.details.to_string();
+            if details.len() <= MAX_DETAILS {
+                tx.execute(
+                    "UPDATE alerts SET title = ?2, details_json = ?3 WHERE dedupe_key = ?1",
+                    rusqlite::params![spec.dedupe_key, stored_title(tx, &spec.title)?, details],
+                )?;
+            }
+        }
+        Ok(stays)
     }
 
     /// [`Alerts::condition`] inside the caller's transaction `tx` (the open state read there).
@@ -3038,7 +3050,9 @@ mod tests {
         let stays = async |spec: RaiseSpec| {
             a.db.write(move |c| {
                 let tx = c.transaction()?;
-                Ok::<_, CoreError>(Alerts::stays_resolved_in(&tx, &spec, "files", "count")?)
+                let stays = Alerts::stays_resolved_in(&tx, &spec, "files", "count")?;
+                tx.commit()?;
+                Ok::<_, CoreError>(stays)
             })
             .await
             .unwrap()
@@ -3047,17 +3061,30 @@ mod tests {
         let id = a.raise(spec(&["a", "b"], 3)).await.unwrap().id;
         assert!(!stays(spec(&["a"], 1)).await, "open");
         a.resolve_id(id).await.unwrap();
-        // It named two of three, so another name may be the third.
-        for (files, count, want) in [
-            (&["a", "b"][..], 3, true),
-            (&["b"], 1, true),
-            (&["a", "c"], 2, true),
-            (&["c", "d"], 2, false),
-            (&["a", "b"], 4, false),
-            (&["a", "c"], 4, false),
+        // It named two of some. What moved up when one of those went isn't new.
+        for (count, files, now, want) in [
+            (3, &["a", "b"][..], 3, true),
+            (3, &["b"], 1, true),
+            (3, &["a", "c"], 2, true),
+            (3, &["a", "c"], 3, false),
+            (3, &["c", "d"], 2, false),
+            (3, &["a", "b"], 4, false),
+            (12, &["b", "c"], 11, true),
+            (12, &["c", "d"], 12, false),
+            (200, &["c", "d"], 200, false),
         ] {
-            assert_eq!(stays(spec(files, count)).await, want, "{files:?} {count}");
+            raised_then_resolved_by_hand(&a, &spec(&["a", "b"], count)).await;
+            assert_eq!(stays(spec(files, now)).await, want, "{count}: {files:?} {now}");
         }
+        // With less to say it says that, still resolved. So two others are new then.
+        let id = raised_then_resolved_by_hand(&a, &spec(&["a", "b"], 12)).await;
+        assert!(stays(spec(&["c"], 1)).await);
+        let (kept, _, _) = a.get(id).await.unwrap();
+        assert!(
+            kept.resolved_by_hand && kept.details == spec(&["c"], 1).details,
+            "{kept:?}"
+        );
+        assert!(!stays(spec(&["c", "d", "e"], 3)).await);
         raised_then_resolved_by_hand(&a, &spec(&["a", "b"], 2)).await;
         for (files, count, want) in [
             (&["a", "b"][..], 2, true),

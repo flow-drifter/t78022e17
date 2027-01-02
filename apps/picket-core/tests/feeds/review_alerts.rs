@@ -105,6 +105,7 @@ async fn alerts_about_skipped_files_wait_for_another_file() {
     }
     for a in announced(&many[1..]).await {
         assert!(a.resolved_by_hand, "{a:?}");
+        assert!(a.title.starts_with("Feed provider P: "), "{a:?}");
     }
 }
 
