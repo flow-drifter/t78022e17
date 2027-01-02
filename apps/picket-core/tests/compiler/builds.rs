@@ -416,6 +416,46 @@ async fn run_daily_compaction(c: &Core, bundle: &str) -> String {
     settle(c, bundle).await.unwrap()
 }
 
+/// Bases made while the clock ran ahead are made again once it is put right. While the clock can be the
+/// one that is wrong, just after a step or when it isn't synchronised, none is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bases_dated_ahead_are_built_again() {
+    let time = picket_core::clock::ManualTime::starting_at("2030-06-01T12:00:00Z".parse().unwrap());
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    common::settled(&c).await;
+    time.step_wall(jiff::SignedDuration::from_hours(24 * 365));
+    manual_feed(&c, "ahead", json!({})).await;
+    save(&c, "ahead", "||ads.example^\n||192.0.2.7^\n").await;
+    put_entity(
+        &c,
+        "bundles",
+        "ah",
+        json!({"id": "ah", "name": "ah", "feeds": [{"feed": "ahead"}]}),
+    )
+    .await;
+    build(&c, "ah").await.unwrap();
+    let years = async || -> Vec<String> {
+        run_daily_compaction(&c, "ah").await;
+        let read = |db: &mut rusqlite::Connection| {
+            let sql = "SELECT substr(created_at, 1, 4) FROM bundle_shards WHERE bundle_id = 'ah'
+                       UNION SELECT substr(created_at, 1, 4) FROM bundle_ip_shards WHERE bundle_id = 'ah'";
+            let mut st = db.prepare(sql)?;
+            let years = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            Ok::<_, anyhow::Error>(years)
+        };
+        c.state.db.write(read).await.unwrap()
+    };
+    assert_eq!(years().await, ["2031"]);
+    time.step_wall(jiff::SignedDuration::from_hours(-24 * 365));
+    assert_eq!(years().await, ["2031"], "the clock has just stepped");
+    c.state.clock.pin(false);
+    c.state.clock.wrong_after();
+    time.advance(Duration::from_secs(3600));
+    assert_eq!(years().await, ["2031"], "the clock isn't synchronised");
+    c.state.clock.pin(true);
+    assert_eq!(years().await, ["2030"]);
+}
+
 fn assert_ip_decisions(c: &Core, head_id: &str, expected: &[(&str, &str)]) {
     let (bundle, pages, _) = load(c, head_id);
     for &(ip, want) in expected {
