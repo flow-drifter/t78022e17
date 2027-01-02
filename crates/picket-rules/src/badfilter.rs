@@ -11,7 +11,7 @@
 //! on both or neither, and equal `$client` and `$ctag` sets. urlfilter doesn't compare `$dnstype`, `$denyallow` or
 //! `$dnsrewrite`, so `||d^$badfilter` also removes `||d^$dnstype=A`. Host rules, hosts lines and
 //! `plain` names are never targets (they aren't network rules), and neither are `$dnsrewrite`
-//! rules: AdGuard computes rewrites without `$badfilter`.
+//! rules: AdGuard computes rewrites without `$badfilter`. An address by itself is a target in any list.
 //!
 //! urlfilter applies a `$badfilter` only to requests it matches itself. Its pattern, `$client` and
 //! `$ctag` equal the target's, so the only difference is its own `$dnstype` and `$denyallow`: a
@@ -72,12 +72,19 @@ struct Identity<'a> {
     ctag: Option<&'a TagCond>,
 }
 
+/// The text of `r` that a `$badfilter` has too. An address or a CIDR block by itself has none kept: its key
+/// says it all.
+fn target_text(r: &Rule) -> Option<&str> {
+    r.adguard_pattern()
+        .or_else(|| (r.key_kind() == Kind::IpRange).then_some(""))
+}
+
 fn identity(r: &Rule) -> Option<Identity<'_>> {
     Some(Identity {
         key: &r.key,
         exception: r.is_exception(),
         important: r.is_important(),
-        pattern: r.adguard_pattern()?,
+        pattern: target_text(r)?,
         not_types: &r.spec.not_types,
         from_options: &r.spec.from_options,
         client: r.spec.client.as_ref(),
@@ -92,7 +99,7 @@ pub fn is_target(rule: &Rule) -> bool {
         && !rule.kind.is_browser()
         && !rule.spec.matches_nothing
         && !rule.spec.host_rule
-        && rule.adguard_pattern().is_some()
+        && target_text(rule).is_some()
 }
 
 /// True when the `$badfilter` rule `badfilter` cancels `rule`, at least for some queries, if both
@@ -3887,7 +3894,7 @@ mod tests {
             },
             Line::Skipped => panic!("{line}"),
         };
-        for line in ["ad*.bigmir.net", "*.exaapi.com"] {
+        for line in ["ad*.bigmir.net", "*.exaapi.com", "192.0.2.1", "2001:db8::1"] {
             let (block, cancel) = (rule(line), rule(&format!("{line}$badfilter")));
             // The compiler meets a rule and its `$badfilter` under one key.
             assert_eq!(
@@ -3905,13 +3912,25 @@ mod tests {
             assert!(cancels(&both, &narrow), "{line}");
             assert!(!cancels(&cancel, &narrow) && !cancels(&both, &block), "{line}");
             let stored = Rule::from_stored(
-                "dns",
+                cancel.rule_type.as_str(),
                 "badfilter",
                 &cancel.key,
                 cancel.flags.bits(),
                 &cancel.value_json(),
             );
             assert_eq!(stored, Ok(cancel));
+        }
+        for (line, cancel, hit) in [
+            ("192.0.2.0/24", "192.0.2.0/24$badfilter", true),
+            ("[2001:db8::1]", "[2001:db8::1]$badfilter", true),
+            ("192.0.2.0/24", "192.0.2.0/25$badfilter", false),
+            ("192.0.2.1", "192.0.2.0/24$badfilter", false),
+            ("192.0.2.1", "192.0.2.1$badfilter,important", false),
+            ("192.0.2.1", "||192.0.2.1^$badfilter", false),
+            ("||192.0.2.1^", "192.0.2.1$badfilter", false),
+            ("||[2001:db8::1]^", "[2001:db8::1]$badfilter", false),
+        ] {
+            assert_eq!(cancels(&rule(cancel), &rule(line)), hit, "{cancel} {line}");
         }
     }
 

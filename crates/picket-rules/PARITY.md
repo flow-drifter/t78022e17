@@ -41,7 +41,8 @@ others (the corpus groups marked `(picket)` check them):
 - An address or a CIDR block by itself (`77.83.39.188`, `198.51.100.0/24`) is an IP rule for exactly
   those addresses, as in a Plain list: not `177.83.39.188`, nor a name that has the text. With
   `format_options.bare_ips: ignore`, the setting new downloaded lists start with, it is no rule and is counted. `||1.2.3.4^`,
-  `|1.2.3.4^`, `1.2.3.4^`, `10.10.34.*` and hosts lines are read as before.
+  `|1.2.3.4^`, `1.2.3.4^`, `10.10.34.*` and hosts lines are read as before. `198.51.100.0/24$badfilter`
+  cancels `198.51.100.0/24`, as urlfilter has it for one address.
 - A DNS name that only an underscore or an outer hyphen keeps from being a host name
   (`-access-logs-1.net.daraz.com`, `ad_server.example.com`) is that name. It has to end in a known
   public suffix below which its registrable domain is a host name, so parts of URLs (`_ad.png`,

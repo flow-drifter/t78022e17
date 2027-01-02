@@ -60,6 +60,7 @@ address may be noise in a list of names. Two format options decide, for each fee
   too, unless a bare one would stay exact (`*.github.io`, `*.sch.uk`). It ends with the name:
   `a.example.com.evil.net` does not match. In an Adblock list this takes a name that ends in a known
   public suffix, since `*.min.js` is part of a URL.
+- `192.0.2.1$badfilter` and `192.0.2.0/24$badfilter` cancel the line without `$badfilter`.
 - A feed that sets neither option reads as `exact` and `keep`. A new feed stores what it starts
   with. A manual feed starts with those two. A downloaded one starts with `subdomains` if it is
   Plain or Adblock, and with `exact` if it is Hosts, where a row means its one name. It ignores bare

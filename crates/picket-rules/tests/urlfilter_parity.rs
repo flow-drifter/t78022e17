@@ -128,6 +128,8 @@ const EXPECTED_DEVIATIONS: &[(&str, &str, &str, u16)] = &[
     (NORMALISATION, "c129", "example.org.uk", 1),
     (NORMALISATION, "c129", "example.organic.com", 1),
     (NORMALISATION, "c129", "sub.example.com", 1),
+    // A CIDR block by itself is text to urlfilter.
+    (NORMALISATION, "c130", "203.0.113.7", 1),
     // urlfilter's filterNegatedRules keeps a rule unless every $badfilter matching the request
     // negates it; Picket resolves each $badfilter on its own (rules.md §4).
     (MULTI_BADFILTER, "b0", "www.example.com", 1),

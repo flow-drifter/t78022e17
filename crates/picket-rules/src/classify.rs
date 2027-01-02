@@ -533,9 +533,9 @@ pub(crate) fn bare_name_item(mut rule: Rule, domains_as: DomainsAs) -> Item {
     Item::Rule(rule)
 }
 
-/// A line of an Adblock list that is only `*.name`, a hostname glob or a domain's regex. With
-/// `$badfilter` it cancels that rule, which the compiler looks for under the same key. `*.name` has to end in a known public suffix: `*.min.js` is
-/// part of a URL.
+/// A line of an Adblock list that is only `*.name`, a hostname glob, a domain's regex, or an address or a
+/// CIDR block that [`bare_ip_item`] doesn't judge. With `$badfilter` it cancels that rule, which the compiler
+/// looks for under the same key. `*.name` has to end in a known public suffix: `*.min.js` is part of a URL.
 fn bare_form_item(line: &str, read: ReadOptions) -> Option<Item> {
     let (text, cancels) = match line.strip_suffix("$badfilter") {
         Some(text) => (text, true),
@@ -553,13 +553,17 @@ fn bare_form_item(line: &str, read: ReadOptions) -> Option<Item> {
             _ => None,
         }
     };
-    let Some(mut rule) = crate::bare::rule(text, read).or_else(below) else {
+    let address = bare_ip(text).map(ip_indicator);
+    let Some(mut rule) = address.or_else(|| crate::bare::rule(text, read)).or_else(below) else {
         return crate::bare::is_undelimited_regex(text).then_some(Item::Warning {
             rule_type: Some(RuleType::Dns),
             reason: WarnReason::BareRegex,
         });
     };
-    rule.spec.pattern = Some(text.to_string());
+    // An address is known by its key, as on a line by itself.
+    if rule.kind != Kind::IpRange {
+        rule.spec.pattern = Some(text.to_string());
+    }
     if cancels {
         rule.spec.target = Some(rule.kind);
         rule.kind = Kind::Badfilter;

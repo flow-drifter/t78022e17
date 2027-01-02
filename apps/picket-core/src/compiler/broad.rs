@@ -746,6 +746,8 @@ mod tests {
             ("||*.*^", true),
             ("||ads.example.com^", false),
             ("||192.0.2.1^", false),
+            ("8.0.0.0/8", true),
+            ("192.0.2.1", false),
             ("/ads[0-9]+\\./", false),
         ] {
             let block = rule(line);

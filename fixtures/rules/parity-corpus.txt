@@ -749,3 +749,14 @@ e sub.example.net block
 e example.com block
 e sub.example.com block
 e example.com.evil.net none
+
+= an address or a CIDR block by itself is cancelled as it is written (picket)
+r 77.83.39.188
+r 77.83.39.188$badfilter
+r 198.51.100.0/24
+r 198.51.100.0/24$badfilter
+r 203.0.113.0/24
+r 203.0.113.7$badfilter
+i 77.83.39.188 none
+i 198.51.100.7 none
+i 203.0.113.7 block
