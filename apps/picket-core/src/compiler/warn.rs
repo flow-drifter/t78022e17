@@ -1462,7 +1462,7 @@ async fn record_checks(
                             }),
                         )
                         .bundle(reference);
-                        alerts.raise_in(&tx, &spec, &mut ch)?;
+                        alerts.raise_or_refresh_in(&tx, &spec, &mut ch)?;
                     }
                     Checked::Names(n) => {
                         tx.execute(

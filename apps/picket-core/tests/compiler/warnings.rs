@@ -811,6 +811,40 @@ async fn a_removed_ip_rule_resolves_its_warning() {
     );
 }
 
+/// An allow bundle too large to check against is one occurrence, however many builds find it so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_that_still_cannot_run_is_not_a_new_occurrence() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let most = picket_core::compiler::build::MAX_PATTERN_RULES;
+    let patterns: String = (0..=most).map(|i| format!("||ads*.n{i}.test^\n")).collect();
+    lists.set(&c, "many", &patterns).await;
+    let feeds = json!([{"feed": "many"}]);
+    let allow = json!({"id": "al", "name": "al", "purpose": "allow", "feeds": feeds});
+    put_entity(&c, "bundles", "al", allow).await;
+    manual_feed(&c, "wf", json!({"category": "security"})).await;
+    save(&c, "wf", "||a.example^\n").await;
+    put_entity(
+        &c,
+        "bundles",
+        "wb",
+        json!({"id": "wb", "name": "wb", "feeds": [{"feed": "wf"}]}),
+    )
+    .await;
+    let profile = json!({"id": "pr", "name": "pr", "allow": ["al"], "block": ["wb"]});
+    put_entity(&c, "profiles", "pr", profile).await;
+    build(&c, "wb").await.unwrap();
+    idle(&c).await;
+    let key = "safety_check_incomplete:al";
+    let first = c.state.alerts.get_by_key(key).await.unwrap().unwrap();
+    assert_eq!(first.details["reason"], "reference_too_large");
+    save(&c, "wf", "||a.example^\n||b.example^\n").await;
+    build(&c, "wb").await.unwrap();
+    idle(&c).await;
+    let again = c.state.alerts.get_by_key(key).await.unwrap().unwrap();
+    assert_eq!((again.id, again.count), (first.id, first.count));
+}
+
 /// When some of an alert's findings end and none is new, the open alert says what is left: no new
 /// occurrence, and one resolved by hand stays so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
