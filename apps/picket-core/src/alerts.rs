@@ -1087,7 +1087,8 @@ impl Alerts {
     }
 
     /// Whether the alert of `spec` was resolved by hand and `spec` has nothing new: in `list` of its
-    /// details no entry (a text, or an object's `name`) that the alert didn't show, and no higher `count`.
+    /// details no entry (a text, or an object's `name`) that the alert didn't show, and no higher `count`. Of
+    /// an alert that counted more than it showed, as many unknown entries may be those.
     pub fn stays_resolved_in(
         tx: &rusqlite::Transaction<'_>,
         spec: &RaiseSpec,
@@ -1111,8 +1112,13 @@ impl Alerts {
                 .collect()
         };
         let before = entries(&shown);
-        Ok(entries(&spec.details).iter().all(|e| before.contains(e))
-            && spec.details[count].as_u64() <= shown[count].as_u64())
+        let had = shown[count].as_u64();
+        let hidden = had.unwrap_or(0).saturating_sub(before.len() as u64);
+        let unknown = entries(&spec.details)
+            .iter()
+            .filter(|e| !before.contains(e))
+            .count() as u64;
+        Ok(unknown <= hidden && spec.details[count].as_u64() <= had)
     }
 
     /// [`Alerts::condition`] inside the caller's transaction `tx` (the open state read there).
@@ -3041,13 +3047,29 @@ mod tests {
         let id = a.raise(spec(&["a", "b"], 3)).await.unwrap().id;
         assert!(!stays(spec(&["a"], 1)).await, "open");
         a.resolve_id(id).await.unwrap();
+        // It named two of three, so another name may be the third.
         for (files, count, want) in [
             (&["a", "b"][..], 3, true),
             (&["b"], 1, true),
-            (&["a", "c"], 2, false),
+            (&["a", "c"], 2, true),
+            (&["c", "d"], 2, false),
             (&["a", "b"], 4, false),
+            (&["a", "c"], 4, false),
         ] {
             assert_eq!(stays(spec(files, count)).await, want, "{files:?} {count}");
+        }
+        raised_then_resolved_by_hand(&a, &spec(&["a", "b"], 2)).await;
+        for (files, count, want) in [
+            (&["a", "b"][..], 2, true),
+            (&["b"], 1, true),
+            (&["a", "c"], 2, false),
+            (&["c"], 1, false),
+        ] {
+            assert_eq!(
+                stays(spec(files, count)).await,
+                want,
+                "all named: {files:?} {count}"
+            );
         }
         raised_then_resolved_by_hand(&a, &sites(1)).await;
         assert!(stays(sites(2)).await, "the same site on another line");
