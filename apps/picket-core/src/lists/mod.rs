@@ -1420,7 +1420,8 @@ async fn write_lists(
                 let id = picket_api::ids::object_id(format!("{}|{}|{}", w.kind, w.rule, w.feed).as_bytes());
                 let key = format!("{prefix}{}", &id[..16]);
                 keep.insert(key.clone());
-                if crate::alerts::Alerts::is_open_in(&tx, &key)? {
+                // Open, or resolved by hand while its rule stays.
+                if crate::alerts::Alerts::unsettled_in(&tx, &key)?.is_some() {
                     continue;
                 }
                 let mut spec = RaiseSpec::new(

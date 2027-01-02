@@ -3093,6 +3093,8 @@ impl Feeds {
                 format!("feed_provider_other_account:{p}"),
                 format!("feed_provider_other_account:{p}:backup"),
                 format!("feed_provider_on_backup:{p}"),
+                format!("feed_provider_listing_incomplete:{p}"),
+                format!("feed_files_failing:{p}"),
             ] {
                 resolve.push((key, "source edited".into()));
             }

@@ -119,7 +119,17 @@ async fn a_feed_that_changed_five_times_is_missed() {
         let sql = "SELECT count(*) FROM feed_changes WHERE feed_id = ?1 AND t_change IS NULL";
         assert_eq!(q_i64(&c, sql, "f").await, changes as i64);
         let alert = c.state.alerts.get_by_key("feed_stale:f").await.unwrap();
-        assert_eq!(alert.map(|a| a.details["changes_in_60d"].clone()), counted);
+        assert_eq!(
+            alert.as_ref().map(|a| a.details["changes_in_60d"].clone()),
+            counted
+        );
+        // Resolved by hand, it stays so while the feed is as quiet.
+        let Some(raised) = alert else { continue };
+        c.state.alerts.resolve_id(raised.id).await.unwrap();
+        time.advance(std::time::Duration::from_secs(11 * 3600));
+        check_now(&c, "f").await;
+        let after = c.state.alerts.get(raised.id).await.unwrap().0;
+        assert!(after.resolved_by_hand && after.count == 1, "{after:?}");
     }
 }
 

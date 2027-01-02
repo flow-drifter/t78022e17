@@ -718,6 +718,33 @@ async fn an_undetected_file_over_the_limit_alerts_at_once() {
     assert_eq!(a.state, AlertState::Resolved);
 }
 
+/// The alert about unreadable files, resolved by hand, stays so at the next checks, until another file
+/// can't be read.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alert_about_unreadable_files_waits_for_another_file() {
+    let (srv, repo) = common::github::fake().await;
+    let list = big_list();
+    let big = list.as_str();
+    repo.lock()
+        .unwrap()
+        .set(1, &[("big.txt", big), ("ok.txt", "b.example\n")]);
+    let time = ManualTime::new();
+    let c = core_set(&srv, &time, json!({"feeds": {"max_download_mib": 1}})).await;
+    undetected(&c, "github", json!({"owner": "o", "repo": "r"}), "*.txt").await;
+    let first = alert(&c, "feed_files_failing:p").await.expect("raised at once");
+    c.state.alerts.resolve_id(first.id).await.unwrap();
+    check_provider_after(&c, &time, 61 * MINUTE, "p").await;
+    let a = alert(&c, "feed_files_failing:p").await.unwrap();
+    assert!(a.resolved_by_hand && a.count == 1, "{a:?}");
+
+    let files = [("big.txt", big), ("big2.txt", big), ("ok.txt", "b.example\n")];
+    repo.lock().unwrap().set(2, &files);
+    check_provider_after(&c, &time, 61 * MINUTE, "p").await;
+    let a = alert(&c, "feed_files_failing:p").await.unwrap();
+    assert_eq!((a.state, a.count), (AlertState::Open, 2));
+    assert_eq!(a.details["files"], json!(["big.txt", "big2.txt"]));
+}
+
 /// One member over the limit costs only itself its feed: the archive's other file gets its own, and
 /// one alert names the file that can't be read until it can.
 #[tokio::test(flavor = "multi_thread")]

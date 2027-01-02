@@ -1086,6 +1086,35 @@ impl Alerts {
         .optional()
     }
 
+    /// Whether the alert of `spec` was resolved by hand and `spec` has nothing new: in `list` of its
+    /// details no entry (a text, or an object's `name`) that the alert didn't show, and no higher `count`.
+    pub fn stays_resolved_in(
+        tx: &rusqlite::Transaction<'_>,
+        spec: &RaiseSpec,
+        list: &str,
+        count: &str,
+    ) -> rusqlite::Result<bool> {
+        let shown: Option<Option<String>> = tx
+            .query_row(
+                "SELECT details_json FROM alerts WHERE dedupe_key = ?1 AND state <> 'open' AND resolved_by_hand = 1",
+                [&spec.dedupe_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(shown) = shown else { return Ok(false) };
+        let shown: Value = shown
+            .and_then(|d| serde_json::from_str(&d).ok())
+            .unwrap_or_default();
+        let entries = |details: &Value| -> Vec<String> {
+            let all = details[list].as_array().into_iter().flatten();
+            all.filter_map(|e| e.as_str().or_else(|| e["name"].as_str()).map(str::to_owned))
+                .collect()
+        };
+        let before = entries(&shown);
+        Ok(entries(&spec.details).iter().all(|e| before.contains(e))
+            && spec.details[count].as_u64() <= shown[count].as_u64())
+    }
+
     /// [`Alerts::condition`] inside the caller's transaction `tx` (the open state read there).
     pub fn condition_in(
         &self,
@@ -2986,6 +3015,42 @@ mod tests {
         let id = a.raise(spec.clone()).await.unwrap().id;
         assert!(a.resolve_id(id).await.unwrap().resolved_by_hand);
         id
+    }
+
+    /// One resolved by hand stays so until it has an entry it didn't show, by name, or more than it can show.
+    #[tokio::test]
+    async fn an_alert_resolved_by_hand_waits_for_something_new() {
+        let (_d, a, _rx) = engine();
+        let spec = |files: &[&str], count: usize| {
+            let details = serde_json::json!({"files": files, "count": count});
+            RaiseSpec::new("feed_files_failing", Severity::Warning, "k", "t", details)
+        };
+        let sites = |line: u32| {
+            let details = serde_json::json!({"files": [{"name": "a", "line": line}], "count": 1});
+            RaiseSpec::new("feed_files_failing", Severity::Warning, "sites", "t", details)
+        };
+        let stays = async |spec: RaiseSpec| {
+            a.db.write(move |c| {
+                let tx = c.transaction()?;
+                Ok::<_, CoreError>(Alerts::stays_resolved_in(&tx, &spec, "files", "count")?)
+            })
+            .await
+            .unwrap()
+        };
+        assert!(!stays(spec(&["a"], 1)).await, "never raised");
+        let id = a.raise(spec(&["a", "b"], 3)).await.unwrap().id;
+        assert!(!stays(spec(&["a"], 1)).await, "open");
+        a.resolve_id(id).await.unwrap();
+        for (files, count, want) in [
+            (&["a", "b"][..], 3, true),
+            (&["b"], 1, true),
+            (&["a", "c"], 2, false),
+            (&["a", "b"], 4, false),
+        ] {
+            assert_eq!(stays(spec(files, count)).await, want, "{files:?} {count}");
+        }
+        raised_then_resolved_by_hand(&a, &sites(1)).await;
+        assert!(stays(sites(2)).await, "the same site on another line");
     }
 
     /// The alert `id` is resolved, no longer marked as resolved by hand, and refuses a reopen.

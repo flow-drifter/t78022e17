@@ -900,7 +900,8 @@ pub async fn announce(state: &SharedState) {
                     alerts.resolve_in(&tx, &key, Some(&json!({"by": "no file skipped"})), &mut ch)?;
                     continue;
                 }
-                // Raised again only when the skipped files change.
+                // Raised again only when the skipped files change, and after it was resolved by hand only
+                // for more of them.
                 let open: Option<String> = tx
                     .query_row(
                         "SELECT details_json FROM alerts WHERE dedupe_key = ?1 AND state = 'open'",
@@ -923,7 +924,9 @@ pub async fn announce(state: &SharedState) {
                     detail,
                 )
                 .feed_provider(p.clone());
-                alerts.raise_in(&tx, &spec, &mut ch)?;
+                if !crate::alerts::Alerts::stays_resolved_in(&tx, &spec, "skipped", "count")? {
+                    alerts.raise_in(&tx, &spec, &mut ch)?;
+                }
             }
             // A deleted provider has no state left to say that nothing is skipped.
             let gone: Vec<String> = {
@@ -958,7 +961,7 @@ pub fn capacity_key(provider: &str) -> String {
 
 /// Raises, updates or resolves each provider's `feed_limit_reached` warning in `tx` (module
 /// docs): raised when its files are first skipped for lack of room (or again after it was
-/// resolved), its details replaced in place while they change (no new raise, so no repeated
+/// resolved, by hand only for more files), its details replaced in place while they change (no new raise, so no repeated
 /// notification), resolved once none are skipped or the provider is gone.
 fn capacity_alerts(
     alerts: &crate::alerts::Alerts,
@@ -1014,7 +1017,9 @@ fn capacity_alerts(
             None => {
                 let spec = RaiseSpec::new("feed_limit_reached", Severity::Warning, key, title, detail)
                     .feed_provider(p.clone());
-                alerts.raise_in(tx, &spec, ch)?;
+                if !crate::alerts::Alerts::stays_resolved_in(tx, &spec, "files", "skipped")? {
+                    alerts.raise_in(tx, &spec, ch)?;
+                }
             }
         }
     }
