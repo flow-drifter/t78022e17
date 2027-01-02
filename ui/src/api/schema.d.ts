@@ -843,6 +843,9 @@ export type ApplyFilesRequest = {
      * if the provider's source changed since that read.
      */
     source_version?: string | null;
+    /**
+     * Entries of the provider's `exclude` to remove, as they are written there.
+     */
     unignore?: Array<string>;
 };
 

@@ -6760,7 +6760,7 @@ async fn listing_exclusions_and_prospective_pattern_preserve_templates_and_refus
             "module": "http",
             "config": {"url": "https://lists.example/ex.tar", "archive": "tar"},
             "files": [{"match": "lists/*.txt", "feed": glob_template}],
-            "exclude": ["lists/*.bak", "lists/literal.txt"]
+            "exclude": ["lists/*.bak", "lists/literal.txt", r"lists/\*.bak"]
         }),
     )
     .await;
@@ -6826,7 +6826,8 @@ async fn listing_exclusions_and_prospective_pattern_preserve_templates_and_refus
     );
     assert!(c.state.feeds.def("ex-lists-a").is_some());
 
-    // 4. Unignore removes both glob and literal exclusions cleanly.
+    // 4. Unignore removes both glob and literal exclusions, and not the entry of a file named like
+    //    the glob.
     let (st, v) = post(
         &c,
         "/feed-providers/ex/files/apply",
@@ -6834,6 +6835,10 @@ async fn listing_exclusions_and_prospective_pattern_preserve_templates_and_refus
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(
+        get_json(&c, "/feed-providers/ex").await["exclude"],
+        json!([r"lists/\*.bak"])
+    );
     let listing_after = get_json(&c, "/feed-providers/ex/listing").await;
     for path in ["lists/skip.bak", "lists/literal.txt"] {
         let r = listing_after["items"]
@@ -6845,6 +6850,23 @@ async fn listing_exclusions_and_prospective_pattern_preserve_templates_and_refus
         assert_eq!(r["excluded"], false, "{path}: {r}");
         assert_eq!(r["excluded_by"], json!([]), "{path}: {r}");
     }
+
+    // Ignoring is for the file itself, also where the provider lists none.
+    let (st, v) = post(
+        &c,
+        "/feed-providers",
+        json!({"id": "one", "name": "One file", "module": "http", "enabled": false,
+               "config": {"url": "https://lists.example/one.txt", "archive": "none"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let ignore = json!({"ignore": ["a*.txt"]});
+    let (st, v) = post(&c, "/feed-providers/one/files/apply", ignore).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(
+        get_json(&c, "/feed-providers/one").await["exclude"],
+        json!([r"a\*.txt"])
+    );
 
     // 5. Clearing the single glob leaves existing feeds untouched.
     let (st, v) = post(

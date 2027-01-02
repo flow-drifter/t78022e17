@@ -1682,6 +1682,11 @@ function fileStateLabel(file: ProviderFile, pending?: PendingFeed): { label: str
   return { label: "Available", tone: "gray" };
 }
 
+/** The `exclude` entries that are for one of these files alone, not a pattern. */
+function ownExclusions(files: readonly ProviderFile[]): string[] {
+  return files.flatMap((f) => f.excluded_by.filter((entry) => !hasUnescapedStar(entry)));
+}
+
 type FileBatchAction = "add" | "ignore" | "unignore" | "remove";
 
 /** What the selected files can have done to them together, the likeliest last. */
@@ -1690,9 +1695,8 @@ function batchActions(chosen: readonly ProviderFile[]): FileBatchAction[] {
   if (chosen.every((f) => f.feed)) return ["remove", "add"];
   if (chosen.some((f) => f.feed)) return ["add"];
   // A pattern that excludes a file is removed in Settings; only the file's own exclusion can go here.
-  const ownExclusion = chosen.some((f) => f.excluded_by.some((pat) => !hasUnescapedStar(pat)));
   return [
-    ...(ownExclusion ? (["unignore"] as const) : []),
+    ...(ownExclusions(chosen).length > 0 ? (["unignore"] as const) : []),
     ...(chosen.some((f) => !f.excluded) ? (["ignore"] as const) : []),
     "add",
   ];
@@ -2103,7 +2107,7 @@ function buildApplyFilesBody(
 ): ApplyFilesRequest {
   const sourceField = sourceVersion ? { source_version: sourceVersion } : {};
   if (action === "ignore") return { ...sourceField, ignore: chosen.map((f) => f.file) };
-  if (action === "unignore") return { ...sourceField, unignore: chosen.map((f) => f.file) };
+  if (action === "unignore") return { ...sourceField, unignore: ownExclusions(chosen) };
   if (action === "remove") {
     return { ...sourceField, remove: chosen.map((f) => f.feed).filter((fid): fid is string => Boolean(fid)) };
   }

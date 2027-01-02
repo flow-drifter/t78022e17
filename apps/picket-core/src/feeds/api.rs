@@ -3132,6 +3132,7 @@ pub struct ApplyFilesRequest {
     pub add: Vec<ApplyFileAdd>,
     #[serde(default)]
     pub ignore: Vec<String>,
+    /// Entries of the provider's `exclude` to remove, as they are written there.
     #[serde(default)]
     pub unignore: Vec<String>,
     /// Existing feed IDs owned by this provider to remove explicitly.
@@ -3622,20 +3623,15 @@ fn build_prospective_apply(
     }
     let mut unignored = Vec::new();
     for u in &input.body.unignore {
-        let esc = crate::modules::download::glob::escape(u);
         let prev_len = p_next.exclude.len();
-        p_next.exclude.retain(|x| x != u && x != &esc);
+        p_next.exclude.retain(|x| x != u);
         if p_next.exclude.len() != prev_len {
             unignored.push(u.clone());
         }
     }
     let mut ignored = Vec::new();
     for ig in &input.body.ignore {
-        let pat = if input.lists {
-            crate::modules::download::glob::escape(ig)
-        } else {
-            ig.clone()
-        };
+        let pat = crate::modules::download::glob::escape(ig);
         if !p_next.exclude.contains(&pat) {
             p_next.exclude.push(pat);
             ignored.push(ig.clone());
