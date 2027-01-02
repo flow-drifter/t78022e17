@@ -143,8 +143,18 @@ async fn an_entry_takes_exactly_its_address_or_range() {
     let lists = Lists::start().await;
     let c = lists.core().await;
     let text = "||192.0.2.1^\n192.0.2.9\n198.51.100.0/24\n203.0.113.0/25\n2001:db8:1::/48\n2001:db8::7\n";
-    lists.set(&c, "ips", text).await;
-    block_bundle(&c, "bb", json!([{"feed": "ips"}]), json!({})).await;
+    // IPv6 addresses as patterns, in each spelling.
+    let patterns = "||2001:db8::9^\n||2001:DB8::A^\n||2001:dB8::b^\n";
+    lists.set(&c, "ips", &format!("{text}{patterns}")).await;
+    lists
+        .set_as(
+            &c,
+            "hosts",
+            "0.0.0.0 198.51.100.200\n0.0.0.0 1.1.1.1\n",
+            json!({"format": "hosts"}),
+        )
+        .await;
+    block_bundle(&c, "bb", json!([{"feed": "ips"}, {"feed": "hosts"}]), json!({})).await;
     build(&c, "bb").await.unwrap();
     let all = [
         "192.0.2.1",
@@ -153,8 +163,19 @@ async fn an_entry_takes_exactly_its_address_or_range() {
         "203.0.113.5",
         "2001:db8:1::1",
         "2001:db8::7",
+        "1.1.1.1",
+        "2001:db8::9",
+        "2001:db8::a",
+        "2001:db8::b",
     ];
     for (ignored, open) in [
+        ("1.1.1.1", vec!["1.1.1.1"]),
+        ("", vec![]),
+        ("0.0.0.0 1.1.1.1", vec!["1.1.1.1"]),
+        ("||2001:db8::9^", vec!["2001:db8::9"]),
+        ("", vec![]),
+        ("2001:db8::9\n2001:db8::a", vec!["2001:db8::9", "2001:db8::a"]),
+        ("2001:db8::b", vec!["2001:db8::b"]),
         ("192.0.2.1", vec!["192.0.2.1"]),
         ("||192.0.2.9^", vec!["192.0.2.9"]),
         (
@@ -234,6 +255,7 @@ async fn as_if_the_lists_lacked_the_rules(tiers: [&str; 2]) {
         "192.0.2.1",
         "192.0.2.0/28",
         "198.51.100.7",
+        "2001:db8::9",
     ];
     {
         let lists = Lists::start().await;
@@ -268,6 +290,7 @@ async fn as_if_the_lists_lacked_the_rules(tiers: [&str; 2]) {
                     let line = match (name.parse::<std::net::IpAddr>(), random.below(3)) {
                         _ if name.contains('/') => name.to_string(),
                         (Ok(_), 0) => name.to_string(),
+                        (Ok(ip), 1) if ip.is_ipv4() => format!("0.0.0.0 {name}"),
                         (Ok(_), _) => format!("||{name}^"),
                         (_, 0) => name.to_string(),
                         (_, 1) => format!("||{name}^$important"),
@@ -308,8 +331,8 @@ async fn as_if_the_lists_lacked_the_rules(tiers: [&str; 2]) {
                     Ok(_) => Q::ip(name),
                     Err(_) => Q::name(name),
                 };
-                let below = Q::name(&format!("z.{name}"));
-                for q in [q, below] {
+                let below = (!name.contains(':')).then(|| Q::name(&format!("z.{name}")));
+                for q in std::iter::once(q).chain(below) {
                     let want = decide(&bundle, &pages, &q);
                     assert_eq!(decides(&c, "inc", &inc, &q).await, want, "{q:?}: {what}");
                 }
@@ -714,6 +737,8 @@ async fn the_browser_lists_lack_an_ignored_rule() {
     let rules = [
         "||site.example^$third-party",
         "||site.example^$document",
+        "||site.example/$third-party",
+        "||site.example/*$popup",
         "||site.example/ads.js",
         "||sub.site.example^$script",
         "@@||site.example^$image",
@@ -749,7 +774,7 @@ async fn the_browser_lists_lack_an_ignored_rule() {
         picket_core::lists::build_profile_lists(&c.state, "default")
             .await
             .unwrap();
-        let taken = &rules[..2];
+        let taken = &rules[..4];
         for path in [
             "/lists/bb.txt",
             "/lists/profiles/default-all.txt",
@@ -759,6 +784,8 @@ async fn the_browser_lists_lack_an_ignored_rule() {
             let has = |rule: &str| list.lines().any(|l| l == rule);
             let pruned = path.ends_with("default.txt");
             for rule in taken {
+                // The list of what DNS doesn't block keeps this form.
+                let pruned = pruned && !rule.contains("/*");
                 assert_eq!(
                     has(rule),
                     !ignored && !pruned,
@@ -766,8 +793,104 @@ async fn the_browser_lists_lack_an_ignored_rule() {
                 );
             }
             // DNS blocks the site while its rule counts, and the list leaves this one out.
-            assert_eq!(has(rules[2]), ignored || !pruned, "{path}, {ignored}: {list}");
-            assert!(has(rules[6]), "{path}: {list}");
+            assert_eq!(has(rules[4]), ignored || !pruned, "{path}, {ignored}: {list}");
+            assert!(has(rules[8]), "{path}: {list}");
+        }
+    }
+}
+
+/// What a bundle's last build left: its attempt and the head.
+async fn last_build(c: &Core, id: &str) -> (i64, String) {
+    let id = id.to_owned();
+    let read = move |db: &rusqlite::Connection| {
+        let sql = "SELECT iif(status = 'ok', attempt, 0), head_id FROM bundle_builds WHERE bundle_id = ?1";
+        Ok::<_, anyhow::Error>(db.query_row(sql, [id], |r| Ok((r.get(0)?, r.get(1)?)))?)
+    };
+    c.state.db.read(read).await.unwrap()
+}
+
+/// An entry that the last release's build read takes what it takes by now from the first start on, in the browser
+/// lists too, and no later start builds again. Nor does one where nothing is ignored. Where the entries can't be read
+/// until their store is rebuilt, core starts, and the bundle follows then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_looks_up_the_entries_that_are_there_once() {
+    let some = "192.0.2.50\nroot.example\n";
+    for (ignored, damaged) in [(some, false), (some, true), ("", false)] {
+        let lists = Lists::start().await;
+        let c = lists.core().await;
+        let modes = json!({"modes": {"browser": {"mode": "replace"}}});
+        let rules = "||other.example^\n||root.example/$third-party\n||kept.example^$third-party\n";
+        lists.set_as(&c, "ads", rules, modes).await;
+        lists
+            .set_as(&c, "rows", "0.0.0.0 192.0.2.50\n", json!({"format": "hosts"}))
+            .await;
+        block_bundle(&c, "bb", json!([{"feed": "ads"}, {"feed": "rows"}]), json!({})).await;
+        build(&c, "bb").await.unwrap();
+        picket_core::lists::build_bundle_list(&c.state, "bb")
+            .await
+            .unwrap();
+        // The entries are there, and the last build passed over what they take.
+        let quiet = c.state.feeds.dirty().suppress_dispatch();
+        save(&c, "manual-ignore", ignored).await;
+        let (attempt, _) = last_build(&c, "bb").await;
+        let dir = tempfile::tempdir().unwrap();
+        common::snapshot_dir(c.dir.path(), dir.path());
+        let init = c.init.clone();
+        drop(quiet);
+        drop(c);
+        let db = rusqlite::Connection::open(dir.path().join("core.db")).unwrap();
+        db.execute_batch(
+            "UPDATE bundle_builds SET state_json = json_remove(state_json, '$.ignored_as'),
+                feed_runs_json = json_set(feed_runs_json, '$.manual-ignore',
+                    (SELECT max(id) FROM feed_runs WHERE feed_id = 'manual-ignore'))",
+        )
+        .unwrap();
+        if damaged {
+            let sql = "UPDATE feed_store SET damaged = 'test' WHERE feed_id = 'manual-ignore'";
+            assert_eq!(db.execute(sql, []).unwrap(), 1);
+        }
+        drop(db);
+        let c = common::start_core_in(dir, init, lists.options()).await;
+        let taken = !ignored.is_empty();
+        if damaged {
+            common::feeds::wait_until("the bundle to be built", || async {
+                last_build(&c, "bb").await.0 > attempt
+            })
+            .await;
+        }
+        let (built, head) = last_build(&c, "bb").await;
+        if !damaged {
+            assert_eq!(built, attempt + i64::from(taken), "{ignored:?}");
+        }
+        let want = if taken { "none" } else { "block" };
+        assert_eq!(decides(&c, "bb", &head, &Q::ip("192.0.2.50")).await, want);
+        assert_eq!(decides(&c, "bb", &head, &Q::name("other.example")).await, "block");
+        if taken && !damaged {
+            assert_eq!(mode(&c, "bb").await, "incremental");
+        }
+        let list = format!("{}/lists/bb.txt", c.downloads("http"));
+        let has = async || {
+            let text = common::client()
+                .get(&list)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            // Until it is there.
+            let whole = text.contains("||kept.example^$third-party");
+            (whole, text.contains("||root.example/$third-party"))
+        };
+        common::feeds::wait_until("the browser list", || async { has().await == (true, !taken) }).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        common::snapshot_dir(c.dir.path(), dir.path());
+        let init = c.init.clone();
+        drop(c);
+        let c = common::start_core_in(dir, init, lists.options()).await;
+        if !damaged {
+            assert_eq!(last_build(&c, "bb").await.0, built, "{ignored:?}");
         }
     }
 }
@@ -883,16 +1006,35 @@ async fn the_preview_says_what_an_entry_does() {
         (&json!("192.0.2.1"), &json!(1)),
         "{v}"
     );
-    // A browser rule for an address of IPv6 has it in brackets.
+    // The address that was asked for, in a row that names a site first.
+    lists
+        .set(&c, "hosts", "0.0.0.0 first.example site.example 192.0.2.60\n")
+        .await;
+    let row = "0.0.0.0 first.example site.example 192.0.2.60";
+    let v = ask("hosts", row, "&bundle=bb&name=192.0.2.60").await;
+    assert_eq!(v["entry"], "192.0.2.60", "{v}");
+    // A browser rule for an address of IPv6 has it in brackets, a DNS rule doesn't. The root of a site is the site.
     let modes = json!({"modes": {"browser": {"mode": "replace"}}});
-    lists.set_as(&c, "web", "||[2001:db8::1]^$script\n", modes).await;
-    block_bundle(&c, "wb", json!([{"feed": "web"}]), json!({})).await;
-    let v = ask("web", "||[2001:db8::1]^$script", "").await;
-    assert_eq!(
-        (&v["entry"], &v["rules"]),
-        (&json!("2001:db8::1"), &json!(1)),
-        "{v}"
-    );
+    let web = "||[2001:db8::1]^$script\n||2001:db8::2^\n||root.example/$third-party\n||star.example/*$all\n";
+    lists.set_as(&c, "web", web, modes).await;
+    lists
+        .set_as(&c, "rows", "0.0.0.0 192.0.2.50\n", json!({"format": "hosts"}))
+        .await;
+    block_bundle(&c, "wb", json!([{"feed": "web"}, {"feed": "rows"}]), json!({})).await;
+    for (feed, rule, entry) in [
+        ("web", "||[2001:db8::1]^$script", "2001:db8::1"),
+        ("web", "||2001:db8::2^", "2001:db8::2"),
+        ("web", "||root.example/$third-party", "root.example"),
+        ("web", "||star.example/*$all", "star.example"),
+        ("rows", "0.0.0.0 192.0.2.50", "192.0.2.50"),
+    ] {
+        let v = ask(feed, rule, "").await;
+        assert_eq!(
+            (&v["entry"], &v["save_to"], &v["rules"], &v["blocked_by"]),
+            (&json!(entry), &json!("manual-ignore"), &json!(1), &Value::Null),
+            "{rule}: {v}"
+        );
+    }
     // Still blocked: by an own rule, and by a rule above.
     let v = ask("ads", "||mine.example^", "&bundle=bb").await;
     assert_eq!(

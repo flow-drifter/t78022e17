@@ -18,10 +18,12 @@ addresses and firewall ranges that edges get, and the browser lists.
   manual feed `manual-ignore`, both empty at first.
 - A block bundle names one ignore bundle (`BundleDef::ignore`): Picket's default, another one, or none.
 - An entry takes the rules written for exactly its name, address or range, in any form and with any options:
-  `||name^`, `name`, `0.0.0.0 name`, `||name^$important`, and the browser rule `||name^$third-party`.
+  `||name^`, `name`, `0.0.0.0 name`, `||name^$important`, and the browser rule `||name^$third-party`. The root of a
+  site is the name too, in DNS and browser rules: `||name/` and `||name/*`. An address is the same as a hosts row
+  (`0.0.0.0 192.0.2.1`) and as a pattern (`||2001:db8::1^`), and so is an entry in one of these forms.
   `*.name^` is written for the names below only, and takes only rules like itself. A browser rule without the
   closing `^` (`||name$script`) is read as DNS rules are: as the name, though a browser matches longer names too.
-- A rule for another name still blocks, above and below. An entry doesn't touch wildcards, regexes, exceptions,
+- A rule for another name still blocks, above and below. An entry doesn't touch other wildcards, regexes, exceptions,
   rewrites, host mappings, rules for a path (`||name/ads/`), rules that hide or change parts of a page, and IDS
   signatures.
 - It takes rules of feeds that come from a provider. Manual feeds and Picket's own lists always count: an admin
@@ -48,7 +50,10 @@ incremental build too, and an update to this release builds nothing anew.
 
 **Versions.** The stored definition names the ignore feeds and the members that come from a provider, and the feed
 runs say what they held. Versions of earlier releases name none and are read as before, so the compiler version
-stays.
+stays. It also stays when an entry takes more rules than before, as since 1.0.8 the hosts rows of an address: a build
+says how it read the entries (`BuildState::ignored_as`), and the first start after such a change looks up those that
+are there once more and compiles the keys of the rules they take. An older version is then explained by the new
+reading, which can differ from what it decided for a name ignored in such a form.
 
 **Edges** get what is left, and nothing of this purpose: they refuse a config with a value they don't know.
 

@@ -101,15 +101,15 @@ impl Lists {
 
     /// Core, downloading from this server.
     pub async fn core(&self) -> Core {
-        super::start_core_with(
-            Some(json!({"web": {"tls": "off"}})),
-            picket_core::run::StartOptions {
-                release_dir: PathBuf::from("/nonexistent/picket-core/edge"),
-                feed_http: picket_download::testkit::http_options(&self.srv),
-                ..Default::default()
-            },
-        )
-        .await
+        super::start_core_with(Some(json!({"web": {"tls": "off"}})), self.options()).await
+    }
+
+    pub fn options(&self) -> picket_core::run::StartOptions {
+        picket_core::run::StartOptions {
+            release_dir: PathBuf::from("/nonexistent/picket-core/edge"),
+            feed_http: picket_download::testkit::http_options(&self.srv),
+            ..Default::default()
+        }
     }
 
     /// Makes `text` the list feed `id` downloads, creating the feed with its first text, and waits
