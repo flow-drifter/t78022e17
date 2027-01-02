@@ -2108,9 +2108,10 @@ async fn a_rule_with_a_note_is_not_added_twice() {
             r.json::<Value>().await.unwrap()["changed"] == true
         };
         assert!(!add(again).await, "{format}");
-        assert!(add(&[more]).await, "{format}");
+        let long = format!("{more} # {}", "why ".repeat(1000));
+        assert!(add(&[&long]).await && !add(&[&long]).await, "{format}");
         let file = get_json(&c, &format!("/feeds/{id}/file")).await;
-        assert_eq!(file["content"], format!("{text}{more}\n"), "{format}");
+        assert_eq!(file["content"], format!("{text}{long}\n"), "{format}");
     }
 }
 
