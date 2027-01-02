@@ -272,6 +272,32 @@ mod tests {
         assert!(resolve(&managed("p"), &json!({"before_answer_budget_ms": null})).is_err());
     }
 
+    /// A profile keeps its last definition when what it sets isn't valid in this release any more. An error that its
+    /// last definition had too is no reason: the rest follows the defaults.
+    #[test]
+    fn a_profile_keeps_its_last_definition_only_for_a_new_problem() {
+        let profile = |budget: u32, intent: Value| {
+            let mut p = ProfileDef {
+                id: "kids".into(),
+                name: "Kids".into(),
+                stored: Some(intent),
+                ..ProfileDef::default()
+            };
+            p.edge.before_answer_budget_ms = budget;
+            p.edge.query_log = picket_api::edge_config::QueryLog::BlockedAndProblems;
+            p
+        };
+        let too_long = json!({"before_answer_budget_ms": 20_000});
+        let last = profile(150, too_long.clone());
+        let why = running_definition(&last).unwrap_err();
+        assert!(why.contains("before_answer_budget_ms must be"), "{why}");
+        assert_eq!(refreshed(last.clone()), last);
+
+        let now = refreshed(profile(20_000, too_long));
+        assert_eq!(now.edge.query_log, picket_api::edge_config::QueryLog::All);
+        assert_eq!(now.edge.before_answer_budget_ms, 20_000);
+    }
+
     #[test]
     fn a_profile_without_an_intent_keeps_every_value_it_holds() {
         let p = ProfileDef {

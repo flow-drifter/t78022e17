@@ -7034,6 +7034,41 @@ async fn an_item_that_waits_for_an_upstream_is_written_once() {
     assert_eq!(s.outcome("www.test").await, "secure");
 }
 
+/// While no member of the audit's group is reachable, a logged answer that core has judged before still gets its
+/// verdict. Only the item beside it that needs a query waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_logged_answer_is_checked_while_another_item_waits_for_an_upstream() {
+    let s = Setup::new(None).await;
+    let logged = || {
+        let answer = s.world.answer(&name("www.test."), RecordType::A);
+        s.logged("www.test", "A", answer, Timestamp::now())
+    };
+    s.post(logged()).await;
+    s.run().await;
+    assert_eq!(s.outcome("www.test").await, "secure");
+
+    s.world
+        .unreachable
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut lines = logged();
+    lines.push(s.q(
+        "other.test",
+        "A",
+        "NOERROR",
+        "allow",
+        None,
+        &["192.0.2.1"],
+        json!({"truncated": true}),
+    ));
+    s.post(lines).await;
+    s.run().await;
+    assert_eq!(s.metric("dnssec_coverage", &[("class", "secure")]).await, 2.0);
+    let waiting: String = s
+        .sql("SELECT group_concat(qname || ' ' || waiting_upstream || ' ' || attempts) FROM dnssec_queue")
+        .await;
+    assert_eq!(waiting, "other.test 1 0");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Issue #138: CNAME chains, follow-up on reused results, the root
 
