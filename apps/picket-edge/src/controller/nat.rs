@@ -914,20 +914,25 @@ pub(super) fn renumbered<'a>(
     family: Family,
     target: SocketAddr,
 ) -> Option<&'a Rule> {
-    let mut same = maybe_renumbered(rules, id, network, family, target).filter(|x| !known.contains(&x.id));
+    let mut same =
+        maybe_renumbered(rules, id, network, family, Some(target)).filter(|x| !known.contains(&x.id));
     same.next().filter(|_| same.next().is_none())
 }
 
-/// The rules of which each can be what `id` is now ([`renumbered`]): more than one if somebody copied it.
+/// The rules of which each can be what `id` is now ([`renumbered`]): more than one if somebody copied it. Without a
+/// `target`, those for the network and family, whatever they redirect to.
 pub(super) fn maybe_renumbered<'a>(
     rules: &'a [Rule],
     id: &str,
     network: &str,
     family: Family,
-    target: SocketAddr,
+    target: Option<SocketAddr>,
 ) -> impl Iterator<Item = &'a Rule> {
     let forms = rules.iter().filter(move |x| other_form(id, &x.id));
-    forms.filter(move |x| x.matches_cleanup(network, family, target))
+    forms.filter(move |x| match target {
+        Some(target) => x.matches_cleanup(network, family, target),
+        None => x.matches_identity(network, family),
+    })
 }
 
 /// The state of the recorded rule `r`, which the controller doesn't list. One such list says nothing yet of a

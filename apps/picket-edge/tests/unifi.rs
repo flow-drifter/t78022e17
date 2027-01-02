@@ -9506,6 +9506,14 @@ async fn cleanup_tells_core_of_no_rule_that_may_be_there_under_a_new_id() {
             .unwrap()
             .update(|s| {
                 s.configs = vec![StoredConfig { hash }];
+                if copied {
+                    // Written before the last change of the target.
+                    let stale = known.clone().map(|r| NatRule {
+                        target: Some("192.0.2.1:5300".parse().unwrap()),
+                        ..r
+                    });
+                    s.unifi_nat = stale.into_iter().map(|r| (r.marker.clone(), r)).collect();
+                }
                 s.applied.controller_nat_rules = known.into_iter().map(|r| (r.marker.clone(), r)).collect();
             })
             .unwrap();
@@ -9538,9 +9546,22 @@ async fn cleanup_tells_core_of_no_rule_that_may_be_there_under_a_new_id() {
         cleanup::tell_core(&unifi, &layout, &ClientOverrides::default(), &report, to_core)
             .await
             .unwrap();
-        let told = core.with(|s| s.nat_gone.pop().expect("a report"));
-        let told: Vec<String> = told.rules.into_keys().collect();
-        assert_eq!(told, [MARKERS[0]], "copied: {copied}");
+        let told = || {
+            let told = core.with(|s| s.nat_gone.pop().expect("a report"));
+            told.rules.into_keys().collect::<Vec<String>>()
+        };
+        assert_eq!(told(), [MARKERS[0]], "copied: {copied}");
+        if copied {
+            // The first run took them out of the ledger, and the edge's own record lacks their target.
+            let report = cleanup::run_cleanup(&unifi, &layout.unifi_state_json(), &Default::default(), yes)
+                .await
+                .unwrap();
+            assert!(report.tracked_nat_already_gone.is_empty());
+            cleanup::tell_core(&unifi, &layout, &ClientOverrides::default(), &report, to_core)
+                .await
+                .unwrap();
+            assert_eq!(told(), [MARKERS[0]]);
+        }
     }
 }
 
