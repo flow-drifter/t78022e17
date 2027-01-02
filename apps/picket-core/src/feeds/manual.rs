@@ -894,8 +894,8 @@ fn validate_appended_rule_line(
 
 /// Maximum number of distinct candidate lines tracked for deduplication per append request.
 const MAX_DEDUP_CANDIDATES: usize = 65_536;
-/// Maximum normalized byte length of a line considered for deduplication.
-const MAX_DEDUP_LINE_BYTES: usize = 64 * 1024;
+/// The longest line considered for deduplication, with the whitespace around its rule: the parser skips a longer one.
+const MAX_DEDUP_LINE_BYTES: usize = picket_rules::formats::DEFAULT_MAX_LINE_LEN;
 
 /// The rule of a trimmed line without the note at its end that the parser takes off: the same rule with
 /// another note is the same.
@@ -920,7 +920,7 @@ fn dedup_rule(line: &[u8], blocks: Blocks) -> Option<&[u8]> {
     let compared = !trimmed.is_empty()
         && !trimmed.starts_with(b"!")
         && !trimmed.starts_with(b"#")
-        && trimmed.len() <= MAX_DEDUP_LINE_BYTES;
+        && line.len() <= MAX_DEDUP_LINE_BYTES;
     compared.then(|| rule_of_line(trimmed, blocks))
 }
 
@@ -1018,8 +1018,8 @@ struct ExistingLineScanner<'a> {
     line_buf: Vec<u8>,
     pending_ws: Vec<u8>,
     leading_ws: bool,
-    pending_ws_overflowed: bool,
-    overflowed: bool,
+    /// The bytes of the line so far. One that is too long for the parser says nothing.
+    line_len: usize,
     depth: usize,
     marked_line: bool,
     directive_head: [u8; DIRECTIVE_HEAD],
@@ -1043,8 +1043,7 @@ impl<'a> ExistingLineScanner<'a> {
             line_buf: Vec::new(),
             pending_ws: Vec::new(),
             leading_ws: true,
-            pending_ws_overflowed: false,
-            overflowed: false,
+            line_len: 0,
             depth: 0,
             marked_line: false,
             directive_head: [0u8; DIRECTIVE_HEAD],
@@ -1055,11 +1054,12 @@ impl<'a> ExistingLineScanner<'a> {
     }
 
     fn flush(&mut self) {
-        if self.marked_line {
+        let fits = self.line_len <= MAX_DEDUP_LINE_BYTES;
+        if fits && self.marked_line {
             let head = &self.directive_head[..self.directive_len];
             self.depth = self.blocks.after(self.depth, head);
-        } else if self.depth == 0
-            && !self.overflowed
+        } else if fits
+            && self.depth == 0
             && let Some(rule) = dedup_rule(&self.line_buf, self.blocks)
             && rule.len() <= self.max_candidate_len
         {
@@ -1071,8 +1071,7 @@ impl<'a> ExistingLineScanner<'a> {
         self.line_buf.clear();
         self.pending_ws.clear();
         self.leading_ws = true;
-        self.pending_ws_overflowed = false;
-        self.overflowed = false;
+        self.line_len = 0;
         self.marked_line = false;
         self.directive_len = 0;
         self.line_start = true;
@@ -1090,28 +1089,8 @@ impl<'a> ExistingLineScanner<'a> {
     }
 
     fn push_rule_byte(&mut self, b: u8) {
-        if self.overflowed {
-            return;
-        }
-        let next_len = self
-            .line_buf
-            .len()
-            .saturating_add(self.pending_ws.len())
-            .saturating_add(1);
         if b.is_ascii_whitespace() {
-            if !self.pending_ws_overflowed {
-                if next_len <= MAX_DEDUP_LINE_BYTES {
-                    self.pending_ws.push(b);
-                } else {
-                    self.pending_ws_overflowed = true;
-                }
-            }
-            return;
-        }
-        if self.pending_ws_overflowed || next_len > MAX_DEDUP_LINE_BYTES {
-            self.overflowed = true;
-            self.line_buf.clear();
-            self.pending_ws.clear();
+            self.pending_ws.push(b);
             return;
         }
         if !self.pending_ws.is_empty() {
@@ -1122,6 +1101,12 @@ impl<'a> ExistingLineScanner<'a> {
     }
 
     fn push(&mut self, b: u8) {
+        if b != b'\n' {
+            self.line_len = self.line_len.saturating_add(1);
+            if self.line_len > MAX_DEDUP_LINE_BYTES {
+                return;
+            }
+        }
         if self.line_start {
             if body::BOM.get(self.mark_len) == Some(&b) {
                 self.mark_len = (self.mark_len + 1) % body::BOM.len();
@@ -1225,7 +1210,8 @@ fn stage_deduped_batch(
         {
             rule_err = Some(e);
         }
-        if let Some((marker, text)) = l.trim_ascii().split_first()
+        if l.len() <= MAX_DEDUP_LINE_BYTES
+            && let Some((marker, text)) = l.trim_ascii().split_first()
             && blocks.marker() == Some(*marker)
         {
             depth = blocks.after(depth, text.trim_ascii_start());
@@ -2058,5 +2044,52 @@ mod saved_at_tests {
         );
         let staged = out.finish().unwrap();
         assert_eq!(std::fs::read_to_string(staged.path()).unwrap(), existing);
+    }
+
+    /// The parser skips a line over its limit, with the whitespace around the rule and a carriage return. Such
+    /// a line doesn't count as the rule, and a directive as long opens no block.
+    #[test]
+    fn a_line_that_the_parser_skips_makes_no_rule_superfluous() {
+        use super::{Blocks, ExistingLineScanner, MAX_DEDUP_LINE_BYTES, line_dedup_key};
+        use picket_rules::formats::{DomainsAs, Format, ParseConfig, parse_lines};
+        const RULE: &str = "||ads.example^";
+        let config = ParseConfig::new(Format::Adblock, DomainsAs::Exact, jiff::Timestamp::UNIX_EPOCH);
+        let (key, len) = line_dedup_key(RULE.as_bytes(), Blocks::Conditions).unwrap();
+        let candidates = std::collections::HashSet::from([key]);
+        let filled = |before: &str, after: &str, size: usize| {
+            let space = " ".repeat(size - before.len() - after.len());
+            format!("{before}{space}{after}")
+        };
+        for (before, after) in [
+            ("", RULE),
+            (RULE, ""),
+            (RULE, "\r"),
+            ("\u{feff}", RULE),
+            (RULE, "# why"),
+        ] {
+            for (size, counts) in [(MAX_DEDUP_LINE_BYTES, true), (MAX_DEDUP_LINE_BYTES + 1, false)] {
+                let line = filled(before, after, size);
+                let parsed = parse_lines(line.as_bytes(), &config, |_| {}).unwrap();
+                assert_eq!(parsed.errors == 0, counts, "{before:?} {after:?} {size}");
+                let added = line_dedup_key(line.as_bytes(), Blocks::Conditions);
+                assert_eq!(added.is_some(), counts, "added: {before:?} {after:?} {size}");
+                for end in ["", "\n"] {
+                    let mut scan = ExistingLineScanner::new(&candidates, len, Blocks::Conditions);
+                    format!("{line}{end}").bytes().for_each(|b| scan.push(b));
+                    scan.flush();
+                    assert_eq!(
+                        scan.hits.contains(&key),
+                        counts,
+                        "{before:?} {after:?} {size} {end:?}"
+                    );
+                }
+            }
+        }
+        for (size, counts) in [(MAX_DEDUP_LINE_BYTES, false), (MAX_DEDUP_LINE_BYTES + 1, true)] {
+            let mut scan = ExistingLineScanner::new(&candidates, len, Blocks::Conditions);
+            let file = format!("{}\n{RULE}\n", filled("!#if env_mobile", "", size));
+            file.bytes().for_each(|b| scan.push(b));
+            assert_eq!(scan.hits.contains(&key), counts, "{size}");
+        }
     }
 }
