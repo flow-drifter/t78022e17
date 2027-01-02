@@ -652,6 +652,20 @@ async fn relist_nat(
     })
 }
 
+/// `latest` if it lists `res`, or else the list read `again` after a pause.
+async fn listed_or_again<T>(
+    latest: Vec<T>,
+    res: &TrackedResource,
+    id: impl Fn(&T) -> &String,
+    again: impl Future<Output = Result<Vec<T>>>,
+) -> Result<Vec<T>> {
+    if latest.iter().any(|l| *id(l) == res.unifi_id) {
+        return Ok(latest);
+    }
+    tokio::time::sleep(LIST_AGAIN_AFTER).await;
+    again.await
+}
+
 async fn apply_firewall_cleanup(
     client: &ControllerClient,
     state_path: &Path,
@@ -672,10 +686,8 @@ async fn apply_firewall_cleanup(
         let to_delete = std::mem::take(&mut report.tracked_firewall_to_delete);
         let mut deleted_or_planned = Vec::new();
         for res in to_delete {
-            if !latest_live.iter().any(|p| p.id == res.unifi_id) {
-                tokio::time::sleep(LIST_AGAIN_AFTER).await;
-                latest_live = relist_policies(client, site_id, &res).await?;
-            }
+            let again = relist_policies(client, site_id, &res);
+            latest_live = listed_or_again(latest_live, &res, |p| &p.id, again).await?;
             // Re-verify ownership against the latest live read so an administrator edit landing
             // during multi-policy cleanup is never overwritten or deleted.
             match latest_live.iter().find(|p| p.id == res.unifi_id) {
@@ -754,10 +766,8 @@ async fn apply_nat_cleanup(
         let to_delete = std::mem::take(&mut report.tracked_nat_to_delete);
         let mut deleted_or_planned = Vec::new();
         for res in to_delete {
-            if !latest_live.iter().any(|r| r.id == res.unifi_id) {
-                tokio::time::sleep(LIST_AGAIN_AFTER).await;
-                latest_live = relist_nat(client, site, &report.ids, &res).await?;
-            }
+            let again = relist_nat(client, site, &report.ids, &res);
+            latest_live = listed_or_again(latest_live, &res, |r| &r.id, again).await?;
             match latest_live.iter().find(|r| r.id == res.unifi_id) {
                 None => {
                     let _ = ledger.remove_resource(ResourceKind::NatRule, &res.unifi_id);
