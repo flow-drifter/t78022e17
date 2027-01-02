@@ -95,6 +95,8 @@ function pattern(text: string, reads: Reads): Made | undefined {
   const inner = text.replace(/^\|{1,2}/, "").replace(/\^$/, "");
   if (isAddress(inner)) return reads.format_options?.bare_ips === "ignore" && inner === text ? undefined : address(inner);
   if (inner.includes("*") && !/\s/.test(inner)) return { type: "dns", kind: "dns_pattern", target: text, matches: wildcard(text) };
+  // With a path it is for browsers.
+  if (NAME.test(/^([^/]+)\/./.exec(inner)?.[1] ?? "")) return { type: "browser", kind: "browser_network", target: text };
   if (!NAME.test(inner)) return undefined;
   if (text.startsWith("||")) return { type: "dns", kind: "dns_subdomains", target: inner.toLowerCase() };
   if (text.startsWith("|")) return { type: "dns", kind: "dns_exact", target: inner.toLowerCase() };
@@ -135,8 +137,11 @@ function adblockLine(line: number, raw: string, reads: Reads): Rule | undefined 
   const [body, { exception, conditional, important, badfilter, unknown, browser, rewrite }] = modifiers(text);
   const made = pattern(body, reads);
   if (!made || unknown) return undefined;
+  // Core refuses some options and values. Which ones isn't known here, so a path with one is left out.
+  if (made.type === "browser" && (browser || conditional || rewrite !== undefined)) return undefined;
   const shared = { ...made, conditional, important };
-  if (browser) return rule(line, raw, { ...shared, type: "browser", kind: "browser_network", effect: exception ? "allow" : "block" });
+  const effect = exception ? "allow" : "block";
+  if (browser || made.type === "browser") return rule(line, raw, { ...shared, type: "browser", kind: "browser_network", effect });
   if (badfilter) return rule(line, raw, { ...shared, effect: "badfilter" });
   const kind = made.type === "dns" ? "dns_exception" : made.kind;
   if (exception) return rule(line, raw, { ...shared, effect: "allow", kind, ...(rewrite === undefined ? {} : { answer: rewrite }) });
@@ -208,10 +213,10 @@ function warninglist(text: string, parsed: Parsed): Parsed {
 }
 
 const ADBLOCK_START = /^(?:@@|\||\/.+\/)/;
-const STARTS_WITH_ADDRESS = /^[\da-f:.]+[\s/]/i;
+const startsWithAddress = (text: string) => isAddress(text.split(/[\s$^]/, 1)[0] ?? "");
 const BARE_NAME = /^\S+\.[a-z\d-]+\^?$/i;
 const looksLikeRule = (text: string, format: Format) =>
-  format === "suricata" ? isSignature(text) : ADBLOCK_START.test(text) || STARTS_WITH_ADDRESS.test(text) || BARE_NAME.test(text);
+  format === "suricata" ? isSignature(text) : ADBLOCK_START.test(text) || startsWithAddress(text) || BARE_NAME.test(text);
 
 /** A comment, which can hold a rule that was switched off. */
 function readComment(parsed: Parsed, line: number, raw: string, reads: Reads) {
