@@ -366,6 +366,14 @@ fn lacks_tracked(ledger: &StateLedger, kind: ResourceKind, listed: impl Fn(&str)
     tracked.any(|r| !listed(&r.unifi_id))
 }
 
+/// `now`, and what only the `first` of two lists had: the second can lack something too.
+fn in_either<T: Clone>(mut now: Vec<T>, first: &[T], id: impl Fn(&T) -> &String) -> Vec<T> {
+    let missing = first.iter().filter(|f| !now.iter().any(|n| id(n) == id(f)));
+    let missing: Vec<T> = missing.cloned().collect();
+    now.extend(missing);
+    now
+}
+
 async fn fetch_live_firewall_policies(
     client: &ControllerClient,
     site: &str,
@@ -861,22 +869,24 @@ pub async fn run_cleanup(
     let (site_id, site) = (ids.kept(&wire_site.id), wire_site.name);
     ensure_ledger_matches_target(&ledger, state_path, client, &site_id, &site).await?;
     let mut live_firewall = fetch_live_firewall_policies(client, &site).await?;
-    if let Some((_, live)) = &live_firewall
+    if let Some((_, first)) = &live_firewall
         && lacks_tracked(&ledger, ResourceKind::FirewallPolicy, |id| {
-            live.iter().any(|p| p.id == id)
+            first.iter().any(|p| p.id == id)
         })
     {
         tokio::time::sleep(LIST_AGAIN_AFTER).await;
-        live_firewall = fetch_live_firewall_policies(client, &site).await?;
+        let again = fetch_live_firewall_policies(client, &site).await?;
+        live_firewall = again.map(|(id, now)| (id, in_either(now, first, |p| &p.id)));
     }
     let mut live_nat = fetch_live_nat(client, &site, &ids).await?;
-    if let Some(live) = &live_nat
+    if let Some(first) = &live_nat
         && lacks_tracked(&ledger, ResourceKind::NatRule, |id| {
-            live.iter().any(|r| r.id == id)
+            first.iter().any(|r| r.id == id)
         })
     {
         tokio::time::sleep(LIST_AGAIN_AFTER).await;
-        live_nat = fetch_live_nat(client, &site, &ids).await?;
+        let again = fetch_live_nat(client, &site, &ids).await?;
+        live_nat = again.map(|now| in_either(now, first, |r| &r.id));
     }
     // The edge may not have run since UniFi gave its rules new ids. A copy of the site on another console has
     // the same rules.
@@ -1467,30 +1477,34 @@ mod tests {
     async fn cleanup_unifi_finds_its_policies_under_new_ids() {
         let new_ids = [("new-gw", "gw:z"), ("new-ext", "ext:z")];
         let with_a_copy = [("new-gw", "gw:z"), ("copy", "gw:z"), ("new-ext", "ext:z")];
-        let (renamed, copied, elsewhere) = tokio::join!(
+        let (renamed, copied, copied_and_unlisted, elsewhere) = tokio::join!(
             clean_policies(&new_ids, true, &[]),
             clean_policies(&with_a_copy, true, &[]),
+            clean_policies(&with_a_copy, true, &[("new-gw", 1)]),
             clean_policies(&new_ids, false, &[]),
         );
         assert_eq!(renamed.0, [""; 0]);
         assert_eq!(renamed.1.deleted_tracked_firewall, 2);
         assert!(renamed.1.untracked_firewall.is_empty());
-        assert_eq!(copied.0, ["new-gw", "copy"]);
-        assert_eq!(copied.1.untracked_firewall.len(), 2);
+        for (left, report) in [copied, copied_and_unlisted] {
+            assert_eq!(left, ["new-gw", "copy"]);
+            assert_eq!(report.untracked_firewall.len(), 2);
+        }
         assert_eq!(elsewhere.0, ["new-gw", "new-ext"]);
         assert_eq!(elsewhere.1.deleted_tracked_firewall, 0);
     }
 
     /// One list that lacks a policy or a NAT rule doesn't say that it's gone: neither the first, nor the one read
-    /// after another was deleted.
+    /// after another was deleted, nor the second where it lacks another than the first.
     #[tokio::test]
     async fn cleanup_unifi_reads_an_incomplete_list_again() {
         let policies = [("fp-gw", "gw:z"), ("fp-ext", "ext:z")];
-        let (first, later) = tokio::join!(
+        let (first, later, each) = tokio::join!(
             clean_policies(&policies, true, &[("fp-gw", 0), ("nat1", 0)]),
             clean_policies(&policies, true, &[("fp-gw", 1), ("fp-ext", 1)]),
+            clean_policies(&policies, true, &[("fp-gw", 0), ("fp-ext", 1)]),
         );
-        for (left, report) in [first, later] {
+        for (left, report) in [first, later, each] {
             assert_eq!(left, [""; 0]);
             assert_eq!(report.deleted_tracked_firewall, 2);
             assert!(report.tracked_firewall_already_gone.is_empty());
