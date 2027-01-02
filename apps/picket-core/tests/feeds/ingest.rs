@@ -2066,6 +2066,54 @@ async fn append_lines_avoids_duplicating_existing_permanent_rules() {
     );
 }
 
+/// A rule that the file has with a note isn't added again without it or with another, and the one that is
+/// there keeps its note.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_with_a_note_is_not_added_twice() {
+    let c = core_with(None, None).await;
+    for (format, text, again, more) in [
+        (
+            "adblock",
+            "ads.example ; why\n||x.example^ !-- why\n||y.example^ # why\n",
+            &["ads.example", "||x.example^", "||Y.example^ !-- other"][..],
+            "0.0.0.0 ads.example",
+        ),
+        (
+            "plain",
+            "ads.example ;why\n*.x.example ! why\n",
+            &["ads.example", "*.x.example # other"],
+            "x.example",
+        ),
+        (
+            "hosts",
+            "0.0.0.0 ads.example # why\n",
+            &["0.0.0.0 ads.example"],
+            "0.0.0.0 x.example",
+        ),
+    ] {
+        let id = format!("notes-{format}");
+        create_feed(
+            &c,
+            json!({"id": id, "name": id, "provider": "manual", "format": format}),
+        )
+        .await;
+        assert_eq!(put_file(&c, &id, text, None).await.status(), StatusCode::OK);
+        let add = async |lines: &[&str]| {
+            let r = ui(&c, Method::POST, &format!("/feeds/{id}/file/lines"))
+                .json(&json!({"lines": lines}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{format}");
+            r.json::<Value>().await.unwrap()["changed"] == true
+        };
+        assert!(!add(again).await, "{format}");
+        assert!(add(&[more]).await, "{format}");
+        let file = get_json(&c, &format!("/feeds/{id}/file")).await;
+        assert_eq!(file["content"], format!("{text}{more}\n"), "{format}");
+    }
+}
+
 /// The file of a manual feed comes with the lines its format reads as comments, so an editor need
 /// not tell a `//` note from a rule that starts so, and with the comments that hold a rule.
 #[tokio::test(flavor = "multi_thread")]
