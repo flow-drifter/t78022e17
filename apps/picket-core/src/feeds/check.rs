@@ -2007,8 +2007,8 @@ async fn finish_feeds(
                     )
                     .feed_provider(p.clone());
                     // Resolved by hand, it stays so until a listing has finished.
-                    if Alerts::unsettled_in(tx, &spec.dedupe_key)?.is_none() {
-                        alerts.raise_in(tx, &spec, &mut ch)?;
+                    if Alerts::unsettled_in(tx, &spec.dedupe_key)? != Some(false) {
+                        alerts.raise_or_refresh_in(tx, &spec, &mut ch)?;
                     }
                 }
                 Ok(Some((check_id, provider_down || all_failed, (earlier_failures, failures), applied, ch)))
