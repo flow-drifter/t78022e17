@@ -920,8 +920,8 @@ function UpstreamSettingsForm({
   const previewTask = useLatestAsync();
   const upstreamId = upstream.id ?? "";
   const initialDraft = useMemo<UpstreamDraftState>(
-    () => storedUpstreamDraft(upstream.name || upstreamId, resolved),
-    [upstream, upstreamId, resolved],
+    () => storedUpstreamDraft(asString(asRecord(resolved.stored).name) || upstreamId, resolved),
+    [upstreamId, resolved],
   );
   const [draftOverride, setDraftOverride] = useState<UpstreamDraftState | null>(null);
   /** What editing began from: the stored intent, and the body that saves the form unchanged. */
@@ -1782,15 +1782,9 @@ function buildGroupPayload(id: string, draft: GroupDraftState): Record<string, u
 }
 
 /** What the group itself sets, without what it inherits. */
-function storedGroupDraft(group: UpstreamGroupDef, intent: unknown): GroupDraftState {
+function storedGroupDraft(id: string, intent: unknown): GroupDraftState {
   const stored = asRecord(intent);
-  const ownedSet = new Set(group.members ?? []);
-  const storedOwn = Array.isArray(stored.upstreams)
-    ? stored.upstreams.filter((x): x is string => typeof x === "string")
-    : (group.upstreams ?? []).filter((id) => !ownedSet.has(id));
-  const storedExclude = Array.isArray(stored.exclude)
-    ? stored.exclude.filter((x): x is string => typeof x === "string")
-    : (group.exclude ?? []);
+  const ids = (value: unknown) => (Array.isArray(value) ? value.filter((x): x is string => typeof x === "string") : []);
   const strategy =
     stored.strategy === "fastest" || stored.strategy === "failover" ? stored.strategy : undefined;
   const optimistic = typeof stored.optimistic === "boolean" ? stored.optimistic : undefined;
@@ -1799,10 +1793,10 @@ function storedGroupDraft(group: UpstreamGroupDef, intent: unknown): GroupDraftS
     proxy = typeof stored.proxy === "string" ? stored.proxy : null;
   }
   return {
-    name: group.name || group.id || "",
-    preset: parsePresetRef(stored.preset ?? group.preset),
-    exclude: storedExclude,
-    upstreams: storedOwn,
+    name: asString(stored.name) || id,
+    preset: parsePresetRef(stored.preset),
+    exclude: ids(stored.exclude),
+    upstreams: ids(stored.upstreams),
     strategy,
     optimistic,
     proxy,
@@ -2299,7 +2293,7 @@ function GroupSettingsForm({
   const saveGroup = useSaveEntity("upstream-groups");
   const previewTask = useLatestAsync();
   const groupId = group.id ?? "";
-  const initialDraft = useMemo(() => storedGroupDraft(group, resolved.stored), [group, resolved.stored]);
+  const initialDraft = useMemo(() => storedGroupDraft(groupId, resolved.stored), [groupId, resolved.stored]);
 
   const initialPresetKey = JSON.stringify(initialDraft.preset);
   const [draftOverride, setDraftOverride] = useState<GroupDraftState | null>(null);
@@ -3053,7 +3047,7 @@ export function LiveUpstreamGroupInspector({
   const copy = useCopySeed<GroupCopy>(
     routeTab === "Duplicate",
     group && copyView && !choicesPending
-      ? () => ({ draft: { ...storedGroupDraft(group, copyView.stored), name: copyName(group, groups) }, resolved: copyView })
+      ? () => ({ draft: { ...storedGroupDraft(groupId, copyView.stored), name: copyName(group, groups) }, resolved: copyView })
       : undefined,
   );
   if (copy) {
