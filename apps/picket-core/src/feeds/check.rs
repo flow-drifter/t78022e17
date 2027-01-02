@@ -698,6 +698,8 @@ impl FeedCtx<'_> {
             feed: self.def.id.clone(),
             name: self.def.name.clone(),
             provider: Some(self.pdef.id.clone()),
+            module: self.pdef.module.clone(),
+            modules: self.state.config.modules.clone(),
             now: self.now,
             change: tr.frozen.clone(),
             pattern: tr.pattern.clone(),

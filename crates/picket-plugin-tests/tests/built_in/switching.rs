@@ -3,13 +3,14 @@
 
 use std::sync::{Arc, Mutex};
 
-use picket_provider_sdk::testkit::TestServer;
+use picket_provider_sdk::testkit::{Reply, TestServer};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 use super::fake::{self, GitLab};
 use super::instance::{Core, changed_offline, killed_and_started, options, provider, sql, start, until};
-use super::{kept, notice, plugin_runs, program_file, server, updated, with_provider};
+use super::{TAG, kept, notice, plugin_runs, program_file, server, updated, with_provider};
 
 /// Switching on takes the build that Core named with what it does.
 async fn switch(c: &Core, module: &str, to: &str, mut body: Value) -> (StatusCode, String) {
@@ -334,6 +335,90 @@ async fn switching_off_ends_the_alerts_about_failing_checks_and_quiet_feeds() {
                 .any(|h| h.detail.as_ref().is_some_and(|d| d["by"] == why))
         })
         .await;
+    }
+}
+
+/// A daily list's reference for `feed_stale`, whose last change is 60 days ago.
+fn quiet_for_60_days() -> String {
+    use picket_core::feeds::schedule::learner::{Learner, Obs};
+    use picket_core::feeds::stale::Reference;
+    const DAY: f64 = 86_400.0;
+    let last = picket_core::clock::Clock::default().now().as_second() as f64 - 60.0 * DAY;
+    let mut learner = Learner::new();
+    for day in 0..30_i32 {
+        let t = last - f64::from(29 - day) * DAY;
+        let change = Obs {
+            t: t + 60.0,
+            exact: vec![t],
+            interval: false,
+            history: false,
+        };
+        learner.observe(&change, false);
+    }
+    learner.refit(last + 60.0);
+    Reference::new(learner.frozen(), last, 30, 30.0, "daily".into()).to_json()
+}
+
+/// A check that is under way while its plugin is switched off ends with that plugin. It doesn't say that the feed is
+/// quiet: nothing checks the feed any more, so nothing would end that alert.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_that_outlasts_its_plugin_raises_no_alert_about_a_quiet_feed() {
+    for off in [false, true] {
+        let hold: Arc<Mutex<Option<CancellationToken>>> = Arc::default();
+        let held = hold.clone();
+        let srv = TestServer::start(&["lists.example"], move |s| {
+            if s.header("if-none-match") != Some(TAG) {
+                return Reply::ok("one.example\n").header("etag", TAG);
+            }
+            let unchanged = Reply::status(304).header("etag", TAG);
+            match held.lock().unwrap().clone() {
+                Some(release) => unchanged.held(&release),
+                None => unchanged,
+            }
+        })
+        .await;
+        let c = start(options(&srv)).await;
+        c.upload("example_list", "1.0.0").await;
+        let body = provider("https://lists.example/list.txt");
+        let (status, body) = c.send(Method::POST, "/feed-providers", body).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(c.checked_after(&Value::Null).await);
+        super::listed(&c).await;
+        let c = changed_offline(c, options(&srv), |dir| {
+            let reference = quiet_for_60_days();
+            sql(
+                dir,
+                &format!("UPDATE feed_state SET stale_ref_json = '{reference}'"),
+            );
+        })
+        .await;
+        let feed = c.state.feeds.provider_feeds("list").pop().unwrap().id;
+        let release = CancellationToken::new();
+        *hold.lock().unwrap() = Some(release.clone());
+        let (asked, before) = (srv.seen().len(), c.last_check().await);
+        c.state.feeds.clear_last_check("list");
+        let (status, body) = c
+            .send(Method::POST, "/feed-providers/list/check", json!({}))
+            .await;
+        assert_eq!(
+            (status, &body["result"]),
+            (StatusCode::ACCEPTED, &json!("started"))
+        );
+        until("the check to ask", async || srv.seen().len() > asked).await;
+        if off {
+            let named = json!({"providers": ["list"]});
+            assert_eq!(switch(&c, "example_list", "off", named).await, DONE);
+            // What the switch ends is ended.
+            let edited = *c.state.config.subscribe().borrow();
+            until("the feeds to see the switch", async || {
+                c.state.feeds.config_seen().get() >= edited
+            })
+            .await;
+        }
+        release.cancel();
+        assert!(c.checked_after(&before).await);
+        let alert = c.state.alerts.get_by_key(&format!("feed_stale:{feed}")).await;
+        assert_eq!(alert.unwrap().is_some(), !off, "off: {off}");
     }
 }
 
