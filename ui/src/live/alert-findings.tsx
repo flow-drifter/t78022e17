@@ -1225,7 +1225,7 @@ export function SafetyFindingSection({
         }
       >
         <FactList rows={facts} />
-        <BoundedSamples title="Matching rule samples" items={sample} total={openFindings ?? newCount} flagged={flagged} />
+        <BoundedSamples title="Matching rule samples" items={sample} flagged={flagged} />
         <ResolutionHint kindInfo={kindInfo} />
       </Section>
       <Section title="Related">

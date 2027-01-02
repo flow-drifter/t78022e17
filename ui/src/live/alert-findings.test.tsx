@@ -969,6 +969,8 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
     renderLive("/alerts/132");
     expect(await screen.findByText("Safety check finding")).toBeInTheDocument();
     expect(screen.getByText("bank.example")).toBeInTheDocument();
+    // Findings are counted for each block bundle, so their number is no total of the names.
+    expect(screen.getByText("Matching rule samples (1 recorded)")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Safety checks settings/i })).toHaveAttribute("href", "/settings/safety");
     expect(screen.getByRole("link", { name: /Block Feed.*Feed/i })).toHaveAttribute("href", "/feeds/f-block");
     expect(screen.getByRole("link", { name: /Security Reference.*Reference bundle/i })).toHaveAttribute("href", "/bundles/b-ref");
