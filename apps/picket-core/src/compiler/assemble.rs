@@ -510,7 +510,11 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
                     })
                     .collect();
                 let mappings = crate::util::sat_i64(view.host_mappings(c)?);
-                let adm = &compiled.admission;
+                // Without those that a rule of their own feed cancels, which the admission lists too.
+                let mut adm = compiled.admission;
+                adm.over_budget.retain(|i| compiled.taking_part.contains(i));
+                adm.past_limits.retain(|p| compiled.taking_part.contains(&p.0));
+                adm.too_large.retain(|i| compiled.taking_part.contains(i));
                 let past: Vec<usize> = adm.past_limits.iter().map(|p| p.0).collect();
                 // Rules past the number of patterns are why the alert is critical, so it is about their feed.
                 let is_past_count = |p: &&(usize, WorkLimit)| p.1 == WorkLimit::Count;
@@ -520,7 +524,6 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
                     .filter(is_past_count)
                     .map(|p| p.0)
                     .collect();
-                // Not those that a rule of their own feed cancels, which the admission lists too.
                 let is_lost = |p: &&CompiledPattern| {
                     use PatternAdmit::{OverBudget, PastLimit, TooLarge};
                     matches!(p.admit, OverBudget | PastLimit | TooLarge)
@@ -531,9 +534,8 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
                     LeftOut::of(&compiled.rows, &past, &past_count),
                     LeftOut::of(&compiled.rows, &lost, &[]),
                 );
-                let advice = Advice::of(adm);
-                let large: Vec<String> = compiled
-                    .admission
+                let advice = Advice::of(&adm);
+                let large: Vec<String> = adm
                     .too_large
                     .iter()
                     .filter_map(|i| compiled.rows.get(*i))
@@ -548,7 +550,7 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
                     mappings,
                     left_out,
                     advice,
-                    (compiled.admission.too_large.len(), large),
+                    (adm.too_large.len(), large),
                 ))
             })();
             Ok::<_, anyhow::Error>((r, rich))

@@ -238,6 +238,9 @@ pub fn standing<'a>(local: Option<&LocalByFeed>, rows: &'a [Row]) -> Standing<'a
 pub struct Patterns {
     pub patterns: Vec<CompiledPattern>,
     pub admission: PatternAdmission,
+    /// The rules that take part, those that repeat another too. The admission also lists some that
+    /// don't, such as one that a rule of its own feed cancels.
+    pub taking_part: HashSet<usize>,
     /// Indices into the rows given (for alerts).
     pub rows: Vec<Row>,
 }
@@ -300,10 +303,12 @@ pub fn compile_patterns(
         let feeds: Vec<&str> = rows.iter().map(|r| r.feed.as_str()).collect();
         pattern_admission_of(wide.purpose.0, &rules, wide.isolates().then_some(&feeds), budget)
     });
+    let taking_part = patterns.iter().map(|p| p.rule).collect();
     let patterns = admit_once(patterns, &adm);
     Ok(Patterns {
         patterns,
         admission: adm,
+        taking_part,
         rows,
     })
 }

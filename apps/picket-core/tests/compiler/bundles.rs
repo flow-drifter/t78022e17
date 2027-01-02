@@ -5745,6 +5745,80 @@ async fn patterns_past_a_limit_on_a_lookups_work_are_left_out_everywhere() {
     assert!(!is_open(&alert_of(&c, key).await));
 }
 
+/// The alerts about patterns left out count none that a `$badfilter` rule of their own feed removes, and
+/// say nothing when there are no others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn patterns_a_feed_cancels_itself_are_not_reported_as_left_out() {
+    use picket_core::alerts::Severity;
+    use picket_rules::admission::MAX_ALIKE;
+    let c = core().await;
+    manual_feed(&c, "own", json!({})).await;
+    let def = |budget: u32| json!({"id": "ow", "name": "ow", "feeds": [{"feed": "own"}], "pattern_budget_mib": budget});
+    put_entity(&c, "bundles", "ow", def(16)).await;
+    let alike: Vec<String> = (0..MAX_ALIKE + 5)
+        .map(|i| format!("||trackers{i:04}*.example^"))
+        .collect();
+    // The second one's regex can't be built.
+    let large = [1000, 999].map(|n| format!("/(?:{}){{{n}}}/", "[a-z]x".repeat(600)));
+    let list = |rules: &[String], cancelled: &[String]| {
+        let gone = cancelled.iter().map(|r| format!("{r}$badfilter\n"));
+        rules
+            .iter()
+            .map(|r| format!("{r}\n"))
+            .chain(gone)
+            .collect::<String>()
+    };
+    let raised = async |what: &str| {
+        let key = format!("bundle_guardrail:ow:{what}");
+        alert(&c, &key).await.filter(|(state, _)| state == "open")
+    };
+    let mut rules = alike.clone();
+    rules.extend(large.clone());
+    let mut cancelled = alike[MAX_ALIKE..].to_vec();
+    cancelled.extend(large.clone());
+    save(&c, "own", &list(&rules, &cancelled)).await;
+    let all_gone = build(&c, "ow").await.unwrap();
+    assert_eq!(raised("patterns_past_limits").await, None);
+    assert_eq!(raised("patterns_too_large").await, None);
+    assert_eq!(
+        load(&c, &all_gone).2.segment("patterns.bin"),
+        reference_head(&c, "ow").await.segment("patterns.bin")
+    );
+
+    // Two of the five, and one of the two, are lost.
+    save(
+        &c,
+        "own",
+        &list(&rules, &[&alike[MAX_ALIKE + 2..], &large[1..]].concat()),
+    )
+    .await;
+    build(&c, "ow").await.unwrap();
+    let past = alert_of(&c, "bundle_guardrail:ow:patterns_past_limits").await;
+    assert_eq!(past.details["count"], 2);
+    let why = past.details["why"].as_str().unwrap();
+    assert!(why.starts_with("2 rule(s) like many others: "), "{why}");
+    let too_large = alert_of(&c, "bundle_guardrail:ow:patterns_too_large").await;
+    assert_eq!(too_large.details["count"], 1);
+
+    let regexes: Vec<String> = (0..500).map(|i| format!("/^ad{i:05}[a-z]+\\./")).collect();
+    put_entity(&c, "bundles", "ow", def(1)).await;
+    save(&c, "own", &list(&regexes, &[])).await;
+    let head = build(&c, "ow").await.unwrap();
+    let kept = load(&c, &head).0.patterns().patterns.len();
+    assert!((1..490).contains(&kept), "{kept}");
+    for (lost, severity) in [(3, Severity::Critical), (0, Severity::Warning)] {
+        save(
+            &c,
+            "own",
+            &list(&regexes[..kept + 10], &regexes[kept + lost..kept + 10]),
+        )
+        .await;
+        build(&c, "ow").await.unwrap();
+        let over = alert_of(&c, "bundle_guardrail:ow:patterns_over_budget").await;
+        assert_eq!((&over.details["count"], over.severity), (&json!(lost), severity));
+    }
+}
+
 /// The limit on patterns counts one that two feeds list once, as the bundle holds it. With more than the
 /// limit of different ones the last have no effect, and the feeds after them go on. An allow bundle and a
 /// lookup scope are refused instead, since a name whose rule were left out would be blocked, or sent to a
