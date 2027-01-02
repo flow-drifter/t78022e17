@@ -49,17 +49,22 @@ pub struct Source {
 pub struct ListWarning {
     /// `between_feeds`, `between_bundles` or `allow_defeated`.
     pub kind: &'static str,
-    /// The cancelling (or defeated allow) rule, and its bundle and feed.
+    /// The cancelling (or defeated allow) rule in full, and its bundle and feed.
     pub rule: String,
     pub bundle: String,
     pub feed: String,
-    /// What it cancels (a sample) or the block bundle that defeats it.
+    /// What it cancels (a sample, each rule [`cut`] before its feed or bundle) or the block bundle that defeats it.
     pub detail: Vec<String>,
 }
 
 /// The warnings a list gives, each an alert of its own. The rest are only counted: a feed can cancel
 /// any number of rules, and a kind of alert has a limit that others need too.
 pub const MAX_WARNINGS: usize = 100;
+
+/// A rule's text as a warning shows it: a line can be 64 KiB long.
+pub(super) fn cut(rule: &str) -> String {
+    crate::util::sanitize_for_message(rule, crate::compiler::guard::PREVIEW_RULE_BYTES)
+}
 
 /// Adds a warning to a list's `warnings`, or counts it in `more` past [`MAX_WARNINGS`].
 fn warn(warnings: &mut Vec<ListWarning>, more: &mut u64, w: impl FnOnce() -> ListWarning) {
@@ -340,7 +345,7 @@ impl BundleListBuild {
                                     .iter()
                                     .map(|j| {
                                         let s = &self.sources[self.kept[*j]];
-                                        format!("{} ({})", s.text, s.feed)
+                                        format!("{} ({})", cut(&s.text), s.feed)
                                     })
                                     .collect(),
                             }
@@ -640,7 +645,7 @@ impl ProfileListBuild {
                                     .iter()
                                     .map(|k| {
                                         let s = &self.block_src[self.blocks[*k]];
-                                        format!("{} ({})", s.text, s.bundle)
+                                        format!("{} ({})", cut(&s.text), s.bundle)
                                     })
                                     .collect(),
                             }

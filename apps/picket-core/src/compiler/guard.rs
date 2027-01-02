@@ -295,7 +295,7 @@ pub fn psl_private_key(bundle: &str, feed: &str) -> String {
 pub const CANCEL_PREVIEW: usize = 5;
 
 /// Bytes of a rule's text that a warning or a scan's sample keeps: a line can be 64 KiB long.
-const PREVIEW_RULE_BYTES: usize = 512;
+pub(crate) const PREVIEW_RULE_BYTES: usize = 512;
 /// The length a refused build's message gives each of [`left_out_sample`]'s rules: the message has
 /// 1,000 bytes for all of it.
 const LEFT_OUT_RULE_BYTES: usize = 80;

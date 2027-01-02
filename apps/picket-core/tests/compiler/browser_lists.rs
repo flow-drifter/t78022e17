@@ -285,6 +285,36 @@ async fn browser_list_warnings() {
     assert!(open(&c).await.is_empty());
 }
 
+/// A warning about long rules shows the start of each, and still names the feed of every rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn long_rules_are_cut_in_browser_list_warnings() {
+    let c = core().await;
+    for feed in ["l1", "l2"] {
+        browser_feed(&c, feed).await;
+    }
+    put_entity(
+        &c,
+        "bundles",
+        "ll",
+        json!({"id": "ll", "name": "ll", "feeds": [{"feed": "l1"}, {"feed": "l2"}]}),
+    )
+    .await;
+    let long = format!("||ads.example/{}.js", "x".repeat(40_000));
+    save(&c, "l1", &format!("{long}\n")).await;
+    save(&c, "l2", &format!("@@{long}\n")).await;
+    build(&c, "ll").await;
+    picket_core::lists::build_bundle_list(&c.state, "ll")
+        .await
+        .unwrap();
+    // The key is made from the whole rule.
+    let id = picket_api::ids::object_id(format!("between_feeds|@@{long}|l2").as_bytes());
+    let key = format!("bundle_guardrail:list:bundle/ll:{}", &id[..16]);
+    let details = c.state.alerts.get_by_key(&key).await.unwrap().unwrap().details;
+    assert_eq!(details["feed"], "l2", "{details}");
+    assert_eq!(details["rule"], format!("@@{}…", &long[..510]));
+    assert_eq!(details["detail"], json!([format!("{}… (l1)", &long[..512])]));
+}
+
 /// A list raises its first 100 warnings and one that says there are more, which comes and goes as
 /// their number passes 100.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

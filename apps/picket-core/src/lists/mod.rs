@@ -1428,7 +1428,7 @@ async fn write_lists(
                     Severity::Warning,
                     key,
                     title.clone(),
-                    json!({"warning": format!("browser_{}", w.kind), "rule": w.rule, "feed": w.feed,
+                    json!({"warning": format!("browser_{}", w.kind), "rule": render::cut(&w.rule), "feed": w.feed,
                            "bundle": w.bundle, "profile": profile, "detail": w.detail}),
                 );
                 if !w.bundle.is_empty() {
