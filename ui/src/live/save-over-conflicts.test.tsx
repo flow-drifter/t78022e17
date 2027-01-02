@@ -9,13 +9,13 @@ import { LiveApp } from "./app";
 const LIST = { items: [], next_cursor: null };
 
 /**
- * Core holding one entity of `kind`; `saved` is what it has now, `down` fails the list's reads, and `between` is
- * what someone else saves while the next write is on its way.
+ * Core holding one entity of `kind`; `saved` is what it has now, `listed` what the list gives instead, `down` fails the list's
+ * reads, and `between` is what someone else saves while the next write is on its way.
  */
 function serve<T extends { id: string }>(kind: string, first: T) {
-  const core = { saved: first, puts: 0, down: false, listDown: false, between: null as Partial<T> | null };
+  const core = { saved: first, puts: 0, down: false, listDown: false, listed: null as T | null, between: null as Partial<T> | null };
   const revision = () => JSON.stringify(core.saved);
-  const list = () => (core.down || core.listDown ? reply(500, { error: { code: "internal", message: "the list is away" } }) : { items: [{ ...core.saved, revision: revision() }], next_cursor: null });
+  const list = () => (core.down || core.listDown ? reply(500, { error: { code: "internal", message: "the list is away" } }) : { items: [{ ...(core.listed ?? core.saved), revision: revision() }], next_cursor: null });
   mockApi([
     { method: "GET", path: `/${kind}`, pure: true, body: list },
     { method: "GET", path: `/${kind}/${first.id}`, pure: true, body: () => ({ ...core.saved, revision: revision() }) },
@@ -47,7 +47,7 @@ function serve<T extends { id: string }>(kind: string, first: T) {
     { method: "GET", path: /presets$|^\/lookup-modules$/, pure: true, body: [] },
     { method: "GET", path: "/upstream-groups", pure: true, body: { items: [{ id: "router", name: "Router", upstreams: ["quad9-1"] }], next_cursor: null } },
     { method: "GET", path: "/secrets", pure: true, body: { items: [{ id: "aws_secret", name: "aws_secret", display_name: "AWS", set: true }], next_cursor: null } },
-    ...["/alerts", "/feed-providers", "/sqs-queue-status", "/bundles", "/feeds", "/plugins", "/forward-zones", "/lookup-providers", "/profiles", ...["/proxies", "/trust-stores"].filter((p) => p !== `/${kind}`)].map((path) => ({
+    ...["/alerts", "/feed-providers", "/sqs-queue-status", "/bundles", "/plugins", "/forward-zones", "/lookup-providers", "/profiles", ...["/proxies", "/trust-stores", "/feeds"].filter((p) => p !== `/${kind}`)].map((path) => ({
       method: "GET" as const,
       path,
       pure: true,
@@ -213,6 +213,42 @@ it.each([
   expect(screen.getByRole("button", { name: "Apply Changes" })).toBeInTheDocument();
   fireEvent.click(screen.getByRole("switch", { name: "Enabled" }));
   expect(name).toHaveValue(saved.name);
+});
+
+describe("A list that is older than the settings", () => {
+  it("doesn't bring an upstream's old name back with another edit", async () => {
+    const core = serve("upstreams", { ...UPSTREAM, name: "Named elsewhere" });
+    core.listed = UPSTREAM;
+    window.history.replaceState(null, "", "/upstreams/quad9-1/settings");
+    render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
+    expect(await screen.findByLabelText("Name")).toHaveValue("Named elsewhere");
+    fireEvent.change(screen.getByLabelText("Port"), { target: { value: "8853" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(core.puts).toBe(1));
+    expect(core.saved).toMatchObject({ name: "Named elsewhere", port: 8853 });
+  });
+
+  it("doesn't bring a group's old name or left-out members back with another edit", async () => {
+    const core = serve<typeof GROUP & { exclude?: string[]; optimistic?: boolean }>("upstream-groups", { ...GROUP, name: "Named elsewhere" });
+    core.listed = { ...GROUP, exclude: ["v6a"] };
+    window.history.replaceState(null, "", "/upstream-groups/resolvers/settings");
+    render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
+    expect(await screen.findByLabelText("Name")).toHaveValue("Named elsewhere");
+    fireEvent.click(screen.getByRole("switch", { name: "Optimistic mode" }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(core.puts).toBe(1));
+    expect(core.saved).toMatchObject({ name: "Named elsewhere", exclude: [] });
+    expect(typeof core.saved.optimistic).toBe("boolean");
+  });
+
+  it("shows a feed's name as its settings have it", async () => {
+    const feed = { id: "own", name: "Own", format: "domains", category: "mixed", enabled: true };
+    const core = serve("feeds", { ...feed, name: "Named elsewhere" });
+    core.listed = feed;
+    window.history.replaceState(null, "", "/feeds/own/settings");
+    render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
+    expect(await screen.findByLabelText("Name")).toHaveValue("Named elsewhere");
+  });
 });
 
 describe("A write that someone else's save overtakes", () => {
