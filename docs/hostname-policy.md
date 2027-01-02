@@ -177,7 +177,7 @@ rows are those of the cases in `fixtures/rules/rule-reading-cases.tsv`, which ar
 | 11 | `://text` with an open end: `://ads.` | `\|\|ads.`, at every label |
 | 13 | `192.0.2.1$network`, with or without a port | IP rule |
 | 14 | `[2001:db8::1]` alone, `\|\|[2001:db8::1]^` | bare address, IP rule |
-| 15 | `\|http://example.com^`, `http://example.com/` | that name exactly, as with `https` |
+| 15 | `\|http://example.com` with nothing, `^`, `/` or `/*` after it, `http://example.com/`, and the scheme in capitals | that name or address exactly, as with `https` |
 | 16 | Whitespace, quotes, other scripts, or a comma before any `^` in text that is no URL | no rule: each run counts it as `Unusable` |
 | 17 | `## Heading`, `### note` | comment |
 

@@ -81,9 +81,9 @@ where"). urlfilter reads each as a pattern over the name's text:
 - `://ads.` is `||ads.`, found at every label. urlfilter finds it where a name starts.
 - `/^https?:\/\/ads\d+\.com$/` is `/^ads\d+\.com$/` when that names particular hosts. urlfilter runs a regex on
   the name without a scheme, so the regex as written matches none.
-- `|http://name^`, `|http://name/` and `http://name/` block the name, as the forms with `https` do.
-  `||[2001:db8::1]^` and `[2001:db8::1]` are that address. `192.0.2.1$network` is an IP rule; urlfilter's DNS
-  engine leaves such rules out.
+- `|http://name`, with nothing, `^`, `/` or `/*` after it, and `http://name/` block the name, as the forms with
+  `https` do. So do these forms with an address, and with the scheme in capitals. `||[2001:db8::1]^` and
+  `[2001:db8::1]` are that address. `192.0.2.1$network` is an IP rule; urlfilter's DNS engine leaves such rules out.
 
 Rules that urlfilter files in the order of rewrites keep their place: a line that Picket reads as a DNS and
 a browser rule is filed once, by its text as written (`src/order.rs`).
