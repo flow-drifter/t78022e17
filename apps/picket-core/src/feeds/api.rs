@@ -1202,20 +1202,24 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
     Ok(([(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
-/// Whether a comment's text looks like a rule at all: the parser also takes many a note for one, such as
-/// `Homepage: https://example.com/list` or a single word.
+/// Whether a comment's text looks like a rule at all, maybe with a note after it: the parser also takes many a
+/// remark for one, such as `Homepage: https://example.com/list`, `Issue: #12` or a single word.
 fn reads_as_rule(format: picket_rules::formats::Format, text: &str) -> bool {
-    use picket_rules::formats::Format;
-    let mut words = text.split_whitespace();
-    let first = words.next().unwrap_or_default();
-    if format == Format::Adblock && words.next().is_some() {
-        return text.starts_with(['|', '@', '/', '*'])
+    use picket_rules::formats::{Format, without_note};
+    use picket_rules::ip::IpRange;
+    let rule = without_note(format, text);
+    if format == Format::Adblock && text.contains(char::is_whitespace) {
+        let first = rule.split_whitespace().next().unwrap_or_default();
+        return rule.starts_with(['|', '@', '/', '*'])
             || ["##", "#@#", "#?#", "#$#", "#%#"]
                 .iter()
-                .any(|m| text.contains(m))
-            || first.parse::<std::net::IpAddr>().is_ok();
+                .any(|m| rule.contains(m))
+            || first.parse::<std::net::IpAddr>().is_ok()
+            || (first == rule
+                && (IpRange::parse(rule.trim_matches(['[', ']'])).is_some()
+                    || rule.contains('.') && !rule.contains("://")));
     }
-    text.contains(['.', ':', '/', '|', '^', '#', '$', '*'])
+    rule.contains(['.', ':', '/', '|', '^', '#', '$', '*'])
 }
 
 /// True for a comment that holds a rule, such as one an admin took out of use.

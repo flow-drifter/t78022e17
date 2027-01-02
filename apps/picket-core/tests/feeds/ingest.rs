@@ -2091,12 +2091,18 @@ async fn a_manual_file_says_which_lines_are_comments() {
     let def = json!({"id": "off", "name": "off", "provider": "manual", "format": "adblock"});
     create_feed(&c, def).await;
     let text = "! Homepage: https://example.com/list\n! see example.com for more\n! ||zip^\n! ###banner\n\
-        ! example.com##div > p\n! @@||example.org^\n! ads\n! 0.0.0.0 ads.example.com\n||example.net^\n";
+        ! example.com##div > p\n! @@||example.org^\n! ads\n! 0.0.0.0 ads.example.com\n||example.net^\n\
+        ! github.com  # Breaks git\n! ads.example ; note\n! Ads # example.com\n! see example.com # for more\n\
+        ! Issue: #123\n! owner/repo #12\n! https://example.com/1 #note\n! 2001:db8::/32 # lan\n! /ads/ # x\n\
+        ! [2001:db8::1] # lab\n";
     let r = put_file(&c, "off", text, None).await;
     assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
     let file = get_json(&c, "/feeds/off/file").await;
-    assert_eq!(file["comment_lines"], json!([1, 2, 3, 4, 5, 6, 7, 8]));
-    assert_eq!(file["disabled_lines"], json!([3, 4, 5, 6, 8]));
+    assert_eq!(
+        file["comment_lines"],
+        json!((1..=19).filter(|n| *n != 9).collect::<Vec<_>>())
+    );
+    assert_eq!(file["disabled_lines"], json!([3, 4, 5, 6, 8, 10, 11, 17, 18, 19]));
     // More of them than one part of the answer holds.
     let def = json!({"id": "many", "name": "many", "provider": "manual", "format": "hosts"});
     create_feed(&c, def).await;
