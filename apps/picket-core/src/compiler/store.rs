@@ -63,6 +63,8 @@ pub struct BuildState {
     pub override_index: Option<String>,
     /// The feeds whose entries the build left out as ignored ([`super::spec::Spec::ignores`]).
     pub ignores: Vec<String>,
+    /// How the build read their entries ([`super::ignore::READING`]): 0 for a build of 1.0.7 and before.
+    pub ignored_as: u32,
 }
 
 /// A rank: the later of a key's last hit and first seen (RFC 3339), then its hash (hex), most

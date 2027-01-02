@@ -966,7 +966,8 @@ pub async fn derive_pending(cx: &BuildCx, reason: &str) -> anyhow::Result<usize>
                 // The split a build would apply now: a proposed one waits for its dry run.
                 let (s, _) = tier::effective_in(c, s, now)?;
                 let s = &s;
-                let changed = spec::snapshot(&entries, s).changed_runs;
+                let snapshot = spec::snapshot(&entries, s);
+                let changed = snapshot.changed_runs;
                 // A row of another incarnation is the deleted bundle's: this one never built.
                 let row = rows
                     .get(&s.id)
@@ -978,6 +979,7 @@ pub async fn derive_pending(cx: &BuildCx, reason: &str) -> anyhow::Result<usize>
                             || r.status != "ok"
                             || !spec::feeds_up_to_date(&r.feed_runs, &changed)
                             || r.state.ignores != s.ignores
+                            || ignore::read_otherwise(&entries, &s.ignores, &snapshot.runs, &r.state)
                             // The re-rank its last build asked for hasn't run.
                             || r.state.tier.as_ref().is_some_and(|t| !t.hold_for(s))
                     }

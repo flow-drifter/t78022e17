@@ -16,7 +16,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use picket_rules::badfilter::{BadfilterEffect, resolve, resolve_by_feed};
-use picket_rules::exclusion::{LocalExceptions, Reach, is_local_exception};
+use picket_rules::exclusion::{LocalExceptions, Reach, address_patterns, is_local_exception};
 use picket_rules::flags::{Flags, Level};
 use picket_rules::matcher::pattern_places;
 use picket_rules::name::reverse_dotted;
@@ -268,6 +268,17 @@ impl<'a> View<'a> {
         match target {
             Target::Name(key) | Target::Below(key) => src.at_key(&feeds, key, false, &mut take)?,
             Target::Range(r) => src.ip_at(&feeds, &first_bytes(r), false, &mut take)?,
+        }
+        // One address is the name of a hosts row too, and a pattern.
+        if let Some(ip) = target.address() {
+            // An address can read the same backwards: its IP rules are there already.
+            let mut other = |i: usize, e: Entry| match e.kind {
+                Kind::IpLiteral | Kind::IpRange => ControlFlow::Continue(()),
+                _ => take(i, e),
+            };
+            for key in target.domain_key().into_iter().chain(address_patterns(ip)) {
+                src.at_key(&feeds, &key, false, &mut other)?;
+            }
         }
         Ok(out)
     }

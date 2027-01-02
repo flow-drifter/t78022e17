@@ -7,20 +7,28 @@
 //! options. Rules of manual feeds and of Picket's own lists always count.
 
 use std::collections::HashSet;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use picket_rules::browser::{BrowserRule, parse_browser};
+use picket_rules::exclusion::address_of;
 use picket_rules::flags::Flags;
 use picket_rules::ip::IpRange;
 use picket_rules::name::{RuleName, reverse_dotted};
 use picket_rules::{Kind, Rule};
 
+use super::store::BuildState;
 use crate::entries::seg::OrderStep;
 use crate::entries::{self, Entries, Entry, FeedRun, Runs};
 use crate::logs::replay::Lru;
 
 /// The most entries that the ignore bundle of one block bundle may have: they are held in memory.
 pub const MAX_IGNORED: usize = 100_000;
+
+/// How entries are read. It rises when one takes more rules than before: a build looks up only entries that came
+/// or went, so a bundle whose last build read them another way looks all of them up once more.
+// until-floor: 1.0.8 (while this is 1, with `read_otherwise` and `BuildState::ignored_as`)
+pub const READING: u32 = 1;
 
 /// Entries one step of a read takes.
 const PAGE: usize = 10_000;
@@ -39,15 +47,17 @@ pub enum Target {
 
 impl Target {
     /// What `rule` blocks by name or address; `None` for an exception, a `$badfilter`, a rewrite, a host mapping
-    /// and a pattern.
+    /// and a pattern that isn't one address.
     pub fn of(rule: &Rule) -> Option<Target> {
-        if rule.is_exception() || rule.is_badfilter() || rule.is_rewrite() {
+        if rule.is_exception() || rule.is_badfilter() || rule.is_rewrite() || rule.is_mapping() {
             return None;
+        }
+        if let Some(range) = address_of(rule) {
+            return Some(Target::Range(range));
         }
         match rule.kind {
             Kind::Name if rule.flags.intersects(Flags::ALL_EXACT) => Some(Target::Name(rule.key.clone())),
             Kind::Name => Some(Target::Below(rule.key.clone())),
-            Kind::IpLiteral | Kind::IpRange => rule.ip_range().map(Target::Range),
             _ => None,
         }
     }
@@ -74,11 +84,18 @@ impl Target {
     pub fn domain_key(&self) -> Option<String> {
         match self {
             Target::Name(key) | Target::Below(key) => Some(key.clone()),
-            Target::Range(r) if r.v4 && r.first == r.last => {
-                let ip = std::net::Ipv4Addr::from(u32::try_from(r.first).ok()?);
-                Some(reverse_dotted(&ip.to_string()))
-            }
-            Target::Range(_) => None,
+            Target::Range(_) => match self.address()? {
+                ip @ IpAddr::V4(_) => Some(reverse_dotted(&ip.to_string())),
+                IpAddr::V6(_) => None,
+            },
+        }
+    }
+
+    /// The one address that it is, if it is one.
+    pub fn address(&self) -> Option<IpAddr> {
+        match self {
+            Target::Range(r) => (r.first == r.last).then(|| r.first_ip()),
+            Target::Name(_) | Target::Below(_) => None,
         }
     }
 }
@@ -159,6 +176,12 @@ pub fn at(entries: &Entries, feeds: &[String], runs: &Runs) -> entries::Result<A
     read(entries, &feeds.collect::<Vec<_>>())
 }
 
+/// Whether the last build, with the state `last`, read what `feeds` hold at `runs` another way ([`READING`]). So it
+/// may have where they can't be read: the build then says why, and core starts all the same.
+pub fn read_otherwise(entries: &Entries, feeds: &[String], runs: &Runs, last: &BuildState) -> bool {
+    last.ignored_as != READING && at(entries, feeds, runs).map_or(true, |now| !now.is_empty())
+}
+
 /// What `feeds` hold, at most [`MAX_IGNORED`] entries.
 fn read(entries: &Entries, feeds: &[FeedRun<'_>]) -> entries::Result<Arc<Ignored>> {
     if feeds.is_empty() {
@@ -229,12 +252,20 @@ mod tests {
             Some(Target::Below("example.site".into()))
         );
         let ip = |text| IpRange::parse(text).map(Target::Range);
-        assert_eq!(target("||192.0.2.1^"), ip("192.0.2.1"));
+        for line in ["||192.0.2.1^", "0.0.0.0 192.0.2.1", "192.0.2.1"] {
+            assert_eq!(target(line), ip("192.0.2.1"), "{line}");
+        }
+        for line in ["||2001:db8::1^", "||2001:DB8::1^", "2001:db8::1"] {
+            assert_eq!(target(line), ip("2001:db8::1"), "{line}");
+        }
+        assert_eq!(target("||192.0.2.*^"), None);
         for line in [
             "@@||site.example^",
             "||site.example^$badfilter",
             "||site.example^$dnsrewrite=NXDOMAIN;;",
             "192.0.2.5 site.example",
+            "192.0.2.5 2001:db8::1",
+            "192.0.2.5 198.51.100.7",
             "||si*e.example^",
             "/site/",
         ] {

@@ -175,6 +175,7 @@ fn target_for(rules: &[Rule], name: Option<&str>) -> Option<Target> {
             false => Target::of(r),
         })
         .collect();
+    let address = name.and_then(|n| n.parse().ok());
     let asked = name.and_then(|n| RuleName::parse_kept(n).ok());
     let holds = |t: &&Target| match (t, &asked) {
         (Target::Name(key) | Target::Below(key), Some(asked)) => {
@@ -183,6 +184,7 @@ fn target_for(rules: &[Rule], name: Option<&str>) -> Option<Target> {
                 .strip_prefix(key)
                 .is_some_and(|r| r.is_empty() || r.starts_with('.'))
         }
+        (Target::Range(r), _) => address.is_some_and(|ip| r.contains(ip)),
         _ => false,
     };
     targets.iter().find(holds).or_else(|| targets.first()).cloned()

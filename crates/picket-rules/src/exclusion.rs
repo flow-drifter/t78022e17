@@ -339,6 +339,21 @@ pub fn address_text(pattern: &str) -> Option<IpAddr> {
     go_ip_string(ip).eq_ignore_ascii_case(body).then_some(ip)
 }
 
+/// The patterns that [`address_text`] reads as `ip`, in lowercase, and in uppercase where that differs.
+pub fn address_patterns(ip: IpAddr) -> Vec<String> {
+    let text = go_ip_string(ip);
+    let mut out = Vec::new();
+    for start in ["", "|", "||"] {
+        for end in ["", "^", "|", "^|"] {
+            out.push(format!("{start}{text}{end}"));
+        }
+    }
+    let upper = out.iter().map(|p| p.to_ascii_uppercase());
+    let upper: Vec<String> = upper.filter(|p| !out.contains(p)).collect();
+    out.extend(upper);
+    out
+}
+
 /// The IPv4 address of [`address_text`], as the name that reads as it.
 fn ipv4_name(pattern: &str) -> Option<RuleName> {
     let ip = address_text(pattern).filter(IpAddr::is_ipv4)?;
@@ -372,9 +387,14 @@ pub fn anchor(rule: &Rule) -> Option<RuleName> {
 /// The addresses an exception exempts as an IP rule or as one address's text (`@@||192.0.2.1^|`,
 /// `@@||2001:db8::1^`).
 pub fn exempt_addresses(rule: &Rule) -> Option<IpRange> {
-    if !is_local_exception(rule) || rule.spec.has_restriction() {
-        return None;
-    }
+    (is_local_exception(rule) && !rule.spec.has_restriction())
+        .then(|| address_of(rule))
+        .flatten()
+}
+
+/// The addresses that `rule` is written for, whatever it does with them: those of an IP rule, or one as the name of
+/// a hosts row (`0.0.0.0 192.0.2.1`) or as a pattern ([`address_text`]).
+pub fn address_of(rule: &Rule) -> Option<IpRange> {
     let one = |name: &RuleName| {
         let ip = IpAddr::V4(name.as_str().parse::<Ipv4Addr>().ok()?);
         (go_ip_string(ip) == name.as_str()).then(|| IpRange::single(ip))
