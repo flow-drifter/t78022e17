@@ -692,6 +692,85 @@ async fn version_22_corrects_what_version_21_accepted() {
     .await;
 }
 
+/// An entry of an ignore bundle ends the blocks of its name. Lines that version 22 reads as before ask
+/// nothing. One that it reads as a name for the first time waits for approval, and the name stays blocked
+/// until then. After it no start asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ignore_list_that_ignores_more_waits_for_approval() {
+    const SAME: &str = "||same.example^\nsaid.example  # Breaks a shop\n";
+    const IGNORES: &str = "mine";
+    let (srv, body) = list_server().await;
+    *body.lock().unwrap() = "r6.example.com\nnoted.example.com\nsame.example\nkept.example\n".into();
+    let mut c = core_with(Some(&srv), None).await;
+    create_feed(&c, feed_def("ads", "exact")).await;
+    first_run(&c, "ads").await;
+    let outcome = async |c: &Core, name: &str| {
+        let path = format!("/bundles/stops/explain?name={name}");
+        get_json(c, &path).await["outcome"].as_str().unwrap().to_string()
+    };
+
+    create_feed(
+        &c,
+        json!({"id": IGNORES, "name": "Mine", "provider": "manual", "format": "adblock"}),
+    )
+    .await;
+    save_and_run(&c, IGNORES, 1, SAME.into()).await;
+    put_bundle(&c, "ignored", "ignore", &[IGNORES]).await;
+    let stops =
+        json!({"id": "stops", "name": "stops", "feeds": [{"feed": "ads"}], "ignore": {"bundle": "ignored"}});
+    common::bundles::put_entity(&c, "bundles", "stops", stops).await;
+    common::settled(&c).await;
+    outdate(&c, IGNORES, 21).await;
+    c = start_again(c, Some(&srv), None).await;
+    assert_eq!(replayed(&c, IGNORES).await["status"], "accepted");
+    assert_eq!(outcome(&c, "same.example").await, "none");
+
+    let text =
+        format!("{SAME}|http://r6.example.com/*\nnoted.example.com ; note\n||x.example^$third-party\n");
+    save_and_run(&c, IGNORES, 3, text).await;
+    let read = open(&c, IGNORES);
+    let mut recs = testkit::records(&c.state, IGNORES);
+    recs.retain(|r| !r.raw.starts_with("|http:") && !r.raw.starts_with("noted"));
+    testkit::put(&c.state, IGNORES, None, recs).await.unwrap();
+    outdate(&c, IGNORES, 21).await;
+    // The bundle is built from what version 21 had.
+    *body.lock().unwrap() += "more.example\n";
+    common::feeds::check_now(&c, "ads").await;
+    common::settled(&c).await;
+
+    c = start_again(c, Some(&srv), None).await;
+    let held = replayed(&c, IGNORES).await;
+    assert_eq!(
+        (&held["status"], &held["gate"]),
+        (&json!("held"), &json!("parser_scope")),
+        "{held}"
+    );
+    let replay = &held["parse"]["replay"];
+    assert_eq!(replay["scope"]["allows"], json!(["dns", "ip"]), "{held}");
+    assert_eq!(replay["widened"], 2, "{held}");
+    common::settled(&c).await;
+    for name in ["r6.example.com", "noted.example.com"] {
+        assert_eq!(outcome(&c, name).await, "block", "{name}");
+    }
+    let (code, body) = parser_replay(&c, IGNORES, json!({"approve": held["id"]})).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    wait_until("the approved replay", || async {
+        open(&c, IGNORES).keys().eq(read.keys()) && !c.state.feeds.is_busy(IGNORES)
+    })
+    .await;
+    common::settled(&c).await;
+    for name in ["r6.example.com", "noted.example.com", "same.example"] {
+        assert_eq!(outcome(&c, name).await, "none", "{name}");
+    }
+    assert_eq!(outcome(&c, "kept.example").await, "block");
+
+    let before = runs(&c, IGNORES).await;
+    c = start_again(c, Some(&srv), None).await;
+    common::settled(&c).await;
+    assert_eq!(runs(&c, IGNORES).await, before);
+    assert_eq!(newest_run(&c, IGNORES).await["status"], "accepted");
+}
+
 /// An entry the file no longer has is corrected only by a line that is one rule. One that is two is
 /// kept as it is and counted.
 #[tokio::test(flavor = "multi_thread")]

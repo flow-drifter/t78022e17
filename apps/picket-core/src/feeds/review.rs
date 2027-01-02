@@ -24,7 +24,8 @@ const GROUP: usize = 64;
 impl Scope {
     /// What the feed's bundles let through because of its rules. `parser`: for rules another parser
     /// made of the same lines. Else for ones an admin's own edit makes, whose exceptions in a block
-    /// bundle are what the edit asks for: only allow bundles and lookup exclusions count.
+    /// bundle and whose entries in an ignore bundle are what the edit asks for: only allow bundles and lookup
+    /// exclusions count.
     pub fn of(model: &Model, feed: &str, parser: bool) -> Scope {
         let excluded = |bundle: &String| {
             let mut attachments = model.profiles.values().flat_map(|p| &p.edge.lookup_providers);
@@ -51,6 +52,13 @@ impl Scope {
             out.excludes.extend(named);
             let types = match def.purpose {
                 BundlePurpose::Allow => &mut out.allows,
+                // Its entries end blocks. One that is a browser rule ignores nothing.
+                BundlePurpose::Ignore if parser => {
+                    let types = member.types.iter().filter(|t| **t != RuleType::Browser);
+                    out.allows.extend(types.map(|t| t.as_str().to_string()));
+                    out.bundles.push(def.id.clone());
+                    continue;
+                }
                 BundlePurpose::Block if parser => &mut out.blocks,
                 _ if excludes => {
                     out.bundles.push(def.id.clone());
@@ -365,6 +373,32 @@ mod tests {
         let edited = Scope::of(&model, "f", false);
         assert!(edited.excludes == ["dns"] && edited.blocks.is_empty() && edited.bundles == ["b"]);
         assert_eq!(Scope::of(&model, "g", true), Scope::default());
+    }
+
+    /// An entry of an ignore bundle lets names through, but not as a browser rule. What an admin's own edit
+    /// ignores is what it asks for.
+    #[test]
+    fn an_ignore_bundle_lets_through_what_another_parser_reads_as_entries() {
+        use crate::config::model::{BundleDef, BundleFeed, FeedDef};
+        let mut model = Model::default();
+        model.feeds.insert("f".into(), FeedDef::default());
+        let bundle = BundleDef {
+            id: "ig".into(),
+            purpose: BundlePurpose::Ignore,
+            feeds: vec![BundleFeed {
+                feed: "f".into(),
+                ..BundleFeed::default()
+            }],
+            ..BundleDef::default()
+        };
+        model.bundles.insert("ig".into(), bundle);
+        let wanted = Scope {
+            allows: vec!["dns".into(), "ip".into()],
+            bundles: vec!["ig".into()],
+            ..Scope::default()
+        };
+        assert_eq!(Scope::of(&model, "f", true), wanted);
+        assert_eq!(Scope::of(&model, "f", false), Scope::default());
     }
 
     /// A moved rewrite is closed and added again, which changes nothing, also where the changes under
