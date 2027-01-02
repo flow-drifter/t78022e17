@@ -248,6 +248,9 @@ it: the rule counts, how many bare names and addresses there are, and examples.
 A format that was chosen stays. A later download whose first 500 rules no longer read in it is
 rejected and the accepted entries stay.
 
+Lines that start with `!`, `#` or `;` are comments in Plain and Hosts lists. In an Adblock list `!` starts one, and
+`#` where no cosmetic rule does.
+
 Lines that start with `//` are comments in Adblock, Plain and Hosts lists, a commented-out name or URL
 included. A network rule or a regex that starts so (`//t100.ru^$third-party`,
 `//cdn.example.com/ads.js`) is not. It is a rule of an Adblock list. In the others it counts as an
