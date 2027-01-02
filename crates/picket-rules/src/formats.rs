@@ -764,10 +764,10 @@ pub(crate) fn slash_comment(text: &str) -> Option<&str> {
 fn is_bare_ip(format: Format, text: &str) -> bool {
     match format {
         Format::Adblock => classify::bare_ip(text).is_some(),
-        Format::Plain => text
-            .split_whitespace()
-            .next()
-            .is_some_and(|t| plain_ip(t).is_some()),
+        Format::Plain => {
+            address_row(text).is_some()
+                || crate::detect::sole_token(text).is_some_and(|t| plain_ip(t).is_some())
+        }
         _ => false,
     }
 }
@@ -2014,15 +2014,19 @@ mod tests {
         // `10.10.34.*` is a browser rule too.
         assert_eq!((kept.len(), s.bare_ips), (7, 0));
         assert_eq!(kept, read(Format::Adblock, ReadOptions::default(), rules).0);
-        // A hosts list has addresses with names only.
+        // A hosts list has addresses with names only, and a Plain list reads none of its rows.
         let (_, s) = read(Format::Hosts, ignore, "77.83.39.188\n");
         assert_eq!((s.errors, s.bare_ips), (1, 0));
+        let rows = "0.0.0.0 ads.example.com\n192.0.2.1 a.example.com b.example.com\n192.0.2.1 10\n";
+        let (_, s) = read(Format::Plain, ignore, rows);
+        assert_eq!((s.errors, s.bare_ips), (2, 1));
     }
 
     /// The parser skips the comments that detection does, so a Hosts list with a long header isn't refused.
     #[test]
     fn a_hosts_list_may_have_comments_of_every_kind() {
-        let text = "! Title: ads\n; by example.com\n# note\n// note\n!#include more.txt\n0.0.0.0 ads.example\n";
+        let text =
+            "! Title: ads\n; by example.com\n# note\n// note\n!#include more.txt\n0.0.0.0 ads.example\n";
         let detected = crate::detect::detect_format(text.as_bytes());
         assert_eq!(detected.detected_format(), Some(Format::Hosts));
         let (e, s) = run(Format::Hosts, DomainsAs::Exact, text);
