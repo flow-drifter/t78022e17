@@ -66,7 +66,7 @@ rationale (`Cargo.lock` net change: `438 -> 401` packages).
 | `sha1` | `crates/picket-git` (shipped), `picket-core` (dev) | **Keep / monitor** | Required only for Git blob SHA-1 object ID verification in the GitHub download provider and WebSocket RFC 6455 test handshake. |
 | `minisign-verify` | `picket-core`, `picket-release` (shipped), `picket-edge-update` (dev) | **Keep** | Zero-dependency Ed25519/minisign release signature verifier (`[low-stars]` accepted). |
 | `minisign` | `core`, `edge`, `edge-update`, `release`, `fuzz/update` (dev & fuzz only) | **Keep** | Test-only minisign keygen and signing for release/updater test fixtures; never shipped. |
-| `rand` | `core`, `edge`, `api`, `lookup`, `rules`, `workload` (shipped & dev) | **Keep / monitor** | CSPRNG and test RNG (`0.10` direct; `0.9` remains transitive via `argon2` until `argon2` updates). |
+| `rand` | `core`, `edge`, `api`, `lookup`, `rules`, `workload` (shipped & dev) | **Keep / monitor** | CSPRNG and test RNG (`0.10` direct; `0.9` remains transitive via `tungstenite` 0.29 until `axum` updates it). |
 
 ### Serialization, parsing, compression, storage, and data structures
 
@@ -83,7 +83,7 @@ rationale (`Cargo.lock` net change: `438 -> 401` packages).
 | `xorf`, `xxhash-rust` | `picket-bundle` (shipped) | **Keep** | Binary fuse filters (`xorf`) and fast non-cryptographic hashing (`xxhash-rust`) for O(1) edge bundle lookups. |
 | `aho-corasick`, `regex`, `regex-automata`, `regex-syntax` | `picket-rules`, `picket-bundle`, `picket-provider-sdk`, `providers/download/http` (shipped) | **Keep** | Linear-time multi-pattern and regex rule compilation/matching with bounded DFA budgets (`crates/picket-rules/PARITY.md`). |
 | `idna`, `icu_properties` | `picket-rules` (shipped) | **Keep** | UTS #46 IDNA punycode normalization and Unicode property checks for DNS/rule parity. |
-| `quick_cache` | `picket-edge`, `picket-lookup` (shipped) | **Keep / monitor (#938)** | Concurrent bounded RAM cache on edge DNS and lookup hot paths. Dependabot hold on `0.7.0` pending contention benchmark for `0.8.0` (`#938`). |
+| `quick_cache` | `picket-edge`, `picket-lookup` (shipped) | **Keep** | Concurrent bounded RAM cache on edge DNS and lookup hot paths. Before an update, measure hit rates, speed and memory again: [0.8](benchmarks/quick-cache-0.8.md), [1.0](benchmarks/cache-new-names.md). |
 | `arc-swap` | `picket-core`, `picket-edge`, `picket-lookup` (shipped) | **Keep** | Lock-free atomic pointer swaps for live bundle and configuration reloads. |
 | `croner` | `picket-provider-sdk` (shipped) | **Keep** | Cron expression parsing and next-run scheduling for feed updates. |
 | `jiff` | Workspace (shipped & dev) | **Keep** | Single UTC timestamp/duration library across the workspace. |
@@ -161,7 +161,6 @@ build and test dependencies. Review the final live bundle under #1006.
 
 ### Remaining evidence gaps
 - **`ruzstd` throughput:** Pure-Rust zstd backup/restore throughput has not been benchmarked against C `zstd` on multi-GB real databases; trigger reassessment if backup windows become user-visible.
-- **`quick_cache` 0.8.0:** Contention and allocation behaviour on edge DNS/lookup caches has not been measured yet (#938).
 - **Release binary & build-time deltas:** Crate count reductions (`Cargo.lock` `438 -> 401`, `picket-core` 294, `picket-edge-helper` 92) are measured from the resolved graph; stripped release binary size and cold-build timing deltas were not re-measured locally to avoid release builds on shared hosts.
 - **UI redesign cutover:** Final npm dependency counts and bundle sizes depend on wiring `ui/console` to real Core APIs in #932.
 - **`fixtures/provider-workspace` Dependabot:** Still excluded due to upstream `dependabot/dependabot-core#15936`; scheduled for retest in #938.
@@ -178,7 +177,7 @@ build and test dependencies. Review the final live bundle under #1006.
 ## 7. Linked Issues and Follow-Ups (Ordered by Impact)
 
 1. **#932** — Verify dependencies again when the console connects to live Core.
-2. **#938** — Deferred larger refactors and external housekeeping (`hickory-resolver` -> `CoreDns` `reqwest::dns::Resolve`, `quick_cache` 0.8.0 contention benchmark, `picket-edge-helper` `picket-api` decoupling & `notify` -> `rustix::fs::inotify`, hybrid `X25519 + ML-KEM-768` in `envelope.rs`, SonarQube Cloud `SAFE` markings, `SONAR_TOKEN` GitHub Environment, `#676` `semver` note, and Dependabot `fixtures/provider-workspace` retest).
+2. **#938** — Deferred larger refactors and external housekeeping (`hickory-resolver` -> `CoreDns` `reqwest::dns::Resolve`, `picket-edge-helper` `picket-api` decoupling & `notify` -> `rustix::fs::inotify`, hybrid `X25519 + ML-KEM-768` in `envelope.rs`, SonarQube Cloud `SAFE` markings, `SONAR_TOKEN` GitHub Environment, `#676` `semver` note, and Dependabot `fixtures/provider-workspace` retest).
 3. **#614** — Lockfile/SonarQube Cloud dependency risk audit (non-UI risks closed here; UI overrides tracked in #675, #676, #932, and #938).
 4. **#659** — Hardening `scripts/check-python-deps.py` (resolved in this PR).
 5. **#663** — Reconciling duplicate dependency health trackers (resolved in this PR).
