@@ -367,6 +367,64 @@ fn a_comment_may_follow_a_tab() {
     }
 }
 
+/// A list of plain names is read alike when one Adblock rule is in it, notes included.
+#[test]
+fn a_plain_line_with_a_note_is_read_as_without_it() {
+    for line in [
+        "ads.example",
+        "*.ads.example.com",
+        "ad*.example.com",
+        "192.0.2.1",
+        "127.0.0.2",
+        "0.0.0.0",
+        "192.0.2.0/24",
+        "2001:db8::1",
+        "[2001:db8::1]",
+    ] {
+        let (alone, stats) = read(line, All::None);
+        for note in [
+            "; note",
+            "; [note]",
+            ";note",
+            "! note",
+            "!-- note",
+            "# note",
+            ";",
+            "! ##.ad",
+            "; $script",
+        ] {
+            for space in [" ", "\t", "  ", "\u{a0}"] {
+                let line = format!("{line}{space}{note}");
+                let (rules, noted) = read(&line, All::None);
+                assert_eq!(rules, alone, "{line}");
+                assert_eq!(noted.bare_ips, stats.bare_ips, "{line}");
+                assert_eq!(noted.bare_names, stats.bare_names, "{line}");
+                assert_eq!(
+                    picket_rules::classify::portable_line(Format::Adblock, &line),
+                    line
+                );
+            }
+        }
+    }
+}
+
+/// What starts like a note after an Adblock rule or a hosts row, or without a space, is part of the line.
+#[test]
+fn a_note_is_taken_off_a_plain_value_only() {
+    for (line, want) in [
+        ("||ads.example^ ; note", "unusable"),
+        ("||ads.example^ ! note", "unusable"),
+        ("/ads/ ; note", "browser"),
+        ("ads.example note ; more", "unusable"),
+        ("ads.example;note", "browser"),
+        ("example.com##.ad ; .b", "cosmetic"),
+        ("example.com##.ad ! .b", "cosmetic"),
+        ("0.0.0.0 ads.example # ; note", "name ads.example, exact"),
+    ] {
+        assert_eq!(describe(line, All::None), want, "{line}");
+    }
+}
+
 /// In an `!#if` block only DNS takes the text; the browser rule is for some browsers alone.
 #[test]
 fn a_conditional_block_gives_no_browser_rule() {

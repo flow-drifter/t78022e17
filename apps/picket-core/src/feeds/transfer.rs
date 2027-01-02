@@ -561,6 +561,7 @@ pub async fn export(
             };
             settings.rule_policy = policy.into_inner();
             settings.left_out = listed.as_ref().map(|l| l.left_out).filter(|&n| n > 0);
+            let rules_format = super::types::to_rules_format(format);
             // `f` takes each entry. A line is conditional when read by itself it would also give a
             // browser rule, which the feed doesn't have with it and a condition drops.
             let each = |f: OnLine<'_>| -> Result<(), ()> {
@@ -588,7 +589,8 @@ pub async fn export(
                         // The file may become a manual feed, which reads some rows differently.
                         if !def.is_manual()
                             && matches!(format, FeedFormat::Adblock | FeedFormat::Hosts)
-                            && let Cow::Owned(row) = picket_rules::classify::portable_line(&line.raw)
+                            && let Cow::Owned(row) =
+                                picket_rules::classify::portable_line(rules_format, &line.raw)
                         {
                             line.raw = row;
                         }

@@ -20,6 +20,10 @@ it. urlfilter reads the note as part of the pattern, which then matches no name,
 where the line is no such rule or the marker another (`||ads*.example^ !-- note`,
 `||x.example^!-- note`, `||x.example^ !--- note`).
 
+A name or an address by itself, with the stars or the dot that Plain lists write before one, loses a note after
+whitespace and `;` or `!` as well: `x.example ; note` is `x.example`. urlfilter reads it as text that no name
+holds, and `192.0.2.1 ; note` as a hosts row for the names `;` and `note`.
+
 Picket deliberately validates literal A-labels with the same UTS 46 policy as Unicode feed text.
 Urlfilter’s eight-byte minimum misclassifies short valid labels such as `xn--9ca` (é). Picket
 classifies valid short literals as names. A block of an ASCII name with an invalid encoding is skipped

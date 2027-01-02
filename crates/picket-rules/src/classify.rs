@@ -256,6 +256,8 @@ pub(crate) fn classify_adblock_with(line: &str, in_conditional: bool, read: Read
     if comment_body(Format::Adblock, line).is_some() {
         return Line::Skipped;
     }
+    // Before all else, since the note may hold cosmetic syntax.
+    let line = strip_plain_note(line);
     let header = line.starts_with('[') && line.ends_with(']') && !line.contains('$');
     if header && bracketed_ip(line).is_none() {
         return Line::Skipped;
@@ -264,7 +266,6 @@ pub(crate) fn classify_adblock_with(line: &str, in_conditional: bool, read: Read
     if is_adguard_comment(line) || crate::detect::is_hash_heading(line) {
         return Line::Skipped;
     }
-    // Before all else, since the note may hold cosmetic syntax.
     let line = strip_note(line);
     // 1. Cosmetic (urlfilter tries these first).
     if let Some(c) = browser::parse_cosmetic(line) {
@@ -335,6 +336,15 @@ fn strip_note(line: &str) -> &str {
     } else {
         line
     }
+}
+
+/// A value as Plain lists have it without the note after it: `ads.example ; note` is `ads.example`. One
+/// Adblock rule makes an Adblock list of such lines. Every other line is returned whole.
+pub(crate) fn strip_plain_note(line: &str) -> &str {
+    if !line.contains(char::is_whitespace) {
+        return line;
+    }
+    crate::detect::plain_value(line).unwrap_or(line)
 }
 
 /// A network rule without its end-of-line comment: whitespace, `#`, then the rest of the line
@@ -444,12 +454,18 @@ fn hosts_address(token: &str) -> Option<IpAddr> {
 
 /// The line of an entry of a downloaded `adblock` or `hosts` list as any such list reads it: a row
 /// may block there with an address that is a mapping in a list a person writes ([`is_sinkhole`]).
-pub fn portable_line(line: &str) -> Cow<'_, str> {
+pub fn portable_line(format: Format, line: &str) -> Cow<'_, str> {
     let downloaded = ReadOptions {
         downloaded: true,
         ..ReadOptions::default()
     };
-    if let Some((address, mut names)) = hosts_line_names(line)
+    // An address by itself, with a note.
+    let row = if format == Format::Adblock {
+        strip_plain_note(line)
+    } else {
+        line
+    };
+    if let Some((address, mut names)) = hosts_line_names(row)
         && hosts_address(address).is_some_and(|ip| is_sinkhole(ip, downloaded) && !is_block_address(ip))
         && let (Some(name), None) = (names.next(), names.next())
     {

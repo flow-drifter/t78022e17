@@ -763,7 +763,7 @@ pub(crate) fn slash_comment(text: &str) -> Option<&str> {
 /// True for a line that is only an address or a CIDR block, where [`BareIps`] applies.
 fn is_bare_ip(format: Format, text: &str) -> bool {
     match format {
-        Format::Adblock => classify::bare_ip(text).is_some(),
+        Format::Adblock => classify::bare_ip(classify::strip_plain_note(text)).is_some(),
         Format::Plain => {
             address_row(text).is_some()
                 || crate::detect::sole_token(text).is_some_and(|t| plain_ip(t).is_some())
@@ -1747,9 +1747,10 @@ mod tests {
             "127.0.0.2\ta.example.com # x",
             "127.0.0.2 2001:db8::1",
             "0 a.example.com",
+            "127.0.0.2 !a.example.com",
         ] {
             let e = read(Format::Hosts, downloaded(), line).0;
-            let moved = classify::portable_line(&e[0].raw);
+            let moved = classify::portable_line(Format::Hosts, &e[0].raw);
             let manual = read(Format::Hosts, ReadOptions::default(), &moved).0;
             assert_eq!(manual[0].rule, e[0].rule, "{line}");
         }
@@ -1760,7 +1761,7 @@ mod tests {
             "a.example.com",
             "::1 a b",
         ] {
-            assert_eq!(classify::portable_line(line), line);
+            assert_eq!(classify::portable_line(Format::Hosts, line), line);
         }
     }
 

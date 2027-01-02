@@ -260,7 +260,9 @@ too: only `!#if` starts a condition.
 
 In an Adblock list a rule for a whole name may end with a note after `!--`:
 `||example.com^ !-- not sure about this one` is `||example.com^`. So may `@@||example.com^`, and either
-with `$important`. Other rules take only `#` comments, with a space before the `#`.
+with `$important`. A value as Plain lists have it may have a note there too, after `;` or `!`: `ads.example ; note`,
+`192.0.2.1 ! note`. So one Adblock rule in a list of names doesn't drop those with a note. Other rules
+take only `#` comments, with a space before the `#`.
 
 Strict mode checks the original Unicode spelling for NFC and the RFC 5892 character and
 context rules, using the Unicode 17 IDNA2008 derived properties. It accepts ordinary ASCII
