@@ -1558,6 +1558,13 @@ fn ram_tier_bounded_by_bytes_with_evictions() {
     assert!(ram.bytes() <= 1024 * 1024 + 4096, "{}", ram.bytes());
     assert!(ram.len() < 20_000);
     assert!(ram.evictions() > 0);
+    // What the entries are counted as covers what the cache allocates for them, spare slots too.
+    let names = usize::try_from(ram.len()).unwrap() * "name-10000.example.com".len();
+    assert!(
+        ram.table_bytes() + names <= 1024 * 1024,
+        "{} + {names}",
+        ram.table_bytes()
+    );
     // Shrinking evicts down to the new size... and 0 empties it.
     c.max_mib = 0;
     ram.set_capacity(&c);

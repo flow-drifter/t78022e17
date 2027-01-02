@@ -22,8 +22,14 @@ pub const TTL_CAP: Duration = Duration::from_secs(30 * 86_400);
 /// `verdict_budget_mib` (core.md §4), so no config core means is refused, while a broken or
 /// hostile one can't size one provider's tier past it.
 pub const MAX_RAM_MIB: u32 = 64;
-/// Bytes per entry beyond its key and value: the cache's slot, hash and queue bookkeeping.
-const ENTRY_OVERHEAD: usize = 48;
+/// Bytes per entry beyond its key's text and its value, so that a tier filled at its size stays
+/// within `max_mib`: the key's pointer and length (16), the slot's hash, state and links (24), its
+/// part of the slots kept spare (up to 28), the hash table and the memory of dropped keys (up to
+/// about 20), and rounding. Measured in `docs/benchmarks/cache-new-names.md`. The tables keep
+/// their size when the tier is emptied or made smaller.
+const ENTRY_OVERHEAD: usize = 92;
+/// The two counters in front of a reason's text.
+const REASON_OVERHEAD: usize = 16;
 /// The share of the tier for results asked for again; new ones have the rest. As in the edge's
 /// DNS cache, `quick_cache`'s own 0.97 lets a full tier drop a new result before its second use:
 /// a dropped one that comes back takes its room from the new ones
@@ -66,7 +72,9 @@ struct ByteWeighter;
 impl Weighter<Box<str>, RamEntry> for ByteWeighter {
     fn weight(&self, key: &Box<str>, val: &RamEntry) -> u64 {
         let reason = match &val.result {
-            RamResult::Verdict(StoredVerdict::Block { reason, .. }) => reason.len(),
+            RamResult::Verdict(StoredVerdict::Block { reason, .. }) => {
+                reason.len().saturating_add(REASON_OVERHEAD)
+            }
             _ => 0,
         };
         let bytes = key
@@ -212,6 +220,14 @@ impl RamTier {
     #[cfg(test)]
     pub fn capacity(&self) -> u64 {
         self.capacity.load(Ordering::Relaxed)
+    }
+
+    /// The most the cache's own tables take, without the names they point to: from 64 slots on it
+    /// grows by up to a quarter at a time, and doesn't report the spare ones.
+    #[cfg(test)]
+    pub fn table_bytes(&self) -> usize {
+        let used = self.cache.memory_used();
+        used.total() + used.entries / 4
     }
 
     pub fn len(&self) -> u64 {

@@ -164,7 +164,7 @@ ipnet = "2.12"
 # caches / state
 # std::sync::RwLock instead of parking_lot (docs/benchmarks/quick-cache-0.8.md): avoids pulling
 # parking_lot 0.13 alongside the workspace's 0.12 with no end-to-end cost on the gateway.
-quick_cache = { version = "0.8", default-features = false, features = ["custom-hasher"] }
+quick_cache = { version = "1.0", default-features = false, features = ["custom-hasher"] }
 arc-swap = "1.9"
 
 # storage

@@ -66,6 +66,37 @@ New names found at their second question, in % of those asked, on 1 / 2 / 4 / 8 
 | 5% new names, 4 threads | 268 ns | 268 ns |
 | Memory of the process for the full cache | 12.4 MiB | 12.5 MiB |
 
+## `quick_cache` 1.0
+
+Measured on 2 January 2027 before the update from 0.8.0: the same code with both versions in one program, eight runs each. The load was rebuilt from the description above, so compare its figures only with each other.
+
+**Conclusion:** 1.0 keeps as many answers, is as fast in ordinary use, and its tables take about a third less memory. 85% stays the best share.
+
+Hot share 85%, four cores, hit rates and names found again in %. The third row counts a result in full, as Picket does since this update:
+
+| | Popular 1.0 | Popular 0.8 | Mixed | Mixed with TTLs | 300 names | 50 after a burst | Memory of a full cache, in % of its limit¹ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| DNS 8 MiB, 0.8 → 1.0 | 82.7 → 82.7 | 64.8 → 64.7 | 67.1 → 67.1 | 31.0 → 31.0 | 100 → 100 | 97 → 97 | 97 → 84 |
+| Lookup tier 2 MiB, 0.8 → 1.0 | 83.7 → 83.7 | 65.3 → 65.2 | 67.9 → 68.0 | 34.0 → 34.0 | 100 → 100 | 100 → 100 | 200 → 120 |
+| Lookup tier 2 MiB, 1.0 with the new count | 81.4 | 61.1 | 66.1 | 33.9 | 100 | 100 | 91 |
+
+¹ Bytes allocated for entries and tables, without the allocator's own rounding.
+
+- **Lookup tier's limit:** it counted 48 bytes per result beside the name and the value, which is too few with either version. It now counts 92, and 16 for a block's reason. A tier filled at its size then stays within `max_mib`, at 1 to 24 and 44 to 47 MiB, on 1 to 16 cores and with names of up to 144 bytes. With 88 it was up to 1.5% over at some sizes. While its tables still grow on one core, it can be 6% over for a moment. A quarter fewer results fit than before (10,700 at 2 MiB), which costs the hit rates in the last row.
+- **After a burst**, 1.0 finds slightly fewer new names where the new part is small: 67% instead of 74% in the DNS cache at 8 MiB on eight cores, 6% instead of 11% at 1 MiB on four.
+- **Hot share with 1.0:** in the DNS cache at 8 MiB, 90% gains 0.2 to 0.6 points on popular names, but after a burst finds only 32% on four cores and 13% on eight, where 85% finds 97% and 67%. 97% loses 2 to 3 points in the mixed load, in the lookup tier too.
+
+Time per question at 85% on arm64 (Neoverse N2, GitHub's runners), fastest of 20 rounds in turns, 0.8 → 1.0:
+
+| | DNS 8 MiB | Lookup tier 2 MiB |
+|---|---:|---:|
+| Hit, 1 thread | 73 → 73 ns | 147 → 146 ns |
+| 5% new names, 1 thread | 297 → 289 ns | 158 → 154 ns |
+| Hit, 4 threads | 237 → 237 ns | see below |
+| 5% new names, 4 threads | 544 → 530 ns | 949 → 964 ns (median) |
+
+x86-64 shows no difference. **One case is slower:** four threads that do nothing but hit the lookup tier on arm64. Both versions then jump between about 250 and 1,400 ns, and 1.0 is more often at the slow end (medians of 730 to 1,460 ns, 0.8: 370 to 740). The cause wasn't found. With 2 to 3 µs of other work before each hit the versions are within 0.13 µs of each other, and a query on a gateway takes about 211 µs ([packed names](packed-names.md)).
+
 ## What remains
 
-No share cures the cause. When as many dropped names come back as the new part holds (15% of the cache) and no new entry is hit in between, the hot part takes everything, and new names aren't kept until one of them is hit. In the mixed load that happens soon. The check is missing in `quick_cache` 0.8.0, its latest release.
+No share cures the cause. When as many dropped names come back as the new part holds (15% of the cache) and no new entry is hit in between, the hot part takes everything, and new names aren't kept until one of them is hit. In the mixed load that happens soon. `quick_cache` 1.0.0 remembers dropped names in less memory, but still lets them into the hot part without a check.
