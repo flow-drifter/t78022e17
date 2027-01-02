@@ -292,8 +292,17 @@ mod tests {
         for pattern in ["||site.example/", "||site.example/*", "||site.example^"] {
             assert_eq!(target(pattern), site(), "{pattern}");
         }
+        for (text, ip) in [
+            ("||192.0.2.1/$script", "192.0.2.1"),
+            ("||192.0.2.1/*$script", "192.0.2.1"),
+            ("||[2001:db8::1]/$script", "2001:db8::1"),
+        ] {
+            let ip = IpRange::parse(ip).map(Target::Range);
+            assert_eq!(Target::of_browser(text), ip, "{text}");
+        }
         for pattern in [
             "||site.example/|",
+            "||site.example^/",
             "||site.example//",
             "||site.example/a",
             "||site.example/a/*",
@@ -309,6 +318,8 @@ mod tests {
             "@@||site.example^$image",
             "||site.example^$third-party,badfilter",
             "||site.example/ads/",
+            "||192.0.2.999/$script",
+            "||192.0.2./$script",
             "||site.example^ads",
             "||site.*^$script",
             "||site.example^$removeparam=x",

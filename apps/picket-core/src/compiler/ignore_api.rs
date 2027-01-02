@@ -376,7 +376,7 @@ fn taken(
     for (feed, run) in &browser {
         for anchor in picket_rules::browser::HOST_ANCHORS {
             // What may follow the host, and the same with its last character's successor.
-            for (next, past) in [("$", "%"), ("^", "_"), ("|", "}"), ("/$", "/%"), ("/*$", "/*%")] {
+            for (next, past) in [("$", "%"), ("^", "_"), ("|", "}"), ("/", "/%"), ("/*$", "/*%")] {
                 let (lo, hi) = (format!("{anchor}{host}{next}"), format!("{anchor}{host}{past}"));
                 let page = src.feed_keys(
                     (feed, *run),

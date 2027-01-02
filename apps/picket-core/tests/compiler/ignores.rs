@@ -1036,7 +1036,7 @@ async fn the_preview_says_what_an_entry_does() {
     assert_eq!(v["entry"], "192.0.2.60", "{v}");
     // A browser rule for an address of IPv6 has it in brackets, a DNS rule doesn't. The root of a site is the site.
     let modes = json!({"modes": {"browser": {"mode": "replace"}}});
-    let web = "||[2001:db8::1]^$script\n||2001:db8::2^\n||root.example/$third-party\n||star.example/*$all\n";
+    let web = "||[2001:db8::1]^$script\n||2001:db8::2^\n||root.example/$third-party\n||star.example/*$all\n||192.0.2.70/\n||[2001:db8::7]/$script\n";
     lists.set_as(&c, "web", web, modes).await;
     lists
         .set_as(&c, "rows", "0.0.0.0 192.0.2.50\n", json!({"format": "hosts"}))
@@ -1047,6 +1047,8 @@ async fn the_preview_says_what_an_entry_does() {
         ("web", "||2001:db8::2^", "2001:db8::2"),
         ("web", "||root.example/$third-party", "root.example"),
         ("web", "||star.example/*$all", "star.example"),
+        ("web", "||192.0.2.70/", "192.0.2.70"),
+        ("web", "||[2001:db8::7]/$script", "2001:db8::7"),
         ("rows", "0.0.0.0 192.0.2.50", "192.0.2.50"),
     ] {
         let v = ask(feed, rule, "").await;
