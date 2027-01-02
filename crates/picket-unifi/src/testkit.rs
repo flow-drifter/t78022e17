@@ -233,6 +233,8 @@ pub struct State {
     pub policy_replies_without_zone: bool,
     /// One list lacks the firewall policy or NAT rule with this id, after as many lists that show it.
     pub unlisted_after: BTreeMap<String, usize>,
+    /// A DELETE of the object with this id is answered 200 and not made.
+    pub keep_deleted: BTreeSet<String>,
 }
 
 /// An answer: the status, and the body unless it has none.
@@ -1053,6 +1055,10 @@ impl State {
         }
         if let Some((_, code)) = self.fail.iter().find(|(k, _)| path.ends_with(k.as_str())) {
             return Some(status(*code));
+        }
+        let id = path.rsplit('/').next().unwrap_or_default();
+        if *method == Method::DELETE && self.keep_deleted.contains(id) {
+            return Some(status(200));
         }
         if path.ends_with("/nat") {
             if *method == Method::GET

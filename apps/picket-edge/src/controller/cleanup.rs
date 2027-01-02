@@ -723,6 +723,8 @@ async fn apply_firewall_cleanup(
                 }
                 latest_live = fresh;
                 report.deleted_tracked_firewall += 1;
+                // Its record goes with the second list: `forget_deleted`.
+                continue;
             }
             let _ = ledger.remove_resource(ResourceKind::FirewallPolicy, &res.unifi_id);
             ledger
@@ -800,6 +802,7 @@ async fn apply_nat_cleanup(
                 }
                 latest_live = fresh;
                 report.deleted_tracked_nat += 1;
+                continue;
             }
             let _ = ledger.remove_resource(ResourceKind::NatRule, &res.unifi_id);
             ledger
@@ -820,6 +823,65 @@ async fn apply_nat_cleanup(
                 report.deleted_untracked_nat += 1;
             }
         }
+    }
+    Ok(())
+}
+
+/// Takes the records of what was deleted out of `ledger` once a second list, read after a pause, lacks it too: UniFi
+/// can answer 2xx and keep an object, and one list can lack it for a moment. One pause for all of them: until the
+/// uninstall ends, DNS can be blocked.
+async fn forget_deleted(
+    client: &ControllerClient,
+    state_path: &Path,
+    site: &str,
+    integration_site_id: Option<&str>,
+    ledger: &mut StateLedger,
+    report: &mut CleanupReport,
+) -> Result<()> {
+    let recorded = |planned: &[TrackedResource]| -> Vec<TrackedResource> {
+        let still = |p: &&TrackedResource| {
+            let same = |r: &TrackedResource| r.kind == p.kind && r.unifi_id == p.unifi_id;
+            ledger.resources.iter().any(same)
+        };
+        planned.iter().filter(still).cloned().collect()
+    };
+    let policies = recorded(&report.tracked_firewall_to_delete);
+    let rules = recorded(&report.tracked_nat_to_delete);
+    if policies.is_empty() && rules.is_empty() {
+        return Ok(());
+    }
+    tokio::time::sleep(LIST_AGAIN_AFTER).await;
+    let mut listed: BTreeSet<String> = BTreeSet::new();
+    if let (Some(first), Some(site_id)) = (policies.first(), integration_site_id) {
+        let live = relist_policies(client, site_id, first).await?;
+        listed.extend(live.into_iter().map(|p| p.id));
+    }
+    if let Some(first) = rules.first() {
+        let live = relist_nat(client, site, &report.ids, first).await?;
+        listed.extend(live.into_iter().map(|r| r.id));
+    }
+    let (kept, gone): (Vec<_>, Vec<_>) = policies
+        .into_iter()
+        .chain(rules)
+        .partition(|r| listed.contains(&r.unifi_id));
+    for r in &gone {
+        let _ = ledger.remove_resource(r.kind, &r.unifi_id);
+    }
+    ledger
+        .save_or_remove_atomic(state_path, 0o640)
+        .with_context(|| format!("updating {}", state_path.display()))?;
+    if !kept.is_empty() {
+        let policies = kept
+            .iter()
+            .filter(|r| r.kind == ResourceKind::FirewallPolicy)
+            .count();
+        report.deleted_tracked_firewall -= policies;
+        report.deleted_tracked_nat -= kept.len() - policies;
+        let kept: Vec<&str> = kept.iter().map(|r| r.unifi_id.as_str()).collect();
+        bail!(
+            "controller returned success for DELETE of {} but lists it again; preserving ledger entry",
+            kept.join(", ")
+        );
     }
     Ok(())
 }
@@ -932,26 +994,42 @@ pub async fn run_cleanup(
 
     let integration_site_id = live_firewall.as_ref().map(|(id, _)| id.as_str());
     let initial_live_fw = live_firewall.as_ref().map(|(_, p)| p.as_slice());
-    apply_firewall_cleanup(
-        client,
-        state_path,
-        integration_site_id,
-        initial_live_fw,
-        &mut ledger,
-        opts,
-        &mut report,
-    )
-    .await?;
-    apply_nat_cleanup(
-        client,
-        state_path,
-        &site,
-        live_nat.as_deref(),
-        &mut ledger,
-        opts,
-        &mut report,
-    )
-    .await?;
+    let deleted = async {
+        apply_firewall_cleanup(
+            client,
+            state_path,
+            integration_site_id,
+            initial_live_fw,
+            &mut ledger,
+            opts,
+            &mut report,
+        )
+        .await?;
+        apply_nat_cleanup(
+            client,
+            state_path,
+            &site,
+            live_nat.as_deref(),
+            &mut ledger,
+            opts,
+            &mut report,
+        )
+        .await?;
+        forget_deleted(
+            client,
+            state_path,
+            &site,
+            integration_site_id,
+            &mut ledger,
+            &mut report,
+        )
+        .await
+    };
+    let deleted = deleted.await;
+    deleted.with_context(|| {
+        let (policies, rules) = (report.deleted_tracked_firewall, report.deleted_tracked_nat);
+        format!("deleted {policies} tracked firewall policies and {rules} tracked NAT rules, then stopped")
+    })?;
     apply_profile_cleanup(client, &site, opts, &mut report).await?;
     Ok(report)
 }
@@ -1337,7 +1415,7 @@ mod tests {
         const SITE: &str = "000000000000000000000051";
         const LAN: &str = "0000000000000000000000a1";
         const RULE: &str = "0000000000000000000000b2";
-        for (same_console, same_address) in [(true, true), (true, false), (false, true)] {
+        let clean = async |same_console: bool, same_address: bool| {
             let tmp = tempfile::tempdir().unwrap();
             let state_path = tmp.path().join("unifi-state.json");
             let mut site = Site {
@@ -1410,7 +1488,8 @@ mod tests {
                 "same console: {same_console}, address: {same_address}"
             );
             assert!(!state_path.exists(), "nothing is tracked any more");
-        }
+        };
+        tokio::join!(clean(true, true), clean(true, false), clean(false, true));
     }
 
     /// Cleans up after an edge that recorded the policies `fp-gw` and `fp-ext` and the redirect `nat1`, where UniFi
@@ -1420,6 +1499,20 @@ mod tests {
         same_console: bool,
         unlisted_after: &[(&str, usize)],
     ) -> (Vec<String>, CleanupReport) {
+        let (left, report, recorded) = try_clean_policies(policies, same_console, unlisted_after, None).await;
+        let report = report.unwrap();
+        assert!(recorded.is_empty(), "{recorded:?}");
+        assert_eq!(report.deleted_tracked_nat, 1);
+        (left, report)
+    }
+
+    /// As [`clean_policies`], where UniFi says that it deleted `kept` and keeps it. Returns the ids on record, too.
+    async fn try_clean_policies(
+        policies: &[(&str, &str)],
+        same_console: bool,
+        unlisted_after: &[(&str, usize)],
+        kept: Option<&str>,
+    ) -> (Vec<String>, Result<CleanupReport>, Vec<String>) {
         let tmp = tempfile::tempdir().unwrap();
         let state_path = tmp.path().join("unifi-state.json");
         let mut site = Site {
@@ -1447,7 +1540,10 @@ mod tests {
         site.firewall_policies = policies.iter().map(policy).collect();
         let server = Server::start(vec![site], Duration::ZERO).await;
         let unlisted = unlisted_after.iter().map(|(id, n)| ((*id).to_owned(), *n));
-        server.with(|s| s.unlisted_after = unlisted.collect());
+        server.with(|s| {
+            s.unlisted_after = unlisted.collect();
+            s.keep_deleted = kept.map(str::to_owned).into_iter().collect();
+        });
         let client = ControllerClient::with_trust(&server.url(), KEY, Trust::Loopback).unwrap();
 
         let mut ledger = StateLedger::new(ManagedOwner::Edge);
@@ -1478,14 +1574,37 @@ mod tests {
             yes: true,
             ..Default::default()
         };
-        let report = run_cleanup(&client, &state_path, &BTreeSet::new(), opts)
-            .await
-            .unwrap();
-        assert!(!state_path.exists(), "nothing is tracked any more");
-        assert_eq!(report.deleted_tracked_nat, 1);
+        let report = run_cleanup(&client, &state_path, &BTreeSet::new(), opts).await;
         let id = |p: &serde_json::Value| p["id"].as_str().unwrap().to_owned();
         let left = server.with(|s| s.sites[0].firewall_policies.iter().map(id).collect());
-        (left, report)
+        let recorded = StateLedger::load(&state_path, ManagedOwner::Edge)
+            .unwrap()
+            .resources;
+        (left, report, recorded.into_iter().map(|r| r.unifi_id).collect())
+    }
+
+    /// UniFi answers that it deleted a policy or a rule, keeps it, and its next list lacks it: the one after that
+    /// shows it, so it stays on record and the cleanup fails.
+    #[tokio::test]
+    async fn cleanup_unifi_keeps_the_record_of_what_unifi_kept() {
+        let policies = [("fp-gw", "gw:z"), ("fp-ext", "ext:z")];
+        let (policy, rule) = tokio::join!(
+            // Listed at the start and once `fp-ext` is deleted.
+            try_clean_policies(&policies, true, &[("fp-gw", 2)], Some("fp-gw")),
+            try_clean_policies(&policies, true, &[("nat1", 1)], Some("nat1")),
+        );
+        for ((_, report, recorded), kept, deleted) in [
+            (policy, "fp-gw", "1 tracked firewall policies and 1"),
+            (rule, "nat1", "2 tracked firewall policies and 0"),
+        ] {
+            let e = format!("{:#}", report.unwrap_err());
+            assert!(e.contains(kept) && e.contains("lists it again"), "{e}");
+            assert!(
+                e.starts_with(&format!("deleted {deleted} tracked NAT rules")),
+                "{e}"
+            );
+            assert_eq!(recorded, [kept]);
+        }
     }
 
     /// UniFi gave the policies new ids while the edge didn't run. Only the one policy with a recorded mark is the
@@ -1661,7 +1780,7 @@ mod tests {
                 assert_eq!(report.deleted_tracked_nat, 1);
                 assert_eq!(report.tracked_nat_skipped_modified[0].unifi_id, second);
             } else {
-                let why = done.unwrap_err().to_string();
+                let why = format!("{:#}", done.unwrap_err());
                 assert!(why.contains(&first) && why.contains("still listed"), "{why}");
                 let kept = StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
                 assert_eq!(kept.resources.len(), 2);

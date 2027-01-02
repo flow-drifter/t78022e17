@@ -9438,7 +9438,7 @@ async fn cleanup_tells_core_which_nat_rules_are_gone() {
 
     // The changed rule fails the cleanup, and core is told all the same. The list read for core lacks that rule:
     // it isn't gone for that.
-    f.with(|s| s.unlisted_after = [("nat_changed".to_owned(), 2)].into());
+    f.with(|s| s.unlisted_after = [("nat_changed".to_owned(), 3)].into());
     let (ok, out, err) = run().await;
     assert!(!ok && err.contains("Somebody's rule"), "{out}{err}");
     assert!(out.contains("Core still lists 2 NAT rule(s)"), "{out}{err}");
