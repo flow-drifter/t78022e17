@@ -186,6 +186,15 @@ pub(crate) fn root_path_host(text: &str) -> Option<&str> {
         .filter(|h| literal_shape(h) && !h.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
 }
 
+/// A value of a Plain list without the slash of a site's root, `*.name/` too.
+pub(crate) fn without_root_path(token: &str) -> &str {
+    let name = token.strip_prefix("*.").unwrap_or(token);
+    match root_path_host(name) {
+        Some(_) => token.strip_suffix('/').unwrap_or(token),
+        None => token,
+    }
+}
+
 /// IDN failures must not reinterpret a literal as a pattern, including an overlong A-label.
 pub(crate) fn hostname_error(text: &str, e: &NameError) -> bool {
     matches!(e, NameError::Idna)

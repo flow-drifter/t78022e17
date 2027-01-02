@@ -869,7 +869,7 @@ fn plain_line(text: &str, read: ReadOptions) -> Line {
     {
         return Line::Items(vec![Item::Error(ErrorReason::Syntax)]);
     }
-    let token = crate::name::root_path_host(token).unwrap_or(token);
+    let token = crate::name::without_root_path(token);
     if let Some(rule) = bare::rule(token, read) {
         return Line::Items(vec![Item::Rule(rule)]);
     }
@@ -1337,7 +1337,25 @@ mod tests {
         }
         let regex = read(Format::Adblock, ReadOptions::default(), "/ads[0-9]+/").0;
         assert_eq!(regex[0].rule.kind, Kind::Regex);
-        for line in ["192.0.2.1/", "10.0/", "millida.net//", "millida.net/ads"] {
+        for line in [".millida.net/", "*.millida.net/", "*.millida.net/ # note"] {
+            let (entries, stats) = read(Format::Plain, ReadOptions::default(), line);
+            let rules: Vec<_> = entries.iter().map(|e| (&*e.rule.key, e.rule.flags)).collect();
+            assert_eq!(
+                (rules, stats.errors),
+                (vec![("net.millida", Flags::B_SUBS)], 0),
+                "{line}"
+            );
+        }
+        for line in [
+            "192.0.2.1/",
+            "10.0/",
+            "millida.net//",
+            "millida.net/ads",
+            "*.192.0.2.1/",
+            "*.millida.net//",
+            "*.*.millida.net/",
+            "*/",
+        ] {
             assert_eq!(
                 read(Format::Plain, ReadOptions::default(), line).1.errors,
                 1,

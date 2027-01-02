@@ -10,7 +10,7 @@ use crate::formats::{
     DEFAULT_MAX_LINE_LEN, Format, ReadLine, ReadOptions, address_row, read_bounded_line, slash_comment,
 };
 use crate::ip::IpRange;
-use crate::name::{RuleName, literal_ace, malformed_address, root_path_host};
+use crate::name::{RuleName, literal_ace, malformed_address, root_path_host, without_root_path};
 use crate::suricata::parse_original_signature;
 
 /// The start of a file that tells a text list from binary data, a web page or a JSON document.
@@ -157,7 +157,7 @@ fn is_plain_token(token: &str) -> bool {
 
 /// The name of a Plain value, without the `*.` or `.` before it and the `/` after it.
 fn plain_name(token: &str) -> &str {
-    let token = root_path_host(token).unwrap_or(token);
+    let token = without_root_path(token);
     token
         .strip_prefix("*.")
         .or_else(|| token.strip_prefix('.'))
@@ -1613,7 +1613,7 @@ mod tests {
             detect_format(mixed.as_bytes()).detected_format(),
             Some(Format::Adblock)
         );
-        let names = "a.example.com\nmillida.net/\nxn--999999999999.com\n";
+        let names = "a.example.com\nmillida.net/\n*.millida.net/\nxn--999999999999.com\n";
         assert_eq!(
             detect_format(names.as_bytes()).detected_format(),
             Some(Format::Plain)
