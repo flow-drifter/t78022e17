@@ -270,8 +270,9 @@ fn legacy_error(code: u16, msg: &str) -> Answer {
     )
 }
 
-/// Takes out of `list` what [`State::unlisted_after`] leaves out of it.
-fn leave_out(list: &mut Vec<Value>, id: &str, unlisted_after: &mut BTreeMap<String, usize>) {
+/// Takes out of `list`, if the reply is one, what [`State::unlisted_after`] leaves out of it.
+fn leave_out(list: Option<&mut Vec<Value>>, id: &str, unlisted_after: &mut BTreeMap<String, usize>) {
+    let Some(list) = list else { return };
     list.retain(|x| {
         let id = x[id].as_str().unwrap_or_default();
         match unlisted_after.get_mut(id) {
@@ -1212,7 +1213,7 @@ impl State {
             ("GET", "firewall/policies") => {
                 // The addresses of a filter come in another order than they were sent.
                 let mut policies = site.firewall_policies.clone();
-                leave_out(&mut policies, "id", &mut self.unlisted_after);
+                leave_out(Some(&mut policies), "id", &mut self.unlisted_after);
                 for p in &mut policies {
                     let items = p.pointer_mut("/source/trafficFilter/ipAddressFilter/items");
                     items
@@ -1300,11 +1301,8 @@ impl State {
             (_, "nat", _) => {
                 let lose = *method == Method::POST && std::mem::take(&mut self.lose_nat_create);
                 let mut reply = site.nat(method, id, body, (new_id, copy_id), self.nat_rewrite, lose);
-                if *method == Method::GET
-                    && let Some(rules) = reply.1.as_mut().and_then(Value::as_array_mut)
-                {
-                    leave_out(rules, "_id", &mut self.unlisted_after);
-                }
+                let list = reply.1.as_mut().and_then(Value::as_array_mut);
+                leave_out(list, "_id", &mut self.unlisted_after);
                 reply
             }
             (_, "wan-slas", _) => site.sla(method, id, &new_id, &body),
