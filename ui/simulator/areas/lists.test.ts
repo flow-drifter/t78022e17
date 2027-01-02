@@ -161,6 +161,7 @@ describe("a manual feed's file", () => {
       const range = await t.ask("POST", `${path}/lines?expect_action=allow`, { lines: [`@@198.51.100.0/24$${options}`] });
       expect(refused(range.body).message).toContain(why);
     }
+    expect(isRangeException("@@::ffff:192.0.2.0/120")).toBe(true);
     // A name made of hexadecimal digits is no address.
     expect(isRangeException("@@||ad.de/24")).toBe(false);
   });

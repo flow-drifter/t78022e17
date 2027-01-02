@@ -64,7 +64,9 @@ export function withoutNote(line: string, format: FeedDef["format"]): string {
 export function isRangeException(rule: string): boolean {
   const found = RANGE_EXCEPTION.exec(rule);
   const options = found?.[2]?.split(",").map((option) => option.split("=", 1)[0] ?? "") ?? [];
-  return isAddress(found?.[1] ?? "") && options.every((name) => name !== "badfilter" && DNS_OPTIONS.has(name));
+  // The end of an IPv6 address can be written as IPv4 (`::ffff:192.0.2.0`).
+  const range = found?.[1]?.replace(/:\d{1,3}(?:\.\d{1,3}){3}\//, ":0/") ?? "";
+  return isAddress(range) && options.every((name) => name !== "badfilter" && DNS_OPTIONS.has(name));
 }
 
 function wildcard(pattern: string): (name: string) => boolean {
