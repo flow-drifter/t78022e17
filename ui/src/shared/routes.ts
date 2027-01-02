@@ -498,51 +498,10 @@ function recordPath(page: Page, id?: string, mode?: string, detail?: string): Ro
   };
 }
 
-/** The pages that 1.0.5 had at another path. `currentAddress` and `currentPath` read only its addresses. */
-// until-floor: 1.0.6
-const OLD_PATHS = new Map<string | undefined, string>([
-  ["clients", "client-devices"],
-  ["unifi", "unifi-devices"],
-  ["ids", "ids-integration"],
-  ["admin", "administration"],
-  // This one stays: every browser extension opens it.
-  ["browser", "browser-integration"],
-]);
-
-/** The path of an address of 1.0.5 today. It moves what is in the query now. */
-function currentPath(segments: string[], params: URLSearchParams): string[] {
-  const [first, second, third] = segments;
-  if (first === "new") {
-    const list = second === "gateway" ? "unifi-devices" : second;
-    const page = list && PAGE_BY_PATH.get(list);
-    const name = third ?? "new";
-    return page && segments.length <= 3 && panelAt(page, name) ? [list, name] : segments;
-  }
-  if (first === "diagnostics" && second === "core") return [first];
-  if (first === "diagnostics" && second === "gateways" && third) {
-    params.set("gateway", decodeSegment(third) ?? third);
-    return [first];
-  }
-  if (first === "ids" && second) {
-    params.set("bundle", decodeSegment(second) ?? second);
-    return ["ids-integration"];
-  }
-  const path = OLD_PATHS.get(first);
-  return path ? [path, ...segments.slice(1)] : segments;
-}
-
-/** An address of 1.0.5 as it is today, and any other one as it is. */
+/** An address as it is today. Every browser extension opens `/browser`, and people update those by hand. */
 export function currentAddress({ pathname, search }: Pick<Location, "pathname" | "search">): Pick<Location, "pathname" | "search"> {
-  const params = new URLSearchParams(search);
-  const old = trimSlashes(pathname).split("/");
-  const path = currentPath(old, params);
-  const oldKeys = Object.entries(ADDRESS_KEYS).filter(([key]) => params.has(key));
-  for (const [key, name] of oldKeys) {
-    if (!params.has(name)) params.set(name, params.get(key) ?? "");
-    params.delete(key);
-  }
-  if (path === old && oldKeys.length === 0) return { pathname, search };
-  return { pathname: "/" + path.join("/"), search: queryOf(params) };
+  const [first, ...rest] = trimSlashes(pathname).split("/");
+  return { pathname: first === "browser" ? ["", pagePath("browser"), ...rest].join("/") : pathname, search };
 }
 
 export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = pageAddress()): LiveRoute {

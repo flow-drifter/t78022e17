@@ -3711,7 +3711,7 @@ test("extension update link survives sign-in and offers an Edge origin separatel
   page.setDefaultTimeout(10_000);
   const edgeDns = { name: "resolver.home.arpa", doh_port: 443 };
   await installLiveCoreStub(page, { edgeDns });
-  // Extensions open the address of 1.0.5.
+  // Extensions open the page's first address.
   await page.goto(coreExtensionPage(liveURL));
   await page.getByLabel("Password").fill("live-secret");
   await page.getByRole("button", { name: "Sign in" }).click();

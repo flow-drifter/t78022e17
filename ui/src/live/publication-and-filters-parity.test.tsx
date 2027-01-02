@@ -274,7 +274,7 @@ describe("IDS integration error states (#1276, #1336 #7)", () => {
     expect(await screen.findByText("Could not load bundle statuses")).toBeInTheDocument();
     expect(screen.queryByText(/Add a Suricata feed to a bundle/i)).not.toBeInTheDocument();
     cleanup();
-    renderLive("/ids/block-ids");
+    renderLive("/ids-integration?bundle=block-ids");
     expect(await screen.findByText("Could not load bundle statuses")).toBeInTheDocument();
     expect(await screen.findByText(/Original Suricata signatures \(\.rules\)/)).toBeInTheDocument();
   });

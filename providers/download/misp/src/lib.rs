@@ -138,8 +138,9 @@ pub struct ProviderState {
     /// one from the others.
     #[serde(default)]
     pub followed: BTreeMap<String, String>,
-    /// until-floor: 1.0.7. The last [`State`] of each file, which Core adds at an edit: releases before kept
-    /// `followed` nowhere, and a check doesn't see the feeds that are off. Never written here.
+    /// The last [`State`] of each file, which Core adds at an edit: releases before 1.0.7 kept `followed`
+    /// nowhere, and a check doesn't see the feeds that are off, so it can still lack theirs after any number of
+    /// updates. Never written here. Goes once an upgrade step of Core has put these into `followed`.
     #[serde(default, skip_serializing)]
     pub files: BTreeMap<String, Value>,
 }

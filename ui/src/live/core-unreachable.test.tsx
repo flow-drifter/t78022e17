@@ -104,8 +104,8 @@ describe("Core can't be reached", () => {
     await readAgain();
     const found: string[] = [];
     for (const page of [
-      "queries", "alerts", "clients", "unifi", "networks", "profiles", "bundles", "feed-providers", "lookup-providers", "upstreams",
-      "upstream-groups", "forward-zones", "trust-stores", "proxies", "secrets", "sqs-queues", "ids", "diagnostics",
+      "queries", "alerts", "client-devices", "unifi-devices", "networks", "profiles", "bundles", "feed-providers", "lookup-providers", "upstreams",
+      "upstream-groups", "forward-zones", "trust-stores", "proxies", "secrets", "sqs-queues", "ids-integration", "diagnostics",
     ]) {
       const href = `/${page}`;
       act(() => {

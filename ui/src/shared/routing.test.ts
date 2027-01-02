@@ -255,7 +255,7 @@ describe("console routes, links, and icon registry", () => {
   });
 });
 
-describe("addresses of 1.0.5", () => {
+describe("the address that every browser extension opens", () => {
   const at = (address: string) => {
     const url = new URL(address, "https://picket.test");
     const { pathname, search } = currentAddress({ pathname: url.pathname, search: url.search });
@@ -263,29 +263,15 @@ describe("addresses of 1.0.5", () => {
   };
 
   it.each([
-    ["/new/gateway", "/unifi-devices/new"],
-    ["/new/feed-providers", "/feed-providers/new"],
-    ["/new/plugins?window=1h", "/plugins/new?window=1h"],
-    ["/new/feeds/import", "/feeds/import"],
-    ["/clients", "/client-devices"],
-    ["/clients/e1%7Cc1/activity?decision=block", "/client-devices/e1%7Cc1/activity?decision=block"],
-    ["/unifi/gw-1/settings/gateway-name", "/unifi-devices/gw-1/settings/gateway-name"],
+    ["/browser", "/browser-integration"],
     ["/browser?profile=kids", "/browser-integration?profile=kids"],
-    ["/ids", "/ids-integration"],
-    ["/ids/b1", "/ids-integration?bundle=b1"],
-    ["/admin/administration-port", "/administration/administration-port"],
-    ["/diagnostics/core?q=a,b", "/diagnostics?q=a,b"],
-    ["/diagnostics/gateways/e-home?process=helper", "/diagnostics?process=helper&gateway=e-home"],
-    ["/alerts?state=open&edge=e1", "/alerts?state=open&gateway=e1"],
-    ["/upstreams/u1?source=e1", "/upstreams/u1?gateway=e1"],
-    ["/queries/r1?from=a&parentFrom=b&parentTo=c", "/queries/r1?from=a&parent_from=b&parent_to=c"],
   ])("%s is now %s", (old, now) => {
     expect(at(old)).toBe(now);
     expect(at(now)).toBe(now);
   });
 
   it("leaves every other address as it is", () => {
-    for (const address of ["/", "/profiles/new", "/new/alerts", "/queries?q=%20a%3Ab", "/constructor", "/diagnostics/"]) expect(at(address)).toBe(address);
+    for (const address of ["/", "/profiles/new", "/browser-extension/x", "/queries?q=%20a%3Ab", "/diagnostics/"]) expect(at(address)).toBe(address);
   });
 });
 

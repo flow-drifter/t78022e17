@@ -5014,7 +5014,7 @@ test("publishes browser subscriptions, original Suricata rules, and safety alert
   assert.equal(await copyValueText(page, "Copy subscription URL"), prunedUrl);
 
   // 3. Suricata publication: the original signatures' .rules file.
-  await page.goto(`${core.adminUrl}/ids/pub-block`);
+  await page.goto(`${core.adminUrl}/ids-integration?bundle=pub-block`);
   const rulesUrl = await copyValueText(page, "Copy Suricata rules URL");
   assert.match(rulesUrl, /\/lists\/pub-block\.rules$/);
 
