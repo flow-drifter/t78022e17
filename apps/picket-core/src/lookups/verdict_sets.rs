@@ -29,7 +29,8 @@
 //!   it on: the old set's rows are gone and edges drop the old set), and when the base is
 //!   rebuilt: expired records are dropped. Backstops: more than 1,000 deltas, a base older than 30
 //!   days, more changed rows than one delta carries ([`MAX_DELTA_ROWS`]), a serialized delta
-//!   over the reader's decompressed byte limit, or an overlay past the overlay entry bound.
+//!   over the reader's decompressed byte limit, or an overlay past the overlay entry bound. One that
+//!   failed is tried again after 30 s, and deltas go on while only its age asks for it.
 //! - **Compaction** (bundles.md §5): before publishing, when the delta would push an edge's
 //!   overlays (its bundle heads' plus every verdict set's) past its `overlay_budget_mib`, core first
 //!   rebuilds the part with the largest overlay on that edge: this set's base (published instead of
@@ -78,7 +79,7 @@ pub const MAX_BASE_AGE: Duration = Duration::from_secs(30 * 86_400);
 /// its commit).
 const BLOB_GRACE: jiff::SignedDuration = jiff::SignedDuration::from_hours(1);
 /// How long a delta that didn't publish (it waits for a compaction, or it failed) waits before it
-/// is tried again.
+/// is tried again, and a base that failed.
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 
 /// The publisher's state.
@@ -95,6 +96,8 @@ pub struct SetsState {
     /// Providers whose delta hasn't published: no other one while it is queued or runs (`None`),
     /// and until then once it ended.
     held: Mutex<HashMap<String, Option<tokio::time::Instant>>>,
+    /// Providers whose last base failed, and when.
+    failed_bases: Mutex<HashMap<String, tokio::time::Instant>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -163,6 +166,24 @@ impl SetsState {
             .unwrap_or_else(PoisonError::into_inner)
             .get(provider)
             .is_some_and(|until| until.is_none_or(|t| t > now))
+    }
+
+    /// A base for `provider` was built, or failed.
+    fn base_ended(&self, provider: &str, failed: bool, now: tokio::time::Instant) {
+        let mut bases = self.failed_bases.lock().unwrap_or_else(PoisonError::into_inner);
+        if failed {
+            bases.insert(provider.to_string(), now);
+        } else {
+            bases.remove(provider);
+        }
+    }
+
+    fn base_waits(&self, provider: &str, now: tokio::time::Instant) -> bool {
+        self.failed_bases
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(provider)
+            .is_some_and(|failed| now.saturating_duration_since(*failed) < RETRY_AFTER)
     }
 
     /// `provider`'s delta was published: plans again, for a Block recorded while it was built.
@@ -520,22 +541,24 @@ pub async fn plan(state: &SharedState) -> Result<()> {
             continue;
         };
         let st = rows.get(&p);
-        let base_due = match st {
-            None => true,
-            Some(s) => {
+        // Whether the base is due for its age alone, and the set can still take deltas.
+        let (base_due, aged) = match st {
+            None => (true, false),
+            Some(s) => (
                 s.generation != def.cache_generation
                     || stale_heads.contains(&p)
                     || s.deltas.as_ref().is_none_or(|ds| ds.len() >= MAX_DELTAS)
-                    || crate::util::parse_ts(&s.base_at).is_none_or(|t| {
-                        t > wrong_after
-                            || std::time::Duration::try_from(now - t).unwrap_or(Duration::ZERO)
-                                >= MAX_BASE_AGE
-                    })
-                    || maxes.get(&p).copied().unwrap_or(0) - s.published_seq > MAX_DELTA_ROWS
-            }
+                    || maxes.get(&p).copied().unwrap_or(0) - s.published_seq > MAX_DELTA_ROWS,
+                crate::util::parse_ts(&s.base_at).is_none_or(|t| {
+                    t > wrong_after
+                        || std::time::Duration::try_from(now - t).unwrap_or(Duration::ZERO) >= MAX_BASE_AGE
+                }),
+            ),
         };
-        if base_due {
+        if base_due || aged {
             submit_base(state, &p);
+        }
+        if base_due {
             continue;
         }
         let Some(s) = st else { continue };
@@ -558,6 +581,8 @@ pub async fn plan(state: &SharedState) -> Result<()> {
     Ok(())
 }
 
+/// Queues a new base. It isn't built when the last one failed less than [`RETRY_AFTER`] ago, perhaps while
+/// this one was queued: what asks for it asks again.
 fn submit_base(state: &SharedState, provider: &str) {
     let st = state.clone();
     let p = provider.to_string();
@@ -565,6 +590,9 @@ fn submit_base(state: &SharedState, provider: &str) {
         .scheduler
         .heavy
         .submit_fn("verdict_base", provider, Priority::P2, move || async move {
+            if st.lookups.sets.base_waits(&p, st.clock.instant()) {
+                return Ok(());
+            }
             rebuild_base(&st, &p).await.map(|_| ())
         });
 }
@@ -602,6 +630,13 @@ pub enum Published {
 
 /// Rebuilds a provider's base from its live rows (module docs).
 pub async fn rebuild_base(state: &SharedState, provider: &str) -> Result<Published> {
+    let done = write_base(state, provider).await;
+    let now = state.clock.instant();
+    state.lookups.sets.base_ended(provider, done.is_err(), now);
+    done
+}
+
+async fn write_base(state: &SharedState, provider: &str) -> Result<Published> {
     if !state.clock.synced() {
         return Ok(Published::ClockUnsynced);
     }

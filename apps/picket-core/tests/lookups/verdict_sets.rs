@@ -1098,6 +1098,72 @@ async fn a_failed_block_is_retried_after_30_seconds() {
     published(&s, "the Block").await;
 }
 
+/// A base that failed isn't built again before 30 s. Meanwhile verdicts go out as deltas when only the
+/// base's age asks for a new one, and wait when the set can take none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_base_waits_and_an_old_one_still_takes_deltas() {
+    use picket_core::lookups::verdict_sets::{plan, request_base};
+    let time = picket_core::clock::ManualTime::new();
+    let s = after_a_delta(&time, json!({})).await;
+    let sql = |sql: &'static str| {
+        s.c.state.db.write(move |db| {
+            db.execute_batch(sql)?;
+            Ok::<_, anyhow::Error>(())
+        })
+    };
+    let failed = || s.c.state.scheduler.heavy.stats().failed;
+    let planned = async || {
+        plan(&s.c.state).await.unwrap();
+        common::wait::idle(&s.c).await;
+    };
+    let base_at = "SELECT base_at FROM verdict_set_state WHERE provider_id = 'q9'";
+    sql(
+        "UPDATE verdict_set_state SET base_at = '2001-01-01T00:00:00.000000Z' WHERE provider_id = 'q9';
+         CREATE TRIGGER fail_base BEFORE UPDATE ON verdict_set_state WHEN NEW.seq = 0
+         BEGIN SELECT RAISE(ABORT, 'full'); END",
+    )
+    .await
+    .unwrap();
+    planned().await;
+    assert_eq!(failed(), 1);
+    s.post(vec![s.late("q9", "bad.example.org", "block", &ts_at(time.now()))])
+        .await;
+    planned().await;
+    published(&s, "the Block as a delta").await;
+    request_base(&s.c.state, "q9");
+    planned().await;
+    assert_eq!(failed(), 1, "not tried again at once");
+    time.advance(Duration::from_secs(30));
+    planned().await;
+    assert_eq!(failed(), 2, "one retry");
+
+    // A set that can't take deltas has to wait for its base.
+    sql("UPDATE verdict_set_state SET deltas_json = '[' WHERE provider_id = 'q9'")
+        .await
+        .unwrap();
+    s.post(vec![s.late(
+        "q9",
+        "bad2.example.org",
+        "block",
+        &ts_at(time.now()),
+    )])
+    .await;
+    still_waits(&s, "no base yet").await;
+    assert_eq!(failed(), 2);
+    sql("DROP TRIGGER fail_base").await.unwrap();
+    time.advance(Duration::from_secs(30));
+    planned().await;
+    published(&s, "the new base").await;
+    assert_ne!(q::<String>(&s.c, base_at).await, "2001-01-01T00:00:00.000000Z");
+
+    // The success ended the wait.
+    let before: String = q(&s.c, base_at).await;
+    time.advance(Duration::from_secs(1));
+    request_base(&s.c.state, "q9");
+    common::wait::idle(&s.c).await;
+    assert_ne!(q::<String>(&s.c, base_at).await, before);
+}
+
 /// A Block that doesn't last (its TTL is 0) leaves no record, but still removes an older Clean from
 /// the edges at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
