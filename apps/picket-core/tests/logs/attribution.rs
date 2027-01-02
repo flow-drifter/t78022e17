@@ -1919,6 +1919,63 @@ async fn a_version_whose_members_store_was_rebuilt_is_unavailable() {
     assert!(why.contains("feed f-sec can no longer be read at run"), "{m}");
 }
 
+/// A block keeps its explanation when a damaged store lost the text of one of its rules, and is not
+/// called complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_line_leaves_the_attribution_incomplete() {
+    use picket_core::store::record::Sect;
+    use picket_core::store::segment::Segment;
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    let view = picket_core::feeds::testkit::view(&s.c.state, "f-sec").unwrap();
+    let fs = s.c.state.entries.registry().fs().clone();
+    let path = view.segs[0].path();
+    let good = std::fs::read(path).unwrap();
+    let copy = s.c.dir.path().join("copy.seg");
+    // The index of ids, which only the read of a line uses: every rule is still found by its key.
+    let bad = (0..good.len()).map(|at| {
+        let mut bytes = good.clone();
+        bytes[at] ^= 0xff;
+        bytes
+    });
+    let only_ids = |bytes: &Vec<u8>| {
+        std::fs::write(&copy, bytes).unwrap();
+        let Ok(seg) = Segment::open(&fs, &copy, None) else {
+            return false;
+        };
+        let keys = [Sect::Plain, Sect::Other].into_iter().all(|sect| {
+            let mut rules = seg.cursor(sect);
+            loop {
+                match rules.advance() {
+                    Ok(true) => {}
+                    end => break end.is_ok(),
+                }
+            }
+        });
+        keys && seg.filter().is_ok() && seg.by_id(seg.meta().min_id).is_err()
+    };
+    let bad = bad
+        .into_iter()
+        .find(only_ids)
+        .expect("a byte of the index of ids");
+    std::fs::write(path, bad).unwrap();
+    drop(view);
+
+    let now = time.now() - jiff::SignedDuration::from_secs(30);
+    s.post(vec![s.block("b-l", 1, now, "www.ads.example", "ads.example")])
+        .await;
+    s.drain().await;
+    let (status, m) = attribution(&s, now, 1);
+    assert_eq!(status, "incomplete", "{m}");
+    let of = |feed: &str| {
+        let all = m["matches"].as_array().unwrap();
+        let found = all.iter().find(|x| x["feed"] == feed).unwrap();
+        (found["text"].clone(), found["role"].clone())
+    };
+    assert_eq!(of("f-sec"), (json!(""), json!("decisive")), "{m}");
+    assert_eq!(of("f-priv").0, "||ads.example^", "{m}");
+}
+
 /// #187: the self-check compares replay with what the edge could evaluate, and more than the
 /// step and bundle. `b-cold` holds `cold`-tier keys (`ok.ads.example`, subsumed under
 /// `ads.example`; `coldhit.example`) and a key merged from a plain block and a rich rule
