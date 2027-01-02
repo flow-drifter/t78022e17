@@ -77,7 +77,7 @@ use super::source::{self, ReadFrom, Source, Sources};
 use super::store::{self, CheckRecord, FeedState, RunRow};
 use super::types::RunStatus;
 use super::{Cause, metrics, stale};
-use crate::alerts::{Changes as AlertChanges, RaiseSpec, Severity};
+use crate::alerts::{Alerts, Changes as AlertChanges, RaiseSpec, Severity};
 use crate::config::model::{FeedDef, FeedProviderDef, Trigger};
 use crate::logs::room::{Disk, RESERVE};
 use crate::modules::download::ctx::{ROOM_AHEAD, Room};
@@ -1977,11 +1977,12 @@ async fn finish_feeds(
                     let spec = files_failing_spec(tx, &pdef2, module2.as_ref(), files_delay)?;
                     let key = format!("feed_files_failing:{p}");
                     match spec {
-                        Some(spec) if crate::alerts::Alerts::is_open_in(tx, &key)? => {
+                        Some(spec) if Alerts::is_open_in(tx, &key)? => {
                             alerts.refresh_open_in(tx, &spec, &mut ch)?;
                         }
                         // The provider's own alert covers this.
                         Some(_) if provider_down || whole_failed => {}
+                        Some(spec) if Alerts::stays_resolved_in(tx, &spec, "files", "count")? => {}
                         Some(spec) => {
                             alerts.raise_in(tx, &spec, &mut ch)?;
                         }
@@ -2005,7 +2006,8 @@ async fn finish_feeds(
                         json!({"reason": why}),
                     )
                     .feed_provider(p.clone());
-                    if !crate::alerts::Alerts::is_open_in(tx, &spec.dedupe_key)? {
+                    // Resolved by hand, it stays so until a listing has finished.
+                    if Alerts::unsettled_in(tx, &spec.dedupe_key)?.is_none() {
                         alerts.raise_in(tx, &spec, &mut ch)?;
                     }
                 }

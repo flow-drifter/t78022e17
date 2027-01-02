@@ -158,7 +158,7 @@ pub fn after_check(
         r = Reference::new(r.model, t, count, span_days, r.pattern);
         super::store::set_stale_ref(tx, &i.feed, Some(&r.to_json()))?;
     }
-    if i.just_stepped || !r.stale_at(t, i.days) || Alerts::is_open_in(tx, &key)? {
+    if i.just_stepped || !r.stale_at(t, i.days) || Alerts::unsettled_in(tx, &key)?.is_some() {
         return Ok(());
     }
     // The check ended with a plugin that somebody has switched off. Nothing checks the feed any more, so nothing

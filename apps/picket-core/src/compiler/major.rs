@@ -238,7 +238,8 @@ fn alert(bundle: &str, feed: &str, hits: &[Hit]) -> RaiseSpec {
 }
 
 /// Brings `bundle`'s alerts to what a check found: raised, refreshed while open, and resolved for the
-/// feeds that block none, or are no longer in the bundle. What a check found counts only while the
+/// feeds that block none, or are no longer in the bundle. One resolved by hand is raised again for a site
+/// it didn't show. What a check found counts only while the
 /// bundle exists and the check is on, since either may have changed meanwhile.
 pub fn apply(
     tx: &rusqlite::Transaction<'_>,
@@ -254,10 +255,8 @@ pub fn apply(
     let found = if stands { found } else { &none };
     for (feed, hits) in found {
         let spec = alert(bundle, feed, hits);
-        if Alerts::is_open_in(tx, &spec.dedupe_key)? {
-            alerts.refresh_open_in(tx, &spec, ch)?;
-        } else {
-            alerts.raise_in(tx, &spec, ch)?;
+        if !Alerts::stays_resolved_in(tx, &spec, "sites", "count")? {
+            alerts.raise_or_refresh_in(tx, &spec, ch)?;
         }
     }
     Ok(resolve_others(

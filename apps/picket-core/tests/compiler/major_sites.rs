@@ -177,6 +177,27 @@ async fn the_alert_follows_the_rules_the_bundle_and_the_switch() {
     .await;
 }
 
+/// An alert resolved by hand stays so at the next builds, until the feed blocks a site it didn't show.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_alert_resolved_by_hand_waits_for_another_site() {
+    let c = start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    manual_feed(&c, "one", json!({})).await;
+    save(&c, "one", "||discord.com^\n").await;
+    put_entity(&c, "bundles", "b", def("b", &["one"])).await;
+    settle(&c, "b").await.unwrap();
+    let id = open_alerts(&c, "bundle_guardrail", "b").await[0].id;
+    c.state.alerts.resolve_id(id).await.unwrap();
+
+    save(&c, "one", "||plain.example^\n||discord.com^\n").await;
+    settle(&c, "b").await.unwrap();
+    let alert = c.state.alerts.get(id).await.unwrap().0;
+    assert!(alert.resolved_by_hand && alert.count == 1, "{alert:?}");
+
+    save(&c, "one", "||discord.com^\n||bing.com^\n").await;
+    settle(&c, "b").await.unwrap();
+    check(&c, "b", &[("one", &["bing.com", "discord.com"])]).await;
+}
+
 /// The first rewrite answers, and one to the name itself is ignored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rewrites_count_in_their_order() {

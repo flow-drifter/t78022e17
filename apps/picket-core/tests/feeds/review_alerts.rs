@@ -47,3 +47,94 @@ async fn a_feed_added_alert_resolved_by_hand_is_not_reopened_once_the_feed_joins
     assert!(!a.resolved_by_hand, "{a:?}");
     assert_eq!(post(&c, id, "reopen").await, StatusCode::CONFLICT);
 }
+
+/// The alerts about files that got no feed, resolved by hand, stay so at the next reload of the feeds,
+/// until another file is skipped.
+#[tokio::test(flavor = "multi_thread")]
+async fn alerts_about_skipped_files_wait_for_another_file() {
+    let c = start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    common::settled(&c).await;
+    let r = ui(&c, Method::POST, "/feed-providers")
+        .json(
+            &json!({"id": "p", "name": "P", "module": "github", "enabled": false,
+            "config": {"owner": "o", "repo": "r"}, "files": [{"match": "*.txt"}]}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let announced = async |files: &[&str]| {
+        let past_cap = json!(files).to_string();
+        let no_room = json!({"count": files.len(), "sample": files}).to_string();
+        c.state
+            .db
+            .write(move |db| {
+                db.execute(
+                    "UPDATE feed_provider_state SET skipped_json = ?1, capacity_skipped_json = ?2
+                     WHERE provider_id = 'p'",
+                    [past_cap, no_room],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        picket_core::feeds::select::announce(&c.state).await;
+        let mut found = Vec::new();
+        for key in ["feed_added:provider:p", "feed_limit_reached:p"] {
+            found.push(c.state.alerts.get_by_key(key).await.unwrap().unwrap());
+        }
+        found
+    };
+    for a in announced(&["a.txt", "b.txt"]).await {
+        assert_eq!(a.state, AlertState::Open, "{a:?}");
+        c.state.alerts.resolve_id(a.id).await.unwrap();
+    }
+    for files in [&["a.txt", "b.txt"][..], &["b.txt"]] {
+        for a in announced(files).await {
+            assert!(a.resolved_by_hand && a.count == 1, "{files:?}: {a:?}");
+        }
+    }
+    for a in announced(&["b.txt", "c.txt"]).await {
+        assert_eq!(a.state, AlertState::Open, "{a:?}");
+    }
+}
+
+/// The alerts about a provider's files end when it reads another source, those resolved by hand too: the
+/// same trouble there is a new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn alerts_about_files_end_with_their_source() {
+    let c = start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    let provider = |repo: &str| {
+        json!({"id": "p", "name": "P", "module": "github", "enabled": false,
+            "config": {"owner": "o", "repo": repo}, "files": [{"match": "*.txt"}]})
+    };
+    let sent = ui(&c, Method::POST, "/feed-providers")
+        .json(&provider("one"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), StatusCode::CREATED);
+    common::settled(&c).await;
+    let mut ids = Vec::new();
+    for kind in ["feed_provider_listing_incomplete", "feed_files_failing"] {
+        let spec = RaiseSpec::new(kind, Severity::Warning, format!("{kind}:p"), "t", json!({}));
+        let id = c.state.alerts.raise(spec.feed_provider("p")).await.unwrap().id;
+        c.state.alerts.resolve_id(id).await.unwrap();
+        ids.push(id);
+    }
+    let by_hand = async || {
+        let mut left = 0;
+        for id in &ids {
+            left += usize::from(c.state.alerts.get(*id).await.unwrap().0.resolved_by_hand);
+        }
+        left
+    };
+    assert_eq!(by_hand().await, 2);
+    let sent = ui(&c, Method::PUT, "/feed-providers/p")
+        .json(&provider("two"))
+        .send()
+        .await
+        .unwrap();
+    assert!(sent.status().is_success(), "{}", sent.text().await.unwrap());
+    common::feeds::wait_until("the alerts to end", || async { by_hand().await == 0 }).await;
+}

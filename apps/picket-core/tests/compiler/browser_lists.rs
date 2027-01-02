@@ -2123,16 +2123,13 @@ async fn a_browser_list_warning_resolved_by_hand_is_not_reopened_once_it_clears(
             .status()
     };
 
-    // The exception is still there: reopening stays possible.
+    // The exception is still there: it stays resolved, and reopening stays possible.
     assert!(post("resolve").await.is_success());
     picket_core::lists::build_bundle_list(&c.state, "hl")
         .await
         .unwrap();
     let alert = c.state.alerts.get(id).await.unwrap().0;
-    assert!(
-        alert.state == picket_core::alerts::AlertState::Open || alert.resolved_by_hand,
-        "not settled while its cause holds: {alert:?}"
-    );
+    assert!(alert.resolved_by_hand, "{alert:?}");
     assert_eq!(post("reopen").await, StatusCode::OK);
 
     // Resolved by hand, then the exception goes.

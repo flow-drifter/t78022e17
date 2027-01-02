@@ -524,6 +524,28 @@ async fn an_unfinished_listing_raises_listing_incomplete_until_one_finishes() {
             .as_deref(),
         Some("open")
     );
+    // Resolved by hand, it stays so while no listing finishes.
+    let incomplete = async || {
+        let alert = c
+            .state
+            .alerts
+            .get_by_key("feed_provider_listing_incomplete:big")
+            .await;
+        alert.unwrap().unwrap()
+    };
+    let checked = async || {
+        let before = pchecks().await;
+        check_provider(&c, "big").await;
+        wait_until("another check", || async {
+            pchecks().await > before && !c.state.feeds.is_checking("big")
+        })
+        .await;
+    };
+    let open = incomplete().await;
+    c.state.alerts.resolve_id(open.id).await.unwrap();
+    checked().await;
+    assert!(incomplete().await.resolved_by_hand);
+    c.state.alerts.reopen_id(open.id).await.unwrap();
     // A new head within the limits: the next listing finishes and resolves it.
     {
         let mut r = repo.lock().unwrap();
