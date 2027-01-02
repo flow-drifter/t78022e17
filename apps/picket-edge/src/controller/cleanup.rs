@@ -1601,6 +1601,74 @@ mod tests {
         assert!(after.resources[0].released);
     }
 
+    /// A NAT rule that somebody changes while the cleanup deletes another one is theirs. A deletion that
+    /// UniFi confirms counts only once the rule isn't listed any more.
+    #[tokio::test]
+    async fn cleanup_unifi_judges_each_nat_rule_by_the_latest_list() {
+        for changed in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let state_path = tmp.path().join("unifi-state.json");
+            let rule = |n: u8| {
+                json!({"_id": format!("nat{n}"), "type": "DNAT", "description": format!("PicketEdge:DNS:LAN{n}:IPv4"),
+                    "in_interface": format!("lan{n}"), "ip_version": "IPV4", "protocol": "tcp_udp",
+                    "ip_address": "192.0.2.1", "port": "5353", "destination_filter": {"port": "53"}, "rule_index": n})
+            };
+            let site = Site {
+                id: "site1".into(),
+                name: "default".into(),
+                role: "admin".into(),
+                nat: Some(vec![rule(1), rule(2)]),
+                ..Site::default()
+            };
+            let server = Server::start(vec![site], Duration::ZERO).await;
+            let mut ledger = StateLedger::new(ManagedOwner::Edge);
+            ledger.controller_url = Some(server.url());
+            ledger.site = Some("default".into());
+            for n in [1, 2] {
+                ledger.record_resource(TrackedResource {
+                    logical_key: format!("nat:lan{n}:ipv4"),
+                    kind: ResourceKind::NatRule,
+                    unifi_id: format!("nat{n}"),
+                    name: None,
+                    site: Some("default".into()),
+                    marker: Some("0123456789abcdef".into()),
+                    released: false,
+                    networks: BTreeMap::new(),
+                    extra: BTreeMap::from([("target".into(), json!("192.0.2.1:5353"))]),
+                });
+            }
+            ledger.save_atomic(&state_path, 0o640).unwrap();
+            let first = ledger.resources_in_delete_order()[0].unifi_id.clone();
+            let second = if first == "nat1" { "nat2" } else { "nat1" };
+            server.with(|s| {
+                if changed {
+                    s.strip_on_nat = Some((Method::DELETE, second.to_owned()));
+                } else {
+                    s.nat_list_reply = Some(json!([rule(1), rule(2)]));
+                }
+            });
+
+            let client = ControllerClient::with_trust(&server.url(), KEY, Trust::Loopback).unwrap();
+            let opts = CleanupOptions {
+                yes: true,
+                ..Default::default()
+            };
+            let done = run_cleanup(&client, &state_path, &BTreeSet::new(), opts).await;
+            let deletes = server.with(|s| s.requests.iter().filter(|(m, _)| *m == Method::DELETE).count());
+            assert_eq!(deletes, 1, "changed: {changed}");
+            if changed {
+                let report = done.unwrap();
+                assert_eq!(report.deleted_tracked_nat, 1);
+                assert_eq!(report.tracked_nat_skipped_modified[0].unifi_id, second);
+            } else {
+                let why = done.unwrap_err().to_string();
+                assert!(why.contains(&first) && why.contains("still listed"), "{why}");
+                let kept = StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
+                assert_eq!(kept.resources.len(), 2);
+            }
+        }
+    }
+
     /// Uninstall goes on only after a cleanup that leaves no redirect to the edge, and never takes
     /// an unreadable state for "nothing to clean".
     #[test]
